@@ -458,9 +458,7 @@ void IntersectionInstrumented(const BVH_DOBB& bvh, Ray& ray, TraversalStats* sta
 				for (uint32_t triIdx = 0; triIdx < triCount; triIdx++) {
 					if (stats) stats->triTests++;
 
-					const uint32_t primIdx = bvh.dobbPrimIdx[firstTri + triIdx];
-					GET_PRIM_INDICES_I0_I1_I2(bvh.bvh8.bvh, primIdx);
-					IntersectTri(ray, primIdx, bvh.bvh8.bvh.verts, i0, i1, i2);
+					bvh.IntersectDOBBTri(ray, firstTri + triIdx);
 				}
 			}
 		}
@@ -550,10 +548,7 @@ bool isOccludedInstrumented(const BVH_DOBB& bvh, const Ray& ray, TraversalStats*
 			for (uint32_t triIdx = 0; triIdx < triCount; triIdx++) {
 				if (stats) stats->triTests++;
 
-				const uint32_t primIdx = bvh.dobbPrimIdx[firstTri + triIdx];
-				GET_PRIM_INDICES_I0_I1_I2(bvh.bvh8.bvh, primIdx);
-				if (TriOccludes(ray, bvh.bvh8.bvh.verts, primIdx, i0, i1, i2))
-					return true;
+				if (bvh.IsOccludedDOBBTri(ray, firstTri + triIdx)) return true;
 			}
 		}
 

@@ -970,7 +970,7 @@ tbvh_result tbvh_get_buffer( const tbvh_bvh* h, const tbvh_buffer which, const v
 		pick( TBVH_BUFFER_NODES, o.bvh8Data, (size_t)o.usedBlocks * 16 ); break; }
 	case TBVH_LAYOUT_BVH_DOBB: { const BVH_DOBB& o = *(const BVH_DOBB*)h->obj;
 		pick( TBVH_BUFFER_NODES, o.dobbNode, (size_t)o.usedNodes * sizeof( BVH_DOBB::BVHNode ) );
-		pick( TBVH_BUFFER_PRIM_INDICES, o.dobbPrimIdx, (size_t)o.idxCount * sizeof( uint32_t ) ); break; }
+		pick( TBVH_BUFFER_PRIM_INDICES, o.dobbTris, (size_t)o.usedTriBlocks * sizeof( uint32_t ) ); break; }
 #ifdef DOUBLE_PRECISION_SUPPORT
 	case TBVH_LAYOUT_BVH_DOUBLE: { const BVH_Double& o = *(const BVH_Double*)h->obj;
 		pick( TBVH_BUFFER_NODES, o.bvhNode, (size_t)o.usedNodes * sizeof( BVH_Double::BVHNode ) );

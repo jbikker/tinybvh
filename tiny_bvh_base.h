@@ -2306,13 +2306,13 @@ public:
 	using Base::aabbMax;
 	using Base::refittable;
 	using Base::hasHoles;
+	using Base::opmap;
+	using Base::opmapN;
 protected:
 	using Base::AlignedAlloc;
 	using Base::AlignedFree;
 	using Base::CopyBasePropertiesFrom;
 	using Base::PassSettingsTo;
-	using Base::IntersectTri;
-	using Base::TriOccludes;
 public:
 	// the compressed nodes, the LUT and the k-DOP projections are single precision.
 	static_assert( sizeof( Float ) == 4, "BVH_DOBB supports single precision only." );
@@ -2325,7 +2325,7 @@ public:
 		int8_t exponent[3];					//          per axis: step size is 2^exponent,
 		uint8_t iMask;						//          bit set: slot holds an interior child.
 		uint32_t childBaseIndexRotation;	// block 1: bits 0..23: first child node, 24..31: rotation,
-		uint32_t triBaseIndex;				//          first entry of this node in dobbPrimIdx,
+		uint32_t triBaseIndex;				//          first entry of this node in dobbTris,
 		uint8_t meta[8];					//          per slot: child type and offset.
 		uint8_t qLo[3][8];					// block 2..4: quantized child bounds, per axis and slot.
 		uint8_t qHi[3][8];
@@ -2350,33 +2350,41 @@ public:
 	// Build uses Bonsai - spatial splits and presplitting are not supported for now.
 	BVH_DOBB( BVHContext ctx = {} ) { layout = LAYOUT_DOBB; context = ctx; }
 	BVH_DOBB( const BVH_DOBB& ) = delete; // owns its allocations, so it cannot be copied
-	BVH_DOBB& operator=( const BVH_DOBB& ) = delete; // ... nor assigned
+	BVH_DOBB( BVH_DOBB&& ) noexcept;
+	BVH_DOBB& operator=( BVH_DOBB&& ) noexcept;
 	~BVH_DOBB();
 	void Build( const Vertex* vertices, const Index primCount );
 	void Build( const Slice& vertices );
 	void Build( const Vertex* vertices, const Index* indices, const Index primCount );
 	void Build( const Slice& vertices, const Index* indices, const Index primCount );
 	void Refit();
+	bool Save( const char* fileName );
+	bool Load( const char* fileName, const Index expectedTris );
 	void ConvertFrom( const MBVH8& original ); // leaves may hold at most 3 triangles.
 	int32_t Intersect( Ray& ray ) const;
 	bool IsOccluded( const Ray& ray ) const;
+	TINYBVH_FORCEINLINE void IntersectDOBBTri( Ray& ray, const uint32_t dobbTriIdx ) const;
+	TINYBVH_FORCEINLINE bool IsOccludedDOBBTri( const Ray& ray, const uint32_t dobbTriIdx ) const;
 	// the rotation tables, built on first use.
 	static const DOBB_LUT& GetLUT() { static const DOBB_LUT lut; return lut; }
 	static DOBB_LUT::Mat3f GetLUTEntry( const uint32_t idx ) { return GetLUT().GetRawEntry( idx ); }
 	// BVH data
 	BVHNode* dobbNode = 0;				// compressed nodes. Root is always in node 0.
-	Index* dobbPrimIdx = 0;				// primitive indices, contiguous per node.
-	Index allocatedPrimIndices = 0;		// size of the dobbPrimIdx allocation.
+	bvhvec4* dobbTris = 0;				// triangle data in leaf order (as emitted by CWBVH): e2, e1, v0 (primIdx in v0.w)
+	uint32_t usedTriBlocks = 0;			// 16-byte blocks actually used in dobbTris.
+	uint32_t allocatedTriBlocks = 0;	// 16-byte blocks allocated for dobbTris.
 	MBVH8 bvh8;							// BVH_DOBB is created from MBVH<8> and uses its data.
 	bool ownBVH8 = true;				// false when ConvertFrom receives an external bvh8.
 	// BVH_DOBB specific build settings
 	bool forceInternalAABB = false;		// force nodes without leaf children to be unoriented AABB-s
 private:
+	BVH_DOBB& operator=( const BVH_DOBB& ) = default;
 	void Quadify();
 	void CalcLeafKDop( const typename MBVH8::MBVHNode& leafNode, DOBBSidebandData& leafSidebandEntry ) const;
 	void CalcInternalKDop( const typename MBVH8::MBVHNode& internalNode, const DOBBSidebandData* sideband, DOBBSidebandData& internalSidebandEntry ) const;
 	void ReprojectExtents( const DOBBSidebandData& childSidebandEntry, const uint8_t candidateRotationIdx, const bvhvec3 (&rotatedAxes)[6], bvhvec3& childMinPoint, bvhvec3& childMaxPoint ) const;
-	void QuantizeNode( BVHNode& dobbNode, const bvhvec3* childMinPoint, const bvhvec3* childMaxPoint, const uint32_t childCount ) const;
+	void QuantizeNode( BVHNode& node, const bvhvec3* childMinPoint, const bvhvec3* childMaxPoint, const uint32_t childCount ) const;
+	void UpdateTriangleData( const Index* triIndices, const uint32_t triCount );
 	static void CalcBasisVectorsFromTri( const bvhvec3* triVerts, bvhvec3& a0, bvhvec3& a1, bvhvec3& a2 );
 };
 
@@ -10690,7 +10698,23 @@ TEMPLATED BVH_DOBB<Float, Index>::~BVH_DOBB()
 {
 	if (!ownBVH8) bvh8.ReleaseOwnership(); // clear out pointers we don't own.
 	AlignedFree( dobbNode );
-	AlignedFree( dobbPrimIdx );
+	AlignedFree( dobbTris );
+}
+
+TEMPLATED BVH_DOBB<Float, Index>::BVH_DOBB( BVH_DOBB&& other ) noexcept
+{
+	*this = other;
+	// both objects now refer to the same buffers; only this one may release them.
+	other.bvh8.ReleaseOwnership();
+	other.dobbNode = 0;
+	other.dobbTris = 0;
+}
+
+// move assignment: release what we hold, then take over 'other'.
+TEMPLATED BVH_DOBB<Float, Index>& BVH_DOBB<Float, Index>::operator=( BVH_DOBB&& other ) noexcept
+{
+	if (this != &other) this->~BVH_DOBB(), new (this) BVH_DOBB( tinybvh_move( other ) );
+	return *this;
 }
 
 // forwarders
@@ -10789,6 +10813,7 @@ TEMPLATED void BVH_DOBB<Float, Index>::Refit()
 	BVH_FATAL_ERROR_IF(hasHoles, "BVH_DOBB::Refit( .. ), bvh may have holes.");
 	BVH_FATAL_ERROR_IF(bvh8.usedNodes == 0, "BVH_DOBB::Refit( .. ), the source MBVH is gone.");
 	BVH_FATAL_ERROR_IF(!bvh8.bvh.verts, "BVH_DOBB::Refit( .. ), no vertex data.");
+	BVH_FATAL_ERROR_IF(dobbTris == 0, "BVH_DOBB::Refit(), no triangle data; call Build or ConvertFrom first.");
 	// proxy k-DOPs, per MBVH node
 	DOBBSidebandData* sideband = (DOBBSidebandData*)AlignedAlloc( bvh8.usedNodes * sizeof(DOBBSidebandData) );
 	const DOBB_LUT& lut = GetLUT();
@@ -10853,8 +10878,54 @@ TEMPLATED void BVH_DOBB<Float, Index>::Refit()
 	// root bounds, for a TLAS over this BLAS
 	aabbMin = bvhvec3( sideband[0].kDopNegExtents[0], sideband[0].kDopNegExtents[1], sideband[0].kDopNegExtents[2] );
 	aabbMax = bvhvec3( sideband[0].kDopPosExtents[0], sideband[0].kDopPosExtents[1], sideband[0].kDopPosExtents[2] );
+	// the triangle copies in dobbTris follow the moved vertices; order and count are unchanged,
+	// so each triangle's index comes from its own v0.w.
+	UpdateTriangleData( nullptr, usedTriBlocks / 3 );
 	// cleanup
 	AlignedFree( sideband );
+}
+
+TEMPLATED bool BVH_DOBB<Float, Index>::Save( const char* fileName ) 
+{
+	std::fstream s{ fileName, s.binary | s.out };
+	if (!s) return false;
+	const uint32_t header = this->CacheHeader();
+	s.write( (char*)&header, sizeof( uint32_t ) );
+	s.write( (char*)&triCount, sizeof( Index ) );
+	s.write( (char*)this, sizeof( BVH_DOBB ) );
+	s.write( (char*)dobbNode, (size_t)usedNodes * sizeof( BVHNode ) );
+	s.write( (char*)dobbTris, (size_t)usedTriBlocks * 16 );
+	// write errors may only surface when the stream is flushed
+	s.close();
+	return !s.fail();
+}
+
+TEMPLATED bool BVH_DOBB<Float, Index>::Load( const char* fileName, const Index expectedTris )
+{
+	// open file and check contents
+	std::fstream s{ fileName, s.binary | s.in };
+	if (!s) return false;
+	BVHContext tmp = context;
+	uint32_t header;
+	Index fileTriCount;
+	s.read( (char*)&header, sizeof( uint32_t ) );
+	if (header != this->CacheHeader()) return false;
+	s.read( (char*)&fileTriCount, sizeof( Index ) );
+	if (fileTriCount != expectedTris) return false;
+	// all checks passed: release what *this holds, then overwrite it with the file's image.
+	uint32_t* opmapKeep = this->opmap, opmapNKeep = this->opmapN; // opacity maps are caller-owned; keep what was set.
+	*this = BVH_DOBB( tmp );
+	s.read( (char*)this, sizeof( BVH_DOBB ) );
+	context = tmp; // can't load context; function pointers will differ.
+	this->opmap = opmapKeep, this->opmapN = opmapNKeep;
+	dobbNode = (BVHNode*)AlignedAlloc( (size_t)usedNodes * sizeof( BVHNode ) );
+	dobbTris = (bvhvec4*)AlignedAlloc( (size_t)usedTriBlocks * 16 );
+	allocatedNodes = usedNodes, allocatedTriBlocks = usedTriBlocks;
+	s.read( (char*)dobbNode, (size_t)usedNodes * sizeof( BVHNode ) );
+	s.read( (char*)dobbTris, (size_t)usedTriBlocks * 16 );
+	bvh8.DropReference( context ); // holds raw file data: reset, don't free.
+	ownBVH8 = true, refittable = false;
+	return true;
 }
 
 // Convert an MBVH<8> with at most 2 triangles per leaf to the DOBB layout. Pass 1 builds
@@ -10870,8 +10941,8 @@ TEMPLATED void BVH_DOBB<Float, Index>::ConvertFrom( const MBVH8& original )
 	}
 	BVH_FATAL_ERROR_IF( bvh8.usedNodes == 0, "BVH_DOBB::ConvertFrom( .. ), source MBVH is empty." );
 	BVH_FATAL_ERROR_IF( bvh8.mbvhNode[0].isLeaf(), "BVH_DOBB::ConvertFrom( .. ), root is a leaf (scene has 2 triangles or fewer)." );
-	BVH_FATAL_ERROR_IF(bvh8.mayHaveHoles(), "BVH_DOBB::ConvertFrom( .. ), source MBVH may have holes.");
-	BVH_FATAL_ERROR_IF(bvh8.bvh.isOverAABBs(), "BVH_DOBB::ConvertFrom( .. ), source is a BVH over AABBs; triangles required.");
+	BVH_FATAL_ERROR_IF( bvh8.mayHaveHoles(), "BVH_DOBB::ConvertFrom( .. ), source MBVH may have holes." );
+	BVH_FATAL_ERROR_IF( bvh8.bvh.isOverAABBs(), "BVH_DOBB::ConvertFrom( .. ), source is a BVH over AABBs; triangles required." );
 	// what the encoding and the passes below require of the source
 	for (Index nodeIdx = 0; nodeIdx < bvh8.usedNodes; nodeIdx++)
 	{
@@ -10983,19 +11054,15 @@ TEMPLATED void BVH_DOBB<Float, Index>::ConvertFrom( const MBVH8& original )
 	}
 	// the encoding addresses BVHNode::CHILD_INDEX_BITS worth of nodes
 	BVH_FATAL_ERROR_IF( nodesNeeded > BVHNode::CHILD_INDEX_MASK, "BVH_DOBB::ConvertFrom( .. ), too many nodes for the child index field." );
-	// allocate nodes and primitive indices
+	// allocate nodes
 	if (allocatedNodes < nodesNeeded)
 	{
 		AlignedFree( dobbNode );
 		dobbNode = (BVHNode*)AlignedAlloc( nodesNeeded * sizeof( BVHNode ) );
 		allocatedNodes = nodesNeeded;
 	}
-	if (allocatedPrimIndices < idxCount)
-	{
-		AlignedFree( dobbPrimIdx );
-		dobbPrimIdx = (Index*)AlignedAlloc( idxCount * sizeof( Index ) );
-		allocatedPrimIndices = idxCount;
-	}
+	// allocate temporary triangle index array
+	Index* triPrim = (Index*)AlignedAlloc( idxCount * sizeof( Index ) );
 	// pass 2: top-down. Interior children get consecutive output indices when their
 	// parent is emitted; a node is written at its reserved index when popped.
 	Index stackBvhNodes[DOBB_STACK_SIZE], stackDobbNodes[DOBB_STACK_SIZE];
@@ -11066,18 +11133,20 @@ TEMPLATED void BVH_DOBB<Float, Index>::ConvertFrom( const MBVH8& original )
 				currDobbNode.meta[childIdx] = (uint8_t)(0b00100000 | (24 + childIdx));
 				continue;
 			}
-			// leaf child: append its triangles to this node's run in dobbPrimIdx
+			// leaf child: append its triangles to this node's run in triPrim
 			if (currDobbNodeTriCount == 0) currDobbNode.triBaseIndex = (uint32_t)dobbTriIdx;
 			const uint8_t unaryTriCount = (uint8_t)((1u << currChild.triCount) - 1); // 1, 2 or 3 triangles
 			currDobbNode.meta[childIdx] = (uint8_t)((unaryTriCount << 5) | currDobbNodeTriCount);
 			currDobbNodeTriCount += currChild.triCount;
 			for (Index triIdx = 0; triIdx < currChild.triCount; triIdx++)
-				dobbPrimIdx[dobbTriIdx++] = bvh8.bvh.primIdx[currChild.firstTri + triIdx];
+				triPrim[dobbTriIdx++] = bvh8.bvh.primIdx[currChild.firstTri + triIdx];
 		}
 		currDobbNode.SetChildBaseIndexRotation( (uint32_t)currDobbNodeChildBaseIdx, chosenRotation );
 	}
 	usedNodes = dobbNodeIdx;
+	UpdateTriangleData( triPrim, (uint32_t)dobbTriIdx );
 	// cleanup
+	AlignedFree( triPrim );
 	AlignedFree( sideband );
 	sideband = 0;
 }
@@ -11114,7 +11183,7 @@ TEMPLATED void BVH_DOBB<Float, Index>::CalcInternalKDop( const typename MBVH8::M
 	}
 }
 
-TEMPLATED void BVH_DOBB<Float, Index>::CalcBasisVectorsFromTri( const bvhvec3* triVerts, bvhvec3& a0, bvhvec3& a1, bvhvec3& a2 )
+TEMPLATED void BVH_DOBB<Float, Index>::CalcBasisVectorsFromTri(const bvhvec3* triVerts, bvhvec3& a0, bvhvec3& a1, bvhvec3& a2)
 {
 	// a0 and a1 are the two shorter edges, from the vertex they share.
 	const bvhvec3 edges[3] = {
@@ -11122,7 +11191,7 @@ TEMPLATED void BVH_DOBB<Float, Index>::CalcBasisVectorsFromTri( const bvhvec3* t
 		triVerts[2] - triVerts[1], // (v1, v2) = e1
 		triVerts[0] - triVerts[2]  // (v2, v0) = e2
 	};
-	const float lengthsSqd[3] = { tinybvh_dot( edges[0], edges[0] ), tinybvh_dot( edges[1], edges[1] ), tinybvh_dot( edges[2], edges[2] ) };
+	const float lengthsSqd[3] = { tinybvh_dot(edges[0], edges[0]), tinybvh_dot(edges[1], edges[1]), tinybvh_dot(edges[2], edges[2]) };
 	uint32_t longestIdx = lengthsSqd[0] > lengthsSqd[1] ? 0 : 1;
 	if (lengthsSqd[2] > lengthsSqd[longestIdx]) longestIdx = 2;
 	const uint32_t midPointIdx = (longestIdx + 2) % 3;
@@ -11131,12 +11200,12 @@ TEMPLATED void BVH_DOBB<Float, Index>::CalcBasisVectorsFromTri( const bvhvec3* t
 	else
 		a0 = -edges[(midPointIdx + 2) % 3], a1 = edges[midPointIdx];
 	// orthonormal basis B
-	a0 = tinybvh_normalize( a0 );
-	a2 = tinybvh_normalize( tinybvh_cross( a0, a1 ) );
-	a1 = tinybvh_normalize( tinybvh_cross( a2, a0 ) ); // normalized for safety
+	a0 = tinybvh_normalize(a0);
+	a2 = tinybvh_normalize(tinybvh_cross(a0, a1));
+	a1 = tinybvh_normalize(tinybvh_cross(a2, a0)); // normalized for safety
 }
 
-TEMPLATED void BVH_DOBB<Float, Index>::ReprojectExtents( const DOBBSidebandData& childSidebandEntry, const uint8_t candidateRotationIdx, const bvhvec3 (&rotatedAxes)[6], bvhvec3& childMinPoint, bvhvec3& childMaxPoint ) const
+TEMPLATED void BVH_DOBB<Float, Index>::ReprojectExtents(const DOBBSidebandData& childSidebandEntry, const uint8_t candidateRotationIdx, const bvhvec3(&rotatedAxes)[6], bvhvec3& childMinPoint, bvhvec3& childMaxPoint) const
 {
 	float rotatedAxesExtents[6];
 	const DOBB_LUT& lut = GetLUT();
@@ -11155,50 +11224,80 @@ TEMPLATED void BVH_DOBB<Float, Index>::ReprojectExtents( const DOBBSidebandData&
 		const float h1 = reprojection.sign[1] == 1 ? childPosExtents[reprojection.axisIdx[1]] : -childNegExtents[reprojection.axisIdx[1]];
 		const float h2 = reprojection.sign[2] == 1 ? childPosExtents[reprojection.axisIdx[2]] : -childNegExtents[reprojection.axisIdx[2]];
 		// apex point: intersection of the three planes
-		const bvhvec3 c0 = tinybvh_cross( v1, v2 );
-		const bvhvec3 apexPoint = (c0 * h0 + tinybvh_cross( v2, v0 ) * h1 + tinybvh_cross( v0, v1 ) * h2) / tinybvh_dot( v0, c0 );
+		const bvhvec3 c0 = tinybvh_cross(v1, v2);
+		const bvhvec3 apexPoint = (c0 * h0 + tinybvh_cross(v2, v0) * h1 + tinybvh_cross(v0, v1) * h2) / tinybvh_dot(v0, c0);
 		// axis extent: projection of the apex point onto the axis
-		rotatedAxesExtents[rotatedAxesIdx] = tinybvh_dot( rotatedAxes[rotatedAxesIdx], apexPoint );
+		rotatedAxesExtents[rotatedAxesIdx] = tinybvh_dot(rotatedAxes[rotatedAxesIdx], apexPoint);
 	}
 	// rotatedAxesExtents: even = extent along +axis (max), odd = extent along -axis (-min)
-	childMinPoint = bvhvec3( -rotatedAxesExtents[1], -rotatedAxesExtents[3], -rotatedAxesExtents[5] );
-	childMaxPoint = bvhvec3( rotatedAxesExtents[0], rotatedAxesExtents[2], rotatedAxesExtents[4] );
+	childMinPoint = bvhvec3(-rotatedAxesExtents[1], -rotatedAxesExtents[3], -rotatedAxesExtents[5]);
+	childMaxPoint = bvhvec3(rotatedAxesExtents[0], rotatedAxesExtents[2], rotatedAxesExtents[4]);
 }
 
-TEMPLATED void BVH_DOBB<Float, Index>::QuantizeNode( BVHNode& dobbNode, const bvhvec3* childMinPoint, const bvhvec3* childMaxPoint, const uint32_t childCount ) const
+TEMPLATED void BVH_DOBB<Float, Index>::QuantizeNode(BVHNode& node, const bvhvec3* childMinPoint, const bvhvec3* childMaxPoint, const uint32_t childCount) const
 {
 	// quantization frame: union of the child boxes
-	bvhvec3 minPoint( BVH_FAR ), maxPoint( -BVH_FAR );
+	bvhvec3 minPoint(BVH_FAR), maxPoint(-BVH_FAR);
 	for (uint32_t childIdx = 0; childIdx < childCount; childIdx++)
 	{
-		minPoint = tinybvh_min( minPoint, childMinPoint[childIdx] );
-		maxPoint = tinybvh_max( maxPoint, childMaxPoint[childIdx] );
+		minPoint = tinybvh_min(minPoint, childMinPoint[childIdx]);
+		maxPoint = tinybvh_max(maxPoint, childMaxPoint[childIdx]);
 	}
-	dobbNode.nodeMinPoint = minPoint;
+	node.nodeMinPoint = minPoint;
 	float inverseScale[3]; // 2^-exponent, exact
 	for (uint32_t axisIdx = 0; axisIdx < 3; axisIdx++)
 	{
 		const float extent = maxPoint[axisIdx] - minPoint[axisIdx];
 		// guard against flat boxes
-		int32_t exponent = extent > 0.0f ? (int32_t)ceilf( log2f( extent / 255.0f ) ) : -126;
+		int32_t exponent = extent > 0.0f ? (int32_t)ceilf(log2f(extent / 255.0f)) : -126;
 		// clamp into int8_t range
-		exponent = tinybvh_clamp( exponent, -126, 127 );
+		exponent = tinybvh_clamp(exponent, -126, 127);
 		// guard against ceil( log2f( .. ) ) rounding to an exponent that is too small
-		if (exponent < 127 && ldexpf( 255.0f, exponent ) < extent) exponent++;
-		dobbNode.exponent[axisIdx] = (int8_t)exponent;
-		inverseScale[axisIdx] = ldexpf( 1.0f, -exponent );
+		if (exponent < 127 && ldexpf(255.0f, exponent) < extent) exponent++;
+		node.exponent[axisIdx] = (int8_t)exponent;
+		inverseScale[axisIdx] = ldexpf(1.0f, -exponent);
 	}
 	// Calculate the quantizted bounds
 	for (uint32_t childIdx = 0; childIdx < childCount; childIdx++)
 	{
 		// quantize, rounding outwards
-		dobbNode.qLo[0][childIdx] = (uint8_t)tinybvh_clamp( floorf( (childMinPoint[childIdx][0] - minPoint[0]) * inverseScale[0] ), 0.0f, 255.0f );
-		dobbNode.qLo[1][childIdx] = (uint8_t)tinybvh_clamp( floorf( (childMinPoint[childIdx][1] - minPoint[1]) * inverseScale[1] ), 0.0f, 255.0f );
-		dobbNode.qLo[2][childIdx] = (uint8_t)tinybvh_clamp( floorf( (childMinPoint[childIdx][2] - minPoint[2]) * inverseScale[2] ), 0.0f, 255.0f );
-		dobbNode.qHi[0][childIdx] = (uint8_t)tinybvh_clamp( ceilf( (childMaxPoint[childIdx][0] - minPoint[0]) * inverseScale[0] ), 0.0f, 255.0f );
-		dobbNode.qHi[1][childIdx] = (uint8_t)tinybvh_clamp( ceilf( (childMaxPoint[childIdx][1] - minPoint[1]) * inverseScale[1] ), 0.0f, 255.0f );
-		dobbNode.qHi[2][childIdx] = (uint8_t)tinybvh_clamp( ceilf( (childMaxPoint[childIdx][2] - minPoint[2]) * inverseScale[2] ), 0.0f, 255.0f );
+		node.qLo[0][childIdx] = (uint8_t)tinybvh_clamp(floorf((childMinPoint[childIdx][0] - minPoint[0]) * inverseScale[0]), 0.0f, 255.0f);
+		node.qLo[1][childIdx] = (uint8_t)tinybvh_clamp(floorf((childMinPoint[childIdx][1] - minPoint[1]) * inverseScale[1]), 0.0f, 255.0f);
+		node.qLo[2][childIdx] = (uint8_t)tinybvh_clamp(floorf((childMinPoint[childIdx][2] - minPoint[2]) * inverseScale[2]), 0.0f, 255.0f);
+		node.qHi[0][childIdx] = (uint8_t)tinybvh_clamp(ceilf((childMaxPoint[childIdx][0] - minPoint[0]) * inverseScale[0]), 0.0f, 255.0f);
+		node.qHi[1][childIdx] = (uint8_t)tinybvh_clamp(ceilf((childMaxPoint[childIdx][1] - minPoint[1]) * inverseScale[1]), 0.0f, 255.0f);
+		node.qHi[2][childIdx] = (uint8_t)tinybvh_clamp(ceilf((childMaxPoint[childIdx][2] - minPoint[2]) * inverseScale[2]), 0.0f, 255.0f);
 	}
+}
+
+TEMPLATED void BVH_DOBB<Float, Index>::UpdateTriangleData( const Index* totalTriIndices, const uint32_t totalTriCount )
+{
+	const uint32_t requiredTriBlocks = totalTriCount * 3;
+	if (dobbTris == 0 || requiredTriBlocks > allocatedTriBlocks)
+	{
+		BVH_FATAL_ERROR_IF( totalTriIndices == 0, "BVH_DOBB::UpdateTriangleData( .. ), no triangle data to update." );
+		AlignedFree( dobbTris );
+		dobbTris = (bvhvec4*)AlignedAlloc( requiredTriBlocks * sizeof( bvhvec4 ) );
+		allocatedTriBlocks = requiredTriBlocks;
+	}
+	const int8_t* const vertexBase = bvh8.bvh.verts.data;
+	const size_t vertexStride = bvh8.bvh.verts.stride;
+	for (uint32_t leafTriIdx = 0; leafTriIdx < totalTriCount; leafTriIdx++)
+	{
+		bvhvec4* const triBlocks = dobbTris + (size_t)leafTriIdx * 3;
+		// for refit the totalTriIndices will be null, we need to handle this case
+		const Index primIdx = totalTriIndices ? totalTriIndices[leafTriIdx] : (Index)tinybvh_as_uint( triBlocks[2].w );
+		Index i0, i1, i2;	// for GET_PRIM_INDICES_I0_I1_I2
+		GET_PRIM_INDICES_I0_I1_I2( bvh8.bvh, primIdx );
+		bvhvec4 vert0, vert1, vert2;
+		memcpy( &vert0, vertexBase + (size_t)i0 * vertexStride, 16 );
+		memcpy( &vert1, vertexBase + (size_t)i1 * vertexStride, 16 );
+		memcpy( &vert2, vertexBase + (size_t)i2 * vertexStride, 16 );
+		triBlocks[0] = vert2 - vert0; triBlocks[1] = vert1 - vert0; 
+		vert0.w = tinybvh_as_float((uint32_t)primIdx);
+		triBlocks[2] = vert0;
+	}
+	usedTriBlocks = requiredTriBlocks;
 }
 
 TEMPLATED int32_t BVH_DOBB<Float, Index>::Intersect( Ray& ray ) const
@@ -11256,14 +11355,9 @@ TEMPLATED int32_t BVH_DOBB<Float, Index>::Intersect( Ray& ray ) const
 			if (currNode.iMask & (1u << slot)) continue;
 			if (slotDistance[slot] >= ray.hit.t) break; // sorted: all remaining are farther.
 			const uint32_t firstTri = currNode.triBaseIndex + (currNode.meta[slot] & 31);
-			const uint32_t triCount = tinybvh_popc( currNode.meta[slot] >> 5 );
-			Index i0, i1, i2;
-			for (uint32_t triIdx = 0; triIdx < triCount; triIdx++)
-			{
-				const Index primIdx = dobbPrimIdx[firstTri + triIdx];
-				GET_PRIM_INDICES_I0_I1_I2( bvh8.bvh, primIdx );
-				IntersectTri( ray, primIdx, bvh8.bvh.verts, i0, i1, i2 );
-			}
+			const uint32_t slotTriCount = tinybvh_popc( currNode.meta[slot] >> 5 );
+			for (uint32_t triIdx = 0; triIdx < slotTriCount; triIdx++)
+				IntersectDOBBTri( ray, firstTri + triIdx );
 		}
 		// interior hits, farthest first, so the nearest ends on top of the stack
 		for (uint32_t sortedIdx = sortedCount; sortedIdx-- > 0; )
@@ -11275,6 +11369,18 @@ TEMPLATED int32_t BVH_DOBB<Float, Index>::Intersect( Ray& ray ) const
 		}
 	}
 	return traversalSteps;
+}
+
+TEMPLATED void BVH_DOBB<Float, Index>::IntersectDOBBTri( Ray& ray, const uint32_t dobbTriIdx ) const
+{
+	const bvhvec4* const triBlocks = dobbTris + (size_t)dobbTriIdx * 3;
+	// e2, e1, v0 are the names MOLLER_TRUMBORE_TEST uses.
+	const bvhvec3 e2 = bvhvec3( triBlocks[0] ), e1 = bvhvec3( triBlocks[1] ), v0 = bvhvec3( triBlocks[2] );
+	MOLLER_TRUMBORE_TEST( ray.hit.t, return );
+	const Index primIdx = (Index)tinybvh_as_uint( triBlocks[2].w );
+	if (opmap && !tinybvh_opmap_opaque( opmap, opmapN, primIdx, tinybvh_opmap_index( u, v, opmapN ) )) return;
+	ray.hit.t = t, ray.hit.u = u, ray.hit.v = v;
+	ray.SetHitPrim( primIdx );
 }
 
 TEMPLATED bool BVH_DOBB<Float, Index>::IsOccluded( const Ray& ray ) const
@@ -11320,14 +11426,9 @@ TEMPLATED bool BVH_DOBB<Float, Index>::IsOccluded( const Ray& ray ) const
 			const uint32_t slot = tinybvh_ctz( leafHitMask );
 			leafHitMask &= leafHitMask - 1;
 			const uint32_t firstTri = currNode.triBaseIndex + (currNode.meta[slot] & 31);
-			const uint32_t triCount = tinybvh_popc( currNode.meta[slot] >> 5 );
-			Index i0, i1, i2;
-			for (uint32_t triIdx = 0; triIdx < triCount; triIdx++)
-			{
-				const Index primIdx = dobbPrimIdx[firstTri + triIdx];
-				GET_PRIM_INDICES_I0_I1_I2( bvh8.bvh, primIdx );
-				if (TriOccludes( ray, bvh8.bvh.verts, primIdx, i0, i1, i2 )) return true;
-			}
+			const uint32_t slotTriCount = tinybvh_popc( currNode.meta[slot] >> 5 );
+			for (uint32_t triIdx = 0; triIdx < slotTriCount; triIdx++)
+				if (IsOccludedDOBBTri( ray, firstTri + triIdx )) return true;
 		}
 		// interior hits
 		while (internalHitMask)
@@ -11338,6 +11439,17 @@ TEMPLATED bool BVH_DOBB<Float, Index>::IsOccluded( const Ray& ray ) const
 		}
 	}
 	return false;
+}
+
+TEMPLATED bool BVH_DOBB<Float, Index>::IsOccludedDOBBTri( const Ray& ray, const uint32_t dobbTriIdx ) const
+{
+	const bvhvec4* const triBlocks = dobbTris + (size_t)dobbTriIdx * 3;
+	// e2, e1, v0 are the names MOLLER_TRUMBORE_TEST uses.
+	const bvhvec3 e2 = bvhvec3( triBlocks[0] ), e1 = bvhvec3( triBlocks[1] ), v0 = bvhvec3( triBlocks[2] );
+	MOLLER_TRUMBORE_TEST( ray.hit.t, return false );
+	if (!opmap) return true;
+	const Index primIdx = (Index)tinybvh_as_uint( triBlocks[2].w );
+	return tinybvh_opmap_opaque( opmap, opmapN, primIdx, tinybvh_opmap_index( u, v, opmapN ) );
 }
 
 // Generic definitions of the members that the platform headers specialize.
