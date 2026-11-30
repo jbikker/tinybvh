@@ -8,7 +8,6 @@
 #endif
 
 #ifdef ENABLE_OPENCL
-extern tinyocl::Kernel* kernel_reset;
 extern tinyocl::Kernel* kernel_nearest;
 extern tinyocl::Kernel* kernel_any;
 extern tinyocl::Kernel* gpu4way_kernel;
@@ -19,9 +18,22 @@ extern tinyocl::Kernel* amd8way_kernel;
 extern tinyocl::Kernel* amd8way_kernel_any;
 extern tinyocl::Kernel* cwbvh_kernel;
 extern tinyocl::Kernel* cwbvh_kernel_any;
+static tinyocl::Kernel* kernel_nearest_rotated = 0; // GPU_BVH, GPU_BVH4, CWBVH with ROTATE; created on first use
+static tinyocl::Kernel* kernel_any_rotated = 0;
+static tinyocl::Kernel* gpu4way_kernel_rotated = 0;
+static tinyocl::Kernel* gpu4way_kernel_any_rotated = 0;
+static tinyocl::Kernel* cwbvh_kernel_rotated = 0;
+static tinyocl::Kernel* cwbvh_kernel_any_rotated = 0;
+// ROTATE: the kernel takes the rays into the tree's frame with the top three rows of its orientation
+static tinyocl::Kernel* RotatedKernel( tinyocl::Kernel*& k, const char* entry, const bvhmat4& m, bvhvec4* rows )
+{
+	if (!k) k = new tinyocl::Kernel( "kernels/traverse.cl", entry );
+	for (int r = 0; r < 3; r++) rows[r] = bvhvec4( m[r * 4], m[r * 4 + 1], m[r * 4 + 2], 0 );
+	return k;
+}
 cl_ulong startTime, endTime;
-tinyocl::Buffer* gpuRayData = 0;
-tinyocl::Buffer* gpuOrigRays = 0;
+tinyocl::Buffer* gpuRayData = 0; // 32 bytes per ray: O.xyz, tmax; D.xyz, 0 (the _packed kernels' input)
+tinyocl::Buffer* gpuHitData = 0; // 16 bytes per ray: t, u, v, prim; or an occlusion word for the _any kernels
 #endif
 
 void InitDXR();
@@ -35,6 +47,7 @@ extern RTCScene embreeScene;
 
 void Experiment::Init( BVHLayout layout, BuildFlags buildFlags, Scene prims, RaySet rays, ExperimentFlags expFlags, const char* view, const char* rayFile )
 {
+	if (layout == VULKAN_RT) expFlags = expFlags | USE_GPU; // always on the GPU
 	if (rays == RaySet::UNSPECIFIED)
 	{
 		// Accstruc build experiment.
@@ -108,8 +121,10 @@ void Experiment::Run()
 	const uint32_t hw = (uint32_t)std::thread::hardware_concurrency();
 	if (hw >= 4) SetThreadAffinityMask( GetCurrentThread(), 4 );
 #endif
+	if (bvh->layout == VULKAN_RT && !VulkanAvailable()) { printf( "%s\nskipped: no GPU with Vulkan ray queries\n", title ); return; }
 	// run actual experiment
 	if (raySet != UNSPECIFIED) RunTraceExperiment(); else RunBuildExperiment();
+	bvh->ReleaseGPU();
 }
 
 void Experiment::RunTraceExperiment()
@@ -139,7 +154,7 @@ void Experiment::RunTraceExperiment()
 	// write experiment settings to csv
 	if (csv)
 	{
-		if (flags & USE_GPU) fprintf( csv, "gpu," );
+		if (flags & USE_GPU) fprintf( csv, bvh->layout == VULKAN_RT ? "gpu (vk)," : "gpu," );
 		else if (flags & MULTICORE) fprintf( csv, (flags & PACKETS) ? "cpu (MT/packets)" : "cpu (MT)" );
 		else fprintf( csv, (flags & PACKETS) ? "cpu (packets)" : "cpu," );
 		fprintf( csv, "%s,%i,", cachedPrimSet[primSet]->shrt, cachedPrimSet[primSet]->primCount );
@@ -164,41 +179,51 @@ void Experiment::RunTraceExperiment()
 	float traceTime, raysPerSecond;
 	Timer t;
 	int runs = 0;
+	if (bvh->layout == VULKAN_RT)
+	{
+		// fastest of ocl_runs dispatches after a warm-up, as for the OpenCL kernels
+		std::vector<float> hits( tgaFile ? (size_t)N * 4 : 0 );
+		traceTime = bvh->GetVulkan()->Trace( extensionRays, N, false, ocl_runs, tgaFile ? hits.data() : 0 );
+		raysPerSecond = (float)N / traceTime;
+		runs = ocl_runs;
+		if (tgaFile) WriteImage( 0, (const char*)hits.data() );
+	}
+	else
 #ifdef ENABLE_OPENCL
 	if (flags & USE_GPU && bvh->layout == GPU_BVH)
 	{
 		traceTime = RunGPU_BVH2( extensionRays, N, false );
 		raysPerSecond = (float)(N * batchAmplifier) / traceTime;
 		runs = ocl_runs;
-		if (tgaFile) WriteImage( 0, (char*)gpuRayData->GetHostPtr() );
+		if (tgaFile) WriteImage( 0, (char*)gpuHitData->GetHostPtr() );
 	}
 	else if (flags & USE_GPU && bvh->layout == GPU_BVH4)
 	{
 		traceTime = RunGPU_BVH4( extensionRays, N, false );
 		raysPerSecond = (float)(N * batchAmplifier) / traceTime;
 		runs = ocl_runs;
-		if (tgaFile) WriteImage( 0, (char*)gpuRayData->GetHostPtr() );
+		if (tgaFile) WriteImage( 0, (char*)gpuHitData->GetHostPtr() );
 	}
 	else if (flags & USE_GPU && bvh->layout == CWBVH)
 	{
 		traceTime = RunGPU_CWBVH( extensionRays, N, false );
 		raysPerSecond = (float)(N * batchAmplifier) / traceTime;
 		runs = ocl_runs;
-		if (tgaFile) WriteImage( 0, (char*)gpuRayData->GetHostPtr() );
+		if (tgaFile) WriteImage( 0, (char*)gpuHitData->GetHostPtr() );
 	}
 	else if (flags & USE_GPU && bvh->layout == AMD_HWRT)
 	{
 		traceTime = RunGPU_AMD4( extensionRays, N, false );
 		raysPerSecond = (float)(N * batchAmplifier) / traceTime;
 		runs = ocl_runs;
-		if (tgaFile) WriteImage( 0, (char*)gpuRayData->GetHostPtr() );
+		if (tgaFile) WriteImage( 0, (char*)gpuHitData->GetHostPtr() );
 	}
 	else if (flags & USE_GPU && bvh->layout == AMD_HWRT8)
 	{
 		traceTime = RunGPU_AMD8( extensionRays, N, false );
 		raysPerSecond = (float)(N * batchAmplifier) / traceTime;
 		runs = ocl_runs;
-		if (tgaFile) WriteImage( 0, (char*)gpuRayData->GetHostPtr() );
+		if (tgaFile) WriteImage( 0, (char*)gpuHitData->GetHostPtr() );
 	}
 	else
 	#endif
@@ -208,9 +233,11 @@ void Experiment::RunTraceExperiment()
 			// Embree needs to be handled separately: 
 			// we don't want to include ray translation in the measurement.
 			RTCRayHit* embreeRay = (RTCRayHit*)malloc64( N * sizeof( RTCRayHit ) );
+			float* rayLength = (float*)malloc64( N * sizeof( float ) ); // each ray's own tmax (AO rays are short)
 			for (int i = 0; i < N; i++)
 			{
 				const Ray& r = *(Ray*)(shadowRays + i * 64);
+				rayLength[i] = r.hit.t;
 				embreeRay[i].ray.org_x = r.O.x, embreeRay[i].ray.org_y = r.O.y, embreeRay[i].ray.org_z = r.O.z;
 				embreeRay[i].ray.dir_x = r.D.x, embreeRay[i].ray.dir_y = r.D.y, embreeRay[i].ray.dir_z = r.D.z;
 				embreeRay[i].ray.tnear = 0, embreeRay[i].ray.tfar = r.hit.t;
@@ -223,7 +250,7 @@ void Experiment::RunTraceExperiment()
 			{
 				for (int i = 0; i < N; i++)
 				{
-					embreeRay[i].ray.tfar = BVH_FAR; // reset
+					embreeRay[i].ray.tfar = rayLength[i]; // reset
 					rtcIntersect1( embreeScene, &embreeRay[i] );
 				}
 				runs++;
@@ -231,6 +258,7 @@ void Experiment::RunTraceExperiment()
 			traceTime = t.elapsed() * (1.0f / runs); // average of runs.
 			raysPerSecond = (float)N / traceTime;
 			free64( embreeRay );
+			free64( rayLength );
 		}
 		else
 		{
@@ -278,6 +306,13 @@ void Experiment::RunTraceExperiment()
 	}
 	else
 	{
+		if (bvh->layout == VULKAN_RT)
+		{
+			traceTime = bvh->GetVulkan()->Trace( shadowRays, N, true, ocl_runs );
+			raysPerSecond = (float)N / traceTime;
+			runs = ocl_runs;
+		}
+		else
 	#ifdef ENABLE_OPENCL
 		if (flags & USE_GPU && bvh->layout == GPU_BVH)
 		{
@@ -316,9 +351,11 @@ void Experiment::RunTraceExperiment()
 				// Embree needs to be handled separately: 
 				// we don't want to include ray translation in the measurement.
 				RTCRay* embreeRay = (RTCRay*)malloc64( N * sizeof( RTCRay ) );
+				float* rayLength = (float*)malloc64( N * sizeof( float ) ); // each ray's own tmax (AO rays are short)
 				for (int i = 0; i < N; i++)
 				{
 					const Ray& r = *(Ray*)(shadowRays + i * 64);
+					rayLength[i] = r.hit.t;
 					embreeRay[i].org_x = r.O.x, embreeRay[i].org_y = r.O.y, embreeRay[i].org_z = r.O.z;
 					embreeRay[i].dir_x = r.D.x, embreeRay[i].dir_y = r.D.y, embreeRay[i].dir_z = r.D.z;
 					embreeRay[i].tnear = 0, embreeRay[i].tfar = r.hit.t;
@@ -329,7 +366,7 @@ void Experiment::RunTraceExperiment()
 				{
 					for (int i = 0; i < N; i++)
 					{
-						embreeRay[i].tfar = BVH_FAR; // reset
+						embreeRay[i].tfar = rayLength[i]; // reset
 						rtcOccluded1( embreeScene, &embreeRay[i] );
 					}
 					runs++;
@@ -337,6 +374,7 @@ void Experiment::RunTraceExperiment()
 				traceTime = t.elapsed() * (1.0f / runs); // average of runs.
 				raysPerSecond = (float)N / traceTime;
 				free64( embreeRay );
+				free64( rayLength );
 			}
 			else
 			{
@@ -401,7 +439,7 @@ void Experiment::RunBuildExperiment()
 	// write experiment settings to csv
 	if (csv)
 	{
-		if (flags & USE_GPU) fprintf( csv, "gpu," ); else if (flags & MULTICORE) fprintf( csv, "cpu (MT)," ); else fprintf( csv, "cpu," );
+		if (flags & USE_GPU) fprintf( csv, bvh->layout == VULKAN_RT ? "gpu (vk)," : "gpu," ); else if (flags & MULTICORE) fprintf( csv, "cpu (MT)," ); else fprintf( csv, "cpu," );
 		fprintf( csv, "%s,%i,", cachedPrimSet[primSet]->shrt, cachedPrimSet[primSet]->primCount );
 		fprintf( csv, "%s,%s,", bvh->shrt, bvh->flagShrt );
 		if (csv) fflush( csv );
@@ -422,19 +460,19 @@ void Experiment::RunBuildExperiment()
 	printf( "%s\nbuild time: %.2fms ", title, buildTime * 1000.0f );
 	float sahCost = bvh->SAHCost();
 	float epoCost = bvh->EPOCost();
-	if (bvh->layout == EMBREE) printf( "SAH: n/a, EPO: n/a\n" );
+	if (bvh->layout == EMBREE || bvh->layout == VULKAN_RT) printf( "SAH: n/a, EPO: n/a\n" );
 	else if (bvh->layout == MADMANN91) printf( "SAH: %.3f, EPO: n/a\n", sahCost );
 	else printf( "SAH: %.3f, EPO: %.2f\n", sahCost, epoCost );
 	if (csv)
 	{
-		if (bvh->layout == EMBREE) fprintf( csv, "%.2f,n/a,n/a,%i\n", buildTime * 1000.0f, runs );
+		if (bvh->layout == EMBREE || bvh->layout == VULKAN_RT) fprintf( csv, "%.2f,n/a,n/a,%i\n", buildTime * 1000.0f, runs );
 		else if (bvh->layout == MADMANN91) fprintf( csv, "%.2f,%.3f,n/a,%i\n", buildTime * 1000.0f, sahCost, runs );
 		else fprintf( csv, "%.2f,%.3f,%.3f,%i\n", buildTime * 1000.0f, sahCost, epoCost, runs );
 		fflush( csv );
 	}
 }
 
-void Experiment::WriteImage( char* raySet, const char* tracedRays )
+void Experiment::WriteImage( char* raySet, const char* tracedHits )
 {
 	const int imgSize = (int)sqrtf( RAY_BATCH_SIZE );
 	const int h[] = { 3 << 16, 8 << 24, 0, imgSize + (imgSize << 16), 8 };
@@ -450,7 +488,7 @@ void Experiment::WriteImage( char* raySet, const char* tracedRays )
 		int posInTile = (x & 3) + (y & 3) * 4;
 		int rayIdx = tile * 16 + posInTile;
 		// trace ray for pixel (x,y) - or use provided trace results
-		if (tracedRays) t = ((Ray*)(tracedRays + rayIdx * 64))->hit.t; else t = bvh->IntersectBatch( raySet + rayIdx * 64, 1 );
+		if (tracedHits) t = ((const float*)tracedHits)[rayIdx * 4]; else t = bvh->IntersectBatch( raySet + rayIdx * 64, 1 );
 		int c = (int)(255 - tinybvh_min( 255.0f, t * distScale ));
 		fputc( c, f );
 	}
@@ -461,27 +499,40 @@ void Experiment::WriteImage( char* raySet, const char* tracedRays )
 
 void PrepareRayData( char* raySet, const int N )
 {
-	if (!gpuRayData) 
+	if (!gpuRayData)
 	{
-		gpuRayData = new tinyocl::Buffer( N * 64 * batchAmplifier /* size of Ray on GPU */ );
-		gpuOrigRays = new tinyocl::Buffer( N * 64 * batchAmplifier /* size of Ray on GPU */, 0, tinyocl::Buffer::DEVICEONLY );
+		gpuRayData = new tinyocl::Buffer( N * 32 * batchAmplifier );
+		gpuHitData = new tinyocl::Buffer( N * 16 * batchAmplifier );
+		gpuHitData->GetHostPtr(); // host copy for the results
 	}
-	for (unsigned int o = 0, j = 0; j < batchAmplifier; j++) for (int i = 0; i < N; i++, o += 64)
-		memcpy( (unsigned char*)gpuRayData->GetHostPtr() + o, raySet + i * 64, 64 );
+	// the ray set holds 64-byte records with a Ray's leading fields (O, D, rD, hit.t)
+	float* dst = (float*)gpuRayData->GetHostPtr();
+	for (unsigned int j = 0; j < batchAmplifier; j++) for (int i = 0; i < N; i++, dst += 8)
+	{
+		const Ray& r = *(const Ray*)(raySet + i * 64);
+		dst[0] = r.O.x, dst[1] = r.O.y, dst[2] = r.O.z, dst[3] = r.hit.t;
+		dst[4] = r.D.x, dst[5] = r.D.y, dst[6] = r.D.z, dst[7] = 0;
+	}
+	gpuRayData->CopyToDevice();
 }
 
-int ExperimentCore( tinyocl::Kernel* kernel, const int N, uint64_t& traceTime, const float rayLength )
+// the _packed kernels leave their input untouched, so passes need no reset in between
+int ExperimentCore( tinyocl::Kernel* kernel, const int N, uint64_t& traceTime )
 {
-	gpuRayData->CopyToDevice();
-	gpuRayData->CopyTo( gpuOrigRays );
-	cl_event events[ocl_runs] = {};
-	gpuOrigRays->CopyTo( gpuRayData );
-	kernel_reset->SetArguments( gpuRayData, rayLength );
-	for (int pass = -20 /* warm up */; pass < ocl_runs; pass++)
+	// warm up for 0.5 s of GPU time: laptop GPUs need that to reach their sustained clocks (20 short passes left
+	// timings 25% apart from run to run); the same rule as the VULKAN_RT layout
+	for (double warm = 0; warm < 0.5;)
 	{
-		kernel_reset->Run( N * batchAmplifier );
-		kernel->Run( N * batchAmplifier, 64, 0, pass >= 0 ? &events[pass] : 0 );
+		cl_event first = 0, last = 0;
+		for (int pass = 0; pass < 20; pass++) kernel->Run( N * batchAmplifier, 64, 0, pass == 0 ? &first : pass == 19 ? &last : 0 );
+		clFinish( kernel->GetQueue() );
+		clGetEventProfilingInfo( first, CL_PROFILING_COMMAND_START, sizeof( cl_ulong ), &startTime, 0 );
+		clGetEventProfilingInfo( last, CL_PROFILING_COMMAND_END, sizeof( cl_ulong ), &endTime, 0 );
+		warm += tinybvh_max( (double)(endTime - startTime) * 1e-9, 1e-3 ); // at least 1 ms per batch: ends
+		clReleaseEvent( first ), clReleaseEvent( last );
 	}
+	cl_event events[ocl_runs] = {};
+	for (int pass = 0; pass < ocl_runs; pass++) kernel->Run( N * batchAmplifier, 64, 0, &events[pass] );
 	clFinish( kernel->GetQueue() );
 	traceTime = 0x3fffffffffffffffu;
 	for (int pass = 0; pass < ocl_runs; pass++)
@@ -508,10 +559,17 @@ float Experiment::RunGPU_BVH2( char* rayData, const int N, bool anyHit )
 	// start kernel on gpu
 	uint64_t traceTime = 0;
 	tinyocl::Kernel* kernel = anyHit ? kernel_any : kernel_nearest;
-	kernel->SetArguments( &gpuNodes, &triData, gpuRayData );
-	ExperimentCore( kernel, N, traceTime, ((Ray*)rayData)->hit.t );
+	if (bvh_gpu->isOriented())
+	{
+		bvhvec4 r[3];
+		kernel = anyHit ? RotatedKernel( kernel_any_rotated, "batch_any_rotated_packed", bvh_gpu->orientation, r )
+			: RotatedKernel( kernel_nearest_rotated, "batch_nearest_rotated_packed", bvh_gpu->orientation, r );
+		kernel->SetArguments( &gpuNodes, &triData, gpuRayData, gpuHitData, r[0], r[1], r[2] );
+	}
+	else kernel->SetArguments( &gpuNodes, &triData, gpuRayData, gpuHitData );
+	ExperimentCore( kernel, N, traceTime );
 	// get results from GPU for verification
-	if (!anyHit) gpuRayData->CopyFromDevice();
+	if (!anyHit) gpuHitData->CopyFromDevice();
 	return (float)traceTime * 1e-9f;
 }
 
@@ -525,10 +583,17 @@ float Experiment::RunGPU_BVH4( char* rayData, const int N, bool anyHit )
 	// start timer and start kernel on gpu
 	uint64_t traceTime = 0;
 	tinyocl::Kernel* kernel = anyHit ? gpu4way_kernel_any : gpu4way_kernel;
-	kernel->SetArguments( &gpuNodes, gpuRayData );
-	ExperimentCore( kernel, N, traceTime, ((Ray*)rayData)->hit.t );
+	if (bvh4_gpu->isOriented())
+	{
+		bvhvec4 r[3];
+		kernel = anyHit ? RotatedKernel( gpu4way_kernel_any_rotated, "batch_gpu4way_any_rotated_packed", bvh4_gpu->orientation, r )
+			: RotatedKernel( gpu4way_kernel_rotated, "batch_gpu4way_rotated_packed", bvh4_gpu->orientation, r );
+		kernel->SetArguments( &gpuNodes, gpuRayData, gpuHitData, r[0], r[1], r[2] );
+	}
+	else kernel->SetArguments( &gpuNodes, gpuRayData, gpuHitData );
+	ExperimentCore( kernel, N, traceTime );
 	// get results from GPU for verification.
-	if (!anyHit) gpuRayData->CopyFromDevice();
+	if (!anyHit) gpuHitData->CopyFromDevice();
 	return (float)traceTime * 1e-9f;
 }
 
@@ -548,18 +613,25 @@ float Experiment::RunGPU_CWBVH( char* rayData, const int N, bool anyHit )
 	// start timer and start kernel on gpu
 	uint64_t traceTime = 0;
 	tinyocl::Kernel* kernel = anyHit ? cwbvh_kernel_any : cwbvh_kernel;
-	kernel->SetArguments( &cwbvhNodes, &cwbvhTris, gpuRayData );
-	ExperimentCore( kernel, N, traceTime, ((Ray*)rayData)->hit.t );
+	if (cwbvh->isOriented())
+	{
+		bvhvec4 r[3];
+		kernel = anyHit ? RotatedKernel( cwbvh_kernel_any_rotated, "batch_cwbvh_any_rotated_packed", cwbvh->orientation, r )
+			: RotatedKernel( cwbvh_kernel_rotated, "batch_cwbvh_rotated_packed", cwbvh->orientation, r );
+		kernel->SetArguments( &cwbvhNodes, &cwbvhTris, gpuRayData, gpuHitData, r[0], r[1], r[2] );
+	}
+	else kernel->SetArguments( &cwbvhNodes, &cwbvhTris, gpuRayData, gpuHitData );
+	ExperimentCore( kernel, N, traceTime );
 	// get results from GPU for verification.
-	if (!anyHit) gpuRayData->CopyFromDevice();
+	if (!anyHit) gpuHitData->CopyFromDevice();
 	return (float)traceTime * 1e-9f;
 }
 
 float Experiment::RunGPU_AMD4( char* rayData, const int N, bool anyHit )
 {
 	// load AMD-specific kernel
-	if (!amd4way_kernel) amd4way_kernel = new tinyocl::Kernel( "kernels/traverse_amd_hw.cl", "batch_gpu4wayHW" );
-	if (!amd4way_kernel_any) amd4way_kernel_any = new tinyocl::Kernel( "kernels/traverse_amd_hw.cl", "batch_gpu4wayHW_any" );
+	if (!amd4way_kernel) amd4way_kernel = new tinyocl::Kernel( "kernels/traverse_amd_hw.cl", "batch_gpu4wayHW_packed" );
+	if (!amd4way_kernel_any) amd4way_kernel_any = new tinyocl::Kernel( "kernels/traverse_amd_hw.cl", "batch_gpu4wayHW_any_packed" );
 	// trace 'first hit' rays on GPU using a 4-wide BVH
 	BVH4_AMD_HW* bvh4_gpu = (BVH4_AMD_HW*)bvh->GetBVH();
 	tinyocl::Buffer gpuNodes( bvh4_gpu->usedBlocks * sizeof( tinybvh::bvhvec4 ), bvh4_gpu->bvh4Data, tinyocl::Buffer::READONLY );
@@ -568,18 +640,18 @@ float Experiment::RunGPU_AMD4( char* rayData, const int N, bool anyHit )
 	// start timer and start kernel on gpu
 	uint64_t traceTime = 0;
 	tinyocl::Kernel* kernel = anyHit ? amd4way_kernel_any : amd4way_kernel;
-	kernel->SetArguments( &gpuNodes, gpuRayData );
-	ExperimentCore( kernel, N, traceTime, ((Ray*)rayData)->hit.t );
+	kernel->SetArguments( &gpuNodes, gpuRayData, gpuHitData );
+	ExperimentCore( kernel, N, traceTime );
 	// get results from GPU for verification.
-	if (!anyHit) gpuRayData->CopyFromDevice();
+	if (!anyHit) gpuHitData->CopyFromDevice();
 	return (float)traceTime * 1e-9f;
 }
 
 float Experiment::RunGPU_AMD8( char* rayData, const int N, bool anyHit )
 {
 	// load AMD-specific kernel
-	if (!amd8way_kernel) amd8way_kernel = new tinyocl::Kernel( "kernels/traverse_amd_hw.cl", "batch_gpu8wayHW" );
-	if (!amd8way_kernel_any) amd8way_kernel_any = new tinyocl::Kernel( "kernels/traverse_amd_hw.cl", "batch_gpu8wayHW_any" );
+	if (!amd8way_kernel) amd8way_kernel = new tinyocl::Kernel( "kernels/traverse_amd_hw.cl", "batch_gpu8wayHW_packed" );
+	if (!amd8way_kernel_any) amd8way_kernel_any = new tinyocl::Kernel( "kernels/traverse_amd_hw.cl", "batch_gpu8wayHW_any_packed" );
 	// trace 'first hit' rays on GPU using an 8-wide BVH
 	CWBVH8_AMD_HW* bvh8_gpu = (CWBVH8_AMD_HW*)bvh->GetBVH();
 	tinyocl::Buffer gpuNodes( bvh8_gpu->usedBlocks * sizeof( tinybvh::bvhvec4 ), bvh8_gpu->bvh8Data, tinyocl::Buffer::READONLY );
@@ -588,10 +660,10 @@ float Experiment::RunGPU_AMD8( char* rayData, const int N, bool anyHit )
 	// start timer and start kernel on gpu
 	uint64_t traceTime = 0;
 	tinyocl::Kernel* kernel = anyHit ? amd8way_kernel_any : amd8way_kernel;
-	kernel->SetArguments( &gpuNodes, gpuRayData );
-	ExperimentCore( kernel, N, traceTime, ((Ray*)rayData)->hit.t );
+	kernel->SetArguments( &gpuNodes, gpuRayData, gpuHitData );
+	ExperimentCore( kernel, N, traceTime );
 	// get results from GPU for verification.
-	if (!anyHit) gpuRayData->CopyFromDevice();
+	if (!anyHit) gpuHitData->CopyFromDevice();
 	return (float)traceTime * 1e-9f;
 }
 

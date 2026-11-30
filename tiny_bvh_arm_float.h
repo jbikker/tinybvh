@@ -214,7 +214,7 @@ template <> void impl::BVH<float, uint32_t>::PrepareSIMDBuild( const bvhvec4slic
 	const uint32_t fragCap = primCount + splitBudget + extraFrags;
 	ReserveNodes( fragCap * 2 );
 	triCount = primCount;
-	SetInput( vertices, indices ); // note: we're not copying this data; don't delete.
+	SetInput( vertices, indices, primCount ); // note: we're not copying this data; don't delete.
 	const int8_t* vertData = verts.data;
 	// prepare threading; as in the x86 builder, the shared node counter is created here.
 	newNodePtr = 2, threadedBuild = UseThreads( triCount ), StartNodeCounter();
@@ -565,7 +565,7 @@ static TINYBVH_FORCEINLINE bool tinybvh_leaf_closest( const BVHTriLeaf* leaf, co
 	for (uint32_t first = 0; first < BVHTriLeaf::PRIMS; first += 4)
 	{
 		TINYBVH_LEAF_MT4( leaf, first, r, ray.hit.t )
-		uint32_t imask = neon_movemask_popc( combined ) & 15;
+			uint32_t imask = neon_movemask_popc( combined ) & 15;
 		// evaluate opacity map, if present (NEON version).
 		if (opmap) if (imask)
 		{
@@ -594,7 +594,7 @@ static TINYBVH_FORCEINLINE bool tinybvh_leaf_occluded( const BVHTriLeaf* leaf, c
 	for (uint32_t first = 0; first < BVHTriLeaf::PRIMS; first += 4)
 	{
 		TINYBVH_LEAF_MT4( leaf, first, r, ray.hit.t )
-		const uint32_t imask = neon_movemask_popc( combined ) & 15;
+			const uint32_t imask = neon_movemask_popc( combined ) & 15;
 		if (!imask) continue;
 		if (!opmap) return true;
 		// evaluate opacity map, NEON version.

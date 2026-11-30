@@ -3,7 +3,6 @@
 #ifdef ENABLE_OPENCL
 #define TINY_OCL_IMPLEMENTATION
 #include "tiny_ocl.h"
-tinyocl::Kernel* kernel_reset = nullptr;
 tinyocl::Kernel* kernel_nearest = nullptr;
 tinyocl::Kernel* kernel_any = nullptr;
 tinyocl::Kernel* gpu4way_kernel = nullptr;
@@ -74,19 +73,21 @@ void PrintHeader()
 	if (csv) fflush( csv );
 }
 
-bool InitOpenCL()
+bool InitOpenCL( const char* gpuVendor )
 {
 	static bool clInitialized = false;
 	if (clInitialized) return true;
 #ifdef ENABLE_OPENCL
+	// pick the GPU first: creating a kernel would start OpenCL on the default one
+	if (!Kernel::InitCL( gpuVendor )) return false;
 	// load and compile the OpenCL kernel code
-	kernel_reset = new tinyocl::Kernel( "kernels/traverse.cl", "reset_rays" );
-	kernel_nearest = new tinyocl::Kernel( "kernels/traverse.cl", "batch_nearest" );
-	kernel_any = new tinyocl::Kernel( "kernels/traverse.cl", "batch_any" );
-	gpu4way_kernel = new tinyocl::Kernel( "kernels/traverse.cl", "batch_gpu4way" );
-	gpu4way_kernel_any = new tinyocl::Kernel( "kernels/traverse.cl", "batch_gpu4way_any" );
-	cwbvh_kernel = new tinyocl::Kernel( "kernels/traverse.cl", "batch_cwbvh" );
-	cwbvh_kernel_any = new tinyocl::Kernel( "kernels/traverse.cl", "batch_cwbvh_any" );
+	// packed entry points: 32-byte rays in, 16-byte hits (or an occlusion word) out
+	kernel_nearest = new tinyocl::Kernel( "kernels/traverse.cl", "batch_nearest_packed" );
+	kernel_any = new tinyocl::Kernel( "kernels/traverse.cl", "batch_any_packed" );
+	gpu4way_kernel = new tinyocl::Kernel( "kernels/traverse.cl", "batch_gpu4way_packed" );
+	gpu4way_kernel_any = new tinyocl::Kernel( "kernels/traverse.cl", "batch_gpu4way_any_packed" );
+	cwbvh_kernel = new tinyocl::Kernel( "kernels/traverse.cl", "batch_cwbvh_packed" );
+	cwbvh_kernel_any = new tinyocl::Kernel( "kernels/traverse.cl", "batch_cwbvh_any_packed" );
 	printf( "----------------------------------------------------------------\n" );
 	if (csv)
 	{
