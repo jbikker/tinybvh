@@ -624,14 +624,14 @@ TEMPLATED void BVH_GPU<Float, Index>::BuildAABB( const bvhvec4* aabbs, const Ind
 	ConvertFrom( bvh );
 }
 
-TEMPLATED void BVH_GPU<Float, Index>::Build( BLASInstance* instances, const Index instCount, BVHBase<Float, Index>** blasses, const Index blasCount )
+TEMPLATED void BVH_GPU<Float, Index>::Build( BLASInstance* insts, const Index instCount, BVHBase<Float, Index>** blasses, const Index blasCount )
 {
 	// a tree received through ConvertFrom is not ours to rebuild: drop the reference, start afresh.
 	if (!ownBVH) bvh.DropReference( context ), ownBVH = true;
 	// build a TLAS based on the array of BLASInstance records.
 	this->PassSettingsTo( bvh );
 	// build underlying layout
-	bvh.Build( instances, instCount, blasses, blasCount );
+	bvh.Build( insts, instCount, blasses, blasCount );
 	// the GPU kernels see the instances through invTransform only.
 	BVH_FATAL_ERROR_IF( bvh.hasMotion, "BVH_GPU::Build( BLASInstance*, .. ), no motion blur on the GPU yet." );
 	// convert to BVH_GPU layout
@@ -867,41 +867,13 @@ TEMPLATED void BVH4_GPU<Float, Index>::Optimize( const uint32_t iterations, uint
 	ConvertFrom( bvh4, true );
 }
 
-TEMPLATED bool BVH4_GPU<Float, Index>::Save( const char* fileName )
-{
-	std::fstream s{ fileName, s.binary | s.out };
-	if (!s) return false;
-	const uint32_t header = this->CacheHeader();
-	s.write( (char*)&header, sizeof( uint32_t ) );
-	s.write( (char*)&triCount, sizeof( Index ) );
-	s.write( (char*)this, sizeof( BVH4_GPU ) );
-	s.write( (char*)bvh4Data, (size_t)usedBlocks * 16 );
-	// write errors may only surface when the stream is flushed
-	s.close();
-	return !s.fail();
-}
+TEMPLATED bool BVH4_GPU<Float, Index>::Save( const char* fileName ) { return this->SaveCache( fileName, *this, bvh4Data, (size_t)usedBlocks * 16 ); }
 
 TEMPLATED bool BVH4_GPU<Float, Index>::Load( const char* fileName, const Index expectedTris )
 {
-	// open file and check contents
 	std::fstream s{ fileName, s.binary | s.in };
-	if (!s) return false;
-	BVHContext tmp = context;
-	uint32_t header;
-	Index fileTriCount;
-	s.read( (char*)&header, sizeof( uint32_t ) );
-	if (header != this->CacheHeader()) return false;
-	s.read( (char*)&fileTriCount, sizeof( Index ) );
-	if (fileTriCount != expectedTris) return false;
-	// all checks passed: release what *this holds, then overwrite it with the file's image.
-	uint32_t* opmapKeep = this->opmap, opmapNKeep = this->opmapN; // opacity maps are caller-owned; keep what was set.
-	*this = BVH4_GPU( tmp );
-	s.read( (char*)this, sizeof( BVH4_GPU ) );
-	context = tmp; // can't load context; function pointers will differ.
-	this->opmap = opmapKeep, this->opmapN = opmapNKeep;
-	bvh4Data = (bvhvec4*)AlignedAlloc( (size_t)usedBlocks * 16 );
-	allocatedBlocks = usedBlocks;
-	s.read( (char*)bvh4Data, (size_t)usedBlocks * 16 );
+	if (!this->LoadCache( s, *this, expectedTris )) return false;
+	this->ReadCacheBlock( s, bvh4Data, (size_t)usedBlocks * 16 ), allocatedBlocks = usedBlocks;
 	bvh4.DropReference( context ); // holds raw file data: reset, don't free.
 	return true;
 }
@@ -1203,41 +1175,13 @@ TEMPLATED void BVH4_AMD_HW<Float, Index>::Optimize( const uint32_t iterations, u
 	ConvertFrom( bvh4 );
 }
 
-TEMPLATED bool BVH4_AMD_HW<Float, Index>::Save( const char* fileName )
-{
-	std::fstream s{ fileName, s.binary | s.out };
-	if (!s) return false;
-	const uint32_t header = this->CacheHeader();
-	s.write( (char*)&header, sizeof( uint32_t ) );
-	s.write( (char*)&triCount, sizeof( Index ) );
-	s.write( (char*)this, sizeof( BVH4_AMD_HW ) );
-	s.write( (char*)bvh4Data, (size_t)usedBlocks * 16 );
-	// write errors may only surface when the stream is flushed
-	s.close();
-	return !s.fail();
-}
+TEMPLATED bool BVH4_AMD_HW<Float, Index>::Save( const char* fileName ) { return this->SaveCache( fileName, *this, bvh4Data, (size_t)usedBlocks * 16 ); }
 
 TEMPLATED bool BVH4_AMD_HW<Float, Index>::Load( const char* fileName, const Index expectedTris )
 {
-	// open file and check contents
 	std::fstream s{ fileName, s.binary | s.in };
-	if (!s) return false;
-	BVHContext tmp = context;
-	uint32_t header;
-	Index fileTriCount;
-	s.read( (char*)&header, sizeof( uint32_t ) );
-	if (header != this->CacheHeader()) return false;
-	s.read( (char*)&fileTriCount, sizeof( Index ) );
-	if (fileTriCount != expectedTris) return false;
-	// all checks passed: release what *this holds, then overwrite it with the file's image.
-	uint32_t* opmapKeep = this->opmap, opmapNKeep = this->opmapN; // opacity maps are caller-owned; keep what was set.
-	*this = BVH4_AMD_HW( tmp );
-	s.read( (char*)this, sizeof( BVH4_AMD_HW ) );
-	context = tmp; // can't load context; function pointers will differ.
-	this->opmap = opmapKeep, this->opmapN = opmapNKeep;
-	bvh4Data = (bvhvec4*)AlignedAlloc( (size_t)usedBlocks * 16 );
-	allocatedBlocks = usedBlocks;
-	s.read( (char*)bvh4Data, (size_t)usedBlocks * 16 );
+	if (!this->LoadCache( s, *this, expectedTris )) return false;
+	this->ReadCacheBlock( s, bvh4Data, (size_t)usedBlocks * 16 ), allocatedBlocks = usedBlocks;
 	bvh4.DropReference( context ); // holds raw file data: reset, don't free.
 	return true;
 }
@@ -1524,38 +1468,13 @@ TEMPLATED void BVH6_INTEL_HW<Float, Index>::Optimize( const uint32_t iterations,
 	ConvertFrom( bvh6 );
 }
 
-TEMPLATED bool BVH6_INTEL_HW<Float, Index>::Save( const char* fileName )
-{
-	std::fstream s{ fileName, s.binary | s.out };
-	if (!s) return false;
-	const uint32_t header = this->CacheHeader();
-	s.write( (char*)&header, sizeof( uint32_t ) );
-	s.write( (char*)&triCount, sizeof( Index ) );
-	s.write( (char*)this, sizeof( BVH6_INTEL_HW ) );
-	s.write( (char*)rtasData, (size_t)usedBlocks * 64 );
-	s.close();
-	return !s.fail();
-}
+TEMPLATED bool BVH6_INTEL_HW<Float, Index>::Save( const char* fileName ) { return this->SaveCache( fileName, *this, rtasData, (size_t)usedBlocks * 64 ); }
 
 TEMPLATED bool BVH6_INTEL_HW<Float, Index>::Load( const char* fileName, const Index expectedTris )
 {
 	std::fstream s{ fileName, s.binary | s.in };
-	if (!s) return false;
-	BVHContext tmp = context;
-	uint32_t header;
-	Index fileTriCount;
-	s.read( (char*)&header, sizeof( uint32_t ) );
-	if (header != this->CacheHeader()) return false;
-	s.read( (char*)&fileTriCount, sizeof( Index ) );
-	if (fileTriCount != expectedTris) return false;
-	uint32_t* opmapKeep = this->opmap, opmapNKeep = this->opmapN;
-	*this = BVH6_INTEL_HW( tmp );
-	s.read( (char*)this, sizeof( BVH6_INTEL_HW ) );
-	context = tmp;
-	this->opmap = opmapKeep, this->opmapN = opmapNKeep;
-	rtasData = (bvhvec4*)AlignedAlloc( (size_t)usedBlocks * 64 );
-	allocatedBlocks = usedBlocks;
-	s.read( (char*)rtasData, (size_t)usedBlocks * 64 );
+	if (!this->LoadCache( s, *this, expectedTris )) return false;
+	this->ReadCacheBlock( s, rtasData, (size_t)usedBlocks * 64 ), allocatedBlocks = usedBlocks;
 	bvh6.DropReference( context ); // holds raw file data: reset, don't free.
 	return true;
 }
@@ -2179,41 +2098,13 @@ TEMPLATED int32_t CWBVH8_AMD_HW<Float, Index>::computeNewNodeSize( const encodin
 	return 1024 - 52 - (int32_t)(xPrefixBits + yPrefixBits + zPrefixBits) - 29 * pairCount - (int32_t)(info.uniqueVertCount * (xBitWidth + yBitWidth + zBitWidth + 3)) - (int32_t)primBaseIdx - (int32_t)primIdx * (2 * pairCount - 1);
 }
 
-TEMPLATED bool CWBVH8_AMD_HW<Float, Index>::Save( const char* fileName )
-{
-	std::fstream s{ fileName, s.binary | s.out };
-	if (!s) return false;
-	const uint32_t header = this->CacheHeader();
-	s.write( (char*)&header, sizeof( uint32_t ) );
-	s.write( (char*)&triCount, sizeof( Index ) );
-	s.write( (char*)this, sizeof( CWBVH8_AMD_HW ) );
-	s.write( (char*)bvh8Data, (size_t)usedBlocks * 16 );
-	// write errors may only surface when the stream is flushed
-	s.close();
-	return !s.fail();
-}
+TEMPLATED bool CWBVH8_AMD_HW<Float, Index>::Save( const char* fileName ) { return this->SaveCache( fileName, *this, bvh8Data, (size_t)usedBlocks * 16 ); }
 
 TEMPLATED bool CWBVH8_AMD_HW<Float, Index>::Load( const char* fileName, const Index expectedTris )
 {
-	// open file and check contents
 	std::fstream s{ fileName, s.binary | s.in };
-	if (!s) return false;
-	BVHContext tmp = context;
-	uint32_t header;
-	Index fileTriCount;
-	s.read( (char*)&header, sizeof( uint32_t ) );
-	if (header != this->CacheHeader()) return false;
-	s.read( (char*)&fileTriCount, sizeof( Index ) );
-	if (fileTriCount != expectedTris) return false;
-	// all checks passed: release what *this holds, then overwrite it with the file's image.
-	uint32_t* opmapKeep = this->opmap, opmapNKeep = this->opmapN; // opacity maps are caller-owned; keep what was set.
-	*this = CWBVH8_AMD_HW( tmp );
-	s.read( (char*)this, sizeof( CWBVH8_AMD_HW ) );
-	context = tmp; // can't load context; function pointers will differ.
-	this->opmap = opmapKeep, this->opmapN = opmapNKeep;
-	bvh8Data = (bvhvec4*)AlignedAlloc( (size_t)usedBlocks * 16 );
-	allocatedBlocks = usedBlocks;
-	s.read( (char*)bvh8Data, (size_t)usedBlocks * 16 );
+	if (!this->LoadCache( s, *this, expectedTris )) return false;
+	this->ReadCacheBlock( s, bvh8Data, (size_t)usedBlocks * 16 ), allocatedBlocks = usedBlocks;
 	bvh8.DropReference( context ); // holds raw file data: reset, don't free.
 	return true;
 }
@@ -2613,44 +2504,14 @@ TEMPLATED Float BVH8_CWBVH<Float, Index>::SAHCost( const Index nodeIdx ) const
 	return bvh8.SAHCost( nodeIdx );
 }
 
-TEMPLATED bool BVH8_CWBVH<Float, Index>::Save( const char* fileName )
-{
-	std::fstream s{ fileName, s.binary | s.out };
-	if (!s) return false;
-	const uint32_t header = this->CacheHeader();
-	s.write( (char*)&header, sizeof( uint32_t ) );
-	s.write( (char*)&triCount, sizeof( Index ) );
-	s.write( (char*)this, sizeof( BVH8_CWBVH ) );
-	s.write( (char*)bvh8Data, (size_t)usedBlocks * 16 );
-	s.write( (char*)bvh8Tris, (size_t)usedTriBlocks * 16 );
-	// write errors may only surface when the stream is flushed
-	s.close();
-	return !s.fail();
-}
+TEMPLATED bool BVH8_CWBVH<Float, Index>::Save( const char* fileName ) { return this->SaveCache( fileName, *this, bvh8Data, (size_t)usedBlocks * 16, bvh8Tris, (size_t)usedTriBlocks * 16 ); }
 
 TEMPLATED bool BVH8_CWBVH<Float, Index>::Load( const char* fileName, const Index expectedTris )
 {
-	// open file and check contents
 	std::fstream s{ fileName, s.binary | s.in };
-	if (!s) return false;
-	BVHContext tmp = context;
-	uint32_t header;
-	Index fileTriCount;
-	s.read( (char*)&header, sizeof( uint32_t ) );
-	if (header != this->CacheHeader()) return false;
-	s.read( (char*)&fileTriCount, sizeof( Index ) );
-	if (fileTriCount != expectedTris) return false;
-	// all checks passed: release what *this holds, then overwrite it with the file's image.
-	uint32_t* opmapKeep = this->opmap, opmapNKeep = this->opmapN; // opacity maps are caller-owned; keep what was set.
-	*this = BVH8_CWBVH( tmp );
-	s.read( (char*)this, sizeof( BVH8_CWBVH ) );
-	context = tmp; // can't load context; function pointers will differ.
-	this->opmap = opmapKeep, this->opmapN = opmapNKeep;
-	bvh8Data = (bvhvec4*)AlignedAlloc( (size_t)usedBlocks * 16 );
-	bvh8Tris = (bvhvec4*)AlignedAlloc( (size_t)usedTriBlocks * 16 );
-	allocatedBlocks = usedBlocks, allocatedTris = usedTriBlocks;
-	s.read( (char*)bvh8Data, (size_t)usedBlocks * 16 );
-	s.read( (char*)bvh8Tris, (size_t)usedTriBlocks * 16 );
+	if (!this->LoadCache( s, *this, expectedTris )) return false;
+	this->ReadCacheBlock( s, bvh8Data, (size_t)usedBlocks * 16 ), allocatedBlocks = usedBlocks;
+	this->ReadCacheBlock( s, bvh8Tris, (size_t)usedTriBlocks * 16 ), allocatedTris = usedTriBlocks;
 	bvh8.DropReference( context ); // holds raw file data: reset, don't free.
 	return true;
 }
@@ -3066,79 +2927,51 @@ TEMPLATED BVH_GPU<Float, Index> BVH_GPU<Float, Index>::Load( const char* fileNam
 TEMPLATED BVH4_GPU<Float, Index> BVH4_GPU<Float, Index>::Load( const char* fileName, BVHContext ctx )
 {
 	BVH4_GPU result( ctx );
-	uint32_t header = 0;
-	Index tris = 0;
-	if (!tinybvh_peek_cache( fileName, header, tris )) return result;
-	if (header == result.CacheHeader()) { result.Load( fileName, tris ); return result; }
-	BVH src = BVH::Load( fileName, ctx );
-	if (src.usedNodes == 0) return result;
-	result.settings = src.settings; // as saved
-	result.PassSettingsTo( result.bvh4 );
-	result.bvh4.bvh = tinybvh_move( src );
+	Base::LoadLayout( fileName, ctx, result, result.bvh4, [&]
+	{
 	result.bvh4.acceptOriented = true; // a file from an autoOrient build: the rotation is carried here
 	result.bvh4.ConvertFrom( result.bvh4.bvh );
 	result.ConvertFrom( result.bvh4, true );
-	result.bvh4 = MBVH<4, Float, Index>( result.context );
+	} );
 	return result;
 }
 
 TEMPLATED BVH4_AMD_HW<Float, Index> BVH4_AMD_HW<Float, Index>::Load( const char* fileName, BVHContext ctx )
 {
 	BVH4_AMD_HW result( ctx );
-	uint32_t header = 0;
-	Index tris = 0;
-	if (!tinybvh_peek_cache( fileName, header, tris )) return result;
-	if (header == result.CacheHeader()) { result.Load( fileName, tris ); return result; }
-	BVH src = BVH::Load( fileName, ctx );
-	if (src.usedNodes == 0) return result;
-	result.settings = src.settings; // as saved
-	result.PassSettingsTo( result.bvh4 );
-	result.bvh4.bvh = tinybvh_move( src );
+	Base::LoadLayout( fileName, ctx, result, result.bvh4, [&]
+	{
 	result.bvh4.bvh.SplitLeafs( 1 );
 	result.bvh4.leafPrimLimit = 0;
 	result.bvh4.ConvertFrom( result.bvh4.bvh );
 	result.ConvertFrom( result.bvh4 );
-	result.bvh4 = MBVH<4, Float, Index>( result.context );
+	} );
 	return result;
 }
 
 TEMPLATED CWBVH8_AMD_HW<Float, Index> CWBVH8_AMD_HW<Float, Index>::Load( const char* fileName, BVHContext ctx )
 {
 	CWBVH8_AMD_HW result( ctx );
-	uint32_t header = 0;
-	Index tris = 0;
-	if (!tinybvh_peek_cache( fileName, header, tris )) return result;
-	if (header == result.CacheHeader()) { result.Load( fileName, tris ); return result; }
-	BVH src = BVH::Load( fileName, ctx );
-	if (src.usedNodes == 0) return result;
-	result.settings = src.settings; // as saved
-	result.PassSettingsTo( result.bvh8 );
-	result.bvh8.bvh = tinybvh_move( src );
+	Base::LoadLayout( fileName, ctx, result, result.bvh8, [&]
+	{
 	result.bvh8.bvh.SplitLeafs( 2 ); // at most one triangle pair per leaf; Build also pairs edge-sharing triangles
 	result.bvh8.leafPrimLimit = 2;
 	result.bvh8.ConvertFrom( result.bvh8.bvh );
 	result.ConvertFrom( result.bvh8 );
-	result.bvh8 = MBVH<8, Float, Index>( result.context );
+	} );
 	return result;
 }
 
 TEMPLATED BVH8_CWBVH<Float, Index> BVH8_CWBVH<Float, Index>::Load( const char* fileName, BVHContext ctx )
 {
 	BVH8_CWBVH result( ctx );
-	uint32_t header = 0;
-	Index tris = 0;
-	if (!tinybvh_peek_cache( fileName, header, tris )) return result;
-	if (header == result.CacheHeader()) { result.Load( fileName, tris ); return result; }
-	BVH src = BVH::Load( fileName, ctx );
-	if (src.usedNodes == 0) return result;
-	result.settings = src.settings; // as saved
-	result.PassSettingsTo( result.bvh8 );
-	result.bvh8.bvh = tinybvh_move( src );
+	Base::LoadLayout( fileName, ctx, result, result.bvh8, [&]
+	{
 	result.bvh8.bvh.SplitLeafs( 3 ); // a cwbvh leaf slot holds at most 3 prims; as in Build
 	result.bvh8.leafPrimLimit = 3, result.bvh8.acceptOriented = true; // the rotation is carried here
 	result.bvh8.ConvertFrom( result.bvh8.bvh, true );
 	result.ConvertFrom( result.bvh8, true );
-	result.bvh8 = MBVH<8, Float, Index>( result.context );
+	} );
 	return result;
 }
 
