@@ -1751,15 +1751,17 @@ public:
 		// byte of childBaseIndexRotation holds the rotation of the frame the child boxes
 		// are stored in; DOBB_AABB_ROTATION means world space.
 		bvhvec3 nodeMinPoint;				// block 0: origin of the quantization grid,
-		int8_t exponent[3];					//          per axis: step size is 2^exponent,
+		uint8_t exponent[3];					//          per axis: step size is 2^exponent,
 		uint8_t iMask;						//          bit set: slot holds an interior child.
 		uint32_t childBaseIndexRotation;	// block 1: bits 0..23: first child node, 24..31: rotation,
 		uint32_t triBaseIndex;				//          first entry of this node in dobbTris,
 		uint8_t meta[8];					//          per slot: child type and offset.
 		uint8_t qLo[3][8];					// block 2..4: quantized child bounds, per axis and slot.
 		uint8_t qHi[3][8];
+		static constexpr uint8_t EXPONENT_BIAS = 127;
 		static constexpr uint32_t CHILD_INDEX_BITS = 24;
 		static constexpr uint32_t CHILD_INDEX_MASK = (1u << CHILD_INDEX_BITS) - 1u;
+		float StepSize( const uint32_t axisIdx ) const { return ldexpf(1.0f, (int32_t)exponent[axisIdx] - EXPONENT_BIAS); }
 		uint32_t ChildBaseIndex() const { return childBaseIndexRotation & CHILD_INDEX_MASK; }
 		uint8_t Rotation() const { return (uint8_t)(childBaseIndexRotation >> CHILD_INDEX_BITS); }
 		void SetChildBaseIndexRotation( const uint32_t childBaseIndex, const uint8_t rotationIndex )
@@ -8008,7 +8010,7 @@ TEMPLATED void BVH_DOBB<Float, Index>::QuantizeNode(BVHNode& node, const bvhvec3
 		exponent = tinybvh_clamp(exponent, -126, 127);
 		// guard against ceil( log2f( .. ) ) rounding to an exponent that is too small
 		if (exponent < 127 && ldexpf(255.0f, exponent) < extent) exponent++;
-		node.exponent[axisIdx] = (int8_t)exponent;
+		node.exponent[axisIdx] = (uint8_t)(exponent + BVHNode::EXPONENT_BIAS);
 		inverseScale[axisIdx] = ldexpf(1.0f, -exponent);
 	}
 	// Calculate the quantizted bounds
@@ -8083,7 +8085,7 @@ TEMPLATED int32_t BVH_DOBB<Float, Index>::Intersect( Ray& ray ) const
 		}
 		else localRay.O = ray.O, localRay.D = ray.D;
 		localRay.rD = tinybvh_rcp( localRay.D );
-		const float stepSize[3] = { ldexpf( 1.0f, currNode.exponent[0] ), ldexpf( 1.0f, currNode.exponent[1] ), ldexpf( 1.0f, currNode.exponent[2] ) };
+		const float stepSize[3] = { currNode.StepSize( 0 ), currNode.StepSize( 1 ), currNode.StepSize( 2 ) };
 		// intersect the child boxes; hit slots are insertion-sorted by entry distance
 		float slotDistance[8];
 		uint32_t sortedSlots[8], sortedCount = 0;
@@ -8160,7 +8162,7 @@ TEMPLATED bool BVH_DOBB<Float, Index>::IsOccluded( const Ray& ray ) const
 		}
 		else localRay.O = ray.O, localRay.D = ray.D;
 		localRay.rD = tinybvh_rcp( localRay.D );
-		const float stepSize[3] = { ldexpf( 1.0f, currNode.exponent[0] ), ldexpf( 1.0f, currNode.exponent[1] ), ldexpf( 1.0f, currNode.exponent[2] ) };
+		const float stepSize[3] = { currNode.StepSize( 0 ), currNode.StepSize( 1 ), currNode.StepSize( 2 ) };
 		// intersect the child boxes; the children can be visited in any order
 		uint32_t hitMask = 0;
 		uint32_t remainingSlots = currNode.OccupiedMask();

@@ -51,3 +51,4 @@ inline float3 safe_rcp3( const float3 d ) { return (float3)( safe_rcp( d.x ), sa
 #include "traverse_bvh2.cl"
 #include "traverse_bvh4.cl"
 #include "traverse_cwbvh.cl"
+#include "traverse_dobb.cl"
