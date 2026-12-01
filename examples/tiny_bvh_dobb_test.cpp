@@ -39,7 +39,6 @@ enum RenderOption {
 static RenderOption renderOption = HEATMAP;
 static const bvhvec3 xrayTint(0.0f, 0.56f, 0.07f);
 static const float xrayDensity = 0.01f;   // per leaf box; brightness = 1 - exp(-density * count)
-static float heatmapMaxSteps = 256.0f;
 
 // For instrumentation for experiment
 struct TraversalStats {
@@ -240,9 +239,7 @@ void printDOBBSAHAndStats(const char* tableName) {
 		maxDepth = tinybvh_max(maxDepth, childDepth);
 
 		const float stepSize[3] = {
-			ldexpf(1.0f, currNode.exponent[0]),
-			ldexpf(1.0f, currNode.exponent[1]),
-			ldexpf(1.0f, currNode.exponent[2])
+			currNode.StepSize(0), currNode.StepSize(1), currNode.StepSize(2)
 		};
 
 		for (uint32_t slot = 0; slot < 8; slot++) {
@@ -413,7 +410,7 @@ void IntersectionInstrumented(const BVH_DOBB& bvh, Ray& ray, TraversalStats* sta
 		}
 		localRay.rD = tinybvh_rcp(localRay.D);
 
-		float stepSize[3] = {ldexpf(1.0f, currNode.exponent[0]), ldexpf(1.0f, currNode.exponent[1]), ldexpf(1.0f, currNode.exponent[2]),};
+		float stepSize[3] = {currNode.StepSize(0), currNode.StepSize(1), currNode.StepSize(2)};
 
 		float slotDistance[8]; uint32_t sortedSlots[8]; uint32_t sortedCount = 0;
 		uint32_t remainingSlots = currNode.OccupiedMask();
@@ -454,7 +451,6 @@ void IntersectionInstrumented(const BVH_DOBB& bvh, Ray& ray, TraversalStats* sta
 				const uint32_t firstTri = currNode.triBaseIndex + (currNode.meta[slot] & 31);
 				const uint32_t triCount = tinybvh_popc(currNode.meta[slot] >> 5);
 
-				uint32_t i0, i1, i2;
 				for (uint32_t triIdx = 0; triIdx < triCount; triIdx++) {
 					if (stats) stats->triTests++;
 
@@ -511,7 +507,7 @@ bool isOccludedInstrumented(const BVH_DOBB& bvh, const Ray& ray, TraversalStats*
 		}
 		localRay.rD = tinybvh_rcp(localRay.D);
 
-		float stepSize[3] = {ldexpf(1.0f, currNode.exponent[0]), ldexpf(1.0f, currNode.exponent[1]), ldexpf(1.0f, currNode.exponent[2])};
+		float stepSize[3] = {currNode.StepSize(0), currNode.StepSize(1), currNode.StepSize(2)};
 
 		uint32_t hitMask = 0;
 		uint32_t remainingSlots = currNode.OccupiedMask();
@@ -544,7 +540,6 @@ bool isOccludedInstrumented(const BVH_DOBB& bvh, const Ray& ray, TraversalStats*
 			const uint32_t firstTri = currNode.triBaseIndex + (currNode.meta[slot] & 31);
 			const uint32_t triCount = tinybvh_popc(currNode.meta[slot] >> 5);
 
-			uint32_t i0, i1, i2;
 			for (uint32_t triIdx = 0; triIdx < triCount; triIdx++) {
 				if (stats) stats->triTests++;
 
@@ -856,13 +851,13 @@ void TraceWorkerThread(const BVHType& bvh, uint32_t* buf, float scale, int threa
 			// finalize
 			const bvhvec3 averaged = accumulator[pixelIdx] * scale;
 			bvhvec3 displayColour;
-			if (renderOption == LEAFXRAY) 
+			if (renderOption == LEAFXRAY)
 				displayColour = xrayTint * (1.0f - expf(-xrayDensity * averaged.x));
 			else if (renderOption == HEATMAP)
 				displayColour = heat(tinybvh_min(1.0f, averaged.x / scenes[sceneIdx].heatmapMaxSteps));
-			else					      
+			else
+				// visualize, with a poor man's gamma correct
 				displayColour = bvhvec3(sqrtf(averaged.x), sqrtf(averaged.y), sqrtf(averaged.z));
-			// visualize, with a poor man's gamma correct
 			const int r = (int)tinybvh_min(255.0f, displayColour.x * 255.0f);
 			const int g = (int)tinybvh_min(255.0f, displayColour.y * 255.0f);
 			const int b = (int)tinybvh_min(255.0f, displayColour.z * 255.0f);
