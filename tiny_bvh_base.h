@@ -853,6 +853,11 @@ protected:
 	{
 		if (obj) obj->~T(), AlignedFree( obj ), obj = 0;
 	}
+	// Cache files of the wide and GPU layouts: header, triCount, the object's image, its data blocks.
+	template <class T> bool SaveCache( const char* fileName, const T& self, const void* a, const size_t aBytes, const void* b = 0, const size_t bBytes = 0 ) const;
+	template <class S, class T> bool LoadCache( S& s, T& self, const Index expectedTris );
+	template <class S, class B> void ReadCacheBlock( S& s, B*& block, const size_t bytes ) const { block = (B*)AlignedAlloc( bytes ); s.read( (char*)block, bytes ); }
+	template <class T, class M, class F> static void LoadLayout( const char* fileName, const BVHContext& ctx, T& result, M& m, const F& convert );
 	// SAH cost of a leaf counts its primitives in whole SIMD batches for the layouts that test a
 	// leaf as one: a leaf of five costs the same as a leaf of eight when the batch is eight wide.
 	Index LeafPrims( const Index n ) const { return lQuads ? (Index)(((uint32_t)n + leafGran - 1) / leafGran) * leafGran : n; }
@@ -2291,6 +2296,40 @@ TEMPLATED void BVHBase<Float, Index>::AlignedFree( void* ptr ) const
 		context.free( ptr, context.userdata );
 }
 
+TEMPLATED template <class T> bool BVHBase<Float, Index>::SaveCache( const char* fileName, const T& self, const void* a, const size_t aBytes, const void* b, const size_t bBytes ) const
+{
+	std::fstream s{ fileName, s.binary | s.out };
+	if (!s) return false;
+	const uint32_t header = CacheHeader();
+	s.write( (char*)&header, sizeof( uint32_t ) );
+	s.write( (char*)&triCount, sizeof( Index ) );
+	s.write( (char*)&self, sizeof( T ) );
+	s.write( (char*)a, aBytes );
+	if (bBytes) s.write( (char*)b, bBytes );
+	// write errors may only surface when the stream is flushed
+	s.close();
+	return !s.fail();
+}
+
+TEMPLATED template <class S, class T> bool BVHBase<Float, Index>::LoadCache( S& s, T& self, const Index expectedTris )
+{
+	if (!s) return false;
+	BVHContext tmp = context;
+	uint32_t header;
+	Index fileTriCount;
+	s.read( (char*)&header, sizeof( uint32_t ) );
+	if (header != CacheHeader()) return false;
+	s.read( (char*)&fileTriCount, sizeof( Index ) );
+	if (fileTriCount != expectedTris) return false;
+	// all checks passed: release what self holds, then overwrite it with the file's image.
+	uint32_t* opmapKeep = opmap, opmapNKeep = opmapN; // opacity maps are caller-owned; keep what was set.
+	self = T( tmp );
+	s.read( (char*)&self, sizeof( T ) );
+	context = tmp; // can't load context; function pointers will differ.
+	opmap = opmapKeep, opmapN = opmapNKeep;
+	return true;
+}
+
 TEMPLATED void BVHBase<Float, Index>::CopyBasePropertiesFrom( const BVHBase& original )
 {
 	this->refittable = original.refittable;
@@ -2534,12 +2573,12 @@ TEMPLATED void BVH<Float, Index>::Build( void (*customGetAABB)(const Index, Vec3
 	BuildFromBounds( primCount, [&]( const Index i, Vec3& bmin, Vec3& bmax ) { customGetAABB( i, bmin, bmax, customUserdata ); } );
 }
 
-TEMPLATED void BVH<Float, Index>::Build( BLASInstance* instances, const Index instCount, BVHBase<Float, Index>** blasses, const Index bCount )
+TEMPLATED void BVH<Float, Index>::Build( BLASInstance* insts, const Index instCount, BVHBase<Float, Index>** blasses, const Index bCount )
 {
 	// TLAS builder. Build a BVH over a list of BLAS instances.
 	BVH_FATAL_ERROR_IF( instCount == 0, "BVH::Build( BLASInstance*, instCount ), instCount == 0." );
 	SetInput( Slice( nullptr, 0, 0 ), 0, 0 );
-	instList = instances, blasList = blasses, blasCount = bCount;
+	instList = insts, blasList = blasses, blasCount = bCount;
 	BuildFromBounds( instCount, [&]( const Index i, Vec3& bmin, Vec3& bmax )
 	{
 		BLASInstance& inst = instList[i];
@@ -2972,9 +3011,9 @@ TEMPLATED bool BVH<Float, Index>::BestOrientation( const Slice& vertices, const 
 }
 
 // TLAS over BLASses of the same layout. BVH derives from BVHBase without offset, which makes the cast of the array safe.
-TEMPLATED void BVH<Float, Index>::Build( BLASInstance* instances, const Index instCount, BVH** blasses, const Index bCount )
+TEMPLATED void BVH<Float, Index>::Build( BLASInstance* insts, const Index instCount, BVH** blasses, const Index bCount )
 {
-	Build( instances, instCount, (BVHBase<Float, Index>**)blasses, bCount );
+	Build( insts, instCount, (BVHBase<Float, Index>**)blasses, bCount );
 }
 
 TEMPLATED void BVH<Float, Index>::BuildQuick( const Vertex* v, const Index p ) { BuildQuick( Slice( v, p * 3, sizeof( Vertex ) ) ); }
@@ -3472,15 +3511,15 @@ TEMPLATED void BVH<Float, Index>::BuildFullSweep( Index nodeIdx, uint32_t depth 
 				SweepBounds* bnd = sortedBnds[a] + node.leftFirst;
 				Index* tmpIdx = tmp + node.leftFirst;
 				SweepBounds* tmpBnd = tmpBnds + node.leftFirst;
-				Index p0 = 0, p1 = 0;
+				Index prim0 = 0, prim1 = 0;
 				for (Index i = 0; i < node.triCount; i++)
 				{
 					const Index fi = idx[i];
-					if (flag[fi]) tmpIdx[p1] = fi, tmpBnd[p1] = bnd[i], p1++;
-					else idx[p0] = fi, bnd[p0] = bnd[i], p0++;
+					if (flag[fi]) tmpIdx[prim1] = fi, tmpBnd[prim1] = bnd[i], prim1++;
+					else idx[prim0] = fi, bnd[prim0] = bnd[i], prim0++;
 				}
-				memcpy( idx + p0, tmpIdx, p1 * sizeof( Index ) );
-				memcpy( bnd + p0, tmpBnd, p1 * sizeof( SweepBounds ) );
+				memcpy( idx + prim0, tmpIdx, prim1 * sizeof( Index ) );
+				memcpy( bnd + prim0, tmpBnd, prim1 * sizeof( SweepBounds ) );
 			}
 			// create child nodes
 			Index leftCount = splitPos, rightCount = node.triCount - leftCount;
@@ -3493,8 +3532,7 @@ TEMPLATED void BVH<Float, Index>::BuildFullSweep( Index nodeIdx, uint32_t depth 
 			bvhNode[n + 1].triCount = rightCount;
 			node.leftFirst = n, node.triCount = 0;
 		#ifdef ENABLE_THREADED_BUILDS
-			if (threadedBuild && depth < MT_SPAWN_DEPTH &&
-				tinybvh_max( leftCount, rightCount ) > MT_SPAWN_MIN_PRIMS)
+			if (threadedBuild && depth < MT_SPAWN_DEPTH && tinybvh_max( leftCount, rightCount ) > MT_SPAWN_MIN_PRIMS)
 			{
 				// spawn the larger subtree, continue with the smaller one; root barrier joins.
 				BVHBuildSubtreeArgs<Float, Index> a = { this, leftCount > rightCount ? (Index)n : (Index)n + 1, depth + 1 };
@@ -4367,8 +4405,8 @@ TEMPLATED Float BVH<Float, Index>::EPOCost( const Index nodeIdx, uint32_t ) cons
 		// the SAH term and the total primitive area are sums over the same index
 		// ranges, so they ride along in the same pass instead of costing a second one.
 		double ar = 0;
-		const Index p0 = SliceStart( triCount, task, tasks ), p1 = SliceStart( triCount, task + 1, tasks );
-		for (Index i = p0; i < p1; i++) ar += (double)PrimArea( i );
+		const Index prim0 = SliceStart( triCount, task, tasks ), prim1 = SliceStart( triCount, task + 1, tasks );
+		for (Index i = prim0; i < prim1; i++) ar += (double)PrimArea( i );
 		area[task] = ar;
 	};
 	ParallelFor( PoolAvailable(), tasks, scoreSlice );
@@ -4596,10 +4634,10 @@ TEMPLATED void BVH<Float, Index>::PresplitPostPass()
 	for (Index i = 2; i < usedNodes; i++) if (bvhNode[i].isLeaf())
 	{
 		Index first = bvhNode[i].leftFirst, & count = bvhNode[i].triCount;
-		for (Index j = 0; j < count; j++) for (Index p0 = primIdx[first + j], k = j + 1; k < count; k++)
+		for (Index j = 0; j < count; j++) for (Index prim0 = primIdx[first + j], k = j + 1; k < count; k++)
 		{
-			const Index p1 = primIdx[first + k];
-			if (p0 == p1) primIdx[first + k] = primIdx[first + --count], shrunk = true;
+			const Index prim1 = primIdx[first + k];
+			if (prim0 == prim1) primIdx[first + k] = primIdx[first + --count], shrunk = true;
 		}
 	}
 	if (!shrunk) return;
@@ -4944,10 +4982,10 @@ template <typename V, typename F> static F tinybvh_seg_seg_dist2( const V& p0, c
 
 TEMPLATED bool BVH<Float, Index>::IntersectCapsule( const Vec3& worldP0, const Vec3& worldP1, const Float r ) const
 {
-	const Vec3 p0 = oriented ? tinybvh_transform_vector( worldP0, orientation ) : worldP0;
-	const Vec3 p1 = oriented ? tinybvh_transform_vector( worldP1, orientation ) : worldP1;
-	const Vec3 bmin = tinybvh_min( p0, p1 ) - Vec3( r ), bmax = tinybvh_max( p0, p1 ) + Vec3( r );
-	const Vec3 D = p1 - p0;
+	const Vec3 cp0 = oriented ? tinybvh_transform_vector( worldP0, orientation ) : worldP0;
+	const Vec3 cp1 = oriented ? tinybvh_transform_vector( worldP1, orientation ) : worldP1;
+	const Vec3 bmin = tinybvh_min( cp0, cp1 ) - Vec3( r ), bmax = tinybvh_max( cp0, cp1 ) + Vec3( r );
+	const Vec3 D = cp1 - cp0;
 	const Float r2 = r * r;
 	// per-axis reciprocals for the slab test; tiny components fall back to an interval overlap test
 	const bool slabX = fabs( D.x ) > Float( 1e-20 ), slabY = fabs( D.y ) > Float( 1e-20 ), slabZ = fabs( D.z ) > Float( 1e-20 );
@@ -4959,13 +4997,13 @@ TEMPLATED bool BVH<Float, Index>::IntersectCapsule( const Vec3& worldP0, const V
 		const Vec3 lo = n->aabbMin - Vec3( r ), hi = n->aabbMax + Vec3( r );
 		Float tmin = 0, tmax = 1, t1, t2;
 		if (slabX)
-			t1 = (lo.x - p0.x) * rD.x, t2 = (hi.x - p0.x) * rD.x,
+			t1 = (lo.x - cp0.x) * rD.x, t2 = (hi.x - cp0.x) * rD.x,
 			tmin = tinybvh_max( tmin, tinybvh_min( t1, t2 ) ), tmax = tinybvh_min( tmax, tinybvh_max( t1, t2 ) );
 		if (slabY)
-			t1 = (lo.y - p0.y) * rD.y, t2 = (hi.y - p0.y) * rD.y,
+			t1 = (lo.y - cp0.y) * rD.y, t2 = (hi.y - cp0.y) * rD.y,
 			tmin = tinybvh_max( tmin, tinybvh_min( t1, t2 ) ), tmax = tinybvh_min( tmax, tinybvh_max( t1, t2 ) );
 		if (slabZ)
-			t1 = (lo.z - p0.z) * rD.z, t2 = (hi.z - p0.z) * rD.z,
+			t1 = (lo.z - cp0.z) * rD.z, t2 = (hi.z - cp0.z) * rD.z,
 			tmin = tinybvh_max( tmin, tinybvh_min( t1, t2 ) ), tmax = tinybvh_min( tmax, tinybvh_max( t1, t2 ) );
 		return tmin <= tmax;
 	};
@@ -4986,22 +5024,22 @@ TEMPLATED bool BVH<Float, Index>::IntersectCapsule( const Vec3& worldP0, const V
 				}
 				// reject if both endpoints are more than r away on the same side of the plane
 				const Vec3 N = tinybvh_cross( b - a, c - a );
-				const Float nn = tinybvh_dot( N, N ), s0 = tinybvh_dot( N, p0 - a ), s1 = tinybvh_dot( N, p1 - a );
+				const Float nn = tinybvh_dot( N, N ), s0 = tinybvh_dot( N, cp0 - a ), s1 = tinybvh_dot( N, cp1 - a );
 				if (s0 * s1 > 0 && s0 * s0 > r2 * nn && s1 * s1 > r2 * nn) continue;
 				// segment crosses the triangle
 				if (s0 * s1 <= 0 && s0 != s1)
 				{
-					const Vec3 x = p0 + D * (s0 / (s0 - s1));
+					const Vec3 x = cp0 + D * (s0 / (s0 - s1));
 					if (tinybvh_dot( tinybvh_cross( b - a, x - a ), N ) >= 0 &&
 						tinybvh_dot( tinybvh_cross( c - b, x - b ), N ) >= 0 &&
 						tinybvh_dot( tinybvh_cross( a - c, x - c ), N ) >= 0) return true;
 				}
 				// otherwise the closest points involve a segment endpoint or a triangle edge
-				if (tinybvh_point_tri_dist2<Vec3, Float>( p0, a, b, c ) <= r2) return true;
-				if (tinybvh_point_tri_dist2<Vec3, Float>( p1, a, b, c ) <= r2) return true;
-				if (tinybvh_seg_seg_dist2<Vec3, Float>( p0, p1, a, b ) <= r2) return true;
-				if (tinybvh_seg_seg_dist2<Vec3, Float>( p0, p1, b, c ) <= r2) return true;
-				if (tinybvh_seg_seg_dist2<Vec3, Float>( p0, p1, c, a ) <= r2) return true;
+				if (tinybvh_point_tri_dist2<Vec3, Float>( cp0, a, b, c ) <= r2) return true;
+				if (tinybvh_point_tri_dist2<Vec3, Float>( cp1, a, b, c ) <= r2) return true;
+				if (tinybvh_seg_seg_dist2<Vec3, Float>( cp0, cp1, a, b ) <= r2) return true;
+				if (tinybvh_seg_seg_dist2<Vec3, Float>( cp0, cp1, b, c ) <= r2) return true;
+				if (tinybvh_seg_seg_dist2<Vec3, Float>( cp0, cp1, c, a ) <= r2) return true;
 			}
 			if (stackPtr == 0) break; else node = stack[--stackPtr];
 			continue;
@@ -6539,15 +6577,15 @@ TEMPLATED_M void MBVH<M, Float, Index>::ConvertFrom( BVH& original, bool compact
 	while (lvlStart < lvlEnd)
 	{
 		const Index count = lvlEnd - lvlStart;
-		const uint32_t tasks = this->TaskCount( this->PoolAvailable(), count, MT_CONVERT_TASK_NODES, MT_CONVERT_MAX_TASKS );
+		const uint32_t taskCount = this->TaskCount( this->PoolAvailable(), count, MT_CONVERT_TASK_NODES, MT_CONVERT_MAX_TASKS );
 		Index next = lvlEnd;
-		if (tasks > 1)
+		if (taskCount > 1)
 		{
-			auto from = [&]( uint32_t task ) { return lvlStart + this->SliceStart( count, task, tasks ); };
-			this->ParallelFor( true, tasks, [&]( uint32_t task ) { DecodeCount( original, from( task ), from( task + 1 ), dist, srcNode, first ); } );
+			auto from = [&]( uint32_t task ) { return lvlStart + this->SliceStart( count, task, taskCount ); };
+			this->ParallelFor( true, taskCount, [&]( uint32_t task ) { DecodeCount( original, from( task ), from( task + 1 ), dist, srcNode, first ); } );
 			// the only serial step per level: child counts become first-child offsets.
 			for (Index i = lvlStart; i < lvlEnd; i++) { const Index c = first[i]; first[i] = next, next += c; }
-			this->ParallelFor( true, tasks, [&]( uint32_t task ) { DecodeWrite( original, from( task ), from( task + 1 ), dist, flag, subFirst, subCount, first, srcNode ); } );
+			this->ParallelFor( true, taskCount, [&]( uint32_t task ) { DecodeWrite( original, from( task ), from( task + 1 ), dist, flag, subFirst, subCount, first, srcNode ); } );
 		}
 		else
 		{
@@ -6622,41 +6660,13 @@ TEMPLATED void BVH4_CPU<Float, Index>::Build( const Slice& vertices, const Index
 	ConvertFrom( bvh4 );
 }
 
-TEMPLATED bool BVH4_CPU<Float, Index>::Save( const char* fileName )
-{
-	std::fstream s{ fileName, s.binary | s.out };
-	if (!s) return false;
-	const uint32_t header = this->CacheHeader();
-	s.write( (char*)&header, sizeof( uint32_t ) );
-	s.write( (char*)&triCount, sizeof( Index ) );
-	s.write( (char*)this, sizeof( BVH4_CPU ) );
-	s.write( (char*)bvh4Data, (size_t)usedBlocks * 64 );
-	// write errors may only surface when the stream is flushed
-	s.close();
-	return !s.fail();
-}
+TEMPLATED bool BVH4_CPU<Float, Index>::Save( const char* fileName ) { return this->SaveCache( fileName, *this, bvh4Data, (size_t)usedBlocks * 64 ); }
 
 TEMPLATED bool BVH4_CPU<Float, Index>::Load( const char* fileName, const Index expectedTris )
 {
-	// open file and check contents
 	std::fstream s{ fileName, s.binary | s.in };
-	if (!s) return false;
-	BVHContext tmp = context;
-	uint32_t header;
-	Index fileTriCount;
-	s.read( (char*)&header, sizeof( uint32_t ) );
-	if (header != this->CacheHeader()) return false;
-	s.read( (char*)&fileTriCount, sizeof( Index ) );
-	if (fileTriCount != expectedTris) return false;
-	// all checks passed: release what *this holds, then overwrite it with the file's image.
-	uint32_t* opmapKeep = this->opmap, opmapNKeep = this->opmapN; // opacity maps are caller-owned; keep what was set.
-	*this = BVH4_CPU( tmp );
-	s.read( (char*)this, sizeof( BVH4_CPU ) );
-	context = tmp; // can't load context; function pointers will differ.
-	this->opmap = opmapKeep, this->opmapN = opmapNKeep;
-	bvh4Data = (CacheLine*)AlignedAlloc( (size_t)usedBlocks * 64 );
-	allocatedBlocks = usedBlocks;
-	s.read( (char*)bvh4Data, (size_t)usedBlocks * 64 );
+	if (!this->LoadCache( s, *this, expectedTris )) return false;
+	this->ReadCacheBlock( s, bvh4Data, (size_t)usedBlocks * 64 ), allocatedBlocks = usedBlocks;
 	bvh4.DropReference( context ); // holds raw file data: reset, don't free.
 	return true;
 }
@@ -7013,41 +7023,13 @@ TEMPLATED void BVH8_CPU<Float, Index>::Build( const Slice& vertices, const Index
 	ConvertFrom( bvh8 );
 }
 
-TEMPLATED bool BVH8_CPU<Float, Index>::Save( const char* fileName )
-{
-	std::fstream s{ fileName, s.binary | s.out };
-	if (!s) return false;
-	const uint32_t header = this->CacheHeader();
-	s.write( (char*)&header, sizeof( uint32_t ) );
-	s.write( (char*)&triCount, sizeof( Index ) );
-	s.write( (char*)this, sizeof( BVH8_CPU ) );
-	s.write( (char*)bvh8Data, (size_t)usedBlocks * 64 );
-	// write errors may only surface when the stream is flushed
-	s.close();
-	return !s.fail();
-}
+TEMPLATED bool BVH8_CPU<Float, Index>::Save( const char* fileName ) { return this->SaveCache( fileName, *this, bvh8Data, (size_t)usedBlocks * 64 ); }
 
 TEMPLATED bool BVH8_CPU<Float, Index>::Load( const char* fileName, const Index expectedTris )
 {
-	// open file and check contents
 	std::fstream s{ fileName, s.binary | s.in };
-	if (!s) return false;
-	BVHContext tmp = context;
-	uint32_t header;
-	Index fileTriCount;
-	s.read( (char*)&header, sizeof( uint32_t ) );
-	if (header != this->CacheHeader()) return false;
-	s.read( (char*)&fileTriCount, sizeof( Index ) );
-	if (fileTriCount != expectedTris) return false;
-	// all checks passed: release what *this holds, then overwrite it with the file's image.
-	uint32_t* opmapKeep = this->opmap, opmapNKeep = this->opmapN; // opacity maps are caller-owned; keep what was set.
-	*this = BVH8_CPU( tmp );
-	s.read( (char*)this, sizeof( BVH8_CPU ) );
-	context = tmp; // can't load context; function pointers will differ.
-	this->opmap = opmapKeep, this->opmapN = opmapNKeep;
-	bvh8Data = (CacheLine*)AlignedAlloc( (size_t)usedBlocks * 64 );
-	allocatedBlocks = usedBlocks;
-	s.read( (char*)bvh8Data, (size_t)usedBlocks * 64 );
+	if (!this->LoadCache( s, *this, expectedTris )) return false;
+	this->ReadCacheBlock( s, bvh8Data, (size_t)usedBlocks * 64 ), allocatedBlocks = usedBlocks;
 	bvh8.DropReference( context ); // holds raw file data: reset, don't free.
 	return true;
 }
@@ -7468,18 +7450,18 @@ TEMPLATED void BVH_DOBB<Float, Index>::Build( const Slice& vertices, const Index
 // is paired with the triangle that minimizes the surface area of the pair's AABB.
 TEMPLATED void BVH_DOBB<Float, Index>::Quadify()
 {
-	BVH& bvh = bvh8.bvh;
+	BVH& bvh2 = bvh8.bvh;
 	// room for the new nodes: a leaf of n > 2 triangles becomes ceil( n / 2 ) leaves. Builds without
 	// spatial splits allocate 2 nodes per triangle, which always suffices.
 	Index extra = 0;
-	for (Index i = 0; i < bvh.usedNodes; i++)
-		if (i != 1 && bvh.bvhNode[i].isLeaf() && bvh.bvhNode[i].triCount > 2) extra += 2 * ((bvh.bvhNode[i].triCount + 1) / 2 - 1);
-	BVH_FATAL_ERROR_IF( bvh.usedNodes + extra > bvh.allocatedNodes, "BVH_DOBB::Quadify(), the node pool has no room for the split leaves." );
+	for (Index i = 0; i < bvh2.usedNodes; i++)
+		if (i != 1 && bvh2.bvhNode[i].isLeaf() && bvh2.bvhNode[i].triCount > 2) extra += 2 * ((bvh2.bvhNode[i].triCount + 1) / 2 - 1);
+	BVH_FATAL_ERROR_IF( bvh2.usedNodes + extra > bvh2.allocatedNodes, "BVH_DOBB::Quadify(), the node pool has no room for the split leaves." );
 	Index stack[DOBB_STACK_SIZE], stackIdx = 0;
 	stack[stackIdx++] = 0;
 	while (stackIdx > 0)
 	{
-		typename BVH::BVHNode& currNode = bvh.bvhNode[stack[--stackIdx]];
+		typename BVH::BVHNode& currNode = bvh2.bvhNode[stack[--stackIdx]];
 		if (currNode.triCount <= 2)
 		{
 			// interior node, or leaf with at most 2 triangles: nothing to split.
@@ -7491,8 +7473,8 @@ TEMPLATED void BVH_DOBB<Float, Index>::Quadify()
 		// leaf with more than 2 triangles: bounds of the first triangle
 		const Index firstTri = currNode.leftFirst;
 		Index i0, i1, i2;
-		GET_PRIM_INDICES_I0_I1_I2( bvh, bvh.primIdx[firstTri] );
-		const bvhvec3 vert0 = bvh.verts[i0], vert1 = bvh.verts[i1], vert2 = bvh.verts[i2];
+		GET_PRIM_INDICES_I0_I1_I2( bvh2, bvh2.primIdx[firstTri] );
+		const bvhvec3 vert0 = bvh2.verts[i0], vert1 = bvh2.verts[i1], vert2 = bvh2.verts[i2];
 		const bvhvec3 firstTriMin = tinybvh_min( vert0, tinybvh_min( vert1, vert2 ) );
 		const bvhvec3 firstTriMax = tinybvh_max( vert0, tinybvh_max( vert1, vert2 ) );
 		// find the best partner
@@ -7500,8 +7482,8 @@ TEMPLATED void BVH_DOBB<Float, Index>::Quadify()
 		Index minPairIdx = firstTri + 1;
 		for (Index candidateIdx = firstTri + 1; candidateIdx < firstTri + currNode.triCount; candidateIdx++)
 		{
-			GET_PRIM_INDICES_I0_I1_I2( bvh, bvh.primIdx[candidateIdx] );
-			const bvhvec3 candidateVert0 = bvh.verts[i0], candidateVert1 = bvh.verts[i1], candidateVert2 = bvh.verts[i2];
+			GET_PRIM_INDICES_I0_I1_I2( bvh2, bvh2.primIdx[candidateIdx] );
+			const bvhvec3 candidateVert0 = bvh2.verts[i0], candidateVert1 = bvh2.verts[i1], candidateVert2 = bvh2.verts[i2];
 			const bvhvec3 extent =
 				tinybvh_max( firstTriMax, tinybvh_max( candidateVert0, tinybvh_max( candidateVert1, candidateVert2 ) ) ) -
 				tinybvh_min( firstTriMin, tinybvh_min( candidateVert0, tinybvh_min( candidateVert1, candidateVert2 ) ) );
@@ -7509,20 +7491,20 @@ TEMPLATED void BVH_DOBB<Float, Index>::Quadify()
 			if (candidateSA < minSA) minSA = candidateSA, minPairIdx = candidateIdx;
 		}
 		// move the partner next to the first triangle
-		tinybvh_swap( bvh.primIdx[firstTri + 1], bvh.primIdx[minPairIdx] );
+		tinybvh_swap( bvh2.primIdx[firstTri + 1], bvh2.primIdx[minPairIdx] );
 		// split: left = the pair, right = the remainder; same scheme as BVH::SplitLeafs
-		const Index leftIdx = bvh.newNodePtr;
-		typename BVH::BVHNode& left = bvh.bvhNode[leftIdx], & right = bvh.bvhNode[leftIdx + 1];
+		const Index leftIdx = bvh2.newNodePtr;
+		typename BVH::BVHNode& left = bvh2.bvhNode[leftIdx], & right = bvh2.bvhNode[leftIdx + 1];
 		left = currNode, right = currNode;
 		left.triCount = 2, right.triCount = currNode.triCount - 2;
 		right.leftFirst = currNode.leftFirst + 2;
 		currNode.leftFirst = leftIdx, currNode.triCount = 0;
-		bvh.newNodePtr += 2;
+		bvh2.newNodePtr += 2;
 		// the remainder may need further splitting
 		stack[stackIdx++] = leftIdx + 1;
 	}
-	bvh.usedNodes = bvh.newNodePtr, bvh.leafsSplit = 2;
-	bvh.Refit(); // the split nodes copied the bounds of their parent.
+	bvh2.usedNodes = bvh2.newNodePtr, bvh2.leafsSplit = 2;
+	bvh2.Refit(); // the split nodes copied the bounds of their parent.
 }
 
 // GatherSlots: follow the stored Distribute decisions down to one-slot entries.
@@ -7546,15 +7528,15 @@ TEMPLATED void BVH_DOBB<Float, Index>::GatherSlots( const WideningData* table, c
 // Ylitie et al. 2017; written with Claude.
 TEMPLATED void BVH_DOBB<Float, Index>::WidenSAHOptimal()
 {
-	BVH& bvh = bvh8.bvh;
-	BVH_FATAL_ERROR_IF( bvh.bvhNode[0].isLeaf(), "BVH_DOBB::WidenSAHOptimal(), binary root is a leaf." );
-	const float traversalCost = bvh.c_trav, intersectionCost = bvh.c_int;
-	WideningData* table = (WideningData*)AlignedAlloc( bvh.usedNodes * sizeof( WideningData ) );
+	BVH& bvh2 = bvh8.bvh;
+	BVH_FATAL_ERROR_IF( bvh2.bvhNode[0].isLeaf(), "BVH_DOBB::WidenSAHOptimal(), binary root is a leaf." );
+	const float traversalCost = bvh2.c_trav, intersectionCost = bvh2.c_int;
+	WideningData* table = (WideningData*)AlignedAlloc( bvh2.usedNodes * sizeof( WideningData ) );
 	// pass 1: bottom-up costs. A child always has a higher index than its parent.
-	for (int64_t nodeIdx = (int64_t)bvh.usedNodes - 1; nodeIdx >= 0; nodeIdx--)
+	for (int64_t nodeIdx = (int64_t)bvh2.usedNodes - 1; nodeIdx >= 0; nodeIdx--)
 	{
 		if (nodeIdx == 1) continue; // node 1 is unused.
-		const typename BVH::BVHNode& node = bvh.bvhNode[nodeIdx];
+		const typename BVH::BVHNode& node = bvh2.bvhNode[nodeIdx];
 		WideningData& entry = table[nodeIdx];
 		const bvhvec3 extent = node.aabbMax - node.aabbMin;
 		const float area = 2.0f * (extent.x * extent.y + extent.y * extent.z + extent.z * extent.x);
@@ -7601,21 +7583,21 @@ TEMPLATED void BVH_DOBB<Float, Index>::WidenSAHOptimal()
 	}
 	// set up bvh8 as MBVH::ConvertFrom would; each wide node corresponds to a distinct binary
 	// node, so usedNodes nodes suffice.
-	bvh8.CopyBasePropertiesFrom( bvh );
-	if (bvh8.allocatedNodes < bvh.usedNodes)
+	bvh8.CopyBasePropertiesFrom( bvh2 );
+	if (bvh8.allocatedNodes < bvh2.usedNodes)
 	{
 		bvh8.AlignedFree( bvh8.mbvhNode );
-		bvh8.mbvhNode = (typename MBVH8::MBVHNode*)bvh8.AlignedAlloc( bvh.usedNodes * sizeof( typename MBVH8::MBVHNode ) );
-		bvh8.allocatedNodes = bvh.usedNodes;
+		bvh8.mbvhNode = (typename MBVH8::MBVHNode*)bvh8.AlignedAlloc( bvh2.usedNodes * sizeof( typename MBVH8::MBVHNode ) );
+		bvh8.allocatedNodes = bvh2.usedNodes;
 	}
 	// pass 2: top-down, breadth-first; the mbvhNode array doubles as the queue.
-	Index* wideToBinary = (Index*)AlignedAlloc( bvh.usedNodes * sizeof( Index ) );
+	Index* wideToBinary = (Index*)AlignedAlloc( bvh2.usedNodes * sizeof( Index ) );
 	wideToBinary[0] = 0;
 	Index wideNodeCount = 1;
 	for (Index wideIdx = 0; wideIdx < wideNodeCount; wideIdx++)
 	{
 		const Index binaryIdx = wideToBinary[wideIdx];
-		const typename BVH::BVHNode& binaryNode = bvh.bvhNode[binaryIdx];
+		const typename BVH::BVHNode& binaryNode = bvh2.bvhNode[binaryIdx];
 		const WideningData& entry = table[binaryIdx];
 		typename MBVH8::MBVHNode& wideNode = bvh8.mbvhNode[wideIdx];
 		memset( &wideNode, 0, sizeof( wideNode ) );
@@ -8010,9 +7992,9 @@ TEMPLATED int32_t BVH_DOBB<Float, Index>::Intersect( Ray& ray ) const
 			if (currNode.iMask & (1u << slot)) continue;
 			if (slotDistance[slot] >= ray.hit.t) break; // sorted: all remaining are farther.
 			const uint32_t firstTri = currNode.triBaseIndex + (currNode.meta[slot] & 31);
-			const uint32_t triCount = tinybvh_popc( currNode.meta[slot] >> 5 );
+			const uint32_t N = tinybvh_popc( currNode.meta[slot] >> 5 );
 			Index i0, i1, i2;
-			for (uint32_t triIdx = 0; triIdx < triCount; triIdx++)
+			for (uint32_t triIdx = 0; triIdx < N; triIdx++)
 			{
 				const Index primIdx = dobbPrimIdx[firstTri + triIdx];
 				GET_PRIM_INDICES_I0_I1_I2( bvh8.bvh, primIdx );
@@ -8074,9 +8056,9 @@ TEMPLATED bool BVH_DOBB<Float, Index>::IsOccluded( const Ray& ray ) const
 			const uint32_t slot = tinybvh_ctz( leafHitMask );
 			leafHitMask &= leafHitMask - 1;
 			const uint32_t firstTri = currNode.triBaseIndex + (currNode.meta[slot] & 31);
-			const uint32_t triCount = tinybvh_popc( currNode.meta[slot] >> 5 );
+			const uint32_t N = tinybvh_popc( currNode.meta[slot] >> 5 );
 			Index i0, i1, i2;
-			for (uint32_t triIdx = 0; triIdx < triCount; triIdx++)
+			for (uint32_t triIdx = 0; triIdx < N; triIdx++)
 			{
 				const Index primIdx = dobbPrimIdx[firstTri + triIdx];
 				GET_PRIM_INDICES_I0_I1_I2( bvh8.bvh, primIdx );
@@ -9548,9 +9530,9 @@ TEMPLATED Float BVHBase<Float, Index>::SA( const Vec3& aabbMin, const Vec3& aabb
 }
 
 // TriHit: the ray/triangle test shared by IntersectTri and TriOccludes. A hit is in [0, ray.hit.t).
-TEMPLATED bool BVHBase<Float, Index>::TriHit( const Ray& ray, const Slice& verts, const Index i0, const Index i1, const Index i2, Float& tHit, Float& uHit, Float& vHit ) const
+TEMPLATED bool BVHBase<Float, Index>::TriHit( const Ray& ray, const Slice& vrts, const Index i0, const Index i1, const Index i2, Float& tHit, Float& uHit, Float& vHit ) const
 {
-	return TriHit( ray, verts[i0], verts[i1], verts[i2], tHit, uHit, vHit );
+	return TriHit( ray, vrts[i0], vrts[i1], vrts[i2], tHit, uHit, vHit );
 }
 
 // TriHit on three given vertices.
@@ -9588,9 +9570,9 @@ TEMPLATED template <typename V> bool BVHBase<Float, Index>::TriHit( const Ray& r
 }
 
 // IntersectTri
-TEMPLATED void BVHBase<Float, Index>::IntersectTri( Ray& ray, const Index triIdx, const Slice& verts, const Index i0, const Index i1, const Index i2 ) const
+TEMPLATED void BVHBase<Float, Index>::IntersectTri( Ray& ray, const Index triIdx, const Slice& vrts, const Index i0, const Index i1, const Index i2 ) const
 {
-	IntersectTri( ray, triIdx, verts[i0], verts[i1], verts[i2] );
+	IntersectTri( ray, triIdx, vrts[i0], vrts[i1], vrts[i2] );
 }
 TEMPLATED template <typename V> void BVHBase<Float, Index>::IntersectTri( Ray& ray, const Index triIdx, const V& v0, const V& v1, const V& v2 ) const
 {
@@ -9604,9 +9586,9 @@ TEMPLATED template <typename V> void BVHBase<Float, Index>::IntersectTri( Ray& r
 }
 
 // TriOccludes
-TEMPLATED bool BVHBase<Float, Index>::TriOccludes( const Ray& ray, const Slice& verts, const Index triIdx, const Index i0, const Index i1, const Index i2 ) const
+TEMPLATED bool BVHBase<Float, Index>::TriOccludes( const Ray& ray, const Slice& vrts, const Index triIdx, const Index i0, const Index i1, const Index i2 ) const
 {
-	return TriOccludes( ray, triIdx, verts[i0], verts[i1], verts[i2] );
+	return TriOccludes( ray, triIdx, vrts[i0], vrts[i1], vrts[i2] );
 }
 TEMPLATED template <typename V> bool BVHBase<Float, Index>::TriOccludes( const Ray& ray, const Index triIdx, const V& v0, const V& v1, const V& v2 ) const
 {
@@ -9774,6 +9756,22 @@ template <typename Index> inline bool tinybvh_peek_cache( const char* fileName, 
 	return !!s;
 }
 
+// Static Load of a wide layout: its own cache file, or a BVH file that 'convert' turns into it via m.
+TEMPLATED template <class T, class M, class F> void BVHBase<Float, Index>::LoadLayout( const char* fileName, const BVHContext& ctx, T& result, M& m, const F& convert )
+{
+	uint32_t header = 0;
+	Index tris = 0;
+	if (!tinybvh_peek_cache( fileName, header, tris )) return;
+	if (header == result.CacheHeader()) { result.Load( fileName, tris ); return; }
+	BVH src = BVH::Load( fileName, ctx );
+	if (src.usedNodes == 0) return;
+	result.settings = src.settings; // as saved
+	result.PassSettingsTo( m );
+	m.bvh = tinybvh_move( src );
+	convert();
+	m = M( result.context );
+}
+
 TEMPLATED BVH<Float, Index> BVH<Float, Index>::Load( const char* fileName, BVHContext ctx )
 {
 	BVH result( ctx );
@@ -9798,35 +9796,15 @@ TEMPLATED_M MBVH<M, Float, Index> MBVH<M, Float, Index>::Load( const char* fileN
 TEMPLATED BVH4_CPU<Float, Index> BVH4_CPU<Float, Index>::Load( const char* fileName, BVHContext ctx )
 {
 	BVH4_CPU result( ctx );
-	uint32_t header = 0;
-	Index tris = 0;
-	if (!tinybvh_peek_cache( fileName, header, tris )) return result;
-	if (header == result.CacheHeader()) { result.Load( fileName, tris ); return result; }
-	BVH src = BVH::Load( fileName, ctx );
-	if (src.usedNodes == 0) return result;
-	result.settings = src.settings; // as saved
-	result.PassSettingsTo( result.bvh4 );
-	result.bvh4.bvh = tinybvh_move( src );
 	// ConvertFrom collapses from the binary tree itself, so the bvh4 nodes are built on the way.
-	result.ConvertFrom( result.bvh4 );
-	result.bvh4 = MBVH<4, Float, Index>( result.context );
+	Base::LoadLayout( fileName, ctx, result, result.bvh4, [&] { result.ConvertFrom( result.bvh4 ); } );
 	return result;
 }
 
 TEMPLATED BVH8_CPU<Float, Index> BVH8_CPU<Float, Index>::Load( const char* fileName, BVHContext ctx )
 {
 	BVH8_CPU result( ctx );
-	uint32_t header = 0;
-	Index tris = 0;
-	if (!tinybvh_peek_cache( fileName, header, tris )) return result;
-	if (header == result.CacheHeader()) { result.Load( fileName, tris ); return result; }
-	BVH src = BVH::Load( fileName, ctx );
-	if (src.usedNodes == 0) return result;
-	result.settings = src.settings; // as saved
-	result.PassSettingsTo( result.bvh8 );
-	result.bvh8.bvh = tinybvh_move( src );
-	result.ConvertFrom( result.bvh8 );
-	result.bvh8 = MBVH<8, Float, Index>( result.context );
+	Base::LoadLayout( fileName, ctx, result, result.bvh8, [&] { result.ConvertFrom( result.bvh8 ); } );
 	return result;
 }
 

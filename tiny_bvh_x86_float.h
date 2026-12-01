@@ -2118,7 +2118,7 @@ PER_OCTANT static int32_t tinybvh_bundle_bvh4( const BVH4_CPU& bvh, RayBundle& b
 		{
 			// 'active' holds the packets that entered this leaf's box; skip the rest.
 			const BVHTriLeaf* leaf = (const BVHTriLeaf*)(bvh.bvh4Data + (nodeIdx & 0x1fffffff));
-			const uint32_t triCount = tinybvh_leaftris( leaf->primIdx );
+			const uint32_t N = tinybvh_leaftris( leaf->primIdx );
 			bool anyHit = false;
 			for (uint32_t a = active; a; a &= a - 1)
 			{
@@ -2129,7 +2129,7 @@ PER_OCTANT static int32_t tinybvh_bundle_bvh4( const BVH4_CPU& bvh, RayBundle& b
 				__m256 u8 = _mm256_undefined_ps(), v8 = _mm256_undefined_ps();
 				__m256 prim8 = _mm256_undefined_ps(), inst8 = _mm256_undefined_ps();
 				bool packetHit = false;
-				for (uint32_t i = 0; i < triCount; i++)
+				for (uint32_t i = 0; i < N; i++)
 				{
 					TINYBVH_PACKET_TRI( i )
 						if (!_mm256_movemask_ps( hit8 )) continue;
@@ -2487,7 +2487,7 @@ PER_OCTANT static int32_t tinybvh_occluded_bvh4( const BVH4_CPU& bvh, RayBundle&
 		else
 		{
 			const BVHTriLeaf* leaf = (const BVHTriLeaf*)(bvh.bvh4Data + (nodeIdx & 0x1fffffff));
-			const uint32_t triCount = tinybvh_leaftris( leaf->primIdx );
+			const uint32_t N = tinybvh_leaftris( leaf->primIdx );
 			bool retired = false;
 			// 'active' was computed at the pop; a packet may have finished since.
 			for (uint32_t a = active & alive; a; a &= a - 1)
@@ -2496,7 +2496,7 @@ PER_OCTANT static int32_t tinybvh_occluded_bvh4( const BVH4_CPU& bvh, RayBundle&
 				const __m256 ox8 = _mm256_load_ps( b.ox + l ), oy8 = _mm256_load_ps( b.oy + l ), oz8 = _mm256_load_ps( b.oz + l );
 				const __m256 dx8 = _mm256_load_ps( b.dx + l ), dy8 = _mm256_load_ps( b.dy + l ), dz8 = _mm256_load_ps( b.dz + l );
 				__m256 tcur8 = tcur[i];
-				for (uint32_t j = 0; j < triCount; j++)
+				for (uint32_t j = 0; j < N; j++)
 				{
 					TINYBVH_PACKET_TRI_ANY( j )
 						const uint32_t hit = (uint32_t)_mm256_movemask_ps( hit8 );
