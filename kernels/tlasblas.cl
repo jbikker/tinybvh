@@ -19,6 +19,11 @@
 //   hit.w  on output: primitive index with the instance index in the high
 //          bits, as uint bits; for 'any hit', 1 when occluded, 0 otherwise.
 //
+// VoxelSet BLASses (BLAS_VOXELSET 1): a hit stores the voxel value instead of
+// a primitive index (masked to PRIM_IDX_MASK, like tinybvh's CPU TLAS), and
+// hit.y, hit.z are zero; the face follows from the hit point, as in
+// VoxelSet::GetNormal.
+//
 // The reciprocal of the ray direction is computed in the kernel, so the host
 // does not have to supply it.
 //
@@ -49,6 +54,9 @@
 #ifndef BLAS_AMD_HW_CWBVH8
 #define BLAS_AMD_HW_CWBVH8 0 // tinybvh::CWBVH8_AMD_HW; needs RDNA4.
 #endif
+#ifndef BLAS_VOXELSET
+#define BLAS_VOXELSET 0 // tinybvh::VoxelSet; adds two pool arguments to the kernels.
+#endif
 
 // Software traversal stack size, used by the TLAS and by the BVH_GPU BLAS. On AMD, a value above 16
 // also enables the local-memory stack of the BVH_GPU BLAS (see traverse_bvh2).
@@ -65,11 +73,12 @@
 #endif
 
 // BLAS layout identifiers, stored in BLASDesc::blasType. Keep these in sync
-// with the host; values 4 and up are free for new layouts.
+// with the host; values 5 and up are free for new layouts.
 #define BLASTYPE_AILALAINE		0
 #define BLASTYPE_CWBVH			1
 #define BLASTYPE_AMD_HW_BVH4	2
 #define BLASTYPE_AMD_HW_CWBVH8	3
+#define BLASTYPE_VOXELSET		4
 
 // Low-level optimizations for specific platforms.
 #ifdef ISINTEL // Iris Xe, Arc, ..
@@ -1345,6 +1354,104 @@ bool isoccluded_gpu8wayHW( const global float4* alt4Node, const float4 O, const 
 	return false;
 }
 #endif // BLAS_AMD_HW_CWBVH8
+#if BLAS_VOXELSET
+// ============================================================================
+//
+//        V O X E L S E T
+//
+// ============================================================================
+
+// Port of tinybvh::VoxelSet::Intersect: a 256^3 object in the unit cube, as an
+// 8^3 bit mask over groups of 4^3 bricks, a 32^3 grid of brick indices (0: empty)
+// and bricks of 8^3 32-bit voxels (0: empty), traced with a nested 3D DDA.
+// Per VoxelSet, the grid pool holds 16 words of top grid bits, then the 32^3
+// brick indices; the brick pool holds its bricks, from the unused brick 0 up.
+#define VOX_DIM 256
+#define VOX_BRICK 8
+#define VOX_GRID 32
+#define VOX_GROUP 4
+#define VOX_TOP 8
+#define VOX_TOPWORDS 16
+#define VOX_SUPERMASK (28u + 28u * 32u + 28u * 1024u)
+
+// tinybvh_safercp; exact division instead of native_recip, to step like the CPU
+inline float voxel_rcp( const float x ) { return fabs( x ) >= 0x1p-100f ? 1.0f / x : copysign( 0x1p100f, x ); }
+
+// Step, sign, nudge and the per-level tdelta are derived from D and rD where they are used,
+// which keeps register use near that of the triangle layouts; tdelta at each level is |rD|
+// times a power of two, as on the CPU.
+#define VOX_STEPU( d ) (1u | (0u - (as_uint( d ) >> 31))) // 1 or ~0u
+#define VOX_LSTEP( X, Y, Z, tm, scale, dim ) \
+	if (tm.x < tm.y) { \
+		if (tm.x < tm.z) { if ((X += VOX_STEPU( D.x )) >= dim) break; t = tm.x, tm.x += fabs( rD.x ) * (scale); } \
+		else { if ((Z += VOX_STEPU( D.z )) >= dim) break; t = tm.z, tm.z += fabs( rD.z ) * (scale); } } \
+	else { \
+		if (tm.y < tm.z) { if ((Y += VOX_STEPU( D.y )) >= dim) break; t = tm.y, tm.y += fabs( rD.y ) * (scale); } \
+		else { if ((Z += VOX_STEPU( D.z )) >= dim) break; t = tm.z, tm.z += fabs( rD.z ) * (scale); } }
+
+// Returns (t, 0, 0, as_float( voxel )) for the first filled voxel before tmax, or
+// (tmax, 0, 0, 0). Traversal is front to back, so this is also the any-hit query.
+float4 traverse_voxelset( const global uint* grids, const global uint* bricks,
+	const float3 O, const float3 D, const float tmax )
+{
+	const float3 rD = (float3)(voxel_rcp( D.x ), voxel_rcp( D.y ), voxel_rcp( D.z ));
+	// VoxelSet::NudgeScale, in voxel units; the nudge is +-eps per axis, along D
+	const float eps = 4.0f * VOX_DIM * 1.1920929e-7f * fmax( 1.0f, fmax( fabs( O.x ), fmax( fabs( O.y ), fabs( O.z ) ) ) );
+	#define VOX_NUDGE copysign( (float3)(eps), D )
+	#define VOX_DSIGN convert_float3( as_uint3( D ) >> 31 )
+	float t = 0;
+	if (!(O.x >= 0 && O.x <= 1 && O.y >= 0 && O.y <= 1 && O.z >= 0 && O.z <= 1))
+	{
+		const float3 t1 = -O * rD, t2 = (1 - O) * rD;
+		const float3 tlo = fmin( t1, t2 ), thi = fmax( t1, t2 );
+		const float tenter = fmax( fmax( tlo.x, tlo.y ), tlo.z );
+		const float texit = fmin( fmin( thi.x, thi.y ), thi.z );
+		if (texit < tenter || tenter > tmax || texit < 0) return (float4)(tmax, 0, 0, 0);
+		t = tenter;
+	}
+	const float3 pos1 = (O + D * t) * (float)VOX_TOP + VOX_NUDGE * (1.0f / (VOX_BRICK * VOX_GROUP));
+	const int3 cell1 = clamp( convert_int3_sat( pos1 ), 0, VOX_TOP - 1 );
+	uint X1 = cell1.x, Y1 = cell1.y, Z1 = cell1.z;
+	float3 tmax1 = ((ceil( pos1 ) - VOX_DSIGN) * (1.0f / VOX_TOP) - O) * rD;
+	while (t < tmax)
+	{
+		const uint tidx = X1 + Y1 * VOX_TOP + Z1 * VOX_TOP * VOX_TOP;
+		if (grids[tidx >> 5] & (1u << (tidx & 31)))
+		{
+			const float3 pos2 = (O + t * D) * (float)VOX_GRID + VOX_NUDGE * (1.0f / VOX_BRICK);
+			const int3 base2 = (int3)((int)X1, (int)Y1, (int)Z1) * VOX_GROUP;
+			const int3 cell2 = clamp( convert_int3_sat( pos2 ), base2, base2 + (VOX_GROUP - 1) );
+			float3 tmax2 = ((ceil( pos2 ) - VOX_DSIGN) * (1.0f / VOX_GRID) - O) * rD;
+			const uint gridBase = VOX_TOPWORDS + ((cell2.x + cell2.y * VOX_GRID + cell2.z * VOX_GRID * VOX_GRID) & VOX_SUPERMASK);
+			uint X2 = cell2.x & (VOX_GROUP - 1), Y2 = cell2.y & (VOX_GROUP - 1), Z2 = cell2.z & (VOX_GROUP - 1);
+			while (1)
+			{
+				const uint brickCell = grids[gridBase + X2 + Y2 * VOX_GRID + Z2 * VOX_GRID * VOX_GRID];
+				if (brickCell)
+				{
+					const float3 pos3 = (O + t * D) * (float)VOX_DIM + VOX_NUDGE;
+					const int3 base3 = ((int3)((int)(X2 + X1 * VOX_GROUP), (int)(Y2 + Y1 * VOX_GROUP), (int)(Z2 + Z1 * VOX_GROUP))) * VOX_BRICK;
+					const int3 cell3 = clamp( convert_int3_sat( pos3 ) - base3, 0, VOX_BRICK - 1 );
+					uint X3 = cell3.x, Y3 = cell3.y, Z3 = cell3.z;
+					float3 tmax3 = ((ceil( pos3 ) - VOX_DSIGN) * (1.0f / VOX_DIM) - O) * rD;
+					const uint brickBase = brickCell * (VOX_BRICK * VOX_BRICK * VOX_BRICK);
+					while (1)
+					{
+						const uint v = bricks[brickBase + X3 + Y3 * VOX_BRICK + Z3 * VOX_BRICK * VOX_BRICK];
+						if (v) return t < tmax ? (float4)(t, 0, 0, as_float( v )) : (float4)(tmax, 0, 0, 0);
+						VOX_LSTEP( X3, Y3, Z3, tmax3, 1.0f / VOX_DIM, VOX_BRICK );
+					}
+				}
+				VOX_LSTEP( X2, Y2, Z2, tmax2, 1.0f / VOX_GRID, VOX_GROUP );
+			}
+		}
+		VOX_LSTEP( X1, Y1, Z1, tmax1, 1.0f / VOX_TOP, VOX_TOP );
+	}
+	#undef VOX_NUDGE
+	#undef VOX_DSIGN
+	return (float4)(tmax, 0, 0, 0);
+}
+#endif // BLAS_VOXELSET
 // ============================================================================
 //
 //        B L A S   D I S P A T C H
@@ -1360,12 +1467,21 @@ bool isoccluded_gpu8wayHW( const global float4* alt4Node, const float4 O, const 
 // Pool offsets in BLASDesc are in 16-byte blocks, which is the common unit of
 // every layout TinyBVH produces, so BLASDesc itself does not have to change.
 
+#if BLAS_VOXELSET
+// two pools at the end of the list, only when enabled, so existing hosts are unaffected
+#define BLAS_VOXEL_PARAMS , const global uint* vxGrids, const global uint* vxBricks
+#define BLAS_VOXEL_ARGS , vxGrids, vxBricks
+#else
+#define BLAS_VOXEL_PARAMS
+#define BLAS_VOXEL_ARGS
+#endif
+
 #define BLAS_POOL_PARAMS \
 	const global float4* alNodes, const global float4* alTris, \
 	const global float4* cwNodes, const global float4* cwTris, \
-	const global float4* amd4Nodes, const global float4* amd8Nodes
+	const global float4* amd4Nodes, const global float4* amd8Nodes BLAS_VOXEL_PARAMS
 
-#define BLAS_POOL_ARGS alNodes, alTris, cwNodes, cwTris, amd4Nodes, amd8Nodes
+#define BLAS_POOL_ARGS alNodes, alTris, cwNodes, cwTris, amd4Nodes, amd8Nodes BLAS_VOXEL_ARGS
 
 #if BLAS_HW_STACK
 #define BLAS_STACK_PARAM , __local uint* hwStack
@@ -1422,6 +1538,10 @@ float4 IntersectBLAS( const global struct BLASDesc* desc, BLAS_POOL_PARAMS,
 	if (blasType == BLASTYPE_AMD_HW_CWBVH8)
 		return traverse_gpu8wayHW( amd8Nodes + desc->nodeOffset, O4, D4, rD4, tmax, hwStack );
 #endif
+#if BLAS_VOXELSET
+	if (blasType == BLASTYPE_VOXELSET)
+		return traverse_voxelset( vxGrids + desc->nodeOffset * 4, vxBricks + desc->primOffset * 4, O, D, tmax );
+#endif
 	return (float4)(tmax, 0, 0, 0); // unsupported layout: report a miss.
 }
 
@@ -1459,6 +1579,10 @@ bool IsOccludedBLAS( const global struct BLASDesc* desc, BLAS_POOL_PARAMS,
 #if BLAS_AMD_HW_CWBVH8
 	if (blasType == BLASTYPE_AMD_HW_CWBVH8)
 		return isoccluded_gpu8wayHW( amd8Nodes + desc->nodeOffset, O4, D4, rD4, tmax, hwStack );
+#endif
+#if BLAS_VOXELSET
+	if (blasType == BLASTYPE_VOXELSET)
+		return traverse_voxelset( vxGrids + desc->nodeOffset * 4, vxBricks + desc->primOffset * 4, O, D, tmax ).x < tmax;
 #endif
 	return false; // unsupported layout: report a miss.
 }
