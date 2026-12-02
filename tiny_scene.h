@@ -1687,16 +1687,12 @@ void Mesh::BuildFromIndexedData( const ::std::vector<int>& tmpIndices, const ::s
 			ts_vec2 uv02 = ts_vec2( tri.u2 - tri.u0, tri.v2 - tri.v0 );
 			if (ts_dot( uv01, uv01 ) == 0 || ts_dot( uv02, uv02 ) == 0)
 			{
-			#if 1
 				// PBRT:
 				// https://github.com/mmp/pbrt-v3/blob/3f94503ae1777cd6d67a7788e06d67224a525ff4/src/shapes/triangle.cpp#L381
 				if (fabs( N.x ) > fabs( N.y ))
 					tri.T = ts_vec3( -N.z, 0, N.x ) * (1.0f / sqrtf( N.x * N.x + N.z * N.z ));
 				else
 					tri.T = ts_vec3( 0, N.z, -N.y ) * (1.0f / sqrtf( N.y * N.y + N.z * N.z ));
-			#else
-				tri.T = ts_normalize( tri.vertex1 - tri.vertex0 );
-			#endif
 				tri.B = ts_normalize( ts_cross( N, tri.T ) );
 			}
 			else
@@ -2650,7 +2646,6 @@ ts_quat Animation::Sampler::SampleQuat( float currentTime, int k ) const
 	ts_quat key;
 	if (f <= 0) return vec4Key[0]; else switch (interpolation)
 	{
-	#if 1
 	case SPLINE:
 	{
 		const float tt = f, t2 = tt * tt, t3 = t2 * tt;
@@ -2662,7 +2657,6 @@ ts_quat Animation::Sampler::SampleQuat( float currentTime, int k ) const
 		key.ts_normalize();
 		break;
 	}
-	#endif
 	case STEP:
 		key = vec4Key[k];
 		break;
@@ -3303,16 +3297,9 @@ int Scene::AddQuad( ts_vec3 N, const ts_vec3 pos, const float width, const float
 {
 	Mesh* newMesh = meshID > -1 ? meshPool[meshID] : new Mesh();
 	N = ts_normalize( N ); // let's not assume the normal is normalized.
-#if 1
 	const ts_vec3 tmp = fabs( N.x ) > 0.9f ? ts_vec3( 0, 1, 0 ) : ts_vec3( 1, 0, 0 );
 	const ts_vec3 T = 0.5f * width * ts_normalize( ts_cross( N, tmp ) );
 	const ts_vec3 B = 0.5f * height * ts_normalize( ts_cross( ts_normalize( T ), N ) );
-#else
-	// "Building an Orthonormal Basis, Revisited"
-	const float sign = copysignf( 1.0f, N.z ), a = -1.0f / (sign + N.z), b = N.x * N.y * a;
-	const ts_vec3 B = 0.5f * width * ts_vec3( 1.0f + sign * N.x * N.x * a, sign * b, -sign * N.x );
-	const ts_vec3 T = 0.5f * height * ts_vec3( b, sign + N.y * N.y * a, -N.y );
-#endif
 	// calculate corners
 	uint32_t vertBase = (uint32_t)newMesh->vertices.size();
 	newMesh->vertices.push_back( ts_vec4( pos - B - T, 1 ) );
