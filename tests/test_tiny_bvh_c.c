@@ -6,6 +6,17 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#ifdef _WIN32
+#include <malloc.h>
+#include <intrin.h>
+static void* test_alloc( size_t align, size_t size ) { return _aligned_malloc( size, align ); }
+static void test_free( void* p ) { _aligned_free( p ); }
+static void count_add( volatile long* c, const long d ) { _InterlockedExchangeAdd( c, d ); }
+#else
+static void* test_alloc( size_t align, size_t size ) { return aligned_alloc( align, size ); }
+static void test_free( void* p ) { free( p ); }
+static void count_add( volatile long* c, const long d ) { __atomic_fetch_add( c, d, __ATOMIC_RELAXED ); }
+#endif
 
 static int failures = 0, checks = 0;
 #define CHECK( c, ... ) do { checks++; if (!(c)) { failures++; printf( "FAIL %s:%d: ", __FILE__, __LINE__ ); printf( __VA_ARGS__ ); printf( "\n" ); } } while (0)
@@ -23,7 +34,7 @@ static float* soup;				/* TRIS * 3 vertices, 4 floats each (16-byte aligned) */
 
 static void make_soup( void )
 {
-	soup = (float*)aligned_alloc( 64, TRIS * 3 * 4 * sizeof( float ) );
+	soup = (float*)test_alloc( 64, TRIS * 3 * 4 * sizeof( float ) );
 	for (int i = 0; i < TRIS; i++)
 	{
 		const float cx = rnd() * 10 - 5, cy = rnd() * 10 - 5, cz = rnd() * 10 - 5;
@@ -40,7 +51,7 @@ static float* ivert;
 static uint32_t* iidx;
 static void make_indexed( void )
 {
-	ivert = (float*)aligned_alloc( 64, TRIS * 3 * 4 * sizeof( float ) );
+	ivert = (float*)test_alloc( 64, TRIS * 3 * 4 * sizeof( float ) );
 	iidx = (uint32_t*)malloc( TRIS * 3 * sizeof( uint32_t ) );
 	uint32_t* perm = (uint32_t*)malloc( TRIS * 3 * sizeof( uint32_t ) );
 	for (uint32_t i = 0; i < TRIS * 3; i++) perm[i] = i;
@@ -73,7 +84,7 @@ static uint32_t* ref_prim;
 
 static void make_rays( void )
 {
-	rays = (tbvh_ray*)aligned_alloc( 64, RAYS * sizeof( tbvh_ray ) );
+	rays = (tbvh_ray*)test_alloc( 64, RAYS * sizeof( tbvh_ray ) );
 	ref_t = (float*)malloc( RAYS * sizeof( float ) );
 	ref_prim = (uint32_t*)malloc( RAYS * sizeof( uint32_t ) );
 	for (int i = 0; i < RAYS; i++)
@@ -122,14 +133,14 @@ static int check_against_oracle( const tbvh_bvh* bvh, const char* label )
 
 /* --- counting allocator ---------------------------------------------------- */
 
-static long live_allocs = 0, total_allocs = 0;
+static volatile long live_allocs = 0, total_allocs = 0; /* pool threads allocate too */
 static void* count_alloc( size_t size, void* user )
 {
 	(void)user;
-	live_allocs++, total_allocs++;
-	return aligned_alloc( 64, (size + 63) & ~(size_t)63 );
+	count_add( &live_allocs, 1 ), count_add( &total_allocs, 1 );
+	return test_alloc( 64, (size + 63) & ~(size_t)63 );
 }
-static void count_free( void* p, void* user ) { (void)user; if (p) live_allocs--; free( p ); }
+static void count_free( void* p, void* user ) { (void)user; if (p) count_add( &live_allocs, -1 ); test_free( p ); }
 
 /* --- arena allocator that fails on request ---------------------------------- */
 /* Blocks a failed build leaves behind are released by arena_reset, so that leak
@@ -145,16 +156,16 @@ static void* arena_alloc( size_t size, void* user )
 	if (arena_fail_in == 0) { arena_fail_in = -1; return NULL; }
 	if (arena_fail_in > 0) arena_fail_in--;
 	if (arena_used == ARENA_MAX) return NULL;
-	return arena[arena_used++] = aligned_alloc( 64, (size + 63) & ~(size_t)63 );
+	return arena[arena_used++] = test_alloc( 64, (size + 63) & ~(size_t)63 );
 }
 static void arena_release( void* p, void* user )
 {
 	(void)user;
 	if (!p) return;
-	for (int i = 0; i < arena_used; i++) if (arena[i] == p) { free( p ); arena[i] = arena[--arena_used]; return; }
+	for (int i = 0; i < arena_used; i++) if (arena[i] == p) { test_free( p ); arena[i] = arena[--arena_used]; return; }
 	printf( "FAIL: arena_release of unknown block %p (double free?)\n" , p ), failures++;
 }
-static int arena_reset( void ) { const int n = arena_used; while (arena_used) free( arena[--arena_used] ); return n; }
+static int arena_reset( void ) { const int n = arena_used; while (arena_used) test_free( arena[--arena_used] ); return n; }
 
 /* --- custom geometry: spheres ---------------------------------------------- */
 
@@ -248,7 +259,7 @@ static void test_layouts( void )
 static void test_refit( void )
 {
 	const size_t bytes = TRIS * 3 * 16;
-	float* verts = (float*)aligned_alloc( 64, bytes );
+	float* verts = (float*)test_alloc( 64, bytes );
 	memcpy( verts, soup, bytes );
 	const tbvh_geometry g = { verts, TRIS * 3, 0, NULL, 0 };
 	const tbvh_layout ls[] = { TBVH_LAYOUT_BVH, TBVH_LAYOUT_BVH4_CPU, TBVH_LAYOUT_BVH8_CPU };
@@ -284,7 +295,7 @@ static void test_refit( void )
 		CHECK( !(s.flags & TBVH_BUILD_SPATIAL_SPLITS), "HQ quality leaked into the settings" );
 		tbvh_destroy( bvh );
 	}
-	free( verts );
+	test_free( verts );
 }
 
 static void test_tlas( void )
@@ -298,7 +309,7 @@ static void test_tlas( void )
 	OK( tbvh_build( blasB, &g, TBVH_QUALITY_DEFAULT ) );
 	tbvh_bvh* blases[2] = { blasA, blasB };
 	/* instance 0: blasA at +100 x; instance 1: blasB at -100 x */
-	tbvh_instance* inst = (tbvh_instance*)aligned_alloc( 64, 2 * sizeof( tbvh_instance ) );
+	tbvh_instance* inst = (tbvh_instance*)test_alloc( 64, 2 * sizeof( tbvh_instance ) );
 	tbvh_instance_init( inst + 0, 0 ), inst[0].transform[3] = 100;
 	tbvh_instance_init( inst + 1, 1 ), inst[1].transform[3] = -100;
 	OK( tbvh_build_tlas( tlas, inst, 2, blases, 2 ) );
@@ -320,7 +331,7 @@ static void test_tlas( void )
 	/* bundle traversal over the TLAS */
 	tbvh_config cfg;
 	tbvh_get_config( &cfg );
-	tbvh_ray* bundle = (tbvh_ray*)aligned_alloc( 64, cfg.bundle_rays * sizeof( tbvh_ray ) );
+	tbvh_ray* bundle = (tbvh_ray*)test_alloc( 64, cfg.bundle_rays * sizeof( tbvh_ray ) );
 	uint8_t* occ = (uint8_t*)malloc( cfg.bundle_rays );
 	for (uint32_t i = 0; i < cfg.bundle_rays; i++) bundle[i] = rays[i], bundle[i].O[0] += 100;
 	CHECK( tbvh_intersect_bundle( tlas, bundle ) >= 0, "TLAS bundle: %s", tbvh_get_last_error() );
@@ -342,7 +353,7 @@ static void test_tlas( void )
 	CHECK( tbvh_build_tlas( tlas, inst, 2, blases, 2 ) == TBVH_ERROR_UNSUPPORTED, "TLAS: BVH_GPU BLAS accepted" );
 	CHECK( tbvh_refit( tlas ) == TBVH_ERROR_UNSUPPORTED || tbvh_refit( tlas ) == TBVH_ERROR_NOT_REFITTABLE, "TLAS refit not refused" );
 	tbvh_destroy( gpu );
-	free( bundle ), free( occ ), free( inst );
+	test_free( bundle ), free( occ ), test_free( inst );
 	tbvh_destroy( tlas ), tbvh_destroy( blasA ), tbvh_destroy( blasB );
 }
 
@@ -354,7 +365,7 @@ static void test_bundle_bvh4( void )
 	OK( tbvh_build( bvh, &g, TBVH_QUALITY_DEFAULT ) );
 	tbvh_config cfg;
 	tbvh_get_config( &cfg );
-	tbvh_ray* bundle = (tbvh_ray*)aligned_alloc( 64, cfg.bundle_rays * sizeof( tbvh_ray ) );
+	tbvh_ray* bundle = (tbvh_ray*)test_alloc( 64, cfg.bundle_rays * sizeof( tbvh_ray ) );
 	memcpy( bundle, rays, cfg.bundle_rays * sizeof( tbvh_ray ) );
 	CHECK( tbvh_intersect_bundle( bvh, bundle ) >= 0, "BVH4 bundle: %s", tbvh_get_last_error() );
 	int bad = 0;
@@ -364,7 +375,7 @@ static void test_bundle_bvh4( void )
 	OK( tbvh_create( TBVH_LAYOUT_BVH8_CPU, NULL, &b8 ) );
 	OK( tbvh_build( b8, &g, TBVH_QUALITY_DEFAULT ) );
 	CHECK( tbvh_intersect_bundle( b8, bundle ) == -TBVH_ERROR_UNSUPPORTED, "BVH8_CPU bundle should be unsupported" );
-	tbvh_destroy( b8 ), tbvh_destroy( bvh ), free( bundle );
+	tbvh_destroy( b8 ), tbvh_destroy( bvh ), test_free( bundle );
 }
 
 static void test_custom( void )
@@ -388,7 +399,7 @@ static void test_custom( void )
 	}
 	CHECK( bad == 0 && occBad == 0, "custom spheres: %d hit / %d occlusion mismatches", bad, occBad );
 	/* same spheres through tbvh_build_aabbs */
-	float* boxes = (float*)aligned_alloc( 64, 64 * 8 * sizeof( float ) );
+	float* boxes = (float*)test_alloc( 64, 64 * 8 * sizeof( float ) );
 	for (int i = 0; i < 64; i++) { sphere_aabb( (uint32_t)i, boxes + i * 8, boxes + i * 8 + 4, spheres ); boxes[i * 8 + 3] = boxes[i * 8 + 7] = 0; }
 	OK( tbvh_build_aabbs( bvh, boxes, 64 ) );
 	tbvh_ray r = rays[1];
@@ -402,7 +413,7 @@ static void test_custom( void )
 	OK( tbvh_get_info( bvh, &info ) );
 	CHECK( !(info.flags & TBVH_INFO_CUSTOM), "triangle build kept the callbacks" );
 	check_against_oracle( bvh, "BVH after custom" );
-	free( boxes );
+	test_free( boxes );
 	tbvh_destroy( bvh );
 }
 
@@ -599,7 +610,7 @@ static void test_double( void )
 	/* double TLAS over both */
 	tbvh_bvh* tlas;
 	OK( tbvh_create( TBVH_LAYOUT_BVH_DOUBLE, NULL, &tlas ) );
-	tbvh_instanced* inst = (tbvh_instanced*)aligned_alloc( 64, 2 * sizeof( tbvh_instanced ) );
+	tbvh_instanced* inst = (tbvh_instanced*)test_alloc( 64, 2 * sizeof( tbvh_instanced ) );
 	tbvh_instanced_init( inst, 0 ), inst[0].transform[7] = 1e6;	/* far away: double precision territory */
 	tbvh_instanced_init( inst + 1, 1 ), inst[1].transform[7] = -1e6;
 	OK( tbvh_build_tlasd( tlas, inst, 2, blas, 2 ) );
@@ -613,7 +624,7 @@ static void test_double( void )
 		else if (ref_t[i] < 1e29f && r.hit.inst != (uint64_t)k) bad++;
 	}
 	CHECK( bad <= RAYS / 500, "double TLAS: %d mismatches", bad );
-	free( inst ), free( dv );
+	test_free( inst ), free( dv );
 	tbvh_destroy( tlas ), tbvh_destroy( blas[0] ), tbvh_destroy( blas[1] );
 }
 
@@ -647,13 +658,13 @@ static void test_context( void )
 static void test_threaded( void )
 {
 	enum { BIG = 120000, BIGRAYS = 300 };
-	float* v = (float*)aligned_alloc( 64, BIG * 3 * 16 );
+	float* v = (float*)test_alloc( 64, BIG * 3 * 16 );
 	for (int i = 0; i < BIG; i++)
 	{
 		const float c[3] = { rnd() * 20, rnd() * 20, rnd() * 20 };
 		for (int k = 0; k < 3; k++) { float* p = v + (i * 3 + k) * 4; for (int a = 0; a < 3; a++) p[a] = c[a] + rnd() * 0.3f; p[3] = 0; }
 	}
-	tbvh_ray* br = (tbvh_ray*)aligned_alloc( 64, BIGRAYS * sizeof( tbvh_ray ) );
+	tbvh_ray* br = (tbvh_ray*)test_alloc( 64, BIGRAYS * sizeof( tbvh_ray ) );
 	float* bt = (float*)malloc( BIGRAYS * sizeof( float ) );
 	for (int i = 0; i < BIGRAYS; i++)
 	{
@@ -687,7 +698,7 @@ static void test_threaded( void )
 		tbvh_destroy( bvh );
 		if (c) CHECK( live_allocs == 0, "threaded layout %d: %ld allocations leaked", (int)ls[l], live_allocs );
 	}
-	free( v ), free( br ), free( bt );
+	test_free( v ), test_free( br ), free( bt );
 }
 
 int main( void )
