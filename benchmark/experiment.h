@@ -40,6 +40,7 @@ private:
 	void WriteImage( char* raySet, const char* tracedHits = 0 ); // tracedHits: 16 bytes per ray, t first
 	float RunGPU_BVH2( char* rayData, const int N, bool anyHit );
 	float RunGPU_BVH4( char* rayData, const int N, bool anyHit );
+	float RunGPU_CWBVH4( char* rayData, const int N, bool anyHit );
 	float RunGPU_CWBVH( char* rayData, const int N, bool anyHit );
 	float RunGPU_AMD4( char* rayData, const int N, bool anyHit );
 	float RunGPU_AMD8( char* rayData, const int N, bool anyHit );
@@ -50,7 +51,7 @@ private:
 	char* title = 0, * tgaFile = 0, * bakedBVH = 0;
 	float buildTime = 0; // in seconds.
 	inline static PrimitiveSet* cachedPrimSet[99] = { 0 };
-	inline static RayDistribution* cachedRaySet[99] = { 0 };
+	inline static RayDistribution* cachedRaySet[99][99] = {}; // [scene][ray set]
 };
 
 inline ExperimentFlags operator|( ExperimentFlags a, ExperimentFlags b )

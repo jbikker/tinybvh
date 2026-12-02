@@ -6,7 +6,9 @@
 // Settings
 #if defined(_WIN32) || defined(__linux__)
 #define ENABLE_OPENCL // required for GPU traversal experiments.
+#ifndef BENCHMARK_NO_VULKAN // set by CMake on Linux when there is no Vulkan loader
 #define ENABLE_VULKAN // the VULKAN_RT layout: the driver's acceleration structures, through ray queries.
+#endif
 #endif
 
 using namespace std;
