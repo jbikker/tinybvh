@@ -329,9 +329,12 @@ template <> void impl::BVH<float, uint32_t>::BuildSIMDSubtree( uint32_t nodeIdx,
 		{
 			BVHNode& node = bvhNode[nodeIdx];
 			if (node.triCount < 2) break; // a single primitive is always a leaf.
+			// keepSplitting forces splits down to hqLeafPrims, if set, in a binned build; below it, SAH
+			// decides. Bonsai (not binned) splits to one primitive: its SAH leaves cost coherent rays.
+			const bool force = settings.keepSplitting && (hqLeafPrims == 0 || !settings.binnedBVH || node.triCount > hqLeafPrims);
 			const uint32_t slices = maxSlices > 2 * depth ? maxSlices - 2 * depth : 1;
 			const float SAV = node.SurfaceArea();
-			if (SAV == 0 && !settings.keepSplitting) break; // can't split an infinitely small node.
+			if (SAV == 0 && !force) break; // can't split an infinitely small node.
 			if (node.triCount == 2)
 			{
 				// two primitives: the only split puts one in each child, so score it directly, without
@@ -340,7 +343,7 @@ template <> void impl::BVH<float, uint32_t>::BuildSIMDSubtree( uint32_t nodeIdx,
 				const float32x4x2_t b0 = veorq_f32x2( tinybvh_load8( fragment + primIdx[first] ), neon_signFlip8 );
 				const float32x4x2_t b1 = veorq_f32x2( tinybvh_load8( fragment + primIdx[first + 1] ), neon_signFlip8 );
 				const float rSAV = 1.0f / SAV, splitCost = c_trav + c_int * rSAV * (halfArea( b0 ) + halfArea( b1 ));
-				if (splitCost >= 2.0f * c_int && !settings.keepSplitting) break; // not splitting is better.
+				if (splitCost >= 2.0f * c_int && !force) break; // not splitting is better.
 				const uint32_t n = AllocNodePair();
 				tinybvh_store8( &bvhNode[n], veorq_f32x2( b0, neon_signFlip8 ) );
 				bvhNode[n].leftFirst = first, bvhNode[n].triCount = 1;
@@ -357,7 +360,7 @@ template <> void impl::BVH<float, uint32_t>::BuildSIMDSubtree( uint32_t nodeIdx,
 				uint32_t frag[4], mask = 0;
 				for (uint32_t k = 0; k < cnt; k++) box[k] = veorq_f32x2( tinybvh_load8( fragment + (frag[k] = primIdx[first + k]) ), neon_signFlip8 );
 				const float cost = tinybvh_split_tiny( box, cnt, mask, lbox, rbox );
-				if ((c_trav + c_int * cost / SAV >= (float)cnt * c_int && !settings.keepSplitting) || taskCount == BVH_NUM_ELEMS( task )) break; // not splitting is better.
+				if ((c_trav + c_int * cost / SAV >= (float)cnt * c_int && !force) || taskCount == BVH_NUM_ELEMS( task )) break; // not splitting is better.
 				uint32_t left = 0, right = cnt;
 				for (uint32_t k = 0; k < cnt; k++) if (mask & (1u << k)) primIdx[first + left++] = frag[k]; else primIdx[first + --right] = frag[k];
 				const uint32_t n = AllocNodePair();
@@ -429,7 +432,7 @@ template <> void impl::BVH<float, uint32_t>::BuildSIMDSubtree( uint32_t nodeIdx,
 			}
 			splitCost = c_trav + c_int * rSAV * splitCost;
 			const float noSplitCost = (float)node.triCount * c_int;
-			if (splitCost >= noSplitCost && !settings.keepSplitting) break; // not splitting is better.
+			if (splitCost >= noSplitCost && !force) break; // not splitting is better.
 			// in-place partition. Child boxes come from the fragments as partitioned, not from
 			// the bins: the two may disagree near the split plane when float math is reassociated.
 			const float rpd = tinybvh_getlane_f( &rpd4, bestAxis ), nmin = tinybvh_getlane_f( &nmin4, bestAxis );
@@ -451,7 +454,7 @@ template <> void impl::BVH<float, uint32_t>::BuildSIMDSubtree( uint32_t nodeIdx,
 			bestLBox = lbox8, bestRBox = rbox8;
 			// create child nodes and recurse
 			uint32_t leftCount = i - node.leftFirst, rightCount = node.triCount - leftCount;
-			if ((leftCount == 0 || rightCount == 0) && settings.keepSplitting && node.triCount > 1)
+			if ((leftCount == 0 || rightCount == 0) && force)
 			{
 				// nothing to split on: halve the primitive range, and take the boxes from the halves.
 				i = node.leftFirst + (node.triCount >> 1);
