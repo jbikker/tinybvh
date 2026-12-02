@@ -238,7 +238,7 @@ TinyBVH builds with any C++17 compiler (C++14 without threading), including g++,
 
 A list of projects using TinyBVH:
 * Remedy's [Northlight](https://www.remedygames.com/northlight) engine uses TinyBVH in their editor and for baking per-micro-vertex displacements.
-* Valve's [Source 2](https://raw.githubusercontent.com/SteamDatabase/GameTracking-CS2/master/game/thirdpartylegalnotices.txt) engine uses TinyBVH, for Counter-Strike 2, DOTA2 and Deadlock.
+* Valve's [Source 2](https://raw.githubusercontent.com/SteamDatabase/GameTracking-CS2/master/game/thirdpartylegalnotices.txt) engine uses TinyBVH, for Counter-Strike 2, Dota 2 and Deadlock.
 * [EA SEED's Gigi](https://github.com/electronicarts/gigi/releases/tag/v1.0.0): uses TinyBVH for WebGPU ray tracing, "..as fast as when using the DXR api in DX12". Try the [demo](https://electronicarts.github.io/gigi/Demos/tinybvh/index.html).
 * SideFX [Houdini](https://www.sidefx.com/docs/houdini/licenses) uses TinyBVH.
 * [MuTracer](https://github.com/pissang/mutracer) by Yi Shen uses TinyBVH for real-time WebGPU path tracing in the browser.
