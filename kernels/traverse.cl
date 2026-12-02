@@ -52,3 +52,4 @@ inline float3 safe_rcp3( const float3 d ) { return (float3)( safe_rcp( d.x ), sa
 #include "traverse_bvh4.cl"
 #include "traverse_bvh4cw.cl" // 48-byte 4-wide node (GPU_CWBVH4)
 #include "traverse_cwbvh.cl"
+#include "traverse_dobb.cl"
