@@ -4,12 +4,12 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-project(tiny_bvh LANGUAGES CXX)
+project(tiny_bvh LANGUAGES C CXX)
 
 if (APPLE)
 	find_library(COCOA_LIBRARY Cocoa)
 	find_library(OPENCL_LIBRARY OpenCL)
-	if (OPENCL_LIBRARY)
+	if (OPENCL_LIBRARY) 
 		set(OPENCL_FRAMEWORK "-framework OpenCL")
 	endif()
 elseif (UNIX AND NOT EMSCRIPTEN)
@@ -34,22 +34,25 @@ endif()
 
 enable_testing()
 
+# CPU tests; the GPU and hardware-layout tests are not built here
+set(cpu_tests double_test tlas_state_test axis_ray_test simd_reference_test capsule_test motion_test orient_test dobb_layout_test)
+foreach (t ${cpu_tests}) # a test whose source is not in this checkout is skipped
+	if (NOT EXISTS ${CMAKE_CURRENT_LIST_DIR}/tests/tiny_bvh_${t}.cpp)
+		list(REMOVE_ITEM cpu_tests ${t})
+	endif()
+endforeach()
+set(cpu_targets tiny_bvh_minimal tiny_bvh_renderer)
 add_executable(tiny_bvh_minimal examples/tiny_bvh_minimal.cpp)
 add_executable(tiny_bvh_renderer examples/tiny_bvh_renderer.cpp)
-add_executable(tiny_bvh_double_test tests/tiny_bvh_double_test.cpp)
-add_executable(tiny_bvh_tlas_state_test tests/tiny_bvh_tlas_state_test.cpp)
-add_executable(tiny_bvh_axis_ray_test tests/tiny_bvh_axis_ray_test.cpp)
-add_executable(tiny_bvh_simd_reference_test tests/tiny_bvh_simd_reference_test.cpp)
+include(${CMAKE_CURRENT_LIST_DIR}/tools/research/research.cmake OPTIONAL) # extra targets, where present; adds to cpu_targets
+foreach (t ${cpu_tests})
+	add_executable(tiny_bvh_${t} tests/tiny_bvh_${t}.cpp)
+	list(APPEND cpu_targets tiny_bvh_${t})
+endforeach()
 
-# target_include_directories(tiny_bvh_speedtest PRIVATE ${CMAKE_CURRENT_LIST_DIR}/external/OpenCL/inc;external/madmann91;external/embree/include)
-target_include_directories(tiny_bvh_minimal PRIVATE ${CMAKE_CURRENT_LIST_DIR})
-target_include_directories(tiny_bvh_renderer PRIVATE ${CMAKE_CURRENT_LIST_DIR})
-target_include_directories(tiny_bvh_double_test PRIVATE ${CMAKE_CURRENT_LIST_DIR})
-target_include_directories(tiny_bvh_tlas_state_test PRIVATE ${CMAKE_CURRENT_LIST_DIR})
-target_include_directories(tiny_bvh_axis_ray_test PRIVATE ${CMAKE_CURRENT_LIST_DIR})
-target_include_directories(tiny_bvh_simd_reference_test PRIVATE ${CMAKE_CURRENT_LIST_DIR})
-
-if (NOT MSVC)
+if (MSVC)
+	set(common_cxx_flags /arch:AVX2)
+else()
 	# Produce debug symbols and set optimization level
 	set(common_cxx_flags
 		$<$<OR:$<CONFIG:RelWithDebInfo>,$<CONFIG:Debug>>:-g> $<$<OR:$<CONFIG:RelWithDebInfo>,$<CONFIG:Release>>:-O3>
@@ -87,24 +90,6 @@ if (NOT MSVC)
 		endif()
 
 	endif()
-
-	target_compile_options(tiny_bvh_minimal PRIVATE ${common_cxx_flags})
-	target_link_options(tiny_bvh_minimal PRIVATE ${common_link_flags})
-
-	target_compile_options(tiny_bvh_renderer PRIVATE ${common_cxx_flags})
-	target_link_options(tiny_bvh_renderer PRIVATE ${common_link_flags})
-
-	target_compile_options(tiny_bvh_double_test PRIVATE ${common_cxx_flags})
-	target_link_options(tiny_bvh_double_test PRIVATE ${common_link_flags})
-
-	target_compile_options(tiny_bvh_tlas_state_test PRIVATE ${common_cxx_flags})
-	target_link_options(tiny_bvh_tlas_state_test PRIVATE ${common_link_flags})
-
-	target_compile_options(tiny_bvh_axis_ray_test PRIVATE ${common_cxx_flags})
-	target_link_options(tiny_bvh_axis_ray_test PRIVATE ${common_link_flags})
-
-	target_compile_options(tiny_bvh_simd_reference_test PRIVATE ${common_cxx_flags})
-	target_link_options(tiny_bvh_simd_reference_test PRIVATE ${common_link_flags})
 
 	# No openmp support in default compiler
 	# set(tiny_bvh_speedtest_cxx_flags ${common_cxx_flags})
@@ -148,36 +133,105 @@ if (NOT MSVC)
 
 endif()
 
+foreach (t ${cpu_targets})
+	target_include_directories(${t} PRIVATE ${CMAKE_CURRENT_LIST_DIR})
+	target_compile_options(${t} PRIVATE ${common_cxx_flags})
+	target_link_options(${t} PRIVATE ${common_link_flags})
+endforeach()
+
 if (NOT APPLE AND NOT EMSCRIPTEN)
 	option(build_amd_hw_examples "Build the AMD hardware ray tracing examples" OFF)
 	if (build_amd_hw_examples)
-		add_executable(tiny_bvh_minimal_amd_hw_gpu examples/tiny_bvh_minimal_amd_hw_gpu.cpp)
-		add_executable(tiny_bvh_amd_hw_gpu examples/tiny_bvh_amd_hw_gpu.cpp)
-		target_include_directories(tiny_bvh_minimal_amd_hw_gpu PRIVATE ${CMAKE_CURRENT_LIST_DIR})
-		target_include_directories(tiny_bvh_amd_hw_gpu PRIVATE ${CMAKE_CURRENT_LIST_DIR})
-
-		if (NOT MSVC)
-			target_compile_options(tiny_bvh_minimal_amd_hw_gpu PRIVATE ${common_cxx_flags})
-			target_link_options(tiny_bvh_minimal_amd_hw_gpu PRIVATE ${common_link_flags})
-			target_compile_options(tiny_bvh_amd_hw_gpu PRIVATE ${common_cxx_flags})
-			target_link_options(tiny_bvh_amd_hw_gpu PRIVATE ${common_link_flags})
-		endif()
-
+		foreach (t tiny_bvh_minimal_amd_hwrt tiny_bvh_amd_hwrt)
+			add_executable(${t} examples/${t}.cpp)
+			target_include_directories(${t} PRIVATE ${CMAKE_CURRENT_LIST_DIR})
+			target_compile_options(${t} PRIVATE ${common_cxx_flags})
+			target_link_options(${t} PRIVATE ${common_link_flags})
 		if (UNIX)
 			find_package(OpenCL REQUIRED)
-			target_link_libraries(tiny_bvh_minimal_amd_hw_gpu OpenCL::OpenCL)
-			target_link_libraries(tiny_bvh_amd_hw_gpu OpenCL::OpenCL X11::X11)
+				target_link_libraries(${t} OpenCL::OpenCL)
 		elseif (WIN32)
-			target_include_directories(tiny_bvh_minimal_amd_hw_gpu PRIVATE ${CMAKE_CURRENT_LIST_DIR}/external/OpenCL/inc)
-			target_include_directories(tiny_bvh_amd_hw_gpu PRIVATE ${CMAKE_CURRENT_LIST_DIR}/external/OpenCL/inc)
-			target_link_libraries(tiny_bvh_minimal_amd_hw_gpu ${CMAKE_CURRENT_LIST_DIR}/external/OpenCL/lib/OpenCL.lib)
-			target_link_libraries(tiny_bvh_amd_hw_gpu ${CMAKE_CURRENT_LIST_DIR}/external/OpenCL/lib/OpenCL.lib)
+				target_include_directories(${t} PRIVATE ${CMAKE_CURRENT_LIST_DIR}/external/OpenCL/inc)
+				target_link_libraries(${t} ${CMAKE_CURRENT_LIST_DIR}/external/OpenCL/lib/OpenCL.lib)
+				target_link_directories(${t} PRIVATE ${CMAKE_CURRENT_LIST_DIR}/external) # resolves the relative pragma lib in tiny_ocl.h
 		endif()
+		endforeach()
+		if (UNIX)
+			target_link_libraries(tiny_bvh_amd_hwrt X11::X11)
+		endif()
+		set_target_properties(tiny_bvh_amd_hwrt PROPERTIES WIN32_EXECUTABLE ON) # fenster app uses WinMain
 	endif()
 endif()
 
+# tiny_bvh_benchmark on Linux (tom-001); Windows builds it from vcproj/tiny_bvh_benchmark.vcxproj, unchanged.
+# Built only where Embree 4 and an OpenCL ICD loader are present (Embree as in ruben-002's cpu_baseline). OpenCL uses
+# the vendored headers (copied to a CL/ folder) and the system loader (rusticl on fastcpu). VULKAN_RT loads libvulkan.so.1 at run time; without
+# the loader the layout is compiled out.
+set(embree_linux $ENV{HOME}/opt/embree-4.4.1)
+if (UNIX AND NOT APPLE AND NOT EMSCRIPTEN AND EXISTS ${embree_linux}/lib64/libembree4.so.4)
+	find_library(opencl_loader NAMES OpenCL libOpenCL.so.1)
+	find_library(vulkan_loader NAMES vulkan libvulkan.so.1)
+	find_package(Threads)
+	if (opencl_loader AND Threads_FOUND)
+		add_executable(tiny_bvh_benchmark tiny_bvh_benchmark.cpp benchmark/acc_struc.cpp benchmark/experiment.cpp benchmark/primitive_set.cpp
+			benchmark/ray_distribution.cpp benchmark/tiny_bvh.cpp benchmark/tools.cpp benchmark/vulkan_rt.cpp)
+		# tiny_ocl.h includes <CL/cl.h> on Linux; the vendored headers are flat, so give them a CL/ folder in the build tree
+		file(COPY ${CMAKE_CURRENT_LIST_DIR}/external/OpenCL/inc/ DESTINATION ${CMAKE_CURRENT_BINARY_DIR}/opencl_inc/CL)
+		target_include_directories(tiny_bvh_benchmark PRIVATE ${CMAKE_CURRENT_LIST_DIR} ${CMAKE_CURRENT_LIST_DIR}/benchmark ${CMAKE_CURRENT_BINARY_DIR}/opencl_inc
+			${CMAKE_CURRENT_LIST_DIR}/external/OpenCL/inc ${CMAKE_CURRENT_LIST_DIR}/external/madmann91 ${embree_linux}/include)
+		target_link_libraries(tiny_bvh_benchmark PRIVATE ${embree_linux}/lib64/libembree4.so.4 ${opencl_loader} Threads::Threads ${CMAKE_DL_LIBS})
+		set_target_properties(tiny_bvh_benchmark PROPERTIES BUILD_RPATH ${embree_linux}/lib64)
+		if (NOT vulkan_loader)
+			target_compile_definitions(tiny_bvh_benchmark PRIVATE BENCHMARK_NO_VULKAN)
+		endif()
+		target_compile_options(tiny_bvh_benchmark PRIVATE ${common_cxx_flags})
+		target_link_options(tiny_bvh_benchmark PRIVATE ${common_link_flags})
+	endif()
+endif()
+
+# VoxelSet BLASses in kernels/tlasblas.cl (tom-005), headless; Linux only, where it reads the voxel files through gzip.
+# Windows builds it from vcproj/tiny_bvh_voxel_gpu.vcxproj, which links the vendored zlib.
+if (UNIX AND NOT APPLE AND NOT EMSCRIPTEN AND EXISTS ${CMAKE_CURRENT_LIST_DIR}/examples/tiny_bvh_voxel_gpu.cpp)
+	find_library(voxel_gpu_opencl NAMES OpenCL libOpenCL.so.1)
+	find_package(Threads)
+	if (voxel_gpu_opencl AND Threads_FOUND)
+		add_executable(tiny_bvh_voxel_gpu examples/tiny_bvh_voxel_gpu.cpp)
+		file(COPY ${CMAKE_CURRENT_LIST_DIR}/external/OpenCL/inc/ DESTINATION ${CMAKE_CURRENT_BINARY_DIR}/opencl_inc/CL)
+		target_include_directories(tiny_bvh_voxel_gpu PRIVATE ${CMAKE_CURRENT_LIST_DIR} ${CMAKE_CURRENT_BINARY_DIR}/opencl_inc
+			${CMAKE_CURRENT_LIST_DIR}/external/OpenCL/inc)
+		target_link_libraries(tiny_bvh_voxel_gpu PRIVATE ${voxel_gpu_opencl} Threads::Threads)
+		target_compile_options(tiny_bvh_voxel_gpu PRIVATE ${common_cxx_flags})
+		target_link_options(tiny_bvh_voxel_gpu PRIVATE ${common_link_flags})
+	endif()
+endif()
+
+# C API test
+add_executable(tiny_bvh_c_test tests/test_tiny_bvh_c.c tiny_bvh_c.cpp)
+target_include_directories(tiny_bvh_c_test PRIVATE ${CMAKE_CURRENT_LIST_DIR})
+target_compile_options(tiny_bvh_c_test PRIVATE ${common_cxx_flags})
+target_link_options(tiny_bvh_c_test PRIVATE ${common_link_flags})
+add_test(NAME "tests/tiny_bvh_c_test" COMMAND tiny_bvh_c_test)
+
+# CPU baseline against Embree 4; built only where its source and Embree are present: vendored on Windows, ~/opt/embree-4.4.1 on Linux
+set(embree_linux $ENV{HOME}/opt/embree-4.4.1)
+if (NOT EXISTS ${CMAKE_CURRENT_LIST_DIR}/benchmark/cpu_baseline.cpp)
+	# not in this checkout
+elseif (WIN32 AND EXISTS ${CMAKE_CURRENT_LIST_DIR}/external/embree/lib/embree4.lib)
+	add_executable(cpu_baseline benchmark/cpu_baseline.cpp)
+	target_include_directories(cpu_baseline PRIVATE ${CMAKE_CURRENT_LIST_DIR} ${CMAKE_CURRENT_LIST_DIR}/external/embree/include)
+	target_link_libraries(cpu_baseline PRIVATE ${CMAKE_CURRENT_LIST_DIR}/external/embree/lib/embree4.lib)
+elseif (UNIX AND NOT APPLE AND NOT EMSCRIPTEN AND EXISTS ${embree_linux}/lib64/libembree4.so.4)
+	add_executable(cpu_baseline benchmark/cpu_baseline.cpp)
+	target_include_directories(cpu_baseline PRIVATE ${CMAKE_CURRENT_LIST_DIR} ${embree_linux}/include)
+	target_link_libraries(cpu_baseline PRIVATE ${embree_linux}/lib64/libembree4.so.4)
+	set_target_properties(cpu_baseline PROPERTIES BUILD_RPATH ${embree_linux}/lib64)
+endif()
+if (TARGET cpu_baseline)
+	target_compile_options(cpu_baseline PRIVATE ${common_cxx_flags})
+	target_link_options(cpu_baseline PRIVATE ${common_link_flags})
+endif()
+
 add_test(NAME "examples/tiny_bvh_minimal" COMMAND tiny_bvh_minimal)
-add_test(NAME "tests/tiny_bvh_double_test" COMMAND tiny_bvh_double_test)
-add_test(NAME "tests/tiny_bvh_tlas_state_test" COMMAND tiny_bvh_tlas_state_test)
-add_test(NAME "tests/tiny_bvh_axis_ray_test" COMMAND tiny_bvh_axis_ray_test)
-add_test(NAME "tests/tiny_bvh_simd_reference_test" COMMAND tiny_bvh_simd_reference_test)
+foreach (t ${cpu_tests})
+	add_test(NAME "tests/tiny_bvh_${t}" COMMAND tiny_bvh_${t} WORKING_DIRECTORY ${CMAKE_CURRENT_LIST_DIR})
+endforeach()
