@@ -173,6 +173,10 @@ int main()
 		bvh.Build( verts, triCount ), TestFloat( "BVH8_CPU::Build", bvh ), TestFloatTLAS( "TLAS over BVH8_CPU", &bvh );
 		bvh.BuildHQ( verts, triCount ), TestFloat( "BVH8_CPU::BuildHQ", bvh );
 	}
+	{
+		BVH_DOBB bvh;
+		bvh.Build( verts, triCount ), TestFloat( "BVH_DOBB::Build", bvh ), TestFloatTLAS( "TLAS over BVH_DOBB", &bvh );
+	}
 
 	// Double precision
 	{
