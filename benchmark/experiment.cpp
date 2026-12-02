@@ -1,4 +1,5 @@
 #include "headers.h"
+#include "cwbvh4_scratch.h"
 
 #if defined _WIN32 && defined _MSC_VER
 
@@ -70,7 +71,7 @@ void Experiment::Init( BVHLayout layout, BuildFlags buildFlags, Scene prims, Ray
 		raySet = rays;
 		flags = expFlags;
 		if (!cachedPrimSet[primSet]) cachedPrimSet[primSet] = new PrimitiveSet( primSet );
-		if (!cachedRaySet[raySet]) cachedRaySet[raySet] = new RayDistribution( (RaySet)raySet, cachedPrimSet[primSet] );
+		if (!cachedRaySet[primSet][raySet]) cachedRaySet[primSet][raySet] = new RayDistribution( (RaySet)raySet, cachedPrimSet[primSet] );
 		bvh = new AccStruc( layout, buildFlags ); // actual construction is postponed until ::Run.
 		// Create description.
 		title = new char[1024];
@@ -82,7 +83,7 @@ void Experiment::Init( BVHLayout layout, BuildFlags buildFlags, Scene prims, Ray
 			features, bvh->GetDescription(),
 			cachedPrimSet[primSet]->GetDescription(),
 			cachedPrimSet[primSet]->primCount / 1000,
-			cachedRaySet[raySet]->GetDescription() );
+			cachedRaySet[primSet][raySet]->GetDescription() );
 		// Save a thumbnail of the scene / rayset if requested. 
 		// Must be .tga, only supported for single-threaded builds.
 		if (view)
@@ -93,7 +94,7 @@ void Experiment::Init( BVHLayout layout, BuildFlags buildFlags, Scene prims, Ray
 		// Save the set of rays if requested.
 		if (rayFile)
 		{
-			cachedRaySet[raySet]->WriteToFile( rayFile );
+			cachedRaySet[primSet][raySet]->WriteToFile( rayFile );
 		}
 	}
 }
@@ -113,6 +114,8 @@ Experiment::Experiment( BVHLayout layout, const char* baked, Scene prims, RaySet
 static bool lastWasTrav = false, firstExperiment = true;
 static constexpr uint32_t batchAmplifier = 1;
 static constexpr int ocl_runs = 50;
+float gpuWarmup = 0.5f; // seconds of GPU time before each timed burst, OpenCL and VULKAN_RT
+void (*gpuTimingHook)( int event, uint64_t value ) = 0; // tom-003 measurement mode: 0 warm-up, 1 burst (rays), 2 dispatch (ns), 3 burst done
 
 void Experiment::Run()
 {
@@ -159,15 +162,15 @@ void Experiment::RunTraceExperiment()
 		else fprintf( csv, (flags & PACKETS) ? "cpu (packets)" : "cpu," );
 		fprintf( csv, "%s,%i,", cachedPrimSet[primSet]->shrt, cachedPrimSet[primSet]->primCount );
 		fprintf( csv, "%s,%s,", bvh->shrt, bvh->flagShrt );
-		fprintf( csv, "%s,", cachedRaySet[raySet]->shrt );
+		fprintf( csv, "%s,", cachedRaySet[primSet][raySet]->shrt );
 		if (csv) fflush( csv );
 	}
 	// setup rays
-	int N = cachedRaySet[raySet]->rayCount;
+	int N = cachedRaySet[primSet][raySet]->rayCount;
 	char* extensionRays = (char*)malloc64( N * 64 );
 	char* shadowRays = (char*)malloc64( N * 64 );
-	bvhvec3* O = cachedRaySet[raySet]->O, * D = cachedRaySet[raySet]->D;
-	float* tmin = cachedRaySet[raySet]->tmin, * tmax = cachedRaySet[raySet]->tmax;
+	bvhvec3* O = cachedRaySet[primSet][raySet]->O, * D = cachedRaySet[primSet][raySet]->D;
+	float* tmin = cachedRaySet[primSet][raySet]->tmin, * tmax = cachedRaySet[primSet][raySet]->tmax;
 	for (int i = 0; i < N; i++)
 	{
 		Ray r( O[i] + D[i] * tmin[i], D[i], tmax[i] - tmin[i] );
@@ -200,6 +203,13 @@ void Experiment::RunTraceExperiment()
 	else if (flags & USE_GPU && bvh->layout == GPU_BVH4)
 	{
 		traceTime = RunGPU_BVH4( extensionRays, N, false );
+		raysPerSecond = (float)(N * batchAmplifier) / traceTime;
+		runs = ocl_runs;
+		if (tgaFile) WriteImage( 0, (char*)gpuHitData->GetHostPtr() );
+	}
+	else if (flags & USE_GPU && bvh->layout == GPU_CWBVH4)
+	{
+		traceTime = RunGPU_CWBVH4( extensionRays, N, false );
 		raysPerSecond = (float)(N * batchAmplifier) / traceTime;
 		runs = ocl_runs;
 		if (tgaFile) WriteImage( 0, (char*)gpuHitData->GetHostPtr() );
@@ -323,6 +333,12 @@ void Experiment::RunTraceExperiment()
 		else if (flags & USE_GPU && bvh->layout == GPU_BVH4)
 		{
 			traceTime = RunGPU_BVH4( extensionRays, N, true );
+			raysPerSecond = (float)(N * batchAmplifier) / traceTime;
+			runs = 40;
+		}
+		else if (flags & USE_GPU && bvh->layout == GPU_CWBVH4)
+		{
+			traceTime = RunGPU_CWBVH4( extensionRays, N, true );
 			raysPerSecond = (float)(N * batchAmplifier) / traceTime;
 			runs = 40;
 		}
@@ -519,9 +535,10 @@ void PrepareRayData( char* raySet, const int N )
 // the _packed kernels leave their input untouched, so passes need no reset in between
 int ExperimentCore( tinyocl::Kernel* kernel, const int N, uint64_t& traceTime )
 {
-	// warm up for 0.5 s of GPU time: laptop GPUs need that to reach their sustained clocks (20 short passes left
+	// warm up for gpuWarmup (0.5 s) of GPU time: laptop GPUs need that to reach their sustained clocks (20 short passes left
 	// timings 25% apart from run to run); the same rule as the VULKAN_RT layout
-	for (double warm = 0; warm < 0.5;)
+	if (gpuTimingHook) gpuTimingHook( 0, 0 );
+	for (double warm = 0; warm < gpuWarmup;)
 	{
 		cl_event first = 0, last = 0;
 		for (int pass = 0; pass < 20; pass++) kernel->Run( N * batchAmplifier, 64, 0, pass == 0 ? &first : pass == 19 ? &last : 0 );
@@ -532,6 +549,7 @@ int ExperimentCore( tinyocl::Kernel* kernel, const int N, uint64_t& traceTime )
 		clReleaseEvent( first ), clReleaseEvent( last );
 	}
 	cl_event events[ocl_runs] = {};
+	if (gpuTimingHook) gpuTimingHook( 1, (uint64_t)N * batchAmplifier );
 	for (int pass = 0; pass < ocl_runs; pass++) kernel->Run( N * batchAmplifier, 64, 0, &events[pass] );
 	clFinish( kernel->GetQueue() );
 	traceTime = 0x3fffffffffffffffu;
@@ -541,8 +559,10 @@ int ExperimentCore( tinyocl::Kernel* kernel, const int N, uint64_t& traceTime )
 		clGetEventProfilingInfo( events[pass], CL_PROFILING_COMMAND_END, sizeof( cl_ulong ), &endTime, 0 );
 		uint64_t elapsed = endTime - startTime;
 		if (elapsed < traceTime) traceTime = elapsed;
+		if (gpuTimingHook) gpuTimingHook( 2, elapsed );
 		clReleaseEvent( events[pass] );
 	}
+	if (gpuTimingHook) gpuTimingHook( 3, 0 );
 	return ocl_runs;
 }
 
@@ -593,6 +613,31 @@ float Experiment::RunGPU_BVH4( char* rayData, const int N, bool anyHit )
 	else kernel->SetArguments( &gpuNodes, gpuRayData, gpuHitData );
 	ExperimentCore( kernel, N, traceTime );
 	// get results from GPU for verification.
+	if (!anyHit) gpuHitData->CopyFromDevice();
+	return (float)traceTime * 1e-9f;
+}
+
+float Experiment::RunGPU_CWBVH4( char* rayData, const int N, bool anyHit )
+{
+	static tinyocl::Kernel* cw4_kernel = 0, * cw4_kernel_any = 0;
+	if (!cw4_kernel) cw4_kernel = new tinyocl::Kernel( "kernels/traverse.cl", "batch_cw4_packed" );
+	if (!cw4_kernel_any) cw4_kernel_any = new tinyocl::Kernel( "kernels/traverse.cl", "batch_cw4_any_packed" );
+	BVH4_GPU* bvh4_gpu = (BVH4_GPU*)bvh->GetBVH();
+	if (bvh4_gpu->isOriented()) { printf( "CW4: ROTATE not supported\n" ); exit( 1 ); }
+	// convert before the node buffer is created, so the node buffer is the first allocation of this run
+	std::vector<bvhvec4> data;
+	CW4Stats stats;
+	if (!ConvertCW4( bvh4_gpu->bvh4, data, stats )) { printf( "CW4: conversion failed (max leaf %u, max node tris %u)\n", stats.maxLeaf, stats.maxNodeTris ); exit( 1 ); }
+	static bool reported = false;
+	if (!reported) printf( "CW4: %u nodes, %u tris, %.1f MB (BVH4_GPU: %.1f MB), max leaf %u, max node tris %u\n", stats.nodes, stats.tris,
+		data.size() * 16.0 / 1048576.0, bvh4_gpu->usedBlocks * 16.0 / 1048576.0, stats.maxLeaf, stats.maxNodeTris ), reported = true;
+	tinyocl::Buffer gpuNodes( (uint32_t)(data.size() * sizeof( tinybvh::bvhvec4 )), data.data(), tinyocl::Buffer::READONLY );
+	gpuNodes.CopyToDevice();
+	PrepareRayData( rayData, N );
+	uint64_t traceTime = 0;
+	tinyocl::Kernel* kernel = anyHit ? cw4_kernel_any : cw4_kernel;
+	kernel->SetArguments( &gpuNodes, gpuRayData, gpuHitData );
+	ExperimentCore( kernel, N, traceTime );
 	if (!anyHit) gpuHitData->CopyFromDevice();
 	return (float)traceTime * 1e-9f;
 }

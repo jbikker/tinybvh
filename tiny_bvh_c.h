@@ -232,21 +232,11 @@ typedef struct tbvh_rayd
 
 TBVH_INLINE float tbvh_safe_rcp( const float x )
 {
-#if 1
 	return fabsf( x ) >= 1.0f / TBVH_RCP_FAR ? 1.0f / x : copysignf( TBVH_RCP_FAR, x );
-#else
-	const float r = 1.0f / x;
-	return fabsf( r ) <= TBVH_RCP_FAR ? r : copysignf( TBVH_RCP_FAR, x );
-#endif
 }
 TBVH_INLINE double tbvh_safe_rcpd( const double x )
 {
-#if 1
 	return fabs( x ) >= 1.0 / TBVH_DBL_RCP_FAR ? 1.0 / x : copysign( TBVH_DBL_RCP_FAR, x );
-#else
-	const double r = 1.0 / x;
-	return fabs( r ) <= TBVH_DBL_RCP_FAR ? r : copysign( TBVH_DBL_RCP_FAR, x );
-#endif
 }
 TBVH_INLINE void tbvh_ray_set_dir( tbvh_ray* ray, const float dx, const float dy, const float dz )
 {

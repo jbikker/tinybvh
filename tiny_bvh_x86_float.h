@@ -1339,9 +1339,12 @@ template <> void impl::BVH<float, uint32_t>::BuildSIMDSubtree( uint32_t nodeIdx,
 		{
 			BVHNode& node = bvhNode[nodeIdx];
 			if (node.triCount < 2) break; // a single primitive is always a leaf.
+			// keepSplitting forces splits down to hqLeafPrims, if set, in a binned build; below it, SAH
+			// decides. Bonsai (not binned) splits to one primitive: its SAH leaves cost coherent rays.
+			const bool force = settings.keepSplitting && (hqLeafPrims == 0 || !settings.binnedBVH || node.triCount > hqLeafPrims);
 			const uint32_t slices = maxSlices > 2 * depth ? maxSlices - 2 * depth : 1;
 			const float SAV = node.SurfaceArea();
-			if (SAV == 0 && !settings.keepSplitting) break; // can't split an infinitely small node.
+			if (SAV == 0 && !force) break; // can't split an infinitely small node.
 			if (node.triCount == 2)
 			{
 				// two primitives: the only split puts one in each child, so score it directly, without
@@ -1350,7 +1353,7 @@ template <> void impl::BVH<float, uint32_t>::BuildSIMDSubtree( uint32_t nodeIdx,
 				const __m256 b0 = _mm256_and_ps( _mm256_xor_ps( tinybvh_load8( fragment + primIdx[first] ), bvhc_signFlip8() ), bvhc_xyz8() );
 				const __m256 b1 = _mm256_and_ps( _mm256_xor_ps( tinybvh_load8( fragment + primIdx[first + 1] ), bvhc_signFlip8() ), bvhc_xyz8() );
 				const float rSAV = 1.0f / SAV, splitCost = c_trav + c_int * rSAV * (halfArea( b0 ) + halfArea( b1 ));
-				if (splitCost >= 2.0f * c_int && !settings.keepSplitting) break; // not splitting is better.
+				if (splitCost >= 2.0f * c_int && !force) break; // not splitting is better.
 				const uint32_t n = AllocNodePair();
 				tinybvh_store8( &bvhNode[n], _mm256_xor_ps( b0, bvhc_signFlip8() ) );
 				bvhNode[n].leftFirst = first, bvhNode[n].triCount = 1;
@@ -1367,7 +1370,7 @@ template <> void impl::BVH<float, uint32_t>::BuildSIMDSubtree( uint32_t nodeIdx,
 				uint32_t frag[4], mask = 0;
 				for (uint32_t k = 0; k < cnt; k++) box[k] = _mm256_and_ps( _mm256_xor_ps( tinybvh_load8( fragment + (frag[k] = primIdx[first + k]) ), bvhc_signFlip8() ), bvhc_xyz8() );
 				const float cost = tinybvh_split_tiny( box, cnt, mask, lbox, rbox );
-				if ((c_trav + c_int * cost / SAV >= (float)cnt * c_int && !settings.keepSplitting) || taskCount == BVH_NUM_ELEMS( task )) break; // not splitting is better.
+				if ((c_trav + c_int * cost / SAV >= (float)cnt * c_int && !force) || taskCount == BVH_NUM_ELEMS( task )) break; // not splitting is better.
 				uint32_t left = 0, right = cnt;
 				for (uint32_t k = 0; k < cnt; k++) if (mask & (1u << k)) primIdx[first + left++] = frag[k]; else primIdx[first + --right] = frag[k];
 				const uint32_t n = AllocNodePair();
@@ -1445,7 +1448,7 @@ template <> void impl::BVH<float, uint32_t>::BuildSIMDSubtree( uint32_t nodeIdx,
 			}
 			splitCost = c_trav + c_int * rSAV * splitCost;
 			const float noSplitCost = (float)node.triCount * c_int;
-			if (splitCost >= noSplitCost && !settings.keepSplitting) break; // not splitting is better.
+			if (splitCost >= noSplitCost && !force) break; // not splitting is better.
 			const float rpd = tinybvh_getlane_f( &rpd4, bestAxis ), nmin = tinybvh_getlane_f( &nmin4, bestAxis );
 			uint32_t i = node.leftFirst;
 			if (sliced)
@@ -1510,7 +1513,7 @@ template <> void impl::BVH<float, uint32_t>::BuildSIMDSubtree( uint32_t nodeIdx,
 			}
 			// create child nodes and recurse
 			uint32_t leftCount = i - node.leftFirst, rightCount = node.triCount - leftCount;
-			if ((leftCount == 0 || rightCount == 0) && settings.keepSplitting && node.triCount > 1)
+			if ((leftCount == 0 || rightCount == 0) && force)
 			{
 				// nothing to split on: halve the primitive range, and take the boxes from the halves.
 				i = node.leftFirst + (node.triCount >> 1);
@@ -1782,7 +1785,9 @@ the_end:
 #endif
 }
 
-template <> PER_OCTANT bool impl::BVH8_CPU<float, uint32_t>::IsOccludedOctant( const Ray& ray ) const
+// BVH8_CPU any hit for one octant; farFirst: farthest hit child next, else highest hit lane next. IsOccludedOctant picks per ray.
+template <bool posX, bool posY, bool posZ, bool farFirst> static TINYBVH_FORCEINLINE bool tinybvh_bvh8_occluded(
+	const BVH8_CPU::CacheLine* bvh8Data, const Ray& ray, const uint32_t* opmap, const uint32_t opmapN )
 {
 	ALIGNED( 64 ) uint32_t nodeStack[TINYBVH_STACK_SIZE * 4 /* wide trees push more nodes per step */ + 8];
 	int32_t stackPtr = 0;
@@ -1795,9 +1800,9 @@ template <> PER_OCTANT bool impl::BVH8_CPU<float, uint32_t>::IsOccludedOctant( c
 	const tinybvh_leafray leafRay( ray );
 	while (1)
 	{
-		while (!(nodeIdx & LEAF_BIT)) ISLIKELY
+		while (!(nodeIdx & BVH8_CPU::LEAF_BIT)) ISLIKELY
 		{
-			const BVHNode * n = (BVHNode*)(bvh8Data + nodeIdx);
+			const BVH8_CPU::BVHNode* n = (const BVH8_CPU::BVHNode*)(bvh8Data + nodeIdx);
 			const __m256i c8 = _mm256_load_si256( (const __m256i*)n->child );
 			const __m256 tx1 = _mm256_fmsub_ps( _mm256_load_ps( posX ? n->xmin : n->xmax ), rdx8, rx8 );
 			const __m256 ty1 = _mm256_fmsub_ps( _mm256_load_ps( posY ? n->ymin : n->ymax ), rdy8, ry8 );
@@ -1817,11 +1822,43 @@ template <> PER_OCTANT bool impl::BVH8_CPU<float, uint32_t>::IsOccludedOctant( c
 			}
 			else if (validNodes > 0)
 			{
+				if constexpr (!farFirst)
+				{
 				nodeIdx = (uint32_t)_mm_cvtsi128_si32( _mm256_castsi256_si128(
 					_mm256_permutevar8x32_epi32( c8, _mm256_set1_epi32( (int32_t)tinybvh_bfind( mask ) ) ) ) );
 				const __m256i cpi = _mm256_load_si256( (const __m256i*)idxLUT256[255 - mask] );
 				const __m256i child8 = _mm256_permutevar8x32_epi32( c8, cpi );
 				_mm256_storeu_si256( (__m256i*)(nodeStack + stackPtr), child8 );
+				}
+				else if (validNodes == 2)
+				{
+					// two children: the farther by entry distance, from two lane extracts
+					const uint32_t lane0 = tinybvh_bfind( mask );
+				#if defined _MSC_VER && !defined __clang__
+					unsigned long lane1;
+					_BitScanForward( &lane1, mask );
+				#else
+					const uint32_t lane1 = __builtin_ctz( mask );
+				#endif
+					const float dist0 = _mm_cvtss_f32( _mm256_castps256_ps128( _mm256_permutevar8x32_ps( tmin, _mm256_set1_epi32( (int32_t)lane0 ) ) ) );
+					const float dist1 = _mm_cvtss_f32( _mm256_castps256_ps128( _mm256_permutevar8x32_ps( tmin, _mm256_set1_epi32( (int32_t)lane1 ) ) ) );
+					nodeIdx = n->child[dist0 >= dist1 ? lane0 : lane1];
+					nodeStack[stackPtr] = n->child[dist0 >= dist1 ? lane1 : lane0];
+				}
+				else
+				{
+					// more: the farthest first, the others in lane order; keys as in IntersectOctant, misses get -1
+					const __m256i lane8 = _mm256_setr_epi32( 0, 1, 2, 3, 4, 5, 6, 7 );
+					const __m256i key8 = _mm256_or_si256( _mm256_and_si256( _mm256_castps_si256( tmin ), _mm256_set1_epi32( -8 ) ), lane8 );
+					__m256i max8 = _mm256_blendv_epi8( _mm256_set1_epi32( -1 ), key8, _mm256_castps_si256( mask8 ) );
+					max8 = _mm256_max_epi32( max8, _mm256_shuffle_epi32( max8, _MM_SHUFFLE( 2, 3, 0, 1 ) ) );
+					max8 = _mm256_max_epi32( max8, _mm256_shuffle_epi32( max8, _MM_SHUFFLE( 1, 0, 3, 2 ) ) );
+					max8 = _mm256_max_epi32( max8, _mm256_permute2x128_si256( max8, max8, 1 ) );
+					const uint32_t farthest = (uint32_t)_mm_cvtsi128_si32( _mm256_castsi256_si128( max8 ) ) & 7;
+					nodeIdx = n->child[farthest];
+					const __m256i cpi = _mm256_load_si256( (const __m256i*)idxLUT256[255 - (mask & ~(1u << farthest))] );
+					_mm256_storeu_si256( (__m256i*)(nodeStack + stackPtr), _mm256_permutevar8x32_epi32( c8, cpi ) );
+				}
 				stackPtr += validNodes - 1;
 			#ifdef _DEBUG
 				BVH_FATAL_ERROR_IF( stackPtr > TINYBVH_STACK_SIZE * 4 - 8, "BVH8_CPU::IsOccluded, traversal stack overflow." );
@@ -1839,12 +1876,24 @@ template <> PER_OCTANT bool impl::BVH8_CPU<float, uint32_t>::IsOccludedOctant( c
 				_mm_prefetch( next, _MM_HINT_T0 ), _mm_prefetch( next + 128, _MM_HINT_T0 );
 			}
 				// Moeller-Trumbore ray/triangle intersection for the triangles of the leaf
-		const BVHTriLeaf* leaf = (BVHTriLeaf*)(bvh8Data + (nodeIdx & 0x1fffffff));
+		const BVHTriLeaf* leaf = (const BVHTriLeaf*)(bvh8Data + (nodeIdx & 0x1fffffff));
 		if (tinybvh_leaf_occluded_nodiv( leaf, leafRay, ray, opmap, opmapN )) return true;
 		// continue
 		if (!stackPtr) ISUNLIKELY return false;
 		nodeIdx = nodeStack[--stackPtr];
 	}
+}
+
+template <> PER_OCTANT bool impl::BVH8_CPU<float, uint32_t>::IsOccludedOctant( const Ray& ray ) const
+{
+	// farthest child first for a ray that starts inside the scene and spans a tenth of it: its far end meets an occluder sooner
+	const bvhvec3 extent = this->aabbMax - this->aabbMin; // this->: base members, MSVC stops with C2065 without it
+	const float tclamp = tinybvh_min( ray.hit.t, 1e15f );
+	if (tclamp * tclamp * 100.0f > tinybvh_dot( extent, extent ) &&
+		ray.O.x >= this->aabbMin.x && ray.O.y >= this->aabbMin.y && ray.O.z >= this->aabbMin.z &&
+		ray.O.x <= this->aabbMax.x && ray.O.y <= this->aabbMax.y && ray.O.z <= this->aabbMax.z)
+		return tinybvh_bvh8_occluded<posX, posY, posZ, true>( bvh8Data, ray, opmap, opmapN );
+	return tinybvh_bvh8_occluded<posX, posY, posZ, false>( bvh8Data, ray, opmap, opmapN );
 }
 
 // WiVeC bundle traversal, AVX2. Fuetterling et al., HPG 2017, section 4, and

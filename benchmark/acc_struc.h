@@ -35,6 +35,7 @@ enum BVHLayout
 	EMBREE,		// for reference: latest Embree lib.
 	AMD_HWRT8,	// Native AMD 8-wide format
 	VULKAN_RT,	// for reference: the GPU driver's own acceleration structure, through Vulkan ray queries
+	GPU_CWBVH4,	// 48-byte CWBVH-style 4-wide node, on BVH4_GPU's tree
 };
 
 class PrimitiveSet;

@@ -21,7 +21,7 @@ AccStruc::AccStruc( BVHLayout bvhLayout, BuildFlags bvhFlags )
 	if (layout == BVH4_WIVE) bvh = new BVH4_CPU();
 	if (layout == BVH8_WIVE) bvh = new BVH8_CPU();
 	if (layout == GPU_BVH) bvh = new BVH_GPU();
-	if (layout == GPU_BVH4) bvh = new BVH4_GPU();
+	if (layout == GPU_BVH4 || layout == GPU_CWBVH4) bvh = new BVH4_GPU(); // GPU_CWBVH4 converts from BVH4_GPU's tree
 	if (layout == CWBVH) bvh = new BVH8_CWBVH();
 	if (layout == AMD_HWRT) bvh = new BVH4_AMD_HW();
 	if (layout == AMD_HWRT8) bvh = new CWBVH8_AMD_HW();
@@ -101,6 +101,12 @@ AccStruc::AccStruc( BVHLayout bvhLayout, BuildFlags bvhFlags )
 	{
 		strncpy( desc, "4-wide GPU BVH", sizeof( desc ) );
 		strncpy( shrt, "GPUBVH4", sizeof( shrt ) );
+		break;
+	}
+	case GPU_CWBVH4:
+	{
+		strncpy( desc, "4-wide CWBVH 48B", sizeof( desc ) );
+		strncpy( shrt, "CW4", sizeof( shrt ) );
 		break;
 	}
 	case CWBVH:
@@ -305,6 +311,7 @@ BVHBase* AccStruc::Build( PrimitiveSet* prims )
 		break;
 	}
 	case GPU_BVH4:
+	case GPU_CWBVH4:
 	{
 		BVH4_GPU* accstruc = (BVH4_GPU*)bvh;
 		if (flags & BAKED) exit( 0 ); // deprecated
@@ -396,6 +403,7 @@ BVHBase* AccStruc::Build( PrimitiveSet* prims )
 	case BVH4_WIVE: ReportRotation( ((const BVH4_CPU*)bvh)->isOriented(), &((const BVH4_CPU*)bvh)->orientation[0] ); break;
 	case BVH8_WIVE: ReportRotation( ((const BVH8_CPU*)bvh)->isOriented(), &((const BVH8_CPU*)bvh)->orientation[0] ); break;
 	case GPU_BVH: ReportRotation( ((const BVH_GPU*)bvh)->isOriented(), &((const BVH_GPU*)bvh)->orientation[0] ); break;
+	case GPU_CWBVH4:
 	case GPU_BVH4: ReportRotation( ((const BVH4_GPU*)bvh)->isOriented(), &((const BVH4_GPU*)bvh)->orientation[0] ); break;
 	case CWBVH: ReportRotation( ((const BVH8_CWBVH*)bvh)->isOriented(), &((const BVH8_CWBVH*)bvh)->orientation[0] ); break;
 	default: break;
@@ -443,6 +451,7 @@ float AccStruc::SAHCost()
 	case BVH4_WIVE: return ((BVH4_CPU*)bvh)->bvh4.SAHCost();
 	case BVH8_WIVE: return ((BVH8_CPU*)bvh)->bvh8.SAHCost();
 	case GPU_BVH:return ((BVH_GPU*)bvh)->SAHCost();
+	case GPU_CWBVH4:
 	case GPU_BVH4: return ((BVH4_GPU*)bvh)->SAHCost();
 	case CWBVH: return ((BVH8_CWBVH*)bvh)->SAHCost();
 	case AMD_HWRT: return ((BVH4_AMD_HW*)bvh)->SAHCost();
@@ -490,6 +499,7 @@ float AccStruc::EPOCost()
 	case BVH4_WIVE: return ((BVH4_CPU*)bvh)->bvh4.bvh.EPOCost();
 	case BVH8_WIVE: return ((BVH8_CPU*)bvh)->bvh8.bvh.EPOCost();
 	case GPU_BVH:return ((BVH_GPU*)bvh)->bvh.EPOCost();
+	case GPU_CWBVH4:
 	case GPU_BVH4: return ((BVH4_GPU*)bvh)->bvh4.bvh.EPOCost();
 	case CWBVH: return ((BVH8_CWBVH*)bvh)->bvh8.bvh.EPOCost();
 	case AMD_HWRT: return ((BVH4_AMD_HW*)bvh)->bvh4.bvh.EPOCost();
@@ -588,6 +598,7 @@ float AccStruc::IntersectBatch( char* rayData, int rayCount )
 		break;
 	}
 	case GPU_BVH4:
+	case GPU_CWBVH4:
 	{
 		BVH4_GPU* accstruc = (BVH4_GPU*)bvh;
 		if (rayCount == 1)
@@ -767,6 +778,7 @@ void AccStruc::OcclusionBatch( char* rayData, int rayCount )
 		break;
 	}
 	case GPU_BVH4:
+	case GPU_CWBVH4:
 	{
 		BVH4_GPU* accstruc = (BVH4_GPU*)bvh;
 		for (int i = 0; i < rayCount; i++, rayData += 64) accstruc->IsOccluded( ((Ray*)rayData)[0] );

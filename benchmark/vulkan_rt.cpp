@@ -17,6 +17,7 @@
 #include <vector>
 
 extern FILE* csv;
+namespace tinybvh { extern float gpuWarmup; extern void (*gpuTimingHook)( int event, uint64_t value ); } // experiment.cpp
 
 namespace tinybvh
 {
@@ -478,11 +479,12 @@ float VulkanRT::Trace( const char* rayData, const int rayCount, const bool anyHi
 		vkCmdBindPipeline( cb, VK_PIPELINE_BIND_POINT_COMPUTE, anyHit ? pipeAny : pipeNearest );
 		vkCmdPushConstants( cb, pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof( pc ), &pc );
 	};
-	// warm up for 0.5 s of GPU time (laptop GPUs need that to reach full clocks; 20 short dispatches are not
+	// warm up for gpuWarmup (0.5 s) of GPU time (laptop GPUs need that to reach full clocks; 20 short dispatches are not
 	// enough), then 'runs' dispatches with a timestamp pair each; a barrier between dispatches keeps them apart
 	uint64_t ts[MAX_RUNS * 2];
 	VkCommandBuffer cb;
-	for (double warm = 0; warm < 0.5;)
+	if (gpuTimingHook) gpuTimingHook( 0, 0 );
+	for (double warm = 0; warm < gpuWarmup;)
 	{
 		cb = Begin();
 		Record( cb );
@@ -497,6 +499,7 @@ float VulkanRT::Trace( const char* rayData, const int rayCount, const bool anyHi
 	cb = Begin();
 	Record( cb );
 	vkCmdResetQueryPool( cb, queryPool, 0, R * 2 );
+	if (gpuTimingHook) gpuTimingHook( 1, (uint64_t)rayCount );
 	for (int i = 0; i < R; i++)
 	{
 		Barrier( cb );
@@ -508,6 +511,11 @@ float VulkanRT::Trace( const char* rayData, const int rayCount, const bool anyHi
 	VK_TRY( vkGetQueryPoolResults( device, queryPool, 0, R * 2, sizeof( ts ), ts, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT ) );
 	uint64_t fastest = ~0ull;
 	for (int i = 0; i < R; i++) fastest = tinybvh_min( fastest, (ts[i * 2 + 1] - ts[i * 2]) & timestampMask );
+	if (gpuTimingHook)
+	{
+		for (int i = 0; i < R; i++) gpuTimingHook( 2, (uint64_t)((double)((ts[i * 2 + 1] - ts[i * 2]) & timestampMask) * timestampPeriod) );
+		gpuTimingHook( 3, 0 );
+	}
 	if (hits)
 	{
 		Buf s = MakeBuf( (VkDeviceSize)rayCount * 16, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true );
