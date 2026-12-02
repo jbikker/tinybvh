@@ -220,28 +220,16 @@ TINYBVH_FORCEINLINE bool tinybvh_isnan( float f )
 }
 TINYBVH_FORCEINLINE float tinybvh_safercp( const float x )
 {
-#if 1
 	if (!(fabsf( x ) >= 1 / BVH_RCP_FAR)) return copysignf( BVH_RCP_FAR, x );
 	return 1 / x;
-#else
-	const float r = 1 / x;
-	if (!(fabsf( r ) <= BVH_RCP_FAR)) return copysignf( BVH_RCP_FAR, x );
-	return r;
-#endif
 }
 TINYBVH_FORCEINLINE double tinybvh_safercp( const double x )
 {
-#if 1
 	if (!(fabs( x ) >= 1 / BVH_DBL_RCP_FAR)) return copysign( BVH_DBL_RCP_FAR, x );
 	return 1 / x;
-#else
-	const double r = 1 / x;
-	if (!(fabs( r ) <= BVH_DBL_RCP_FAR)) return copysign( BVH_DBL_RCP_FAR, x );
-	return r;
-#endif
 }
 TINYBVH_FORCEINLINE bvhvec3 tinybvh_safercp( const bvhvec3 a ) { return bvhvec3( tinybvh_safercp( a.x ), tinybvh_safercp( a.y ), tinybvh_safercp( a.z ) ); }
-TINYBVH_FORCEINLINE bvhvec3 tinybvh_rcp( const bvhvec3 a ) { return tinybvh_safercp( a ); /* bvhvec3( 1.0f / a.x, 1.0f / a.y, 1.0f / a.z ); */ }
+TINYBVH_FORCEINLINE bvhvec3 tinybvh_rcp( const bvhvec3 a ) { return tinybvh_safercp( a ); }
 TINYBVH_FORCEINLINE float tinybvh_sqrf( const float x ) { return x * x; }
 TINYBVH_FORCEINLINE float tinybvh_fma( const float a, const float b, const float c ) // Madmann91
 {
@@ -2551,8 +2539,8 @@ TEMPLATED void BVH<Float, Index>::Build( const Slice& vertices, const Index* ind
 	else if (simd) BuildSIMD( vertices, indices, prims );
 	// fall-back / reference builder.
 	else PrepareBuild( vertices, indices, prims ), Build();
-	// keepSplitting leaves nothing for SplitLeafs to do; record the size the build guarantees. Only
-	// the SBVH builder honours hqLeafPrims, so it is an upper bound for the others - never a lie.
+	// keepSplitting leaves nothing for SplitLeafs to do; record the size the build guarantees. SBVH,
+	// binned SIMD and reference builders stop at hqLeafPrims; the others split further: a bound.
 	leafsSplit = settings.keepSplitting ? tinybvh_max( (Index)1, (Index)hqLeafPrims ) : 0;
 	if (settings.postOptimize) Optimize( settings.optimizeIterations ); // moves whole subtrees: leaves, and leafsSplit, are unchanged.
 }
@@ -2608,7 +2596,7 @@ TEMPLATED template <typename F> void BVH<Float, Index>::BuildFromBounds( const I
 	}
 	newNodePtr = 2;
 	Build();
-	leafsSplit = settings.keepSplitting ? 1 : 0;
+	leafsSplit = settings.keepSplitting ? tinybvh_max( (Index)1, (Index)hqLeafPrims ) : 0; // the reference builder stops at hqLeafPrims
 }
 
 // Greedy maximum matching on the 'shares an edge and stays compact' graph, triangles with the fewest
@@ -3179,8 +3167,10 @@ TEMPLATED void BVH<Float, Index>::Build( Index nodeIdx, uint32_t depth )
 		{
 			BVHNode& node = bvhNode[nodeIdx];
 			if (node.triCount < 2) break; // a single primitive is always a leaf.
+			// keepSplitting forces splits down to hqLeafPrims, if set; below it, SAH decides.
+			const bool force = settings.keepSplitting && (hqLeafPrims == 0 || node.triCount > (Index)hqLeafPrims);
 			const Float SA = node.SurfaceArea();
-			if (SA == 0 && !settings.keepSplitting) break; // can't split an infinitely small node.
+			if (SA == 0 && !force) break; // can't split an infinitely small node.
 			// find optimal object split
 			Vec3 binMin[3][BVHBINS], binMax[3][BVHBINS];
 			for (uint32_t a = 0; a < 3; a++) for (uint32_t i = 0; i < BVHBINS; i++)
@@ -3244,7 +3234,7 @@ TEMPLATED void BVH<Float, Index>::Build( Index nodeIdx, uint32_t depth )
 			bool forced = false;
 			if (!found || splitCost >= noSplitCost)
 			{
-				if (!settings.keepSplitting)
+				if (!force)
 				{
 				#ifdef _DEBUG
 					if (node.triCount > 512) fprintf( stderr, "failed to split large node (%llu tris).\n", (unsigned long long)node.triCount );
@@ -3266,7 +3256,7 @@ TEMPLATED void BVH<Float, Index>::Build( Index nodeIdx, uint32_t depth )
 					if ((uint32_t)bi <= bestPos) src++; else tinybvh_swap( primIdx[src], primIdx[--j] );
 				}
 				leftCount = src - node.leftFirst, rightCount = node.triCount - leftCount;
-				forced = (leftCount == 0 || rightCount == 0) && settings.keepSplitting;
+				forced = (leftCount == 0 || rightCount == 0) && force;
 			}
 			if (forced) // no usable SAH split: split the node down the middle instead.
 				leftCount = ForcedSplit( node, bestLMin, bestLMax, bestRMin, bestRMax ),
