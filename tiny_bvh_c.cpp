@@ -655,34 +655,33 @@ tbvh_result tbvh_get_build_settings( const tbvh_bvh* h, tbvh_build_settings* s )
 // API: building
 // ============================================================================
 
-tbvh_result tbvh_build( tbvh_bvh* h, const tbvh_geometry* g, const tbvh_quality q )
+namespace {
+template <class G, class Real> tbvh_result BuildPrecision( tbvh_bvh* h, const G* g, const tbvh_quality q, const char* fn )
 {
-	if (!Valid( h )) return BadHandle( h, "tbvh_build" );
-	if (IsDouble( h->layout )) return Fail( TBVH_ERROR_WRONG_PRECISION, "tbvh_build: double precision layout; use tbvh_buildd" );
-	if (const tbvh_result r = CheckGeometry<tbvh_geometry, float>( g, "tbvh_build" )) return r;
+	if (const tbvh_result r = CheckGeometry<G, Real>( g, fn )) return r;
 	TBVH_TRY
 	return Visit( h, [&]( auto& o ) -> tbvh_result
 	{
 		using T = std::decay_t<decltype(o)>;
-		if constexpr (std::is_same_v<RealOf<T>, float>) return BuildTriangles( o, *g, q );
+		if constexpr (std::is_same_v<RealOf<T>, Real>) return BuildTriangles( o, *g, q );
 		else return TBVH_ERROR_WRONG_PRECISION;
 	} );
 	TBVH_CATCH_MUTATING( h )
+}
+} // namespace
+
+tbvh_result tbvh_build( tbvh_bvh* h, const tbvh_geometry* g, const tbvh_quality q )
+{
+	if (!Valid( h )) return BadHandle( h, "tbvh_build" );
+	if (IsDouble( h->layout )) return Fail( TBVH_ERROR_WRONG_PRECISION, "tbvh_build: double precision layout; use tbvh_buildd" );
+	return BuildPrecision<tbvh_geometry, float>( h, g, q, "tbvh_build" );
 }
 
 tbvh_result tbvh_buildd( tbvh_bvh* h, const tbvh_geometryd* g, const tbvh_quality q )
 {
 	if (!Valid( h )) return BadHandle( h, "tbvh_buildd" );
 	if (!IsDouble( h->layout )) return Fail( TBVH_ERROR_WRONG_PRECISION, "tbvh_buildd: single precision layout; use tbvh_build" );
-	if (const tbvh_result r = CheckGeometry<tbvh_geometryd, double>( g, "tbvh_buildd" )) return r;
-	TBVH_TRY
-	return Visit( h, [&]( auto& o ) -> tbvh_result
-	{
-		using T = std::decay_t<decltype(o)>;
-		if constexpr (std::is_same_v<RealOf<T>, double>) return BuildTriangles( o, *g, q );
-		else return TBVH_ERROR_WRONG_PRECISION;
-	} );
-	TBVH_CATCH_MUTATING( h )
+	return BuildPrecision<tbvh_geometryd, double>( h, g, q, "tbvh_buildd" );
 }
 
 tbvh_result tbvh_set_custom_geometry( tbvh_bvh* h, tbvh_intersect_fn intersect, tbvh_occluded_fn occluded, void* userdata )
