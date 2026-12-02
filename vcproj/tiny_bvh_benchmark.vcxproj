@@ -20,6 +20,7 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="..\benchmark\acc_struc.h" />
+    <ClInclude Include="..\benchmark\cwbvh4_scratch.h" />
     <ClInclude Include="..\benchmark\experiment.h" />
     <ClInclude Include="..\benchmark\headers.h" />
     <ClInclude Include="..\benchmark\primitive_set.h" />
