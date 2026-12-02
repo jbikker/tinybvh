@@ -1738,6 +1738,8 @@ protected:
 	using Base::AlignedFree;
 	using Base::CopyBasePropertiesFrom;
 	using Base::PassSettingsTo;
+	using Base::IntersectTri;
+	using Base::TriOccludes;
 public:
 	// the compressed nodes, the LUT and the k-DOP projections are single precision.
 	static_assert( sizeof( Float ) == 4, "BVH_DOBB supports single precision only." );
