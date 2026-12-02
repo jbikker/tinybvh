@@ -1296,12 +1296,11 @@ static bool RefsAny( const std::string& code, const std::set<std::string>& names
 
 static int LineOf( const std::string& t, size_t p ) { return (int)std::count( t.begin(), t.begin() + p, '\n' ) + 1; }
 
-// 'if (...) return ...;' on one line: a dispatch on the layout of a BLAS, removable on its own.
+// 'if (...) statement;' on one line: a dispatch on the layout of a BLAS, removable on its own.
 static bool IsDispatchLine( const std::string& code )
 {
 	const std::string c = Trim( code );
-	return StartsWith( c, "if" ) && (c.size() > 2 && (c[2] == ' ' || c[2] == '(')) && HasWord( c, "return" ) && !c.empty() && c.back() == ';' &&
-		std::count( c.begin(), c.end(), '{' ) == 0;
+	return StartsWith( c, "if" ) && (c.size() > 2 && (c[2] == ' ' || c[2] == '(')) && c.back() == ';' && std::count( c.begin(), c.end(), '{' ) == 0;
 }
 
 struct RemovalPlan
@@ -1317,6 +1316,7 @@ static void RemoveCode( std::string& t, RemovalPlan& plan, std::string& log )
 {
 	if (plan.classes.empty() && plan.members.empty() && plan.classMembers.empty() && plan.macros.empty()) return;
 	int removedEnt = 0, removedMem = 0, removedLines = 0;
+	std::set<std::string> wholeMembers; // members that rule 4 removed whole
 	for (int iter = 0; iter < 32; iter++)
 	{
 		std::vector<Item> items = Scan( t, 0, t.size(), false );
@@ -1379,10 +1379,17 @@ static void RemoveCode( std::string& t, RemovalPlan& plan, std::string& log )
 			}
 			log += "  also removed " + (en.name.empty() ? "'" + en.item.head.substr( 0, 70 ) + "'" : (en.owner.empty() ? en.name : en.owner + "::" + en.name)) +
 				" (line " + std::to_string( LineOf( t, it.b ) ) + "), which uses " + why + "\n";
+			if (en.kind == EK_MEMBERDEF && !en.name.empty()) wholeMembers.insert( en.name );
 			drop( "reference" );
 		}
 		if (edits.empty()) break;
 		ApplyEdits( t, edits );
+	}
+	const std::string code = CodeOnly( t );
+	for (const auto& n : wholeMembers)
+	{
+		const size_t p = FindWord( code, n );
+		if (p != std::string::npos) log += "  warning: " + n + " was removed whole, but is still named at line " + std::to_string( LineOf( code, p ) ) + "\n";
 	}
 	log += "removed " + std::to_string( removedEnt ) + " declarations and definitions, " + std::to_string( removedMem ) +
 		" class members and " + std::to_string( removedLines ) + " dispatch lines\n";
@@ -1714,7 +1721,7 @@ static bool ReplaceLine( std::string& t, const std::string& fragment, const std:
 struct Rewrite { const char* when; const char* line; const char* with; bool optional; }; // with == 0: delete the line
 static const Rewrite kRewrites[] = {
 	// ray bundles: the packet tracers serve both a TLAS and a BVH4_CPU BLAS
-	{ "BVH4_CPU", "const BVH4_CPU* blas4 = bvh->layout == LAYOUT_BVH4_CPU ? (const BVH4_CPU*)bvh : 0;", 0, false },
+	{ "BVH4_CPU", "const BVH4_CPU* blas4 = bvh->layout == LAYOUT_BVH4_CPU && !((const BVH4_CPU*)bvh)->isOriented() ? (const BVH4_CPU*)bvh : 0; // oriented: per ray", 0, false },
 	{ "BVH4_CPU", "if (!tlas && !blas4) return tinybvh_packets_per_ray( bvh, b, pk, n );", "if (!tlas) return tinybvh_packets_per_ray( bvh, b, pk, n );", false },
 	{ "BVH4_CPU", "if (!tlas && !blas4) return tinybvh_packets_occluded_per_ray( bvh, b, pk, n );", "if (!tlas) return tinybvh_packets_occluded_per_ray( bvh, b, pk, n );", false },
 	{ "BVH4_CPU", "else OCTANT_DISPATCH_BUNDLE( tinybvh_bundle_bvh4, o, *blas4, b, bucket[o], bn[o] )", 0, false },
