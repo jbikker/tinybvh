@@ -531,7 +531,8 @@ TBVH_API tbvh_result tbvh_get_sah_cost( const tbvh_bvh* bvh, double* cost );
    TBVH_LAYOUT_BVH4_GPU:       NODES (16-byte blocks: nodes and leaf triangles)
    TBVH_LAYOUT_BVH8_CWBVH:     NODES, TRIANGLES (16-byte blocks)
    TBVH_LAYOUT_*_AMD_HW:       NODES (16-byte blocks, hardware node format)
-   TBVH_LAYOUT_BVH_DOBB:       NODES (80-byte nodes), PRIM_INDICES */
+   TBVH_LAYOUT_BVH_DOBB:       NODES (80-byte nodes), TRIANGLES (v2 - v0, v1 - v0, v0 as
+                               float4; v0.w holds the primitive index) */
 typedef enum tbvh_buffer
 {
 	TBVH_BUFFER_NODES = 0,

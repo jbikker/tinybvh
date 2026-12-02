@@ -1809,9 +1809,8 @@ public:
 private:
 	BVH_DOBB& operator=( const BVH_DOBB& ) = default;
 	void Quadify();
-	void CalcLeafKDop( const typename MBVH8::MBVHNode& leafNode, DOBBSidebandData& leafSidebandEntry ) const;
-	void CalcInternalKDop( const typename MBVH8::MBVHNode& internalNode, const DOBBSidebandData* sideband, DOBBSidebandData& internalSidebandEntry ) const;
-	void ReprojectExtents( const DOBBSidebandData& childSidebandEntry, const uint8_t candidateRotationIdx, const bvhvec3 ( &rotatedAxes )[6], bvhvec3& childMinPoint, bvhvec3& childMaxPoint ) const;
+	void CalcKDop( const Index nodeIdx, DOBBSidebandData* sideband ) const;
+	void ChildBoxes( const typename MBVH8::MBVHNode& node, const DOBBSidebandData* sideband, const uint8_t rotationIdx, bvhvec3* childMinPoint, bvhvec3* childMaxPoint ) const;
 	void QuantizeNode( BVHNode& node, const bvhvec3* childMinPoint, const bvhvec3* childMaxPoint, const uint32_t childCount ) const;
 	void UpdateTriangleData( const Index* totalTriIndices, const uint32_t totalTriCount );
 	static void CalcBasisVectorsFromTri( const bvhvec3* triVerts, bvhvec3& a0, bvhvec3& a1, bvhvec3& a2 );
@@ -2026,6 +2025,11 @@ public:
 	// A VoxelSet can only be a BLAS in a single precision TLAS.
 	TEMPLATED int32_t Intersect( impl::Ray<Float, Index>& ) const;
 	TEMPLATED bool IsOccluded( const impl::Ray<Float, Index>& ) const;
+	// read-only access to the three levels, e.g. for a GPU upload
+	const uint32_t* GetTopGrid() const { return topGrid; } // (objectDim / 32)^3 bits
+	const uint32_t* GetGrid() const { return grid; } // (objectDim / 8)^3 brick indices, 0: empty
+	const uint32_t* GetBricks() const { return brick; } // 8^3 voxels per brick; brick 0 is unused
+	uint32_t GetUsedBricks() const { return freeBrickPtr; } // including the unused brick 0
 private:
 	bool Setup3DDDA( const Ray& ray, const bvhvec3& Dsign, DDAState& state, const bvhint3& step, bvhvec3& tdelta, float& t ) const;
 	// lowest level: 1 32-bit value per voxel
@@ -7547,22 +7551,9 @@ TEMPLATED void BVH_DOBB<Float, Index>::Refit()
 	BVH_FATAL_ERROR_IF( bvh8.usedNodes == 0, "BVH_DOBB::Refit( .. ), the source MBVH is gone." );
 	BVH_FATAL_ERROR_IF( !bvh8.bvh.verts, "BVH_DOBB::Refit( .. ), no vertex data." );
 	BVH_FATAL_ERROR_IF( dobbTris == 0, "BVH_DOBB::Refit(), no triangle data; call Build or ConvertFrom first." );
-	// proxy k-DOPs, per MBVH node
+	// pass 1: proxy k-DOPs, per MBVH node
 	DOBBSidebandData* sideband = (DOBBSidebandData*)AlignedAlloc( bvh8.usedNodes * sizeof( DOBBSidebandData ) );
-	const DOBB_LUT& lut = GetLUT();
-	// pass 1: bottom-up; a child always has a higher index than its parent.
-	for (int64_t nodeIdx = (int64_t)bvh8.usedNodes - 1; nodeIdx >= 0; nodeIdx--)
-	{
-		// start from an empty k-DOP
-		for (uint32_t axisIdx = 0; axisIdx < DOBB_AXIS_COUNT; axisIdx++)
-		{
-			sideband[nodeIdx].kDopPosExtents[axisIdx] = -BVH_FAR;
-			sideband[nodeIdx].kDopNegExtents[axisIdx] = BVH_FAR;
-		}
-		const typename MBVH8::MBVHNode& currNode = bvh8.mbvhNode[nodeIdx];
-		if (currNode.isLeaf()) CalcLeafKDop( currNode, sideband[nodeIdx] );
-		else CalcInternalKDop( currNode, sideband, sideband[nodeIdx] );
-	}
+	for (int64_t nodeIdx = (int64_t)bvh8.usedNodes - 1; nodeIdx >= 0; nodeIdx--) CalcKDop( (Index)nodeIdx, sideband );
 	// pass 2: top-down. Reproject the k-DOPs into each node's stored frame and requantize.
 	Index stackBvhNodes[DOBB_STACK_SIZE], stackDobbNodes[DOBB_STACK_SIZE];
 	stackBvhNodes[0] = 0, stackDobbNodes[0] = 0;
@@ -7571,32 +7562,10 @@ TEMPLATED void BVH_DOBB<Float, Index>::Refit()
 	{
 		// pop the next (MBVH node, DOBB node) pair
 		stackIdx--;
-		const Index currBvhIdx = stackBvhNodes[stackIdx], currDobbIdx = stackDobbNodes[stackIdx];
-		const typename MBVH8::MBVHNode& currBvhNode = bvh8.mbvhNode[currBvhIdx];
-		BVHNode& currDobbNode = dobbNode[currDobbIdx];
-		// child boxes in the node's stored frame
-		const uint8_t rotationIdx = currDobbNode.Rotation();
+		const typename MBVH8::MBVHNode& currBvhNode = bvh8.mbvhNode[stackBvhNodes[stackIdx]];
+		BVHNode& currDobbNode = dobbNode[stackDobbNodes[stackIdx]];
 		bvhvec3 childMinPoint[8], childMaxPoint[8];
-		if (rotationIdx != DOBB_AABB_ROTATION)
-		{
-			const DOBB_LUT::Mat3f rotation = lut.GetRawEntry( rotationIdx );
-			const bvhvec3 rotatedAxes[6] = {
-				rotation.Column( 0 ), -rotation.Column( 0 ),
-				rotation.Column( 1 ), -rotation.Column( 1 ),
-				rotation.Column( 2 ), -rotation.Column( 2 )
-			};
-			// reproject the children's k-DOPs onto the signed axes of the frame
-			for (uint32_t childIdx = 0; childIdx < currBvhNode.childCount; childIdx++)
-				ReprojectExtents( sideband[currBvhNode.child[childIdx]], rotationIdx, rotatedAxes, childMinPoint[childIdx], childMaxPoint[childIdx] );
-		}
-		else for (uint32_t childIdx = 0; childIdx < currBvhNode.childCount; childIdx++)
-		{
-			// unrotated: the child boxes are the AABB part of the k-DOPs
-			const float* childNegExtents = sideband[currBvhNode.child[childIdx]].kDopNegExtents;
-			const float* childPosExtents = sideband[currBvhNode.child[childIdx]].kDopPosExtents;
-			childMinPoint[childIdx] = bvhvec3( childNegExtents[0], childNegExtents[1], childNegExtents[2] );
-			childMaxPoint[childIdx] = bvhvec3( childPosExtents[0], childPosExtents[1], childPosExtents[2] );
-		}
+		ChildBoxes( currBvhNode, sideband, currDobbNode.Rotation(), childMinPoint, childMaxPoint );
 		// quantization grid and quantized child bounds; slots, child base and rotation stay as they are
 		QuantizeNode( currDobbNode, childMinPoint, childMaxPoint, currBvhNode.childCount );
 		// interior children: their DOBB nodes follow the child base in slot order
@@ -7620,42 +7589,15 @@ TEMPLATED void BVH_DOBB<Float, Index>::Refit()
 
 TEMPLATED bool BVH_DOBB<Float, Index>::Save( const char* fileName )
 {
-	std::fstream s{ fileName, s.binary | s.out };
-	if (!s) return false;
-	const uint32_t header = this->CacheHeader();
-	s.write( (char*)&header, sizeof( uint32_t ) );
-	s.write( (char*)&triCount, sizeof( Index ) );
-	s.write( (char*)this, sizeof( BVH_DOBB ) );
-	s.write( (char*)dobbNode, (size_t)usedNodes * sizeof( BVHNode ) );
-	s.write( (char*)dobbTris, (size_t)usedTriBlocks * 16 );
-	// write errors may only surface when the stream is flushed
-	s.close();
-	return !s.fail();
+	return this->SaveCache( fileName, *this, dobbNode, (size_t)usedNodes * sizeof( BVHNode ), dobbTris, (size_t)usedTriBlocks * 16 );
 }
 
 TEMPLATED bool BVH_DOBB<Float, Index>::Load( const char* fileName, const Index expectedTris )
 {
-	// open file and check contents
 	std::fstream s{ fileName, s.binary | s.in };
-	if (!s) return false;
-	BVHContext tmp = context;
-	uint32_t header;
-	Index fileTriCount;
-	s.read( (char*)&header, sizeof( uint32_t ) );
-	if (header != this->CacheHeader()) return false;
-	s.read( (char*)&fileTriCount, sizeof( Index ) );
-	if (fileTriCount != expectedTris) return false;
-	// all checks passed: release what *this holds, then overwrite it with the file's image.
-	uint32_t* opmapKeep = this->opmap, opmapNKeep = this->opmapN; // opacity maps are caller-owned; keep what was set.
-	*this = BVH_DOBB( tmp );
-	s.read( (char*)this, sizeof( BVH_DOBB ) );
-	context = tmp; // can't load context; function pointers will differ.
-	this->opmap = opmapKeep, this->opmapN = opmapNKeep;
-	dobbNode = (BVHNode*)AlignedAlloc( (size_t)usedNodes * sizeof( BVHNode ) );
-	dobbTris = (bvhvec4*)AlignedAlloc( (size_t)usedTriBlocks * 16 );
-	allocatedNodes = usedNodes, allocatedTriBlocks = usedTriBlocks;
-	s.read( (char*)dobbNode, (size_t)usedNodes * sizeof( BVHNode ) );
-	s.read( (char*)dobbTris, (size_t)usedTriBlocks * 16 );
+	if (!this->LoadCache( s, *this, expectedTris )) return false;
+	this->ReadCacheBlock( s, dobbNode, (size_t)usedNodes * sizeof( BVHNode ) ), allocatedNodes = usedNodes;
+	this->ReadCacheBlock( s, dobbTris, (size_t)usedTriBlocks * 16 ), allocatedTriBlocks = usedTriBlocks;
 	bvh8.DropReference( context ); // holds raw file data: reset, don't free.
 	ownBVH8 = true, refittable = false;
 	return true;
@@ -7695,11 +7637,7 @@ TEMPLATED void BVH_DOBB<Float, Index>::ConvertFrom( const MBVH8& original )
 	// pass 1: bottom-up; a child always has a higher index than its parent.
 	for (int64_t nodeIdx = (int64_t)bvh8.usedNodes - 1; nodeIdx >= 0; nodeIdx--)
 	{
-		for (uint32_t axisIdx = 0; axisIdx < DOBB_AXIS_COUNT; axisIdx++)
-		{
-			sideband[nodeIdx].kDopPosExtents[axisIdx] = -BVH_FAR;
-			sideband[nodeIdx].kDopNegExtents[axisIdx] = BVH_FAR;
-		}
+		CalcKDop( (Index)nodeIdx, sideband );
 		const typename MBVH8::MBVHNode& currNode = bvh8.mbvhNode[nodeIdx];
 		if (currNode.isLeaf())
 		{
@@ -7762,14 +7700,10 @@ TEMPLATED void BVH_DOBB<Float, Index>::ConvertFrom( const MBVH8& original )
 			}
 			// best rotation candidate for the leaf frame
 			sideband[nodeIdx].rotation = lut.GetRotationForBasis( { a0, a1, a2 } );
-			// calculate proxy k-DOP for leaf node
-			CalcLeafKDop( currNode, sideband[nodeIdx] );
 			continue;
 		}
 		// internal node
 		nodesNeeded++;
-		// calculate proxy k-DOP for internal node
-		CalcInternalKDop( currNode, sideband, sideband[nodeIdx] );
 		// candidate rotation: that of the child with the largest AABB surface area
 		float AABBSAMax = 0.0f;
 		uint8_t candidateRotationIdx = 0;
@@ -7811,45 +7745,25 @@ TEMPLATED void BVH_DOBB<Float, Index>::ConvertFrom( const MBVH8& original )
 		const typename MBVH8::MBVHNode& currBvhNode = bvh8.mbvhNode[currBvhIdx];
 		BVHNode& currDobbNode = dobbNode[currDobbIdx];
 		memset( &currDobbNode, 0, sizeof( BVHNode ) );
-		// signed axes of the candidate frame
-		const uint8_t candidateRotationIdx = sideband[currBvhIdx].rotation;
-		const DOBB_LUT::Mat3f candidateRotation = lut.GetRawEntry( candidateRotationIdx );
-		const bvhvec3 rotatedAxes[6] = {
-			candidateRotation.Column( 0 ), -candidateRotation.Column( 0 ),
-			candidateRotation.Column( 1 ), -candidateRotation.Column( 1 ),
-			candidateRotation.Column( 2 ), -candidateRotation.Column( 2 )
-		};
-		bool hasLeafSlot = false;
 		// child boxes in the candidate frame, and their summed surface area
-		float DOBBSASum = 0.0f;
+		const uint8_t candidateRotationIdx = sideband[currBvhIdx].rotation;
 		bvhvec3 childMinPoint[8], childMaxPoint[8];
+		ChildBoxes( currBvhNode, sideband, candidateRotationIdx, childMinPoint, childMaxPoint );
+		bool hasLeafSlot = false;
+		float DOBBSASum = 0.0f;
 		for (uint32_t childIdx = 0; childIdx < currBvhNode.childCount; childIdx++)
 		{
-			const Index currChildIdx = currBvhNode.child[childIdx];
-			// reproject the child's extents onto the candidate orientation frame
-			ReprojectExtents( sideband[currChildIdx], candidateRotationIdx, rotatedAxes, childMinPoint[childIdx], childMaxPoint[childIdx] );
-			// calculate DOBBSA and hasLeafSlot
 			const float a = childMaxPoint[childIdx].x - childMinPoint[childIdx].x;
 			const float b = childMaxPoint[childIdx].y - childMinPoint[childIdx].y;
 			const float c = childMaxPoint[childIdx].z - childMinPoint[childIdx].z;
 			DOBBSASum += 2 * (a * b + a * c + b * c);
-			if (bvh8.mbvhNode[currChildIdx].isLeaf()) hasLeafSlot = true;
+			if (bvh8.mbvhNode[currBvhNode.child[childIdx]].isLeaf()) hasLeafSlot = true;
 		}
 		// rotation decision; without rotation, the child boxes are their exact AABBs
-		uint8_t chosenRotation;
 		const bool shouldBeAABB = forceInternalAABB && !hasLeafSlot;
-		if (!shouldBeAABB && DOBBSASum < DOBB_ALPHA * sideband[currBvhIdx].AABBSASum) chosenRotation = candidateRotationIdx;
-		else
-		{
-			chosenRotation = DOBB_AABB_ROTATION;
-			for (uint32_t childIdx = 0; childIdx < currBvhNode.childCount; childIdx++)
-			{
-				const float* childNegExtents = sideband[currBvhNode.child[childIdx]].kDopNegExtents;
-				const float* childPosExtents = sideband[currBvhNode.child[childIdx]].kDopPosExtents;
-				childMinPoint[childIdx] = bvhvec3( childNegExtents[0], childNegExtents[1], childNegExtents[2] );
-				childMaxPoint[childIdx] = bvhvec3( childPosExtents[0], childPosExtents[1], childPosExtents[2] );
-			}
-		}
+		const bool rotate = !shouldBeAABB && DOBBSASum < DOBB_ALPHA * sideband[currBvhIdx].AABBSASum;
+		const uint8_t chosenRotation = rotate ? candidateRotationIdx : (uint8_t)DOBB_AABB_ROTATION;
+		if (!rotate) ChildBoxes( currBvhNode, sideband, DOBB_AABB_ROTATION, childMinPoint, childMaxPoint );
 		// quantization grid and quantized child bounds
 		QuantizeNode( currDobbNode, childMinPoint, childMaxPoint, currBvhNode.childCount );
 		// fill the slots: interior children or leaf triangles
@@ -7884,37 +7798,33 @@ TEMPLATED void BVH_DOBB<Float, Index>::ConvertFrom( const MBVH8& original )
 	// cleanup
 	AlignedFree( triPrim );
 	AlignedFree( sideband );
-	sideband = 0;
 }
 
-TEMPLATED void BVH_DOBB<Float, Index>::CalcLeafKDop( const typename MBVH8::MBVHNode& leafNode, DOBBSidebandData& leafSidebandEntry ) const
+// proxy k-DOP of one MBVH node: a leaf's over its vertices, an interior node's over its children (done first).
+TEMPLATED void BVH_DOBB<Float, Index>::CalcKDop( const Index nodeIdx, DOBBSidebandData* sideband ) const
 {
-	// proxy k-DOP, to propagate upwards: over every vertex of every triangle in the leaf
-	for (Index triIdx = 0; triIdx < leafNode.triCount; triIdx++)
+	DOBBSidebandData& entry = sideband[nodeIdx];
+	for (uint32_t axisIdx = 0; axisIdx < DOBB_AXIS_COUNT; axisIdx++) entry.kDopPosExtents[axisIdx] = -BVH_FAR, entry.kDopNegExtents[axisIdx] = BVH_FAR;
+	const typename MBVH8::MBVHNode& node = bvh8.mbvhNode[nodeIdx];
+	if (node.isLeaf()) for (Index triIdx = 0; triIdx < node.triCount; triIdx++)
 	{
 		Index i0, i1, i2; // for GET_PRIM_INDICES_I0_I1_I2
-		GET_PRIM_INDICES_I0_I1_I2( bvh8.bvh, bvh8.bvh.primIdx[leafNode.firstTri + triIdx] );
+		GET_PRIM_INDICES_I0_I1_I2( bvh8.bvh, bvh8.bvh.primIdx[node.firstTri + triIdx] );
 		const bvhvec3 triVerts[3] = { bvh8.bvh.verts[i0], bvh8.bvh.verts[i1], bvh8.bvh.verts[i2] };
-		for (uint32_t vertIdx = 0; vertIdx < 3; vertIdx++)
-			for (uint32_t axisIdx = 0; axisIdx < DOBB_AXIS_COUNT; axisIdx++)
+		for (uint32_t vertIdx = 0; vertIdx < 3; vertIdx++) for (uint32_t axisIdx = 0; axisIdx < DOBB_AXIS_COUNT; axisIdx++)
 			{
 				const float projection = tinybvh_dot( DOBB_LUT::proxyKDopAxes[axisIdx], triVerts[vertIdx] );
-				leafSidebandEntry.kDopNegExtents[axisIdx] = tinybvh_min( projection, leafSidebandEntry.kDopNegExtents[axisIdx] );
-				leafSidebandEntry.kDopPosExtents[axisIdx] = tinybvh_max( projection, leafSidebandEntry.kDopPosExtents[axisIdx] );
+			entry.kDopNegExtents[axisIdx] = tinybvh_min( projection, entry.kDopNegExtents[axisIdx] );
+			entry.kDopPosExtents[axisIdx] = tinybvh_max( projection, entry.kDopPosExtents[axisIdx] );
 			}
 	}
-}
-
-TEMPLATED void BVH_DOBB<Float, Index>::CalcInternalKDop( const typename MBVH8::MBVHNode& internalNode, const DOBBSidebandData* sideband, DOBBSidebandData& internalSidebandEntry ) const
-{
-	// k-DOP: union of the children's k-DOPs
-	for (uint32_t childIdx = 0; childIdx < internalNode.childCount; childIdx++)
+	else for (uint32_t childIdx = 0; childIdx < node.childCount; childIdx++)
 	{
-		const DOBBSidebandData& currChildSidebandEntry = sideband[internalNode.child[childIdx]];
+		const DOBBSidebandData& child = sideband[node.child[childIdx]];
 		for (uint32_t axisIdx = 0; axisIdx < DOBB_AXIS_COUNT; axisIdx++)
 		{
-			internalSidebandEntry.kDopNegExtents[axisIdx] = tinybvh_min( currChildSidebandEntry.kDopNegExtents[axisIdx], internalSidebandEntry.kDopNegExtents[axisIdx] );
-			internalSidebandEntry.kDopPosExtents[axisIdx] = tinybvh_max( currChildSidebandEntry.kDopPosExtents[axisIdx], internalSidebandEntry.kDopPosExtents[axisIdx] );
+			entry.kDopNegExtents[axisIdx] = tinybvh_min( child.kDopNegExtents[axisIdx], entry.kDopNegExtents[axisIdx] );
+			entry.kDopPosExtents[axisIdx] = tinybvh_max( child.kDopPosExtents[axisIdx], entry.kDopPosExtents[axisIdx] );
 		}
 	}
 }
@@ -7941,21 +7851,41 @@ TEMPLATED void BVH_DOBB<Float, Index>::CalcBasisVectorsFromTri( const bvhvec3* t
 	a1 = tinybvh_normalize( tinybvh_cross( a2, a0 ) ); // normalized for safety
 }
 
-TEMPLATED void BVH_DOBB<Float, Index>::ReprojectExtents( const DOBBSidebandData& childSidebandEntry, const uint8_t candidateRotationIdx, const bvhvec3( &rotatedAxes )[6], bvhvec3& childMinPoint, bvhvec3& childMaxPoint ) const
+// child boxes of an MBVH node in the frame of rotationIdx, from the children's k-DOPs; for
+// DOBB_AABB_ROTATION, the AABB part of the k-DOPs.
+TEMPLATED void BVH_DOBB<Float, Index>::ChildBoxes( const typename MBVH8::MBVHNode& node, const DOBBSidebandData* sideband, const uint8_t rotationIdx, bvhvec3* childMinPoint, bvhvec3* childMaxPoint ) const
 {
-	float rotatedAxesExtents[6];
+	if (rotationIdx == DOBB_AABB_ROTATION)
+	{
+		for (uint32_t childIdx = 0; childIdx < node.childCount; childIdx++)
+		{
+			const DOBBSidebandData& child = sideband[node.child[childIdx]];
+			childMinPoint[childIdx] = bvhvec3( child.kDopNegExtents[0], child.kDopNegExtents[1], child.kDopNegExtents[2] );
+			childMaxPoint[childIdx] = bvhvec3( child.kDopPosExtents[0], child.kDopPosExtents[1], child.kDopPosExtents[2] );
+		}
+		return;
+	}
 	const DOBB_LUT& lut = GetLUT();
-	// reproject the child's k-DOP onto each signed axis of the candidate frame
+	const DOBB_LUT::Mat3f rotation = lut.GetRawEntry( rotationIdx );
+	const bvhvec3 rotatedAxes[6] = {
+		rotation.Column( 0 ), -rotation.Column( 0 ),
+		rotation.Column( 1 ), -rotation.Column( 1 ),
+		rotation.Column( 2 ), -rotation.Column( 2 )
+	};
+	for (uint32_t childIdx = 0; childIdx < node.childCount; childIdx++)
+	{
+		const float* childNegExtents = sideband[node.child[childIdx]].kDopNegExtents;
+		const float* childPosExtents = sideband[node.child[childIdx]].kDopPosExtents;
+		// reproject the child's k-DOP onto each signed axis of the frame
+	float rotatedAxesExtents[6];
 	for (uint32_t rotatedAxesIdx = 0; rotatedAxesIdx < 6; rotatedAxesIdx++)
 	{
-		const DOBB_LUT::ReprojectionEntry& reprojection = lut.reprojectionLUT[candidateRotationIdx][rotatedAxesIdx];
+			const DOBB_LUT::ReprojectionEntry& reprojection = lut.reprojectionLUT[rotationIdx][rotatedAxesIdx];
 		// normals of the selected planes
 		const bvhvec3 v0 = DOBB_LUT::proxyKDopAxes[reprojection.axisIdx[0]] * (float)reprojection.sign[0];
 		const bvhvec3 v1 = DOBB_LUT::proxyKDopAxes[reprojection.axisIdx[1]] * (float)reprojection.sign[1];
 		const bvhvec3 v2 = DOBB_LUT::proxyKDopAxes[reprojection.axisIdx[2]] * (float)reprojection.sign[2];
 		// distances of the selected planes
-		const float* childNegExtents = childSidebandEntry.kDopNegExtents;
-		const float* childPosExtents = childSidebandEntry.kDopPosExtents;
 		const float h0 = reprojection.sign[0] == 1 ? childPosExtents[reprojection.axisIdx[0]] : -childNegExtents[reprojection.axisIdx[0]];
 		const float h1 = reprojection.sign[1] == 1 ? childPosExtents[reprojection.axisIdx[1]] : -childNegExtents[reprojection.axisIdx[1]];
 		const float h2 = reprojection.sign[2] == 1 ? childPosExtents[reprojection.axisIdx[2]] : -childNegExtents[reprojection.axisIdx[2]];
@@ -7965,9 +7895,10 @@ TEMPLATED void BVH_DOBB<Float, Index>::ReprojectExtents( const DOBBSidebandData&
 		// axis extent: projection of the apex point onto the axis
 		rotatedAxesExtents[rotatedAxesIdx] = tinybvh_dot( rotatedAxes[rotatedAxesIdx], apexPoint );
 	}
-	// rotatedAxesExtents: even = extent along +axis (max), odd = extent along -axis (-min)
-	childMinPoint = bvhvec3( -rotatedAxesExtents[1], -rotatedAxesExtents[3], -rotatedAxesExtents[5] );
-	childMaxPoint = bvhvec3( rotatedAxesExtents[0], rotatedAxesExtents[2], rotatedAxesExtents[4] );
+		// even: extent along +axis (max), odd: extent along -axis (-min)
+		childMinPoint[childIdx] = bvhvec3( -rotatedAxesExtents[1], -rotatedAxesExtents[3], -rotatedAxesExtents[5] );
+		childMaxPoint[childIdx] = bvhvec3( rotatedAxesExtents[0], rotatedAxesExtents[2], rotatedAxesExtents[4] );
+	}
 }
 
 TEMPLATED void BVH_DOBB<Float, Index>::QuantizeNode( BVHNode& node, const bvhvec3* childMinPoint, const bvhvec3* childMaxPoint, const uint32_t childCount ) const
@@ -8016,8 +7947,6 @@ TEMPLATED void BVH_DOBB<Float, Index>::UpdateTriangleData( const Index* totalTri
 		dobbTris = (bvhvec4*)AlignedAlloc( requiredTriBlocks * sizeof( bvhvec4 ) );
 		allocatedTriBlocks = requiredTriBlocks;
 	}
-	const int8_t* const vertexBase = bvh8.bvh.verts.data;
-	const size_t vertexStride = bvh8.bvh.verts.stride;
 	for (uint32_t leafTriIdx = 0; leafTriIdx < totalTriCount; leafTriIdx++)
 	{
 		bvhvec4* const triBlocks = dobbTris + (size_t)leafTriIdx * 3;
@@ -8025,10 +7954,8 @@ TEMPLATED void BVH_DOBB<Float, Index>::UpdateTriangleData( const Index* totalTri
 		const Index primIdx = totalTriIndices ? totalTriIndices[leafTriIdx] : (Index)tinybvh_as_uint( triBlocks[2].w );
 		Index i0, i1, i2;	// for GET_PRIM_INDICES_I0_I1_I2
 		GET_PRIM_INDICES_I0_I1_I2( bvh8.bvh, primIdx );
-		bvhvec4 vert0, vert1, vert2;
-		memcpy( &vert0, vertexBase + (size_t)i0 * vertexStride, 16 );
-		memcpy( &vert1, vertexBase + (size_t)i1 * vertexStride, 16 );
-		memcpy( &vert2, vertexBase + (size_t)i2 * vertexStride, 16 );
+		bvhvec4 vert0 = bvh8.bvh.verts[i0];
+		const bvhvec4 vert1 = bvh8.bvh.verts[i1], vert2 = bvh8.bvh.verts[i2];
 		triBlocks[0] = vert2 - vert0, triBlocks[1] = vert1 - vert0;
 		vert0.w = tinybvh_as_float( (uint32_t)primIdx );
 		triBlocks[2] = vert0;
