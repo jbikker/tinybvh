@@ -4,11 +4,19 @@
 // Also see: https://www.shadertoy.com/view/4ffXWs - And:
 // https://mmzala.github.io/blog/hair-geometry / https://github.com/mmzala/vkhrt
 //
+// The viewer shows white hair and a grey bunny body under the sky_15 skydome: one cosine-weighted sky sample with a
+// shadow ray per pixel per frame, jittered primary rays, accumulated while the camera stands still.
+// The first run of a variant writes a build cache (cache/hair_*.bin, about 250 MB for the default); later runs start
+// from it in about a second. Delete the file to rebuild.
+//
 // Command line (no arguments: interactive viewer of pbrt-v4's bunny fur):
+//   [model ..] render <variant> <frames> [bounces [exposure [skylight]]]   headless: frame time and convergence (RMSE against the last frame)
+//       per view; writes cache/render<n>.ppm
 //   [model <file.hair | file.data>] bench <rounds> <launches> <variant> [variant ..]
 //       headless: hit check of each variant against curve:1, then the kernel time per view, variants interleaved
 //   [model ..] stats 0 0 <variant> [variant ..]   hit check plus node visits and primitive tests per ray
-//   [model ..] shot <variant>                     write the views to cache/view<n>.ppm
+//   [model ..] tlas                              BVH_Hair BLASses in kernels/tlasblas.cl against traverse_hair.cl
+//   variants hairc:<k> / hairx:<k>: tinybvh::BVH_Hair, compact or explicit storage, at most k pieces per leaf
 //   variant: <cut>:<k>[:<c_int>[:<width>]], with cut
 //     seg      k uniform segments per curve          curve      k uniform curve pieces per curve
 //     segerr   segments, chord error below k percent of the local radius
@@ -36,6 +44,8 @@ using namespace tinybvh;
 #include <chrono>
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
+#include <string>
 
 // View pyramid for a pinhole camera
 struct View { bvhvec4 eye, view; };
@@ -65,24 +75,35 @@ struct Variant
 	float cint = 1;
 	int width = 4;
 	bool stats = false;
+	int lib = 0; // 1: tinybvh::BVH_Hair, compact storage; 2: BVH_Hair, explicit storage (k = maxLeafPieces)
 	char info[256] = {};
 	std::vector<uint32_t> primCurve; // curve of each primitive, in leaf order
-	Kernel* trace = 0, * shade = 0;
+	Kernel* trace = 0, * render = 0;
 	Buffer* nodes = 0, * prims = 0, * curveBuf = 0;
 	uint32_t primCount = 0, nodeCount = 0;
 	float buildSec = 0;
 };
 static Variant active;
-static Buffer* pixels = 0, * hits = 0;
+static Buffer* pixels = 0, * hits = 0, * accum = 0;
+
+// Bunny body (triangles in leaf order, 4-wide nodes) and skydome
+static std::vector<bvhvec4> meshSoup; // 3 vertices per triangle
+static Buffer* meshNodes = 0, * meshTris = 0, * skyBuf = 0;
+static int skyW = 0, skyH = 0;
+static uint32_t frame = 0;
+static float exposure = 1.5f;
+static int bounces = 3; // diffuse bounces per path; the last one is a shadow ray to the sky
+static float skyLight = 2.5f; // scale on the sky as a light source (brighter hair); the visible sky is not scaled
 
 // Curves in power basis: 4 bvhvec4 per curve (xyz, radius in w); C(t) = a + t (b + t (c + t d))
 static uint32_t curveCount = 0;
 static bvhvec4* curves = 0;
+static std::vector<bvhvec4> bezier; // the same curves as Bezier control points (radius in w), for tinybvh::BVH_Hair
 static float rootRadius = 0;
 static bvhvec4 CurvePos( const bvhvec4* q, const float t ) { return q[0] + t * (q[1] + t * (q[2] + t * q[3])); }
 static bvhvec4 CurveVel( const bvhvec4* q, const float t ) { return q[1] + t * (2.0f * q[2] + 3.0f * t * q[3]); }
 
-// pbrt bunny fur: one cubic Bezier per strand, diameter linear from width0 to width1. The bunny mesh is not drawn.
+// pbrt bunny fur: one cubic Bezier per strand, diameter linear from width0 to width1, and the bunny mesh.
 void LoadBunnyFur( const char* file, const float scale )
 {
 	std::fstream s{ file, s.binary | s.in };
@@ -103,10 +124,34 @@ void LoadBunnyFur( const char* file, const float scale )
 		const bvhvec3 B0 = P[i * 4] * scale, B1 = P[i * 4 + 1] * scale, B2 = P[i * 4 + 2] * scale, B3 = P[i * 4 + 3] * scale;
 		bvhvec4* q = curves + i * 4;
 		q[0] = bvhvec4( B0, r0 ), q[1] = bvhvec4( 3.0f * (B1 - B0), r1 - r0 );
+		bezier.push_back( bvhvec4( B0, r0 ) ), bezier.push_back( bvhvec4( B1, r0 + (r1 - r0) / 3 ) );
+		bezier.push_back( bvhvec4( B2, r0 + 2 * (r1 - r0) / 3 ) ), bezier.push_back( bvhvec4( B3, r1 ) );
 		q[2] = bvhvec4( 3.0f * (B2 - 2.0f * B1 + B0), 0 ), q[3] = bvhvec4( B3 - 3.0f * B2 + 3.0f * B1 - B0, 0 );
 	}
 	delete[] P;
-	printf( "%s: %u curves\n", file, curveCount );
+	// the bunny body, in the same object space
+	std::vector<bvhvec3> V( vertCount );
+	std::vector<uint32_t> idx( triCount * 3 );
+	s.read( (char*)V.data(), vertCount * sizeof( bvhvec3 ) ), s.read( (char*)idx.data(), triCount * 12 );
+	if (!s) { printf( "%s: mesh data missing\n", file ); exit( 1 ); }
+	meshSoup.resize( triCount * 3 );
+	for (uint32_t i = 0; i < triCount * 3; i++) meshSoup[i] = bvhvec4( V[idx[i]] * scale, 0 );
+	printf( "%s: %u curves, body %u triangles\n", file, curveCount, triCount );
+}
+
+// Skydome from the float cache of the foliage example's SkyDome (testdata/sky_15.hdr.bin): int width, int height,
+// then width * height RGB floats holding the square root of the radiance.
+void LoadSky( const char* file )
+{
+	std::fstream s{ file, s.binary | s.in };
+	s.read( (char*)&skyW, 4 ), s.read( (char*)&skyH, 4 );
+	if (!s || skyW <= 0 || skyH <= 0) { printf( "%s: no sky\n", file ); exit( 1 ); }
+	std::vector<float> rgb( (size_t)skyW * skyH * 3 );
+	s.read( (char*)rgb.data(), rgb.size() * 4 );
+	for (float& c : rgb) c *= c;
+	skyBuf = new Buffer( (uint32_t)(rgb.size() * 4), rgb.data() );
+	skyBuf->CopyToDevice(); // the buffer points into rgb
+	printf( "%s: %d x %d\n", file, skyW, skyH );
 }
 
 // Polylines to cubic curves, one per polyline segment, in power basis. catmullRom: uniform Catmull-Rom through the
@@ -114,7 +159,7 @@ void LoadBunnyFur( const char* file, const float scale )
 static void PolylinesToCurves( const std::vector<bvhvec4>& pts, const std::vector<uint32_t>& start, const bool catmullRom )
 {
 	std::vector<bvhvec4> out;
-	rootRadius = 0;
+	rootRadius = 0, bezier.clear();
 	for (size_t s = 0; s + 1 < start.size(); s++)
 	{
 		const int n = (int)(start[s + 1] - start[s]);
@@ -128,6 +173,7 @@ static void PolylinesToCurves( const std::vector<bvhvec4>& pts, const std::vecto
 			else B0 = (P( i ) + 4.0f * P( i + 1 ) + P( i + 2 )) * (1.0f / 6), B1 = (2.0f * P( i + 1 ) + P( i + 2 )) * (1.0f / 3),
 				B2 = (P( i + 1 ) + 2.0f * P( i + 2 )) * (1.0f / 3), B3 = (P( i + 1 ) + 4.0f * P( i + 2 ) + P( i + 3 )) * (1.0f / 6);
 			B1.w = B0.w + (B3.w - B0.w) / 3, B2.w = B0.w + 2 * (B3.w - B0.w) / 3; // linear radius
+			bezier.push_back( B0 ), bezier.push_back( B1 ), bezier.push_back( B2 ), bezier.push_back( B3 );
 			out.push_back( B0 ), out.push_back( 3.0f * (B1 - B0) ), out.push_back( 3.0f * (B2 - 2.0f * B1 + B0) );
 			out.push_back( B3 - 3.0f * B2 + 3.0f * B1 - B0 );
 			rootRadius = tinybvh_max( rootRadius, B0.w );
@@ -262,21 +308,37 @@ static bvhaabb PieceBox( const bvhvec4* q, const float ta, const float tb, const
 }
 static float HalfArea( const bvhaabb& b ) { return tinybvh_halfarea( b.maxBounds - b.minBounds ); }
 
+// Run body( chunk, first, last ) over [0, n) in up to 256 chunks on tinyBVH's job system (the built-in thread pool of
+// a default BVHContext). Chunk boundaries depend on n only, so results that are gathered per chunk are deterministic.
+template <class F> static void ParallelChunks( const uint32_t n, const F& body )
+{
+	const uint32_t chunks = tinybvh_max( 1u, tinybvh_min( 256u, n / 1024 ) );
+	tinybvh_parallel_for( BVHContext(), chunks, [&]( uint32_t c ) { body( c, (uint32_t)((uint64_t)n * c / chunks), (uint32_t)((uint64_t)n * (c + 1) / chunks) ); } );
+}
+
 // Cuts for all curves: curve i has pieces between ts[first[i]], .., ts[first[i + 1] - 1]. See Variant::cut.
 // The area budget keeps a max-heap of pieces by the box area their best split (at 1/4, 1/2 or 3/4) saves.
 static void MakeCuts( const Variant& v, std::vector<uint32_t>& first, std::vector<float>& ts )
 {
-	first.resize( curveCount + 1 ), ts.clear();
+	first.assign( curveCount + 1, 0 ), ts.clear();
 	std::vector<float> tmp;
 	if (v.cut < 2)
 	{
-		for (uint32_t i = 0; i < curveCount; i++)
+		// per chunk of curves on the job system, then concatenated in curve order
+		std::vector<std::vector<float>> part( 256 );
+		std::vector<uint32_t> count( curveCount );
+		ParallelChunks( curveCount, [&]( const uint32_t c, const uint32_t a, const uint32_t b )
 		{
-			CutCurve( curves + i * 4, v.k, v.cut ? v.k * 0.01f : 0, tmp );
-			first[i] = (uint32_t)ts.size();
-			ts.insert( ts.end(), tmp.begin(), tmp.end() );
-		}
-		first[curveCount] = (uint32_t)ts.size();
+			std::vector<float> cut, & out = part[c];
+			for (uint32_t i = a; i < b; i++)
+			{
+				CutCurve( curves + i * 4, v.k, v.cut ? v.k * 0.01f : 0, cut );
+				count[i] = (uint32_t)cut.size(), out.insert( out.end(), cut.begin(), cut.end() );
+			}
+		} );
+		for (uint32_t i = 0; i < curveCount; i++) first[i + 1] = first[i] + count[i];
+		ts.reserve( first[curveCount] );
+		for (auto& c : part) ts.insert( ts.end(), c.begin(), c.end() );
 		return;
 	}
 	struct Piece { uint32_t curve; float ta, tb, tsplit, gain; };
@@ -390,77 +452,289 @@ static uint32_t NodeRef4( std::vector<Node4>& out, const MBVH<4>& m, const uint3
 	return slot;
 }
 
+// The body's BVH: SAH build over the triangles, 4-wide nodes, triangles in leaf order (empty: one dummy entry).
+void BuildMesh()
+{
+	if (meshSoup.empty())
+	{
+		meshNodes = new Buffer( sizeof( Node4 ), new Node4[1] ), meshTris = new Buffer( 3 * sizeof( bvhvec4 ), new bvhvec4[3] );
+		return;
+	}
+	BVH bvh;
+	bvh.Build( meshSoup.data(), (uint32_t)meshSoup.size() / 3 );
+	MBVH<4> m;
+	m.ConvertFrom( bvh );
+	static std::vector<Node4> out; // the buffers keep pointers to these
+	static std::vector<bvhvec4> tris;
+	out.clear(), NodeRef4( out, m, 0 );
+	tris.resize( bvh.idxCount * 3 );
+	for (uint32_t i = 0; i < bvh.idxCount; i++) for (int j = 0; j < 3; j++) tris[i * 3 + j] = meshSoup[bvh.primIdx[i] * 3 + j];
+	meshNodes = new Buffer( (uint32_t)(out.size() * sizeof( Node4 )), out.data() );
+	meshTris = new Buffer( (uint32_t)(tris.size() * sizeof( bvhvec4 )), tris.data() );
+	meshNodes->CopyToDevice(), meshTris->CopyToDevice();
+}
+
+// Startup timing: Phase( name ) adds the seconds since the previous call to a summary that Init prints.
+static std::chrono::high_resolution_clock::time_point phaseStart = std::chrono::high_resolution_clock::now();
+static char phaseLog[512] = "";
+static void Phase( const char* name )
+{
+	const auto now = std::chrono::high_resolution_clock::now();
+	const size_t n = strlen( phaseLog );
+	snprintf( phaseLog + n, sizeof( phaseLog ) - n, "%s%s %.2f", n ? ", " : "", name, std::chrono::duration<float>( now - phaseStart ).count() );
+	phaseStart = now;
+}
+
+// Build cache (4-wide variants): cache/hair_<curve hash>_<variant>.bin keeps what is slow to compute and small to
+// store: cut counts and cut parameters (1 byte when all are multiples of 1/256, as bisection gives), the leaf
+// order of the pieces and the node child references. Everything else, including the child boxes, is rebuilt
+// on load. Delete the file to force a rebuild.
+static uint64_t CurveHash()
+{
+	uint64_t h = 14695981039346656037ull;
+	const uint32_t* w = (const uint32_t*)curves;
+	for (size_t i = 0; i < (size_t)curveCount * 16; i++) h = (h ^ w[i]) * 1099511628211ull;
+	return h;
+}
+static std::string CacheName( const Variant& v )
+{
+	char name[128];
+	snprintf( name, sizeof( name ), "cache/hair_%016llx_%s.bin", (unsigned long long)CurveHash(), v.name );
+	for (char* c = name + 6; *c; c++) if (*c == ':') *c = '_';
+	return name;
+}
+struct CacheHeader { char magic[4]; uint32_t version, curveCount, cuts, pieces, nodes, cutBytes; float cint; char info[256]; };
+static void SaveHairCache( const Variant& v, const std::vector<uint32_t>& first, const std::vector<float>& ts,
+	const std::vector<uint32_t>& leafOrder, const std::vector<Node4>& nodes )
+{
+	std::error_code ec;
+	std::filesystem::create_directories( "cache", ec );
+	std::ofstream f( CacheName( v ), std::ios::binary );
+	if (!f) return; // no cache, no problem
+	CacheHeader h = { { 'T', 'H', 'C', '1' }, 1, curveCount, (uint32_t)ts.size(), (uint32_t)leafOrder.size(), (uint32_t)nodes.size(), 1, v.cint };
+	for (const float t : ts) if (t * 256 != floorf( t * 256 )) { h.cutBytes = 4; break; }
+	memcpy( h.info, v.info, sizeof( h.info ) );
+	f.write( (const char*)&h, sizeof( h ) );
+	std::vector<uint16_t> counts( curveCount );
+	for (uint32_t i = 0; i < curveCount; i++) counts[i] = (uint16_t)(first[i + 1] - first[i]);
+	f.write( (const char*)counts.data(), counts.size() * 2 );
+	if (h.cutBytes == 1)
+	{
+		std::vector<uint8_t> q( ts.size() ); // t = q / 256, and t = 1 as 0 (the last cut of a curve is always 1)
+		for (size_t j = 0; j < ts.size(); j++) q[j] = (uint8_t)(ts[j] * 256);
+		f.write( (const char*)q.data(), q.size() );
+	}
+	else f.write( (const char*)ts.data(), ts.size() * 4 );
+	f.write( (const char*)leafOrder.data(), leafOrder.size() * 4 );
+	for (const Node4& n : nodes) f.write( (const char*)n.child, 16 );
+}
+static bool LoadHairCache( Variant& v, std::vector<uint32_t>& first, std::vector<float>& ts, std::vector<uint32_t>& leafOrder, std::vector<Node4>& nodes )
+{
+	if (v.width != 4) return false;
+	std::ifstream f( CacheName( v ), std::ios::binary );
+	CacheHeader h;
+	if (!f || !f.read( (char*)&h, sizeof( h ) ) || memcmp( h.magic, "THC1", 4 ) || h.version != 1 || h.curveCount != curveCount || h.cint != v.cint) return false;
+	std::vector<uint16_t> counts( curveCount );
+	f.read( (char*)counts.data(), counts.size() * 2 );
+	first.assign( curveCount + 1, 0 );
+	for (uint32_t i = 0; i < curveCount; i++) first[i + 1] = first[i] + counts[i];
+	if (first[curveCount] != h.cuts) return false;
+	ts.resize( h.cuts );
+	if (h.cutBytes == 1)
+	{
+		std::vector<uint8_t> q( h.cuts );
+		f.read( (char*)q.data(), q.size() );
+		for (uint32_t i = 0; i < curveCount; i++) for (uint32_t j = first[i]; j < first[i + 1]; j++)
+			ts[j] = j + 1 == first[i + 1] ? 1.0f : q[j] * (1.0f / 256);
+	}
+	else f.read( (char*)ts.data(), ts.size() * 4 );
+	leafOrder.resize( h.pieces ), nodes.resize( h.nodes );
+	f.read( (char*)leafOrder.data(), leafOrder.size() * 4 );
+	for (Node4& n : nodes) f.read( (char*)n.child, 16 );
+	if (!f) return false;
+	memcpy( v.info, h.info, sizeof( v.info ) );
+	return true;
+}
+
 // Build a variant from the curves: cuts, piece boxes, SAH BVH, primitives in leaf order, nodes, kernels.
 void BuildVariant( Variant& v )
 {
 	const auto t0 = std::chrono::high_resolution_clock::now();
-	std::vector<uint32_t> first;
+	if (v.lib)
+	{
+		// tinybvh::BVH_Hair: chord tolerance 0.25 (its default), leaf cap k, the chosen storage; upload what its accessors give
+		Phase( "before build" );
+		BVH_Hair h;
+		h.hairSettings.maxLeafPieces = v.k, h.c_int = v.cint;
+		h.hairSettings.storage = v.lib == 1 ? BVH_Hair::STORE_COMPACT : BVH_Hair::STORE_EXPLICIT;
+		// BVH_Hair's own Save / Load as the build cache: the file name holds the curve hash and the variant
+		std::string file = CacheName( v );
+		file.replace( file.size() - 4, 4, ".hairbvh" );
+		if (!h.Load( file.c_str(), bezier.data(), curveCount ))
+		{
+			h.Build( bezier.data(), curveCount );
+			std::error_code ec;
+			std::filesystem::create_directories( "cache", ec );
+			h.Save( file.c_str() );
+		}
+		Phase( "BVH_Hair" );
+		v.primCount = h.PieceCount(), v.nodeCount = h.usedNodes;
+		v.primCurve.resize( v.primCount );
+		for (uint32_t i = 0; i < v.primCount; i++) v.primCurve[i] = h.GetCurve( i );
+		snprintf( v.info, sizeof( v.info ), "BVH_Hair %s, pieces per curve %.2f, %.1f MB nodes + %.1f MB pieces", v.lib == 1 ? "compact" : "explicit",
+			(float)v.primCount / curveCount, v.nodeCount * 112 / 1048576.0f, (float)v.primCount * h.PieceBytes() / 1048576.0f );
+		v.nodes = new Buffer( v.nodeCount * (uint32_t)sizeof( BVH_Hair::Node ), (void*)h.GetNodes() );
+		v.prims = new Buffer( v.primCount * h.PieceBytes(), (void*)h.GetPieces() );
+		v.curveBuf = new Buffer( curveCount * 4 * (uint32_t)sizeof( bvhvec4 ), (void*)h.GetCurves() );
+		v.nodes->CopyToDevice(), v.prims->CopyToDevice(), v.curveBuf->CopyToDevice(); // the buffers point into h
+		Phase( "upload" );
+		char defines[256];
+		sprintf( defines, "#define HAIR_LIB 1\n#define HAIR_COMPACT %d\n#define HAIR_BOUNCES %d\n#define HAIR_SKYLIGHT %.3ff\n#define ROCAP_END_DUP 0\n%s",
+			v.lib == 1 ? 1 : 0, bounces, skyLight, v.stats ? "#define HAIR_STATS\n" : "" );
+		v.trace = new Kernel( "kernels/hairviewer.cl", "Trace", defines );
+		v.render = new Kernel( "kernels/hairviewer.cl", "Render", defines );
+		Phase( "kernels" );
+		v.buildSec = std::chrono::duration<float>( std::chrono::high_resolution_clock::now() - t0 ).count();
+		return;
+	}
+	std::vector<uint32_t> first, leafOrder; // leafOrder: piece index per leaf-order position
 	std::vector<float> ts;
-	MakeCuts( v, first, ts );
-	std::vector<uint32_t> pieceAt, cutCurve( ts.size() ); // piece p runs from cut pieceAt[p] to pieceAt[p] + 1
-	pieceAt.reserve( ts.size() );
-	for (uint32_t i = 0; i < curveCount; i++) for (uint32_t j = first[i]; j < first[i + 1]; j++)
-	{
-		cutCurve[j] = i;
-		if (j > first[i]) pieceAt.push_back( j - 1 );
-	}
-	v.primCount = (uint32_t)pieceAt.size();
-	bvhaabb* box = new bvhaabb[v.primCount];
-	double area = 0;
-	for (uint32_t p = 0; p < v.primCount; p++)
-	{
-		const uint32_t j = pieceAt[p];
-		box[p] = PieceBox( curves + cutCurve[j] * 4, ts[j], ts[j + 1], v.segments ), area += HalfArea( box[p] );
-	}
-	// chord error over every 16th curve, relative to the local radius (worst per curve)
-	std::vector<float> err;
-	for (uint32_t i = 0; i < curveCount; i += 16)
-	{
-		float worst = 0;
-		for (uint32_t j = first[i] + 1; j < first[i + 1]; j++) worst = tinybvh_max( worst, ChordErr( curves + i * 4, ts[j - 1], ts[j] ) );
-		err.push_back( worst );
-	}
-	std::sort( err.begin(), err.end() );
-	snprintf( v.info, sizeof( v.info ), "pieces per curve %.2f, box half-area sum %.1f, chord error / local radius p50 %.3f p99 %.3f max %.3f%s",
-		(float)v.primCount / curveCount, area, err[err.size() / 2], err[err.size() * 99 / 100], err.back(), v.segments ? "" : " (not used: exact curve)" );
-	BVH bvh;
-	bvh.c_int = v.cint;
-	bvh.BuildAABB( (bvhvec4*)box, v.primCount );
-	delete[] box;
-	// primitives in leaf order: capsule ends, or (curve, t0, t1)
-	std::vector<bvhvec4> prims( (v.segments ? 2 : 1) * bvh.idxCount );
-	v.primCurve.resize( bvh.idxCount );
-	for (uint32_t i = 0; i < bvh.idxCount; i++)
-	{
-		const uint32_t j = pieceAt[bvh.primIdx[i]], c = cutCurve[j];
-		if (v.segments) prims[2 * i] = CurvePos( curves + c * 4, ts[j] ), prims[2 * i + 1] = CurvePos( curves + c * 4, ts[j + 1] );
-		else prims[i] = bvhvec4( *(float*)&c, ts[j], ts[j + 1], 0 );
-		v.primCurve[i] = c;
-	}
-	v.prims = new Buffer( (uint32_t)prims.size() * sizeof( bvhvec4 ), prims.data() );
-	v.curveBuf = new Buffer( curveCount * 4 * sizeof( bvhvec4 ), curves );
 	std::vector<Node2> out2;
 	std::vector<Node4> out4;
-	if (v.width == 4)
+	Phase( "before build" );
+	const bool cached = LoadHairCache( v, first, ts, leafOrder, out4 );
+	if (!cached) MakeCuts( v, first, ts );
+	Phase( cached ? "cache" : "cuts" );
+	// piece p runs from cut pieceAt[p] to pieceAt[p] + 1; curve i has one cut more than it has pieces
+	v.primCount = (uint32_t)ts.size() - curveCount;
+	std::vector<uint32_t> pieceAt( v.primCount ), cutCurve( ts.size() );
+	ParallelChunks( curveCount, [&]( const uint32_t, const uint32_t a, const uint32_t b )
 	{
-		MBVH<4> m;
-		m.ConvertFrom( bvh );
-		NodeRef4( out4, m, 0 );
-		v.nodeCount = (uint32_t)out4.size();
-		v.nodes = new Buffer( v.nodeCount * sizeof( Node4 ), out4.data() );
+		for (uint32_t i = a; i < b; i++) for (uint32_t j = first[i]; j < first[i + 1]; j++)
+		{
+			cutCurve[j] = i;
+			if (j > first[i]) pieceAt[j - 1 - i] = j - 1;
+		}
+	} );
+	if (!cached)
+	{
+		bvhaabb* box = new bvhaabb[v.primCount];
+		std::vector<double> partArea( 256, 0 );
+		ParallelChunks( v.primCount, [&]( const uint32_t c, const uint32_t a, const uint32_t b )
+		{
+			double sum = 0;
+			for (uint32_t p = a; p < b; p++)
+			{
+				const uint32_t j = pieceAt[p];
+				box[p] = PieceBox( curves + cutCurve[j] * 4, ts[j], ts[j + 1], v.segments ), sum += HalfArea( box[p] );
+			}
+			partArea[c] = sum;
+		} );
+		double area = 0;
+		for (double d : partArea) area += d;
+		// chord error over every 16th curve, relative to the local radius (worst per curve)
+		std::vector<float> err( (curveCount + 15) / 16 );
+		ParallelChunks( (uint32_t)err.size(), [&]( const uint32_t, const uint32_t a, const uint32_t b )
+		{
+			for (uint32_t e = a; e < b; e++)
+			{
+				const uint32_t i = e * 16;
+				float worst = 0;
+				for (uint32_t j = first[i] + 1; j < first[i + 1]; j++) worst = tinybvh_max( worst, ChordErr( curves + i * 4, ts[j - 1], ts[j] ) );
+				err[e] = worst;
+			}
+		} );
+		std::sort( err.begin(), err.end() );
+		snprintf( v.info, sizeof( v.info ), "pieces per curve %.2f, box half-area sum %.1f, chord error / local radius p50 %.3f p99 %.3f max %.3f%s",
+			(float)v.primCount / curveCount, area, err[err.size() / 2], err[err.size() * 99 / 100], err.back(), v.segments ? "" : " (not used: exact curve)" );
+		Phase( "boxes" );
+		BVH bvh;
+		bvh.c_int = v.cint;
+		bvh.BuildAABB( (bvhvec4*)box, v.primCount );
+		delete[] box;
+		Phase( "bvh" );
+		leafOrder.assign( bvh.primIdx, bvh.primIdx + bvh.idxCount );
+		if (v.width == 4)
+		{
+			MBVH<4> m;
+			m.ConvertFrom( bvh );
+			Phase( "mbvh4" );
+			out4.reserve( m.usedNodes + 1024 ); // NodeRef4 makes at most one node per MBVH node, plus a few for large leaves
+			NodeRef4( out4, m, 0 );
+		}
+		else
+		{
+			out2.reserve( bvh.usedNodes / 2 + 16 );
+			NodeRef2( out2, bvh, 0 );
+		}
+		Phase( "nodes" );
+		if (v.width == 4) SaveHairCache( v, first, ts, leafOrder, out4 );
+		Phase( "save cache" );
 	}
 	else
 	{
-		out2.reserve( bvh.usedNodes / 2 + 16 );
-		NodeRef2( out2, bvh, 0 );
-		v.nodeCount = (uint32_t)out2.size();
-		v.nodes = new Buffer( v.nodeCount * sizeof( Node2 ), out2.data() );
+		// child boxes from the references: leaf children from their pieces (job system), then node children
+		// bottom-up (children follow their parent); a missing child gets the box NodeRef4 writes for it
+		ParallelChunks( (uint32_t)out4.size(), [&]( const uint32_t, const uint32_t a, const uint32_t b )
+		{
+			for (uint32_t n = a; n < b; n++) for (int k = 0; k < 4; k++)
+			{
+				const uint32_t ref = out4[n].child[k];
+				bvhvec3 bmin( 1e30f ), bmax( 1e30f );
+				if (ref & 0x80000000)
+				{
+					bmin = bvhvec3( BVH_FAR ), bmax = bvhvec3( -BVH_FAR );
+					const uint32_t cnt = ((ref >> 27) & 15) + 1, firstPrim = ref & 0x7ffffff;
+					for (uint32_t i = firstPrim; i < firstPrim + cnt; i++)
+					{
+						const uint32_t j = pieceAt[leafOrder[i]];
+						const bvhaabb pb = PieceBox( curves + cutCurve[j] * 4, ts[j], ts[j + 1], v.segments );
+						bmin = tinybvh_min( bmin, pb.minBounds ), bmax = tinybvh_max( bmax, pb.maxBounds );
+					}
+				}
+				if (!ref || (ref & 0x80000000)) SetBox4( out4[n], k, bmin, bmax );
+			}
+		} );
+		for (uint32_t n = (uint32_t)out4.size(); n-- > 0;) for (int k = 0; k < 4; k++)
+		{
+			const uint32_t ref = out4[n].child[k];
+			if (!ref || (ref & 0x80000000)) continue;
+			const Node4& c = out4[ref];
+			bvhvec3 bmin( BVH_FAR ), bmax( -BVH_FAR );
+			for (int m = 0; m < 4; m++) if (c.child[m])
+				bmin = tinybvh_min( bmin, bvhvec3( c.xmin[m], c.ymin[m], c.zmin[m] ) ), bmax = tinybvh_max( bmax, bvhvec3( c.xmax[m], c.ymax[m], c.zmax[m] ) );
+			SetBox4( out4[n], k, bmin, bmax );
+		}
+		Phase( "refit" );
 	}
+	// primitives in leaf order: capsule ends, or (curve, t0, t1)
+	const uint32_t count = (uint32_t)leafOrder.size();
+	std::vector<bvhvec4> prims( (v.segments ? 2 : 1) * count );
+	v.primCurve.resize( count );
+	ParallelChunks( count, [&]( const uint32_t, const uint32_t a, const uint32_t b )
+	{
+		for (uint32_t i = a; i < b; i++)
+		{
+			const uint32_t j = pieceAt[leafOrder[i]], c = cutCurve[j];
+			if (v.segments) prims[2 * i] = CurvePos( curves + c * 4, ts[j] ), prims[2 * i + 1] = CurvePos( curves + c * 4, ts[j + 1] );
+			else prims[i] = bvhvec4( *(float*)&c, ts[j], ts[j + 1], 0 );
+			v.primCurve[i] = c;
+		}
+	} );
+	Phase( "prims" );
+	v.prims = new Buffer( (uint32_t)prims.size() * sizeof( bvhvec4 ), prims.data() );
+	v.curveBuf = new Buffer( curveCount * 4 * sizeof( bvhvec4 ), curves );
+	if (v.width == 4) v.nodeCount = (uint32_t)out4.size(), v.nodes = new Buffer( v.nodeCount * sizeof( Node4 ), out4.data() );
+	else v.nodeCount = (uint32_t)out2.size(), v.nodes = new Buffer( v.nodeCount * sizeof( Node2 ), out2.data() );
+	Phase( "buffers" );
 	v.prims->CopyToDevice(), v.curveBuf->CopyToDevice(), v.nodes->CopyToDevice(); // the buffers point into local vectors
-	char defines[160];
-	sprintf( defines, "#define HAIR_SEGMENTS %d\n#define HAIR_WIDE %d\n#define ROCAP_END_DUP 0\n%s", v.segments ? 1 : 0, v.width, v.stats ? "#define HAIR_STATS" : "" );
+	Phase( "upload" );
+	char defines[256];
+	sprintf( defines, "#define HAIR_SEGMENTS %d\n#define HAIR_WIDE %d\n#define HAIR_BOUNCES %d\n#define HAIR_SKYLIGHT %.3ff\n#define ROCAP_END_DUP 0\n%s",
+		v.segments ? 1 : 0, v.width, bounces, skyLight, v.stats ? "#define HAIR_STATS" : "" );
 	v.trace = new Kernel( "kernels/hairviewer.cl", "Trace", defines );
-	v.shade = new Kernel( "kernels/hairviewer.cl", "Shade", defines );
+	v.render = new Kernel( "kernels/hairviewer.cl", "Render", defines );
+	Phase( "kernels" );
 	v.buildSec = std::chrono::duration<float>( std::chrono::high_resolution_clock::now() - t0 ).count();
 }
 
@@ -471,6 +745,53 @@ void FreeVariant( Variant& v )
 }
 
 // Trace the current view into 'hits'; returns the kernel time in ms if timed.
+// AMD only: VGPR, SGPR, spill and scratch counts of a program's Trace and Render kernels, from the code object metadata
+// (msgpack: each kernel map's keys are sorted, so .private_segment_fixed_size and .sgpr_count come before .symbol,
+// .vgpr_count and .vgpr_spill_count after it).
+static uint32_t MsgpackUint( const uint8_t* p )
+{
+	if (p[0] < 0x80) return p[0];
+	if (p[0] == 0xcc) return p[1];
+	if (p[0] == 0xcd) return (p[1] << 8) | p[2];
+	if (p[0] == 0xce) return ((uint32_t)p[1] << 24) | (p[2] << 16) | (p[3] << 8) | p[4];
+	return ~0u;
+}
+void PrintKernelResources( Kernel* k, const char* label )
+{
+	if (!Kernel::isAMD || !k) return;
+	size_t size = 0;
+	clGetProgramInfo( k->GetProgram(), CL_PROGRAM_BINARY_SIZES, sizeof( size ), &size, 0 );
+	if (size == 0) return;
+	std::vector<uint8_t> bin( size + 64 );
+	uint8_t* ptr = bin.data();
+	clGetProgramInfo( k->GetProgram(), CL_PROGRAM_BINARIES, sizeof( ptr ), &ptr, 0 );
+	auto find = [&]( const char* key, size_t from ) -> size_t {
+		const size_t n = strlen( key );
+		for (size_t i = from; i + n + 6 < size; i++) if (bin[i] == (0xa0 | n) && !memcmp( &bin[i + 1], key, n )) return i + 1 + n;
+		return size;
+	};
+	auto lastBefore = [&]( const char* key, size_t from, size_t to ) -> uint32_t {
+		size_t best = size;
+		for (size_t at = find( key, from ); at < to; at = find( key, at )) best = at;
+		return best < size ? MsgpackUint( &bin[best] ) : ~0u;
+	};
+	auto firstAfter = [&]( const char* key, size_t from, size_t to ) -> uint32_t {
+		const size_t at = find( key, from );
+		return at < to ? MsgpackUint( &bin[at] ) : ~0u;
+	};
+	size_t prevSymbol = 0;
+	for (size_t pos = find( ".symbol", 0 ); pos < size; prevSymbol = pos, pos = find( ".symbol", pos ))
+	{
+		const uint8_t* q = &bin[pos];
+		const bool fix = (q[0] & 0xe0) == 0xa0;
+		const uint32_t len = fix ? (q[0] & 31) : q[0] == 0xd9 ? q[1] : 0;
+		const std::string name( (const char*)q + (fix ? 1 : 2), len );
+		const size_t nextSymbol = find( ".symbol", pos );
+		printf( "isa %s %s: vgpr %u sgpr %u vgpr spill %u scratch %u bytes\n", label, name.c_str(), firstAfter( ".vgpr_count", pos, nextSymbol ),
+			lastBefore( ".sgpr_count", prevSymbol, pos ), firstAfter( ".vgpr_spill_count", pos, nextSymbol ), lastBefore( ".private_segment_fixed_size", prevSymbol, pos ) );
+	}
+}
+
 float TraceView( Variant& v, bool timed )
 {
 	v.trace->SetArguments( hits, v.nodes, v.prims, v.curveBuf, rd.eye, rd.p0, rd.p1, rd.p2 );
@@ -485,10 +806,76 @@ float TraceView( Variant& v, bool timed )
 	return (end - start) * 1e-6f;
 }
 
-void ShadeView( Variant& v )
+// Render one sample per pixel into the accumulator (frame 0 restarts it) and the display pixels; returns the
+// kernel time in ms if timed.
+float RenderFrame( Variant& v, bool timed )
 {
-	v.shade->SetArguments( pixels, hits, v.prims, v.curveBuf, rd.eye, rd.p0, rd.p1, rd.p2 );
-	v.shade->Run2D( oclint2( SCRWIDTH, SCRHEIGHT ) );
+	v.render->SetArguments( accum, pixels, frame, v.nodes, v.prims, v.curveBuf, meshNodes, meshTris, meshSoup.empty() ? 0 : 1,
+		skyBuf, skyW, skyH, exposure, rd.eye, rd.p0, rd.p1, rd.p2 );
+	cl_event e;
+	v.render->Run2D( oclint2( SCRWIDTH, SCRHEIGHT ), 0, 0, timed ? &e : 0 );
+	frame++;
+	if (!timed) return 0;
+	clWaitForEvents( 1, &e );
+	cl_ulong start, end;
+	clGetEventProfilingInfo( e, CL_PROFILING_COMMAND_START, sizeof( cl_ulong ), &start, 0 );
+	clGetEventProfilingInfo( e, CL_PROFILING_COMMAND_END, sizeof( cl_ulong ), &end, 0 );
+	clReleaseEvent( e );
+	return (end - start) * 1e-6f;
+}
+
+// Write the display pixels as a binary PPM
+void WritePPM( const char* name )
+{
+	pixels->CopyFromDevice();
+	FILE* f = fopen( name, "wb" );
+	if (!f) { printf( "cannot write %s\n", name ); exit( 1 ); }
+	fprintf( f, "P6 %d %d 255\n", SCRWIDTH, SCRHEIGHT );
+	const uint32_t* px = (uint32_t*)pixels->GetHostPtr();
+	for (int i = 0; i < SCRWIDTH * SCRHEIGHT; i++) { const uint8_t c[3] = { (uint8_t)(px[i] >> 16), (uint8_t)(px[i] >> 8), (uint8_t)px[i] }; fwrite( c, 1, 3, f ); }
+	fclose( f );
+}
+
+// Headless render: per view, 'frames' frames from a fresh accumulator; prints the median frame time and the RMSE
+// (display values, 0..255) of the image after 1, 4, 16, .. frames against the last one, and writes cache/render<n>.ppm.
+void RenderBench( Variant& v, const int frames )
+{
+	const int N = SCRWIDTH * SCRHEIGHT;
+	for (int w = 0; w < viewCount; w++)
+	{
+		SetView( views[w].eye, views[w].view );
+		frame = 0;
+		std::vector<float> ms;
+		std::vector<std::vector<uint32_t>> snaps;
+		std::vector<int> at;
+		for (int i = 1; i <= frames; i++)
+		{
+			ms.push_back( RenderFrame( v, true ) );
+			if ((i & (i - 1)) == 0 && i < frames) // powers of two
+			{
+				pixels->CopyFromDevice();
+				snaps.emplace_back( (uint32_t*)pixels->GetHostPtr(), (uint32_t*)pixels->GetHostPtr() + N ), at.push_back( i );
+			}
+		}
+		char name[64];
+		snprintf( name, sizeof( name ), "cache/render%d.ppm", w );
+		WritePPM( name );
+		const uint32_t* last = (uint32_t*)pixels->GetHostPtr();
+		std::sort( ms.begin(), ms.end() );
+		printf( "view %d: %d frames, median %.3f ms per frame (min %.3f); RMSE vs frame %d:", w, frames, ms[ms.size() / 2], ms[0], frames );
+		for (size_t s = 0; s < snaps.size(); s++)
+		{
+			double e2 = 0;
+			for (int i = 0; i < N; i++) for (int c = 0; c < 24; c += 8)
+			{
+				const double d = (double)((snaps[s][i] >> c) & 255) - (double)((last[i] >> c) & 255);
+				e2 += d * d;
+			}
+			printf( " %d:%.2f", at[s], sqrt( e2 / (3.0 * N) ) );
+		}
+		printf( "\n" );
+	}
+	fflush( stdout );
 }
 
 bool ParseVariant( const char* s, Variant& v )
@@ -498,10 +885,12 @@ bool ParseVariant( const char* s, Variant& v )
 	int k = 0, width = 4;
 	if (sscanf( s, "%15[a-z]:%d:%f:%d", p, &k, &cint, &width ) < 2 || k < 1 || (width != 2 && width != 4)) return false;
 	struct { const char* name; bool segments; int cut; } names[] = { { "seg", true, 0 }, { "segerr", true, 1 }, { "segarea", true, 2 },
-		{ "segmix", true, 3 }, { "curve", false, 0 }, { "curvearea", false, 2 } };
+		{ "segmix", true, 3 }, { "curve", false, 0 }, { "curvearea", false, 2 }, { "hairc", true, 1 }, { "hairx", true, 1 } };
 	for (auto& n : names) if (!strcmp( p, n.name ))
 	{
 		v.segments = n.segments, v.cut = n.cut, v.k = k, v.cint = cint, v.width = width;
+		v.lib = !strcmp( p, "hairc" ) ? 1 : !strcmp( p, "hairx" ) ? 2 : 0;
+		if (v.lib && (k > 15 || width != 4)) return false; // maxLeafPieces 1..15, 4-wide nodes
 		snprintf( v.name, sizeof( v.name ), "%s", s );
 		return true;
 	}
@@ -535,6 +924,7 @@ void Bench( int rounds, int launches, int count, char** specs, const bool stats 
 	{
 		Variant& v = var[i];
 		BuildVariant( v );
+		PrintKernelResources( v.trace, v.name );
 		printf( "%-14s prims %u, nodes %u, build %.1f s; check vs curve:1 per view (ref hits, lost, extra, other curve, p99 and max |dt| / root radius):",
 			v.name, v.primCount, v.nodeCount, v.buildSec );
 		for (int w = 0; w < viewCount; w++)
@@ -608,6 +998,91 @@ void Bench( int rounds, int launches, int count, char** specs, const bool stats 
 	fflush( stdout );
 }
 
+// TLAS check for BVH_Hair BLASses in kernels/tlasblas.cl (BLAS_HAIR 1): two instances of the hair (identity, and
+// rotated, scaled by 0.6, moved by 25 along x) in a BVH_GPU TLAS. The TLAS hits are compared with batch_hair_packed
+// (traverse_hair.cl) on the same rays taken into each instance's space, nearest of the two. compact: storage form.
+void TlasTest( const bool compact )
+{
+	BVH_Hair h;
+	h.hairSettings.storage = compact ? BVH_Hair::STORE_COMPACT : BVH_Hair::STORE_EXPLICIT;
+	h.Build( bezier.data(), curveCount );
+	BLASInstance inst[2] = { BLASInstance( 0 ), BLASInstance( 0 ) };
+	const float yaw = 0.7f, cy = cosf( yaw ), sy = sinf( yaw ), sc = 0.6f;
+	const float T1[16] = { cy * sc, 0, sy * sc, 25, 0, sc, 0, 0, -sy * sc, 0, cy * sc, 0, 0, 0, 0, 1 };
+	memcpy( inst[1].transform.cell, T1, sizeof( T1 ) );
+	BVHBase* blas[1] = { &h };
+	BVH_GPU tlas;
+	tlas.Build( inst, 2, blas, 1 ); // updates the instances: bounds, inverse transforms
+	// pools, in 16-byte blocks: hair nodes (7 blocks each), capsules (2 each), piece table (2 pieces per block), curves (4 each)
+	struct Desc { uint32_t type, nodeOffset, primOffset, dummy[5]; } desc = { 5, 0, 0, { 0, 0, 0, 0, 0 } };
+	const uint32_t pieces = h.PieceCount();
+	std::vector<bvhvec4> table( (pieces + 1) / 2 );
+	memcpy( table.data(), h.GetPieceTable(), (size_t)pieces * 8 );
+	bvhvec4 zero[8] = {};
+	auto make = []( const void* data, size_t bytes ) { Buffer* b = new Buffer( (uint32_t)bytes, (void*)data ); b->CopyToDevice(); return b; };
+	Buffer* tlasNodes = make( tlas.bvhNode, (size_t)tlas.usedNodes * 64 ), * tlasIdx = make( tlas.bvh.primIdx, (size_t)tlas.bvh.idxCount * 4 );
+	Buffer* instBuf = make( inst, sizeof( inst ) ), * descBuf = make( &desc, sizeof( desc ) ), * dummy = make( zero, sizeof( zero ) );
+	Buffer* hrNodes = make( h.GetNodes(), (size_t)h.usedNodes * sizeof( BVH_Hair::Node ) );
+	Buffer* hrPieces = compact ? dummy : make( h.GetPieces(), (size_t)pieces * sizeof( BVH_Hair::Capsule ) );
+	Buffer* hrTable = make( table.data(), table.size() * 16 ), * hrCurves = make( h.GetCurves(), (size_t)curveCount * 64 );
+	char defines[128];
+	snprintf( defines, sizeof( defines ), "#define BLAS_HAIR 1\n#define HAIR_COMPACT %d\n#define INST_IDX_SHFT 27", compact ? 1 : 0 );
+	Kernel* tlasKernel = new Kernel( "kernels/tlasblas.cl", "batch_nearest_tlas_packed", defines );
+	Kernel* hairKernel = new Kernel( "kernels/traverse_hair.cl", "batch_hair_packed", defines );
+	// rays: a camera that sees both instances
+	const int N = SCRWIDTH * SCRHEIGHT;
+	SetView( bvhvec4( 12, 10, 45, 0 ), bvhvec4( -0.05f, -0.1f, -1, 0 ) );
+	std::vector<bvhvec4> rays( N * 2 ), local( N * 2 ), hitT( N ), hitH[2] = { std::vector<bvhvec4>( N ), std::vector<bvhvec4>( N ) };
+	uint32_t mask = ~0u;
+	for (int y = 0, i = 0; y < SCRHEIGHT; y++) for (int x = 0; x < SCRWIDTH; x++, i++)
+	{
+		const float u = (float)x / SCRWIDTH, v = (float)y / SCRHEIGHT;
+		const bvhvec3 P = bvhvec3( rd.p0 ) + u * (bvhvec3( rd.p1 ) - bvhvec3( rd.p0 )) + v * (bvhvec3( rd.p2 ) - bvhvec3( rd.p0 ));
+		rays[i * 2] = bvhvec4( bvhvec3( rd.eye ), 1e30f ), rays[i * 2 + 1] = bvhvec4( tinybvh_normalize( P - bvhvec3( rd.eye ) ), *(float*)&mask );
+	}
+	Buffer* rayBuf = make( rays.data(), rays.size() * 16 ), * hitBuf = new Buffer( N * 16, hitT.data() );
+	tlasKernel->SetArguments( tlasNodes, tlasIdx, instBuf, descBuf, dummy, dummy, dummy, dummy, dummy, dummy, hrNodes, hrPieces, hrTable, hrCurves, rayBuf, hitBuf, (uint32_t)N );
+	tlasKernel->Run( N, 64 ), hitBuf->CopyFromDevice();
+	// reference: each instance on its own, rays in instance space (unit directions; t scaled back)
+	std::vector<float> len[2] = { std::vector<float>( N ), std::vector<float>( N ) };
+	for (int k = 0; k < 2; k++)
+	{
+		for (int i = 0; i < N; i++)
+		{
+			const bvhvec3 O = tinybvh_transform_point( bvhvec3( rays[i * 2] ), inst[k].invTransform );
+			const bvhvec3 D = tinybvh_transform_vector( bvhvec3( rays[i * 2 + 1] ), inst[k].invTransform );
+			len[k][i] = tinybvh_length( D );
+			local[i * 2] = bvhvec4( O, 1e30f ), local[i * 2 + 1] = bvhvec4( D * (1 / len[k][i]), 0 );
+		}
+		Buffer* localBuf = make( local.data(), local.size() * 16 ), * out = new Buffer( N * 16, hitH[k].data() );
+		hairKernel->SetArguments( hrNodes, compact ? hrTable : hrPieces, hrTable, hrCurves, localBuf, out );
+		hairKernel->Run( N, 64 ), out->CopyFromDevice();
+		delete localBuf, delete out;
+	}
+	int hits = 0, missDiff = 0, instDiff = 0, pieceDiff = 0, tDiff = 0, uDiff = 0;
+	for (int i = 0; i < N; i++)
+	{
+		float tRef = 1e30f, uRef = 0;
+		uint32_t ref = ~0u, refInst = 0;
+		for (int k = 0; k < 2; k++)
+		{
+			const uint32_t p = *(uint32_t*)&hitH[k][i].w;
+			if (p == ~0u) continue;
+			const float t = hitH[k][i].x / len[k][i];
+			if (t < tRef) tRef = t, uRef = hitH[k][i].y, ref = p, refInst = k;
+		}
+		const bool a = ref != ~0u, b = hitT[i].x < 1e30f;
+		hits += a, missDiff += a != b;
+		if (!a || !b) continue;
+		const uint32_t w = *(uint32_t*)&hitT[i].w;
+		instDiff += (w >> 27) != refInst, pieceDiff += (w & ((1u << 27) - 1)) != ref;
+		tDiff += fabsf( hitT[i].x - tRef ) > 1e-5f * tRef, uDiff += fabsf( hitT[i].y - uRef ) > 1e-5f;
+	}
+	printf( "tlas %s: %d of %d rays hit; differ: hit/miss %d, instance %d, piece %d, t (rel 1e-5) %d, u (1e-5) %d\n",
+		compact ? "compact" : "explicit", hits, N, missDiff, instDiff, pieceDiff, tDiff, uDiff );
+	PrintKernelResources( tlasKernel, compact ? "tlas compact" : "tlas explicit" );
+}
+
 // Application init
 void Init()
 {
@@ -615,39 +1090,37 @@ void Init()
 	const int N = SCRWIDTH * SCRHEIGHT;
 	pixels = new Buffer( N * sizeof( uint32_t ), new uint32_t[N] );
 	hits = new Buffer( N * sizeof( bvhvec4 ), new bvhvec4[N] );
+	accum = new Buffer( N * sizeof( bvhvec4 ), new bvhvec4[N] );
 	int argc = __argc;
 	char** argv = __argv;
-	const char* model = "./testdata/hair/bunnyfur.bin";
+	const char* model = "./testdata/hair/bunnyfur_random.bin"; // the randomized "plush" bunny; "model testdata/hair/bunnyfur.bin" for pbrt's original
 	if (argc >= 3 && !strcmp( argv[1], "model" )) model = argv[2], argc -= 2, argv += 2;
 	const size_t len = strlen( model );
 	if (len > 5 && !strcmp( model + len - 5, ".hair" )) LoadYukselHair( model ), ViewsFromBounds();
 	else if (len > 5 && !strcmp( model + len - 5, ".data" )) LoadStrandFile( model ), ViewsFromBounds();
 	else LoadBunnyFur( model, 100.0f ); // object space is about 0.2 units across
+	if (argc >= 2 && !strcmp( argv[1], "tlas" )) { TlasTest( true ), TlasTest( false ); exit( 0 ); }
 	if (argc >= 5 && (!strcmp( argv[1], "bench" ) || !strcmp( argv[1], "stats" )))
 	{
 		Bench( atoi( argv[2] ), atoi( argv[3] ), argc - 4, argv + 4, !strcmp( argv[1], "stats" ) );
 		exit( 0 );
 	}
-	// default: segments with a chord error below a quarter of the local radius (fastest correct variant, tom-006)
-	if (!ParseVariant( argc >= 3 && !strcmp( argv[1], "shot" ) ? argv[2] : "segerr:25", active )) { printf( "bad variant\n" ); exit( 1 ); }
+	Phase( "fur" );
+	LoadSky( "./testdata/sky_15.hdr.bin" );
+	Phase( "sky" );
+	BuildMesh();
+	Phase( "body" );
+	// default: tinybvh::BVH_Hair, explicit capsules, at most 2 pieces per leaf (tom-011: as fast as the own segments of tom-006)
+	const bool render = argc >= 4 && !strcmp( argv[1], "render" );
+	if (render && argc >= 5) bounces = tinybvh_max( 1, atoi( argv[4] ) );
+	if (render && argc >= 6) exposure = (float)atof( argv[5] );
+	if (render && argc >= 7) skyLight = (float)atof( argv[6] );
+	if (!ParseVariant( render ? argv[2] : "hairx:2", active )) { printf( "bad variant\n" ); exit( 1 ); }
 	BuildVariant( active );
-	if (argc >= 3 && !strcmp( argv[1], "shot" ))
+	printf( "startup seconds: %s\n", phaseLog );
+	if (render)
 	{
-		// write every view as cache/view<n>.ppm
-		for (int w = 0; w < viewCount; w++)
-		{
-			SetView( views[w].eye, views[w].view );
-			TraceView( active, false ), ShadeView( active );
-			pixels->CopyFromDevice();
-			char name[64];
-			snprintf( name, sizeof( name ), "cache/view%d.ppm", w );
-			FILE* f = fopen( name, "wb" );
-			if (!f) { printf( "cannot write %s\n", name ); exit( 1 ); }
-			fprintf( f, "P6 %d %d 255\n", SCRWIDTH, SCRHEIGHT );
-			const uint32_t* px = (uint32_t*)pixels->GetHostPtr();
-			for (int i = 0; i < N; i++) { const uint8_t c[3] = { (uint8_t)(px[i] >> 16), (uint8_t)(px[i] >> 8), (uint8_t)px[i] }; fwrite( c, 1, 3, f ); }
-			fclose( f );
-		}
+		RenderBench( active, atoi( argv[3] ) );
 		exit( 0 );
 	}
 	SetView( views[0].eye, views[0].view );
@@ -675,9 +1148,8 @@ bool UpdateCamera( float delta_time_s, fenster& f )
 void Tick( float delta_time_s, fenster& f, uint32_t* buf )
 {
 	// handle user input and update camera
-	UpdateCamera( delta_time_s, f );
-	TraceView( active, false );
-	ShadeView( active );
+	if (UpdateCamera( delta_time_s, f )) frame = 0; // restart the accumulation
+	RenderFrame( active, false );
 	pixels->CopyFromDevice();
 	memcpy( buf, pixels->GetHostPtr(), SCRWIDTH * SCRHEIGHT * sizeof( uint32_t ) );
 }
