@@ -1101,6 +1101,9 @@ private:
 	void BuildHQ();
 	void PrepareBuild( const Slice& vertices, const Index* indices, const Index primCount );
 	void ReserveNodes( const Index nodes );
+	void TouchNodePool( const bool threads, const Index nodes = 0 );
+	bool nodePoolFresh = false;		// set by ReserveNodes when it allocates; cleared by TouchNodePool.
+	Float bonsaiSplitArea = bvh_far<Float>; // keepSplitting also forces nodes this large: Bonsai's prune threshold, during its mini trees.
 	void SetInput( const Slice& vertices, const Index* indices, const Index prims ); // prims: triangle count
 	// settings.autoOrient: pick the rotation, and build on a rotated copy of the caller's vertices.
 	bool oriented = false;
@@ -2382,7 +2385,8 @@ TEMPLATED void BVHBase<Float, Index>::AlignedFree( void* ptr ) const
 		context.free( ptr, context.userdata );
 }
 
-TEMPLATED template <class T> bool BVHBase<Float, Index>::SaveCache( const char* fileName, const T& self, const void* a, const size_t aBytes, const void* b, const size_t bBytes ) const
+TEMPLATED template <class T> bool BVHBase<Float, Index>::SaveCache( const char* fileName, const T& self, const void* a, const size_t aBytes, const void* b, const size_t bBytes,
+	const void* c, const size_t cBytes ) const
 {
 	std::fstream s{ fileName, s.binary | s.out };
 	if (!s) return false;
@@ -2392,6 +2396,7 @@ TEMPLATED template <class T> bool BVHBase<Float, Index>::SaveCache( const char* 
 	s.write( (char*)&self, sizeof( T ) );
 	s.write( (char*)a, aBytes );
 	if (bBytes) s.write( (char*)b, bBytes );
+	if (cBytes) s.write( (char*)c, cBytes );
 	// write errors may only surface when the stream is flushed
 	s.close();
 	return !s.fail();
@@ -2638,7 +2643,7 @@ TEMPLATED void BVH<Float, Index>::Build( const Slice& vertices, const Index* ind
 	// fall-back / reference builder.
 	else PrepareBuild( vertices, indices, prims ), Build();
 	// keepSplitting leaves nothing for SplitLeafs to do; record the size the build guarantees. SBVH,
-	// binned SIMD and reference builders stop at hqLeafPrims; the others split further: a bound.
+	// the SIMD builders and the reference builder stop at hqLeafPrims; the others split further: a bound.
 	leafsSplit = settings.keepSplitting ? tinybvh_max( (Index)1, (Index)hqLeafPrims ) : 0;
 	if (settings.postOptimize) Optimize( settings.optimizeIterations ); // moves whole subtrees: leaves, and leafsSplit, are unchanged.
 }
@@ -2940,8 +2945,29 @@ TEMPLATED void BVH<Float, Index>::ReserveNodes( const Index nodes )
 	bvhNode = (BVHNode*)AlignedAlloc( nodes * sizeof( BVHNode ) );
 	primIdx = (Index*)AlignedAlloc( (nodes / 2) * sizeof( Index ) );
 	fragment = (Fragment*)AlignedAlloc( (nodes / 2) * sizeof( Fragment ) );
-	allocatedNodes = nodes;
+	allocatedNodes = nodes, nodePoolFresh = true;
 	memset( &bvhNode[1], 0, sizeof( BVHNode ) ); // node 1 remains unused, for cache line alignment.
+}
+
+// Fault a fresh pool in per thread, a write per 4 KB page in contiguous slices: AllocNodePair's shared
+// counter would make every thread fault on the same pages. Call before any node past 1 is written.
+// nodes: the first 'nodes' only (0: all), for a build known to use a small part of the pool.
+TEMPLATED void BVH<Float, Index>::TouchNodePool( const bool threads, const Index nodes )
+{
+	if (!nodePoolFresh) return;
+	nodePoolFresh = false;
+	if (!threads) return;
+	uint8_t* base = (uint8_t*)bvhNode;
+	const size_t page = 4096, bytes = (size_t)(nodes > 0 && nodes < allocatedNodes ? nodes : allocatedNodes) * sizeof( BVHNode );
+	const size_t first = (((size_t)(base + 2 * sizeof( BVHNode )) + page - 1) & ~(page - 1)) - (size_t)base; // nodes 0, 1: touched
+	if (first >= bytes) return;
+	const Index pages = (Index)((bytes - first + page - 1) / page);
+	const uint32_t slices = TaskCount( true, pages, 64, MT_PREP_MAX_TASKS );
+	ParallelFor( true, slices, [&]( uint32_t s )
+	{
+		volatile uint8_t* p = base + first;
+		for (Index i = SliceStart( pages, s, slices ), last = SliceStart( pages, s + 1, slices ); i < last; i++) p[(size_t)i * page] = 0;
+	} );
 }
 
 // The input of the next build; any TLAS input of an earlier build on this object is dropped.
@@ -3195,6 +3221,7 @@ TEMPLATED void BVH<Float, Index>::PrepareBuild( const Slice& vertices, const Ind
 	const Index primCount = prims > 0 ? prims : vertices.count / 3;
 	const Index splitBudget = settings.usePresplitting ? ((int)(primCount * settings.presplitFactor)) : 0;
 	ReserveNodes( (primCount + splitBudget) * 2 );
+	TouchNodePool( UseThreads( primCount ) ); // Build( 0, 0 ) decides threading the same way
 	triCount = primCount;
 	SetInput( vertices, indices, primCount );
 	// prepare root node
@@ -3259,6 +3286,8 @@ TEMPLATED void BVH<Float, Index>::Build( Index nodeIdx, uint32_t depth )
 	BVHNode& root = bvhNode[0];
 	Vec3 minDim = (root.aabbMax - root.aabbMin) * 1e-20f;
 	Vec3 bestLMin( 0 ), bestLMax( 0 ), bestRMin( 0 ), bestRMax( 0 );
+	struct Bins { Vec3 bmin[3][BVHBINS], bmax[3][BVHBINS]; Index count[3][BVHBINS]; };
+	Bins bins[MT_PREP_MAX_TASKS]; // slot 0 holds the merged bins
 	while (1)
 	{
 		while (1)
@@ -3270,33 +3299,52 @@ TEMPLATED void BVH<Float, Index>::Build( Index nodeIdx, uint32_t depth )
 			const Float SA = node.SurfaceArea();
 			if (SA == 0 && !force) break; // can't split an infinitely small node.
 			// find optimal object split
-			Vec3 binMin[3][BVHBINS], binMax[3][BVHBINS];
-			for (uint32_t a = 0; a < 3; a++) for (uint32_t i = 0; i < BVHBINS; i++)
-				binMin[a][i] = Vec3( bvh_far<Float> ), binMax[a][i] = Vec3( -bvh_far<Float> );
-			Index count[3][BVHBINS] = {};
 			const Vec3 extent = node.aabbMax - node.aabbMin;
 			const Vec3 nmin3 = node.aabbMin, rpd3 = Vec3(
 				extent.x > minDim.x ? (BVHBINS / extent.x) : 0,
 				extent.y > minDim.y ? (BVHBINS / extent.y) : 0,
 				extent.z > minDim.z ? (BVHBINS / extent.z) : 0
 			);
-			const Index* nodeFragIdx = primIdx + node.leftFirst;
-			for (Index i = 0; i < node.triCount; i++) // process all tris for x,y and z at once
+			auto binRange = [&]( Bins& b, const Index from, const Index to ) // process all tris for x,y and z at once
 			{
-				const Fragment& frag = fragment[nodeFragIdx[i]];
+				for (uint32_t a = 0; a < 3; a++) for (uint32_t i = 0; i < BVHBINS; i++)
+					b.bmin[a][i] = Vec3( bvh_far<Float> ), b.bmax[a][i] = Vec3( -bvh_far<Float> ), b.count[a][i] = 0;
+				for (Index i = from; i < to; i++)
+				{
+					const Fragment& frag = fragment[primIdx[i]];
 				const Vec3 fbmin = frag.bmin, fbmax = frag.bmax;
 				const Vec3 fbi = ((fbmin + fbmax) * 0.5f - nmin3) * rpd3;
 				bvhint3 bi( (int32_t)fbi.x, (int32_t)fbi.y, (int32_t)fbi.z );
 				bi.x = tinybvh_clamp( bi.x, 0, BVHBINS - 1 );
 				bi.y = tinybvh_clamp( bi.y, 0, BVHBINS - 1 );
 				bi.z = tinybvh_clamp( bi.z, 0, BVHBINS - 1 );
-				binMin[0][bi.x] = tinybvh_min( binMin[0][bi.x], fbmin );
-				binMax[0][bi.x] = tinybvh_max( binMax[0][bi.x], fbmax ), count[0][bi.x]++;
-				binMin[1][bi.y] = tinybvh_min( binMin[1][bi.y], fbmin );
-				binMax[1][bi.y] = tinybvh_max( binMax[1][bi.y], fbmax ), count[1][bi.y]++;
-				binMin[2][bi.z] = tinybvh_min( binMin[2][bi.z], fbmin );
-				binMax[2][bi.z] = tinybvh_max( binMax[2][bi.z], fbmax ), count[2][bi.z]++;
+					b.bmin[0][bi.x] = tinybvh_min( b.bmin[0][bi.x], fbmin );
+					b.bmax[0][bi.x] = tinybvh_max( b.bmax[0][bi.x], fbmax ), b.count[0][bi.x]++;
+					b.bmin[1][bi.y] = tinybvh_min( b.bmin[1][bi.y], fbmin );
+					b.bmax[1][bi.y] = tinybvh_max( b.bmax[1][bi.y], fbmax ), b.count[1][bi.y]++;
+					b.bmin[2][bi.z] = tinybvh_min( b.bmin[2][bi.z], fbmin );
+					b.bmax[2][bi.z] = tinybvh_max( b.bmax[2][bi.z], fbmax ), b.count[2][bi.z]++;
 			}
+			};
+			// large nodes near the root are binned in slices on the pool (don-007), fewer per level as the
+			// subtree tasks take over; min, max and counts merge exactly, so the tree does not depend on it.
+			const uint32_t slices = depth < 5 ? TaskCount( threadedBuild, node.triCount, MT_PREP_TASK_PRIMS, MT_PREP_MAX_TASKS >> depth ) : 1;
+			if (slices > 1)
+			{
+				const Index first0 = node.leftFirst, count0 = node.triCount;
+				ParallelFor( true, slices, [&]( uint32_t s )
+				{
+					binRange( bins[s], first0 + SliceStart( count0, s, slices ), first0 + SliceStart( count0, s + 1, slices ) );
+				} );
+				for (uint32_t s = 1; s < slices; s++) for (uint32_t a = 0; a < 3; a++) for (uint32_t i = 0; i < BVHBINS; i++)
+				{
+					bins[0].bmin[a][i] = tinybvh_min( bins[0].bmin[a][i], bins[s].bmin[a][i] );
+					bins[0].bmax[a][i] = tinybvh_max( bins[0].bmax[a][i], bins[s].bmax[a][i] ), bins[0].count[a][i] += bins[s].count[a][i];
+				}
+			}
+			else binRange( bins[0], node.leftFirst, node.leftFirst + node.triCount );
+			const Vec3 (&binMin)[3][BVHBINS] = bins[0].bmin, (&binMax)[3][BVHBINS] = bins[0].bmax;
+			const Index (&count)[3][BVHBINS] = bins[0].count;
 			// calculate per-split totals
 			Float splitCost = bvh_far<Float>;
 			uint32_t bestAxis = 0, bestPos = 0;
@@ -3678,6 +3726,8 @@ TEMPLATED void BVH<Float, Index>::PrepareHQBuild( const Slice& vertices, const I
 	idxCount = primCount + slack, triCount = primCount;
 	// threading; decided here because fragment setup below is threaded too.
 	threadedBuild = UseThreads( primCount );
+	// leaves of up to hqLeafPrims: at least 2 * primCount / hqLeafPrims nodes, of the 3 * primCount reserved
+	TouchNodePool( threadedBuild, 2 * primCount / tinybvh_max( (Index)1, (Index)hqLeafPrims ) );
 	// prepare fragments
 	BVH_FATAL_ERROR_IF( !indices && prims != 0, "BVH::PrepareHQBuild( .. ), indices == 0." );
 	BVH_FATAL_ERROR_IF( indices && prims == 0, "BVH::PrepareHQBuild( .. ), prims == 0." );
@@ -6536,13 +6586,15 @@ TEMPLATED_M void MBVH<M, Float, Index>::ConvertFrom( BVH& original, bool compact
 		usedNodes = 2, this->hasHoles = false;
 		return;
 	}
-	// scratch data for the collapse
-	Float* cost = (Float*)AlignedAlloc( (size_t)N * M * sizeof( Float ) );
+	// scratch data for the collapse. A node's costs are read only by its parent, so the walks below
+	// keep them on a stack of their own; only the choices (dist) are kept per node, for pass 3.
 	uint8_t* dist = (uint8_t*)AlignedAlloc( (size_t)N * M );
 	Index* subFirst = (Index*)AlignedAlloc( (size_t)N * sizeof( Index ) );
 	Index* subCount = (Index*)AlignedAlloc( (size_t)N * sizeof( Index ) );
 	uint8_t* flag = (uint8_t*)AlignedAlloc( (size_t)N );
 	memset( flag, 0, N );
+	// per interior node: the children it gets as a wide node, the terms of DecodeWalk, so pass 3 need not walk to count them.
+	uint8_t* childTerms = (uint8_t*)AlignedAlloc( (size_t)N );
 	// for the exact node count: per node and slot count, the output nodes that choice produces,
 	// tallied with the costs, children first. The total is 1 + outNodes[M - 1] of the root.
 	Index* outNodes = exact ? (Index*)AlignedAlloc( (size_t)N * M * sizeof( Index ) ) : 0;
@@ -6550,8 +6602,12 @@ TEMPLATED_M void MBVH<M, Float, Index>::ConvertFrom( BVH& original, bool compact
 	// a leaf's prims, and the fixed cost on top of them, at the price leafCostScale sets.
 	const Float c_prim = c_int * leafCostScale;
 	const Float c_leaf = Float( 0.8 ) * c_prim; // fixed cost of a leaf, on top of its primitives
-	auto collapseNode = [&]( const Index n )
+	// costL and costR: the M costs of the left and right child; the node's own go to 'cost'. Likewise
+	// 'terms': per slot count, the subtrees the decode turns this one into, as DecodeWalk finds them.
+	auto collapseNode = [&]( const Index n, const Float* costL, const Float* costR, Float* cost,
+		const uint8_t* termsL, const uint8_t* termsR, uint8_t* terms )
 	{
+		for (int32_t i = 0; i < M; i++) terms[i] = 1;
 		const typename BVH::BVHNode& node = original.bvhNode[n];
 		const size_t base = (size_t)n * M;
 		const Float sa = nodeProb ? nodeProb[n] : tinybvh_max( Float( 0 ), SA( node.aabbMin, node.aabbMax ) );
@@ -6561,7 +6617,7 @@ TEMPLATED_M void MBVH<M, Float, Index>::ConvertFrom( BVH& original, bool compact
 			subFirst[n] = node.leftFirst, subCount[n] = node.triCount;
 			flag[n] |= CONTIG | ASLEAF;
 			const Float c = sa * (c_leaf + c_prim * (Float)this->LeafPrims( node.triCount ));
-			for (int32_t i = 0; i < M; i++) cost[base + i] = c;
+			for (int32_t i = 0; i < M; i++) cost[i] = c;
 			if (outNodes) for (int32_t i = 0; i < M; i++) outNodes[base + i] = 1; // a leaf takes one slot, as one node
 			return;
 		}
@@ -6579,27 +6635,28 @@ TEMPLATED_M void MBVH<M, Float, Index>::ConvertFrom( BVH& original, bool compact
 			uint8_t bestK = 1;
 			for (int32_t k = 1; k < i; k++)
 			{
-				const Float c = cost[L + k - 1] + cost[R + (i - k) - 1];
+				const Float c = costL[k - 1] + costR[(i - k) - 1];
 				if (c < best) best = c, bestK = (uint8_t)k;
 			}
-			cost[base + i - 1] = best, dist[base + i - 1] = bestK;
+			cost[i - 1] = best, dist[base + i - 1] = bestK, terms[i - 1] = (uint8_t)(termsL[bestK - 1] + termsR[(i - bestK) - 1]);
 			if (outNodes) outNodes[base + i - 1] = outNodes[L + bestK - 1] + outNodes[R + (i - bestK) - 1];
 		}
 		// cost in a single slot: a new wide node, or the whole subtree as one leaf.
-		const Float cNode = sa * c_trav + cost[base + M - 1];
+		const Float cNode = sa * c_trav + cost[M - 1];
 		Float cLeaf = bvh_far<Float>;
 		if ((flag[n] & CONTIG) && subCount[n] <= leafPrimLimit)
 			cLeaf = sa * (c_leaf + c_prim * (Float)this->LeafPrims( subCount[n] ));
-		if (cLeaf < cNode) cost[base] = cLeaf, flag[n] |= ASLEAF; else cost[base] = cNode;
+		if (cLeaf < cNode) cost[0] = cLeaf, flag[n] |= ASLEAF; else cost[0] = cNode;
 		// in one slot: a leaf, or a new wide node over its split into M.
 		if (outNodes) outNodes[base] = (flag[n] & ASLEAF) ? 1 : 1 + outNodes[base + M - 1];
 		// a subtree may always use fewer slots than it is offered; dist == 0 then
 		// means 'this subtree occupies a single slot'.
-		for (int32_t i = 2; i <= M; i++) if (cost[base] < cost[base + i - 1])
+		for (int32_t i = 2; i <= M; i++) if (cost[0] < cost[i - 1])
 		{
-			cost[base + i - 1] = cost[base], dist[base + i - 1] = 0;
+			cost[i - 1] = cost[0], dist[base + i - 1] = 0, terms[i - 1] = 1;
 			if (outNodes) outNodes[base + i - 1] = outNodes[base];
 		}
+		childTerms[n] = terms[M - 1];
 		// a wide node must split: only a subtree that becomes a leaf may stay in one slot when
 		// offered M. Otherwise it would decode into itself, and the decode would not end.
 		BVH_FATAL_ERROR_IF( !(flag[n] & ASLEAF) && dist[base + M - 1] == 0, "MBVH::ConvertFrom( .. ), a node would decode into itself; are its costs negative?" );
@@ -6618,31 +6675,60 @@ TEMPLATED_M void MBVH<M, Float, Index>::ConvertFrom( BVH& original, bool compact
 	}
 	if (rootCount > 1)
 	{
+		// the subtree roots' costs, written by their walks, read where the walk above meets them.
+		struct Pending { Float cost[M]; uint8_t terms[M]; };
+		Pending* rootCost = (Pending*)AlignedAlloc( (size_t)rootCount * sizeof( Pending ) );
 		// a children-first walk from 'start'; an interior node at 'stopDepth' is a subtree root, done already.
-		auto walk = [&]( const Index start, const uint32_t stopDepth )
+		// The costs of finished subtrees wait on 'pending' until their parent is reached; returns the start node's.
+		auto walk = [&]( const Index start, const uint32_t stopDepth, Pending& result )
 		{
 			constexpr uint32_t STACK = 2 * TINYBVH_STACK_SIZE + 4;
 			Index stack[STACK];
-			uint32_t stackDepth[STACK], stackPtr = 0;
+			uint32_t stackDepth[STACK], stackPtr = 0, pendingPtr = 0, k = 0;
+			Pending pending[STACK];
 			stack[stackPtr] = start, stackDepth[stackPtr++] = 0;
 			while (stackPtr)
 			{
 				const Index n = stack[--stackPtr];
 				const uint32_t d = stackDepth[stackPtr] & 0x7fffffff, expanded = stackDepth[stackPtr] >> 31;
 				const typename BVH::BVHNode& node = original.bvhNode[n];
-				if (node.isLeaf() || expanded) { flag[n] |= USED, collapseNode( n ); continue; }
-				if (d == stopDepth) continue;
+				if (node.isLeaf() || expanded)
+				{
+					// an interior node's children are the two entries on top, right above left.
+					Pending c;
+					flag[n] |= USED;
+					if (node.isLeaf()) collapseNode( n, 0, 0, c.cost, 0, 0, c.terms ); else
+					{
+						const Pending& l = pending[pendingPtr - 2], & r = pending[pendingPtr - 1];
+						collapseNode( n, l.cost, r.cost, c.cost, l.terms, r.terms, c.terms ), pendingPtr -= 2;
+					}
+					pending[pendingPtr++] = c;
+					continue;
+				}
+				if (d == stopDepth)
+				{
+					// the walk meets the subtree roots in the order CollectSubtreeRoots listed them.
+					BVH_FATAL_ERROR_IF( k >= rootCount || roots[k] != n, "MBVH::ConvertFrom( .. ), subtree roots out of order." );
+					pending[pendingPtr++] = rootCost[k++];
+					continue;
+				}
 				BVH_FATAL_ERROR_IF( stackPtr + 3 > STACK, "MBVH::ConvertFrom( .. ), tree too deep." );
 				stack[stackPtr] = n, stackDepth[stackPtr++] = d | 0x80000000; // back to n after its children
 				stack[stackPtr] = node.leftFirst + 1, stackDepth[stackPtr++] = d + 1;
 				stack[stackPtr] = node.leftFirst, stackDepth[stackPtr++] = d + 1;
 			}
+			result = pending[0];
 		};
-		this->ParallelFor( true, rootCount, [&]( uint32_t k ) { walk( roots[k], ~0u ); } );
-		walk( 0, rootDepth );
+		this->ParallelFor( true, rootCount, [&]( uint32_t k ) { walk( roots[k], ~0u, rootCost[k] ); } );
+		Pending rootResult;
+		walk( 0, rootDepth, rootResult );
+		AlignedFree( rootCost );
 	}
 	else
 	{
+		// one thread, or a tree too narrow to split: index sweeps, which have no depth limit, with every node's costs.
+		Float* cost = (Float*)AlignedAlloc( (size_t)N * M * sizeof( Float ) );
+		uint8_t* terms = (uint8_t*)AlignedAlloc( (size_t)N * M );
 		// pass 1: mark the nodes that are actually part of the tree. A child always
 		// has a higher index than its parent, so one forward sweep suffices.
 		flag[0] = USED;
@@ -6652,10 +6738,15 @@ TEMPLATED_M void MBVH<M, Float, Index>::ConvertFrom( BVH& original, bool compact
 			if (!node.isLeaf()) flag[node.leftFirst] |= USED, flag[node.leftFirst + 1] |= USED;
 		}
 		// pass 2: the costs; same ordering argument, reversed.
-		for (int64_t n = (int64_t)N - 1; n >= 0; n--) if (flag[n] & USED) collapseNode( (Index)n );
+		for (int64_t n = (int64_t)N - 1; n >= 0; n--) if (flag[n] & USED)
+		{
+			const typename BVH::BVHNode& node = original.bvhNode[n];
+			const size_t L = node.isLeaf() ? 0 : (size_t)node.leftFirst * M, R = L + M;
+			collapseNode( (Index)n, cost + L, cost + R, cost + (size_t)n * M, terms + L, terms + R, terms + (size_t)n * M );
+		}
+		AlignedFree( cost ), AlignedFree( terms ); // pass 3 does not need them.
 	}
 	if (roots) AlignedFree( roots );
-	AlignedFree( cost ); // pass 3 does not need it.
 	// the exact node count: the root, and what its split into M slots produces.
 	const Index spaceNeeded = exact ? 1 + outNodes[M - 1] : spaceBound;
 	if (outNodes) AlignedFree( outNodes );
@@ -6678,7 +6769,11 @@ TEMPLATED_M void MBVH<M, Float, Index>::ConvertFrom( BVH& original, bool compact
 		if (taskCount > 1)
 		{
 			auto from = [&]( uint32_t task ) { return lvlStart + this->SliceStart( count, task, taskCount ); };
-			this->ParallelFor( true, taskCount, [&]( uint32_t task ) { DecodeCount( original, from( task ), from( task + 1 ), dist, srcNode, first ); } );
+			// the child counts, as DecodeCount would walk them, known from the collapse.
+			this->ParallelFor( true, taskCount, [&]( uint32_t task )
+			{
+				for (Index i = from( task ), last = from( task + 1 ); i < last; i++) first[i] = srcNode[i] == NOTANODE ? 0 : childTerms[srcNode[i]];
+			} );
 			// the only serial step per level: child counts become first-child offsets.
 			for (Index i = lvlStart; i < lvlEnd; i++) { const Index c = first[i]; first[i] = next, next += c; }
 			this->ParallelFor( true, taskCount, [&]( uint32_t task ) { DecodeWrite( original, from( task ), from( task + 1 ), dist, flag, subFirst, subCount, first, srcNode ); } );
@@ -6702,7 +6797,7 @@ TEMPLATED_M void MBVH<M, Float, Index>::ConvertFrom( BVH& original, bool compact
 	AlignedFree( first );
 	// finalize
 	AlignedFree( dist ), AlignedFree( subFirst );
-	AlignedFree( subCount ), AlignedFree( srcNode ), AlignedFree( flag );
+	AlignedFree( subCount ), AlignedFree( srcNode ), AlignedFree( flag ), AlignedFree( childTerms );
 	this->hasHoles = false; // the collapse produces a continuous list of nodes.
 }
 
@@ -7033,10 +7128,16 @@ TEMPLATED void BVH4_CPU<Float, Index>::ConvertFrom( MBVH<4, Float, Index>& origi
 	if (&original != &bvh4) original = bvh4; // avoid caller holding freed pointer.
 	// from here on only bvh4.bvh.primIdx is read; the binary nodes can go.
 	if (discard && bvh4.ownBVH) AlignedFree( bvh4.bvh.bvhNode ), bvh4.bvh.bvhNode = 0;
-	// allocate if needed
-	// leaves are stored only as leaf blocks: they get no node record.
-	const Index leavesNeeded = bvh4.LeafCount(), nodesNeeded = bvh4.usedNodes - leavesNeeded;
-	const Index blocksNeeded = nodesNeeded * (sizeof( BVHNode ) / 64) + leavesNeeded * (sizeof( BVHTriLeaf ) / 64); // here, block = cacheline.
+	// start conversion: the place of every node in 64-byte blocks. Leaves are stored only as leaf blocks:
+	// they get no node record.
+	const Index nodeCount = bvh4.usedNodes;
+	constexpr uint32_t NODE_BLOCKS = sizeof( BVHNode ) / 64, LEAF_BLOCKS = sizeof( BVHTriLeaf ) / 64;
+	uint32_t* blocks = (uint32_t*)AlignedAlloc( (size_t)nodeCount * sizeof( uint32_t ) );
+	uint32_t* base = (uint32_t*)AlignedAlloc( (size_t)nodeCount * sizeof( uint32_t ) );
+	Index* order = (Index*)AlignedAlloc( (size_t)nodeCount * sizeof( Index ) );
+	const Index interior = bvh4.BlockLayout( NODE_BLOCKS, LEAF_BLOCKS, blocks, base, order );
+	// allocate if needed: the root's subtree is the whole layout.
+	const uint32_t blocksNeeded = blocks[0];
 	// Child slots store the block index in 29 bits; refuse to build beyond that.
 	BVH_FATAL_ERROR_IF( blocksNeeded > 0x1fffffff, "BVH4_CPU::ConvertFrom, BVH does not fit in 29-bit block indices." );
 	if (allocatedBlocks < blocksNeeded)
@@ -7046,13 +7147,6 @@ TEMPLATED void BVH4_CPU<Float, Index>::ConvertFrom( MBVH<4, Float, Index>& origi
 		allocatedBlocks = (uint32_t)blocksNeeded;
 	}
 	CopyBasePropertiesFrom( bvh4 );
-	// start conversion.
-	const Index nodeCount = bvh4.usedNodes;
-	constexpr uint32_t NODE_BLOCKS = sizeof( BVHNode ) / 64, LEAF_BLOCKS = sizeof( BVHTriLeaf ) / 64;
-	uint32_t* blocks = (uint32_t*)AlignedAlloc( (size_t)nodeCount * sizeof( uint32_t ) );
-	uint32_t* base = (uint32_t*)AlignedAlloc( (size_t)nodeCount * sizeof( uint32_t ) );
-	Index* order = (Index*)AlignedAlloc( (size_t)nodeCount * sizeof( Index ) );
-	const Index interior = bvh4.BlockLayout( NODE_BLOCKS, LEAF_BLOCKS, blocks, base, order );
 	// sweep 3: every node's address and its children's addresses are now known, so the nodes no
 	// longer depend on each other. They are written in block order, so each task writes one
 	// contiguous stretch of the output, front to back.
@@ -7182,29 +7276,27 @@ TEMPLATED void BVH8_CPU<Float, Index>::ConvertFrom( MBVH<8, Float, Index>& origi
 	bvh8.ConvertForCPULayout();
 	if (&original != &bvh8) original = bvh8; // avoid caller from holding freed pointer.
 	if (discard && bvh8.ownBVH) AlignedFree( bvh8.bvh.bvhNode ), bvh8.bvh.bvhNode = 0;
-	// allocate if needed - leaves are stored only as leaf blocks: they get no node record.
-	const Index leavesNeeded = bvh8.LeafCount(), nodesNeeded = bvh8.usedNodes - leavesNeeded;
-	Index blocksNeeded = nodesNeeded * (sizeof( BVHNode ) / 64) + leavesNeeded * (sizeof( BVHTriLeaf ) / 64); // here, block = cacheline.
-	// reserve one extra leaf at the end; a degenerate 'null leaf' that unused child slots point to.
-	const uint32_t nullLeafBlock = (uint32_t)blocksNeeded;
-	blocksNeeded += sizeof( BVHTriLeaf ) / 64;
-	// Child slots store the block index in 29 bits; refuse to build beyond that.
-	BVH_FATAL_ERROR_IF( blocksNeeded > 0x1fffffff, "BVH8_CPU::ConvertFrom, BVH does not fit in 29-bit block indices." );
-	if (allocatedBlocks < blocksNeeded)
-	{
-		AlignedFree( bvh8Data );
-		bvh8Data = (CacheLine*)AlignedAlloc( (size_t)blocksNeeded * 64 );
-		allocatedBlocks = (uint32_t)blocksNeeded;
-	}
-	CopyBasePropertiesFrom( bvh8 );
-	memset( bvh8Data + nullLeafBlock, 0, sizeof( BVHTriLeaf ) );
-	// start conversion.
+	// start conversion: the place of every node in 64-byte blocks. Leaves are stored only as leaf blocks:
+	// they get no node record.
 	const Index nodeCount = bvh8.usedNodes;
 	constexpr uint32_t NODE_BLOCKS = sizeof( BVHNode ) / 64, LEAF_BLOCKS = sizeof( BVHTriLeaf ) / 64;
 	uint32_t* blocks = (uint32_t*)AlignedAlloc( (size_t)nodeCount * sizeof( uint32_t ) );
 	uint32_t* base = (uint32_t*)AlignedAlloc( (size_t)nodeCount * sizeof( uint32_t ) );
 	Index* order = (Index*)AlignedAlloc( (size_t)nodeCount * sizeof( Index ) );
 	const Index interior = bvh8.BlockLayout( NODE_BLOCKS, LEAF_BLOCKS, blocks, base, order );
+	// allocate if needed: the root's subtree is the whole layout, followed by one extra leaf, a
+	// degenerate 'null leaf' that unused child slots point to.
+	const uint32_t nullLeafBlock = blocks[0], blocksNeeded = nullLeafBlock + LEAF_BLOCKS;
+	// Child slots store the block index in 29 bits; refuse to build beyond that.
+	BVH_FATAL_ERROR_IF( blocksNeeded > 0x1fffffff, "BVH8_CPU::ConvertFrom, BVH does not fit in 29-bit block indices." );
+	if (allocatedBlocks < blocksNeeded)
+	{
+		AlignedFree( bvh8Data );
+		bvh8Data = (CacheLine*)AlignedAlloc( (size_t)blocksNeeded * 64 );
+		allocatedBlocks = blocksNeeded;
+	}
+	CopyBasePropertiesFrom( bvh8 );
+	memset( bvh8Data + nullLeafBlock, 0, sizeof( BVHTriLeaf ) );
 	// sweep 3: every node's address and its children's addresses are now known, so the nodes no
 	// longer depend on each other. They are written in block order, so each task writes one
 	// contiguous stretch of the output, front to back.
@@ -7213,8 +7305,7 @@ TEMPLATED void BVH8_CPU<Float, Index>::ConvertFrom( MBVH<8, Float, Index>& origi
 	{
 		for (Index j = SliceStart( interior, task, tasks ), last = SliceStart( interior, task + 1, tasks ); j < last; j++) EmitNode( bvh8, base, nullLeafBlock, order[j] );
 	} );
-	BVH_FATAL_ERROR_IF( blocks[0] > nullLeafBlock, "BVH8_CPU::ConvertFrom, block count underestimated." );
-	usedBlocks = nullLeafBlock + sizeof( BVHTriLeaf ) / 64;
+	usedBlocks = blocksNeeded;
 	AlignedFree( blocks ), AlignedFree( base ), AlignedFree( order );
 	// the layout is self-contained: release the MBVH and the rest of the BVH2, leaving bvh8 empty, as Load() leaves it.
 	if (discard) bvh8 = MBVH<8, Float, Index>( context );
@@ -8234,15 +8325,9 @@ TEMPLATED Index BVH<Float, Index>::BonsaiPrune( const Index root, const Float th
 	return count;
 }
 
-// One mini tree: the root bounds from the cell's fragments, then a subtree build.
+// One mini tree, over a cell whose root bounds BuildBonsaiTrees has set.
 TEMPLATED void BVH<Float, Index>::BuildBonsaiCell( const Index nodeIdx, const bool allowTasks )
 {
-	BVHNode& node = bvhNode[nodeIdx];
-	const Index first = node.leftFirst, last = first + node.triCount;
-	Vec3 bmin( bvh_far<Float> ), bmax( -bvh_far<Float> );
-	for (Index i = first; i < last; i++)
-		bmin = tinybvh_min( bmin, fragment[primIdx[i]].bmin ), bmax = tinybvh_max( bmax, fragment[primIdx[i]].bmax );
-	node.aabbMin = bmin, node.aabbMax = bmax;
 	BuildSIMDSubtree( nodeIdx, 0, allowTasks, false );
 }
 // Pool entry point for a cell that is built as a threaded subtree; see BuildBonsai.
@@ -8340,6 +8425,24 @@ TEMPLATED void BVH<Float, Index>::BuildBonsaiTrees( const Index C )
 			for (Index k; (k = next.fetch_add( 1, std::memory_order_relaxed )) < n; ) body( cellOrder ? cellOrder[k] : k );
 		} );
 	};
+	// cell root bounds, and from their areas the prune threshold of step 4, before the mini trees: with
+	// keepSplitting, a mini tree node at or above it is split, as the pruning opens it (don-006).
+	forEachCell( 0, C, [&]( Index c )
+	{
+		BVHNode& node = bvhNode[2 + c];
+		Vec3 bmin( bvh_far<Float> ), bmax( -bvh_far<Float> );
+		for (Index i = node.leftFirst, last = node.leftFirst + node.triCount; i < last; i++)
+			bmin = tinybvh_min( bmin, fragment[primIdx[i]].bmin ), bmax = tinybvh_max( bmax, fragment[primIdx[i]].bmax );
+		node.aabbMin = bmin, node.aabbMax = bmax;
+	} );
+	Float threshold = bvh_far<Float>;
+	if (settings.bonsaiPruneFactor > 0)
+	{
+		Float areaSum = 0;
+		for (Index c = 0; c < C; c++) areaSum += bvhNode[2 + c].SurfaceArea();
+		threshold = settings.bonsaiPruneFactor * areaSum / (Float)C;
+	}
+	bonsaiSplitArea = threshold;
 	Index* order = (Index*)AlignedAlloc( 2 * (size_t)C * sizeof( Index ) ), * promotedFirst = order + C;
 	if (threadedBuild)
 	{
@@ -8361,15 +8464,9 @@ TEMPLATED void BVH<Float, Index>::BuildBonsaiTrees( const Index C )
 	}
 	forEachCell( order, cells, [&]( Index c ) { BuildBonsaiCell( 2 + c, false ); } );
 	if (spawned) tinybvh_barrier( context ); // pruning reads every mini tree.
+	bonsaiSplitArea = bvh_far<Float>;
 	// 4. Pruning, against a fraction of the average mini tree root area. Two passes: count, then
 	// write the promoted nodes and freed pairs at offsets from a scan over the counts.
-	Float threshold = bvh_far<Float>;
-	if (settings.bonsaiPruneFactor > 0)
-	{
-		Float areaSum = 0;
-		for (Index c = 0; c < C; c++) areaSum += bvhNode[2 + c].SurfaceArea();
-		threshold = settings.bonsaiPruneFactor * areaSum / (Float)C;
-	}
 	forEachCell( 0, C, [&]( Index c ) { promotedFirst[c] = BonsaiPrune( 2 + c, threshold, 0, 0 ); } );
 	Index R = 0;
 	for (Index c = 0; c < C; c++) { const Index n = promotedFirst[c]; promotedFirst[c] = R, R += n; }

@@ -1240,6 +1240,7 @@ template <> void impl::BVH<float, uint32_t>::PrepareSIMDBuild( const bvhvec4slic
 	const int8_t* vertData = verts.data;
 	// prepare threading
 	newNodePtr = 2, threadedBuild = UseThreads( triCount ), StartNodeCounter();
+	TouchNodePool( threadedBuild );
 	if (threadedBuild)
 	{
 		// scratch for the parallel partition of large nodes; released in BuildSIMDFinalize.
@@ -1339,11 +1340,11 @@ template <> void impl::BVH<float, uint32_t>::BuildSIMDSubtree( uint32_t nodeIdx,
 		{
 			BVHNode& node = bvhNode[nodeIdx];
 			if (node.triCount < 2) break; // a single primitive is always a leaf.
-			// keepSplitting forces splits down to hqLeafPrims, if set, in a binned build; below it, SAH
-			// decides. Bonsai (not binned) splits to one primitive: its SAH leaves cost coherent rays.
-			const bool force = settings.keepSplitting && (hqLeafPrims == 0 || !settings.binnedBVH || node.triCount > hqLeafPrims);
-			const uint32_t slices = maxSlices > 2 * depth ? maxSlices - 2 * depth : 1;
+			// keepSplitting forces splits down to hqLeafPrims, if set; below it, SAH decides, except for
+			// nodes of at least bonsaiSplitArea, which Bonsai's pruning would open (don-006).
 			const float SAV = node.SurfaceArea();
+			const bool force = settings.keepSplitting && (hqLeafPrims == 0 || node.triCount > hqLeafPrims || SAV >= bonsaiSplitArea);
+			const uint32_t slices = maxSlices > 2 * depth ? maxSlices - 2 * depth : 1;
 			if (SAV == 0 && !force) break; // can't split an infinitely small node.
 			if (node.triCount == 2)
 			{

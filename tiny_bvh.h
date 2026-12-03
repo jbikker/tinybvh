@@ -123,6 +123,9 @@ THE SOFTWARE.
 #ifndef NO_VOXEL_SUPPORT
 #define ENABLE_VOXEL_SUPPORT
 #endif
+#ifndef NO_HAIR_SUPPORT
+#define ENABLE_HAIR_SUPPORT
+#endif
 // #define TINYBVH_USE_CUSTOM_VECTOR_TYPES
 // #define TINYBVH_NO_SIMD
 // #define TINYBVH_NO_GPU // leaves out the GPU layouts and the layouts for ray tracing hardware
