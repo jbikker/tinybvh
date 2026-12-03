@@ -17,6 +17,7 @@
 //   [model ..] stats 0 0 <variant> [variant ..]   hit check plus node visits and primitive tests per ray
 //   [model ..] tlas                              BVH_Hair BLASses in kernels/tlasblas.cl against traverse_hair.cl
 //   variants hairc:<k> / hairx:<k>: tinybvh::BVH_Hair, compact or explicit storage, at most k pieces per leaf
+//   variants cpuc:<k> / cpux:<k> (bench only): BVH_Hair::Intersect on the CPU, checked against curve:1 and the GPU
 //   variant: <cut>:<k>[:<c_int>[:<width>]], with cut
 //     seg      k uniform segments per curve          curve      k uniform curve pieces per curve
 //     segerr   segments, chord error below k percent of the local radius
@@ -46,6 +47,7 @@ using namespace tinybvh;
 #include <cmath>
 #include <filesystem>
 #include <string>
+#include <thread>
 
 // View pyramid for a pinhole camera
 struct View { bvhvec4 eye, view; };
@@ -897,11 +899,89 @@ bool ParseVariant( const char* s, Variant& v )
 	return false;
 }
 
+// CPU variants cpux:<k> / cpuc:<k> (ruben-007): tinybvh::BVH_Hair::Intersect on the host, explicit or compact
+// storage, leaf cap k, all threads; the same primary rays as kernels/hairviewer.cl's primary_ray. Checked against
+// curve:1 as the GPU variants are, and pixel by pixel against the GPU's hairx:<k> (the same BVH, so the same pieces).
+void CpuCheck( const char* spec, const std::vector<bvhvec4>* ref )
+{
+	const int N = SCRWIDTH * SCRHEIGHT;
+	char p[16] = {};
+	int k = 0;
+	if (sscanf( spec, "%15[a-z]:%d", p, &k ) != 2 || k < 1 || k > 15 || (strcmp( p, "cpux" ) && strcmp( p, "cpuc" ))) { printf( "bad variant '%s'\n", spec ); exit( 1 ); }
+	const bool compact = !strcmp( p, "cpuc" );
+	// the BVH as the GPU variant builds it (and its cache file), so piece indices agree
+	Variant g;
+	char gspec[32];
+	snprintf( gspec, sizeof( gspec ), "%s:%d", compact ? "hairc" : "hairx", k );
+	ParseVariant( gspec, g );
+	BuildVariant( g );
+	BVH_Hair h;
+	h.hairSettings.maxLeafPieces = k, h.c_int = g.cint;
+	h.hairSettings.storage = compact ? BVH_Hair::STORE_COMPACT : BVH_Hair::STORE_EXPLICIT;
+	std::string file = CacheName( g );
+	file.replace( file.size() - 4, 4, ".hairbvh" );
+	if (!h.Load( file.c_str(), bezier.data(), curveCount )) h.Build( bezier.data(), curveCount );
+	printf( "%-14s CPU BVH_Hair::Intersect, %u pieces; vs curve:1 per view (ref hits, lost, extra, other curve, p99 and max |dt| / root radius), then vs %s on the GPU "
+		"(hit/miss differ, other piece, p99 and max |dt| / root radius), CPU Mrays/s:", spec, h.PieceCount(), gspec );
+	for (int w = 0; w < viewCount; w++)
+	{
+		SetView( views[w].eye, views[w].view );
+		TraceView( g, false );
+		hits->CopyFromDevice();
+		const std::vector<bvhvec4> gpu( (bvhvec4*)hits->GetHostPtr(), (bvhvec4*)hits->GetHostPtr() + N );
+		std::vector<bvhvec4> cpu( N );
+		const unsigned threads = tinybvh_max( 1u, std::thread::hardware_concurrency() );
+		const auto t0 = std::chrono::high_resolution_clock::now();
+		std::vector<std::thread> pool;
+		for (unsigned t = 0; t < threads; t++) pool.emplace_back( [&, t]()
+		{
+			for (int y = t; y < SCRHEIGHT; y += threads) for (int x = 0; x < SCRWIDTH; x++)
+			{
+				// primary_ray: P = p0 + u (p1 - p0) + v (p2 - p0), u = x / width, v = y / height; D normalized
+				const float u = (float)x / SCRWIDTH, v = (float)y / SCRHEIGHT;
+				const bvhvec4 P = rd.p0 + u * (rd.p1 - rd.p0) + v * (rd.p2 - rd.p0);
+				Ray ray( bvhvec3( rd.eye ), tinybvh_normalize( bvhvec3( P - rd.eye ) ) );
+				h.Intersect( ray );
+				const uint32_t piece = ray.hit.prim;
+				float pw;
+				memcpy( &pw, &piece, 4 );
+				cpu[x + y * SCRWIDTH] = bvhvec4( ray.hit.t, ray.hit.u, 0, pw );
+			}
+		} );
+		for (std::thread& t : pool) t.join();
+		const float sec = std::chrono::duration<float>( std::chrono::high_resolution_clock::now() - t0 ).count();
+		int refHits = 0, lost = 0, extra = 0, other = 0, gpuMiss = 0, gpuPiece = 0;
+		std::vector<float> dt, dg;
+		for (int i = 0; i < N; i++)
+		{
+			const bool a = ref[w][i].x < 1e30f, b = cpu[i].x < 1e30f, c = gpu[i].x < 1e30f;
+			uint32_t pc, pg, cr;
+			memcpy( &pc, &cpu[i].w, 4 ), memcpy( &pg, &gpu[i].w, 4 ), memcpy( &cr, &ref[w][i].w, 4 );
+			refHits += a, lost += a && !b, extra += b && !a, gpuMiss += b != c;
+			if (b && c) { if (pc != pg) gpuPiece++; else dg.push_back( fabsf( cpu[i].x - gpu[i].x ) / rootRadius ); }
+			if (!a || !b) continue;
+			if (h.GetCurve( pc ) != cr) { other++; continue; }
+			dt.push_back( fabsf( cpu[i].x - ref[w][i].x ) / rootRadius );
+		}
+		std::sort( dt.begin(), dt.end() ), std::sort( dg.begin(), dg.end() );
+		auto q = []( const std::vector<float>& v, const bool max ) { return v.empty() ? 0 : max ? v.back() : v[v.size() * 99 / 100]; };
+		printf( " [%d %d %d %d %.3f %.3f | %d %d %.2e %.2e | %.1f]", refHits, lost, extra, other, q( dt, false ), q( dt, true ),
+			gpuMiss, gpuPiece, q( dg, false ), q( dg, true ), N / sec * 1e-6f );
+	}
+	printf( "\n" );
+	fflush( stdout );
+	FreeVariant( g );
+}
+
 // Headless benchmark: hit check against curve:1, then 'rounds' rounds; per round, per variant (rotated order) and
 // view, the fastest of 'launches' kernel launches. Prints per-round ratios to the first variant and medians.
+// Variants cpux:<k> / cpuc:<k> are checked on the CPU (CpuCheck) and not timed.
 void Bench( int rounds, int launches, int count, char** specs, const bool stats )
 {
 	const int N = SCRWIDTH * SCRHEIGHT;
+	std::vector<char*> gpuSpecs, cpuSpecs;
+	for (int i = 0; i < count; i++) (strncmp( specs[i], "cpu", 3 ) ? gpuSpecs : cpuSpecs).push_back( specs[i] );
+	count = (int)gpuSpecs.size(), specs = gpuSpecs.data();
 	std::vector<Variant> var( count );
 	for (int i = 0; i < count; i++) if (!ParseVariant( specs[i], var[i] )) { printf( "bad variant '%s'\n", specs[i] ); exit( 1 ); }
 	for (int i = 0; i < count; i++) var[i].stats = stats;
@@ -920,6 +1000,7 @@ void Bench( int rounds, int launches, int count, char** specs, const bool stats 
 		}
 		FreeVariant( r );
 	}
+	for (char* s : cpuSpecs) CpuCheck( s, ref );
 	for (int i = 0; i < count; i++)
 	{
 		Variant& v = var[i];
@@ -955,7 +1036,7 @@ void Bench( int rounds, int launches, int count, char** specs, const bool stats 
 		fflush( stdout );
 	}
 	// timing
-	if (rounds < 1) return;
+	if (rounds < 1 || count == 0) return;
 	std::vector<std::vector<float>> best( count * viewCount );
 	for (int r = 0; r < rounds; r++) for (int j = 0; j < count; j++)
 	{
