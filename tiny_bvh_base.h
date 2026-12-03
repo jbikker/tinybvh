@@ -720,7 +720,8 @@ enum BVHType : uint32_t
 	LAYOUT_DOBB,
 	LAYOUT_BVH_MOTION,
 	LAYOUT_BVH6_INTEL_HW,
-	LAYOUT_BVH12_NVIDIA_HW
+	LAYOUT_BVH12_NVIDIA_HW,
+	LAYOUT_HAIR // BVH_Hair (ENABLE_HAIR_SUPPORT); listed in every configuration, so layout numbers stay fixed
 };
 
 namespace impl {
@@ -842,7 +843,8 @@ protected:
 		if (obj) obj->~T(), AlignedFree( obj ), obj = 0;
 	}
 	// Cache files of the wide and GPU layouts: header, triCount, the object's image, its data blocks.
-	template <class T> bool SaveCache( const char* fileName, const T& self, const void* a, const size_t aBytes, const void* b = 0, const size_t bBytes = 0 ) const;
+	template <class T> bool SaveCache( const char* fileName, const T& self, const void* a, const size_t aBytes, const void* b = 0, const size_t bBytes = 0,
+		const void* c = 0, const size_t cBytes = 0 ) const;
 	template <class S, class T> bool LoadCache( S& s, T& self, const Index expectedTris );
 	template <class S, class B> void ReadCacheBlock( S& s, B*& block, const size_t bytes ) const { block = (B*)AlignedAlloc( bytes ); s.read( (char*)block, bytes ); }
 	template <class T, class M, class F> static void LoadLayout( const char* fileName, const BVHContext& ctx, T& result, M& m, const F& convert );
@@ -2066,6 +2068,77 @@ private:
 	uint32_t brickCount = (objectDim * objectDim) / 16; // will grow as needed; scales roughly quadratically with objectDim
 	uint32_t freeBrickPtr = 1; // skip 1, as 0 denotes an empty brick in the topgrid.
 	uint32_t* topGrid = 0;
+};
+
+#endif
+
+#ifdef ENABLE_HAIR_SUPPORT
+
+// Hair: cubic Bezier curves with a radius per control point, cut into pieces whose chord error stays below
+// a fraction of the local radius, under 4-wide nodes. The interface speaks of curves and pieces; the leaf
+// primitive (capsules now) and the buffer layouts may change between versions. Float only, like VoxelSet;
+// usable as a BLAS in a single precision TLAS. triCount is the curve count, usedNodes the node count.
+class BVH_Hair : public BVHBase
+{
+public:
+	enum Storage : uint32_t { STORE_EXPLICIT = 0, STORE_COMPACT = 1 };
+	enum Primitive : uint32_t { PRIM_CAPSULES = 0 }; // PRIM_CURVES later, same interface
+	struct HairSettings
+	{
+		float chordTolerance = 0.25f;		// maximum chord error of a piece, relative to the local radius
+		uint32_t maxLeafPieces = 2;			// 1..15: larger leaves are split; below it, SAH (c_int, c_trav) decides
+		Storage storage = STORE_COMPACT;	// explicit: capsules plus the piece table; compact: the table (and the curves)
+		Primitive primitive = PRIM_CAPSULES;
+	} hairSettings;
+	// GPU upload layouts (may change between versions). Node: 4-wide, 112 bytes, child boxes SoA, then the
+	// references: 0 for an empty slot (box at 1e30), a node index, or a leaf: bit 31 set, pieces - 1 in
+	// bits 27..30, the first piece in leaf order in bits 0..26.
+	// Piece, 8 bytes: uint32 curve index, uint16 t0, uint16 t1, with t = q / 32768 (bisection cuts are
+	// exact); the piece table, kept for both storage forms, and the whole of compact storage (8 B per piece,
+	// plus the curves). Capsule, 32 bytes: explicit storage (40 B per piece with its record), end points
+	// with the radius in w; a capsule and the piece record at the same index describe the same piece.
+	// Leaf test (traversal): the nearest root with t > 1e-3 * r, r the radius at the root (self-hit rule).
+	struct Node { float xmin[4], xmax[4], ymin[4], ymax[4], zmin[4], zmax[4]; uint32_t child[4]; };
+	struct Piece { uint32_t curve; uint16_t t0, t1; };
+	struct Capsule { bvhvec4 p0, p1; };
+	static_assert( sizeof( Piece ) == 8 && sizeof( Capsule ) == 32 && sizeof( Node ) == 112, "BVH_Hair: buffer layout" );
+	static float PieceT( const uint16_t q ) { return (float)q * (1.0f / 32768); }
+	static constexpr uint32_t LEAF_BIT = 1u << 31, MAX_PIECES = 1u << 27; // MAX_PIECES: the leaf reference's 27 bits
+	static constexpr uint32_t FORMAT = 1; // first word of a saved file's data; Load refuses other values
+	BVH_Hair( BVHContext ctx = {} ) { layout = LAYOUT_HAIR; context = ctx; }
+	~BVH_Hair();
+	BVH_Hair( const BVH_Hair& ) = delete; // owns its allocations
+	BVH_Hair& operator=( const BVH_Hair& ) = delete;
+	BVH_Hair( BVH_Hair&& ) noexcept;
+	BVH_Hair& operator=( BVH_Hair&& ) noexcept;
+	// 4 Bezier control points per curve, radius in .w (the TBHR / pbrt layout). The curves are copied. A
+	// curve with a non-finite value or a radius <= 0 at a control point gets no pieces. Pieces are limited
+	// to MAX_PIECES, and to PRIM_IDX_MASK + 1 (hit.prim holds the piece).
+	void Build( const bvhvec4* curves, const uint32_t curveCount );
+	// After Load, hairSettings are the file's. Load copies the curves again; only their count is checked.
+	bool Save( const char* fileName ) const;
+	bool Load( const char* fileName, const bvhvec4* curves, const uint32_t curveCount );
+	// The curve evaluation that every piece end point comes from (build, and compact traversal).
+	static bvhvec4 CurvePoint( const bvhvec4* bezier, const float t );
+	// curve index of a piece; mask the instance bits off hit.prim first (PRIM_IDX_MASK)
+	uint32_t GetCurve( const uint32_t piece ) const { return pieceTable[piece].curve; }
+	uint32_t PieceCount() const { return pieceCount; }
+	uint32_t PieceBytes() const { return hairSettings.storage == STORE_EXPLICIT ? (uint32_t)sizeof( Capsule ) : (uint32_t)sizeof( Piece ); }
+	// read-only access for a GPU upload
+	const Node* GetNodes() const { return hairNode; }
+	const void* GetPieces() const { return hairSettings.storage == STORE_EXPLICIT ? (const void*)capsule : (const void*)pieceTable; }
+	const Piece* GetPieceTable() const { return pieceTable; } // in leaf order; both storage forms
+	const bvhvec4* GetCurves() const { return curveData; }
+private:
+	static float ChordError( const bvhvec4* bezier, const float ta, const float tb );
+	template <class F> static uint32_t CutCurve( const bvhvec4* bezier, const float tolerance, const F& emit );
+	void MakeCapsules();
+	void Release();
+	Node* hairNode = 0;
+	Piece* pieceTable = 0;
+	Capsule* capsule = 0;
+	bvhvec4* curveData = 0;
+	uint32_t pieceCount = 0;
 };
 
 #endif
@@ -10258,6 +10331,253 @@ bool VoxelSet::IsOccluded( const Ray& ray ) const
 	}
 	// we shouldn't get here
 	return false;
+}
+
+#endif
+
+#ifdef ENABLE_HAIR_SUPPORT
+
+// BVH_Hair implementation
+// ----------------------------------------------------------------------------
+
+BVH_Hair::~BVH_Hair() { Release(); }
+
+void BVH_Hair::Release()
+{
+	AlignedFree( hairNode ), AlignedFree( pieceTable ), AlignedFree( capsule ), AlignedFree( curveData );
+	hairNode = 0, pieceTable = 0, capsule = 0, curveData = 0, pieceCount = 0, usedNodes = allocatedNodes = 0;
+}
+
+BVH_Hair::BVH_Hair( BVH_Hair&& other ) noexcept
+{
+	(BVHBase&)*this = (const BVHBase&)other;
+	hairSettings = other.hairSettings, pieceCount = other.pieceCount;
+	hairNode = other.hairNode, pieceTable = other.pieceTable, capsule = other.capsule, curveData = other.curveData;
+	other.hairNode = 0, other.pieceTable = 0, other.capsule = 0, other.curveData = 0, other.pieceCount = 0;
+}
+
+BVH_Hair& BVH_Hair::operator=( BVH_Hair&& other ) noexcept
+{
+	if (this != &other) this->~BVH_Hair(), new (this) BVH_Hair( tinybvh_move( other ) );
+	return *this;
+}
+
+bvhvec4 BVH_Hair::CurvePoint( const bvhvec4* b, const float t )
+{
+	const float s = 1 - t;
+	return (s * s * s) * b[0] + (3 * s * s * t) * b[1] + (3 * s * t * t) * b[2] + (t * t * t) * b[3];
+}
+
+// Largest distance between the curve and the chord over [ta, tb], in 15 samples, relative to the radius there.
+float BVH_Hair::ChordError( const bvhvec4* b, const float ta, const float tb )
+{
+	const bvhvec4 A = CurvePoint( b, ta ), B = CurvePoint( b, tb );
+	const bvhvec3 d = bvhvec3( B ) - bvhvec3( A );
+	const float L2 = tinybvh_dot( d, d );
+	float worst = 0;
+	for (int s = 1; s < 16; s++)
+	{
+		const bvhvec4 P = CurvePoint( b, ta + (tb - ta) * s / 16.0f );
+		const bvhvec3 v = bvhvec3( P ) - bvhvec3( A );
+		const float u = L2 > 0 ? tinybvh_min( 1.0f, tinybvh_max( 0.0f, tinybvh_dot( v, d ) / L2 ) ) : 0;
+		worst = tinybvh_max( worst, tinybvh_length( v - u * d ) / P.w );
+	}
+	return worst;
+}
+
+// Bisection until the chord error is below the tolerance, at most 8 levels deep (256 pieces); emit( ta, tb )
+// receives the pieces in order of t. Returns the piece count; 0 for an invalid curve (see Build).
+template <class F> uint32_t BVH_Hair::CutCurve( const bvhvec4* b, const float tolerance, const F& emit )
+{
+	for (int k = 0; k < 4; k++)
+	{
+		uint32_t bits[4];
+		memcpy( bits, &b[k], 16 ); // a bit test: isfinite may be optimized out under -ffast-math
+		for (int c = 0; c < 4; c++) if ((bits[c] & 0x7f800000u) == 0x7f800000u) return 0;
+		if (!(b[k].w > 0)) return 0;
+	}
+	float stackA[8], stackB[8], ta = 0, tb = 1;
+	uint32_t stackD[8], sp = 0, depth = 0, count = 0;
+	while (1)
+	{
+		if (depth < 8 && ChordError( b, ta, tb ) > tolerance)
+		{
+			const float tm = 0.5f * (ta + tb);
+			stackA[sp] = tm, stackB[sp] = tb, stackD[sp++] = depth + 1, tb = tm, depth++;
+			continue;
+		}
+		emit( ta, tb ), count++;
+		if (sp == 0) break;
+		sp--, ta = stackA[sp], tb = stackB[sp], depth = stackD[sp];
+	}
+	return count;
+}
+
+// Explicit storage: capsule end points from the piece table, with CurvePoint, as compact traversal evaluates them.
+void BVH_Hair::MakeCapsules()
+{
+	AlignedFree( capsule ), capsule = 0;
+	if (hairSettings.storage != STORE_EXPLICIT || pieceCount == 0) return;
+	capsule = (Capsule*)AlignedAlloc( (size_t)pieceCount * sizeof( Capsule ) );
+	const uint32_t slices = TaskCount( PoolAvailable(), pieceCount, MT_PREP_TASK_PRIMS, MT_PREP_MAX_TASKS );
+	ParallelFor( PoolAvailable(), slices, [&]( uint32_t s )
+	{
+		for (uint32_t i = SliceStart( pieceCount, s, slices ); i < SliceStart( pieceCount, s + 1, slices ); i++)
+		{
+			const Piece& p = pieceTable[i];
+			capsule[i].p0 = CurvePoint( curveData + p.curve * 4, PieceT( p.t0 ) ), capsule[i].p1 = CurvePoint( curveData + p.curve * 4, PieceT( p.t1 ) );
+		}
+	} );
+}
+
+void BVH_Hair::Build( const bvhvec4* curves, const uint32_t curveCount )
+{
+	BVH_FATAL_ERROR_IF( !curves && curveCount > 0, "BVH_Hair::Build( .. ), curves == 0." );
+	BVH_FATAL_ERROR_IF( hairSettings.maxLeafPieces < 1 || hairSettings.maxLeafPieces > 15, "BVH_Hair::Build( .. ), maxLeafPieces must be 1..15." );
+	BVH_FATAL_ERROR_IF( !(hairSettings.chordTolerance > 0), "BVH_Hair::Build( .. ), chordTolerance must be positive." );
+	BVH_FATAL_ERROR_IF( hairSettings.primitive != PRIM_CAPSULES, "BVH_Hair::Build( .. ), unsupported primitive." );
+	BVH_FATAL_ERROR_IF( hairSettings.storage != STORE_EXPLICIT && hairSettings.storage != STORE_COMPACT, "BVH_Hair::Build( .. ), unknown storage." );
+	Release();
+	triCount = idxCount = curveCount;
+	curveData = (bvhvec4*)AlignedAlloc( (size_t)curveCount * 4 * sizeof( bvhvec4 ) );
+	if (curveCount) memcpy( curveData, curves, (size_t)curveCount * 4 * sizeof( bvhvec4 ) );
+	// 1. cuts: piece counts per curve in slices, a scan, then the pieces at their offsets (cut again).
+	const bool threads = PoolAvailable();
+	const float tol = hairSettings.chordTolerance;
+	uint32_t* first = (uint32_t*)AlignedAlloc( ((size_t)curveCount + 1) * 4 );
+	const uint32_t cslices = TaskCount( threads, curveCount, 4096, MT_PREP_MAX_TASKS );
+	ParallelFor( threads, cslices, [&]( uint32_t s )
+	{
+		for (uint32_t c = SliceStart( curveCount, s, cslices ); c < SliceStart( curveCount, s + 1, cslices ); c++)
+			first[c + 1] = CutCurve( curveData + c * 4, tol, []( float, float ) {} );
+	} );
+	uint64_t total = 0;
+	first[0] = 0;
+	for (uint32_t c = 0; c < curveCount; c++) total += first[c + 1], first[c + 1] = (uint32_t)tinybvh_min( total, (uint64_t)0xffffffffu );
+	BVH_FATAL_ERROR_IF( total > MAX_PIECES || total > (uint64_t)PRIM_IDX_MASK + 1, "BVH_Hair::Build( .. ), too many pieces." );
+	pieceCount = (uint32_t)total;
+	Piece* table = (Piece*)AlignedAlloc( (size_t)pieceCount * sizeof( Piece ) );
+	ParallelFor( threads, cslices, [&]( uint32_t s )
+	{
+		for (uint32_t c = SliceStart( curveCount, s, cslices ); c < SliceStart( curveCount, s + 1, cslices ); c++)
+		{
+			Piece* out = table + first[c];
+			CutCurve( curveData + c * 4, tol, [&]( float ta, float tb ) { *out++ = { c, (uint16_t)(ta * 32768), (uint16_t)(tb * 32768) }; } );
+		}
+	} );
+	AlignedFree( first );
+	// 2. no pieces: one node with four empty slots.
+	if (pieceCount == 0)
+	{
+		AlignedFree( table );
+		hairNode = (Node*)AlignedAlloc( sizeof( Node ) );
+		for (int k = 0; k < 4; k++)
+			hairNode->xmin[k] = hairNode->ymin[k] = hairNode->zmin[k] = hairNode->xmax[k] = hairNode->ymax[k] = hairNode->zmax[k] = 1e30f, hairNode->child[k] = 0;
+		usedNodes = allocatedNodes = 1, aabbMin = aabbMax = bvhvec3( 0 );
+		return;
+	}
+	// 3. piece boxes (the union of the end spheres), from capsules in curve order; BVH over the boxes,
+	// splitting leaves larger than maxLeafPieces; 4-wide collapse.
+	Capsule* cap = (Capsule*)AlignedAlloc( (size_t)pieceCount * sizeof( Capsule ) );
+	const uint32_t pslices = TaskCount( threads, pieceCount, MT_PREP_TASK_PRIMS, MT_PREP_MAX_TASKS );
+	ParallelFor( threads, pslices, [&]( uint32_t s )
+	{
+		for (uint32_t i = SliceStart( pieceCount, s, pslices ); i < SliceStart( pieceCount, s + 1, pslices ); i++)
+		{
+			const Piece& p = table[i];
+			cap[i].p0 = CurvePoint( curveData + p.curve * 4, PieceT( p.t0 ) ), cap[i].p1 = CurvePoint( curveData + p.curve * 4, PieceT( p.t1 ) );
+		}
+	} );
+	BVH bvh( context );
+	bvh.settings = settings, bvh.settings.keepSplitting = true, bvh.hqLeafPrims = hairSettings.maxLeafPieces;
+	bvh.c_int = c_int, bvh.c_trav = c_trav, bvh.customUserdata = cap;
+	bvh.Build( []( const uint32_t i, bvhvec3& bmin, bvhvec3& bmax, void* userdata )
+	{
+		const Capsule& c = ((const Capsule*)userdata)[i];
+		bmin = tinybvh_min( bvhvec3( c.p0 ) - bvhvec3( c.p0.w ), bvhvec3( c.p1 ) - bvhvec3( c.p1.w ) );
+		bmax = tinybvh_max( bvhvec3( c.p0 ) + bvhvec3( c.p0.w ), bvhvec3( c.p1 ) + bvhvec3( c.p1.w ) );
+	}, pieceCount );
+	AlignedFree( cap );
+	aabbMin = bvh.aabbMin, aabbMax = bvh.aabbMax;
+	MBVH<4> m( context );
+	m.ConvertFrom( bvh );
+	// 4. pieces in leaf order.
+	pieceTable = (Piece*)AlignedAlloc( (size_t)pieceCount * sizeof( Piece ) );
+	ParallelFor( threads, pslices, [&]( uint32_t s )
+	{
+		for (uint32_t i = SliceStart( pieceCount, s, pslices ); i < SliceStart( pieceCount, s + 1, pslices ); i++) pieceTable[i] = table[bvh.primIdx[i]];
+	} );
+	AlignedFree( table );
+	MakeCapsules();
+	// 5. nodes, depth-first with parents before children: one per interior MBVH node (or one for a leaf root).
+	uint32_t interior = 0;
+	for (uint32_t i = 0; i < m.usedNodes; i++) if (!m.mbvhNode[i].isLeaf()) interior++;
+	usedNodes = allocatedNodes = tinybvh_max( 1u, interior );
+	hairNode = (Node*)AlignedAlloc( (size_t)usedNodes * sizeof( Node ) );
+	auto setBox = [&]( Node& n, const int k, const bvhvec3& bmin, const bvhvec3& bmax )
+	{
+		n.xmin[k] = bmin.x, n.ymin[k] = bmin.y, n.zmin[k] = bmin.z, n.xmax[k] = bmax.x, n.ymax[k] = bmax.y, n.zmax[k] = bmax.z;
+	};
+	auto leafRef = [&]( const MBVH<4>::MBVHNode& l )
+	{
+		BVH_FATAL_ERROR_IF( l.triCount < 1 || l.triCount > 16, "BVH_Hair::Build( .. ), leaf size out of range." );
+		return LEAF_BIT | ((l.triCount - 1) << 27) | l.firstTri;
+	};
+	struct Task { uint32_t src, parent, lane; };
+	constexpr uint32_t stackSize = 3 * TINYBVH_STACK_SIZE + 4; // MBVH_WALK_STACK for M = 4
+	Task stack[stackSize];
+	uint32_t sp = 0, next = 0;
+	stack[sp++] = { 0, 0, 0 };
+	while (sp)
+	{
+		const Task t = stack[--sp];
+		const MBVH<4>::MBVHNode& src = m.mbvhNode[t.src];
+		Node& n = hairNode[next];
+		if (next > 0) hairNode[t.parent].child[t.lane] = next;
+		const uint32_t self = next++;
+		const uint32_t children = src.isLeaf() ? 1 : src.childCount;
+		for (int k = 0; k < 4; k++) setBox( n, k, bvhvec3( 1e30f ), bvhvec3( 1e30f ) ), n.child[k] = 0;
+		if (src.isLeaf()) { setBox( n, 0, src.aabbMin, src.aabbMax ), n.child[0] = leafRef( src ); continue; } // a leaf root
+		BVH_FATAL_ERROR_IF( sp + children > stackSize, "BVH_Hair::Build( .. ), tree too deep." );
+		for (uint32_t k = children; k-- > 0;)
+		{
+			const MBVH<4>::MBVHNode& c = m.mbvhNode[src.child[k]];
+			setBox( n, (int)k, c.aabbMin, c.aabbMax );
+			if (c.isLeaf()) n.child[k] = leafRef( c ); else stack[sp++] = { src.child[k], self, k };
+		}
+	}
+	BVH_FATAL_ERROR_IF( next != usedNodes, "BVH_Hair::Build( .. ), node count mismatch." );
+}
+
+bool BVH_Hair::Save( const char* fileName ) const
+{
+	const uint32_t format = FORMAT;
+	return SaveCache( fileName, *this, &format, 4, hairNode, (size_t)usedNodes * sizeof( Node ), pieceTable, (size_t)pieceCount * sizeof( Piece ) );
+}
+
+bool BVH_Hair::Load( const char* fileName, const bvhvec4* curves, const uint32_t curveCount )
+{
+	BVH_FATAL_ERROR_IF( !curves && curveCount > 0, "BVH_Hair::Load( .. ), curves == 0." );
+	std::fstream s{ fileName, s.binary | s.in };
+	if (!s) return false;
+	// the format word follows the header, the curve count and the object image: check it before LoadCache
+	// overwrites this object.
+	uint32_t format = 0;
+	s.seekg( (std::streamoff)(sizeof( uint32_t ) + sizeof( uint32_t ) + sizeof( BVH_Hair )) );
+	s.read( (char*)&format, 4 );
+	if (!s || format != FORMAT) return false;
+	s.seekg( 0 );
+	if (!LoadCache( s, *this, curveCount )) return false;
+	hairNode = 0, pieceTable = 0, capsule = 0, curveData = 0; // the image's pointers are from the saving process
+	s.read( (char*)&format, 4 );
+	ReadCacheBlock( s, hairNode, (size_t)usedNodes * sizeof( Node ) );
+	ReadCacheBlock( s, pieceTable, (size_t)pieceCount * sizeof( Piece ) );
+	if (!s) { Release(); return false; }
+	allocatedNodes = usedNodes;
+	curveData = (bvhvec4*)AlignedAlloc( (size_t)curveCount * 4 * sizeof( bvhvec4 ) );
+	if (curveCount) memcpy( curveData, curves, (size_t)curveCount * 4 * sizeof( bvhvec4 ) );
+	MakeCapsules();
+	return true;
 }
 
 #endif
