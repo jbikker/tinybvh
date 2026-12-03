@@ -81,13 +81,20 @@ bool hair_capsule( const float3 O, const float3 rd, const float4 A, const float4
 	const float3 pa = A.xyz, pb = B.xyz;
 	const float ra = A.w, rb = B.w;
 	const float3 ba = pb - pa, w0 = O - pa;
-	const float c0 = dot( rd, ba ), c1 = dot( ba, ba ), denom = c1 - c0 * c0;
+	const float c0 = dot( rd, ba ), c1 = dot( ba, ba ), denom = c1 - c0 * c0, rmax = fmax( ra, rb );
+	// Early out (tom-012): the distance between the ray's line and the axis line is |w0 . (ba x rd)| / |ba x rd|, and
+	// |ba x rd|^2 is denom for a unit rd. If it exceeds rmax, the line misses the capsule. It runs before the division
+	// below, only off the near-parallel branch (well conditioned there), with a 5% margin over the rounding of w0. It
+	// rejects only pieces that the full test cannot hit, so the hits are unchanged (renders identical to ca88ba5).
+	const float3 baXrd = cross( ba, rd );
+	const float lw = dot( w0, baXrd );
+	if (denom > 1e-4f * c1 && lw * lw > 1.05f * rmax * rmax * denom) return false;
 	const float shift = denom > 1e-4f * c1 ? (c0 * dot( ba, w0 ) - c1 * dot( rd, w0 )) / denom : -dot( rd, w0 );
 	const float3 ro = O + shift * rd, oa = ro - pa, ob = ro - pb;
 	const float rr = ra - rb, m0 = dot( ba, ba ), m1 = dot( ba, oa ), m2 = dot( ba, rd );
 	const float m3 = dot( rd, oa ), m6 = dot( ob, rd );
 	const float d2 = m0 - rr * rr, invM0 = m0 > 0 ? 1 / m0 : 0;
-	const float3 baXrd = cross( ba, rd ), baXoa = cross( ba, oa ), oaXrd = cross( oa, rd ), obXrd = cross( ob, rd );
+	const float3 baXoa = cross( ba, oa ), oaXrd = cross( oa, rd ), obXrd = cross( ob, rd );
 	float best = dmax, bestS = 0;
 	bool found = false;
 	if (!(d2 > 0))
