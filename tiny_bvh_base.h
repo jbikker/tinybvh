@@ -1103,6 +1103,8 @@ private:
 	void ReserveNodes( const Index nodes );
 	void TouchNodePool( const bool threads, const Index nodes = 0 );
 	bool nodePoolFresh = false;		// set by ReserveNodes when it allocates; cleared by TouchNodePool.
+	Index touchedNodes = 0;			// TouchNodePool faulted in the first this many nodes of the pool at touchedPool;
+	const void* touchedPool = 0;	// a hint for Compact (don-010), which may then compact into the pool's tail.
 	Float bonsaiSplitArea = bvh_far<Float>; // keepSplitting also forces nodes this large: Bonsai's prune threshold, during its mini trees.
 	void SetInput( const Slice& vertices, const Index* indices, const Index prims ); // prims: triangle count
 	// settings.autoOrient: pick the rotation, and build on a rotated copy of the caller's vertices.
@@ -2945,7 +2947,7 @@ TEMPLATED void BVH<Float, Index>::ReserveNodes( const Index nodes )
 	bvhNode = (BVHNode*)AlignedAlloc( nodes * sizeof( BVHNode ) );
 	primIdx = (Index*)AlignedAlloc( (nodes / 2) * sizeof( Index ) );
 	fragment = (Fragment*)AlignedAlloc( (nodes / 2) * sizeof( Fragment ) );
-	allocatedNodes = nodes, nodePoolFresh = true;
+	allocatedNodes = nodes, nodePoolFresh = true, touchedNodes = 0;
 	memset( &bvhNode[1], 0, sizeof( BVHNode ) ); // node 1 remains unused, for cache line alignment.
 }
 
@@ -2968,6 +2970,7 @@ TEMPLATED void BVH<Float, Index>::TouchNodePool( const bool threads, const Index
 		volatile uint8_t* p = base + first;
 		for (Index i = SliceStart( pages, s, slices ), last = SliceStart( pages, s + 1, slices ); i < last; i++) p[(size_t)i * page] = 0;
 	} );
+	touchedNodes = (Index)(bytes / sizeof( BVHNode )), touchedPool = bvhNode;
 }
 
 // The input of the next build; any TLAS input of an earlier build on this object is dropped.
@@ -5611,7 +5614,11 @@ TEMPLATED void BVH<Float, Index>::Compact()
 	BVH_FATAL_ERROR_IF( bvhNode == 0, "BVH::Compact(), bvhNode == 0." );
 	orderedNodes = true; // depth-first, below; a single leaf is ordered too.
 	if (bvhNode[0].isLeaf()) return; // nothing to compact.
-	BVHNode* tmpNodes = (BVHNode*)AlignedAlloc( sizeof( BVHNode ) * allocatedNodes /* do *not* trim */ );
+	// if TouchNodePool faulted in the pool and its tail holds the whole tree, compact into the tail and
+	// copy back (don-010): no fresh pages and no free, and the same result. Below about a million nodes
+	// the copy back costs more than the faults it saves (Conference: +0.3 ms on fastcpu).
+	const bool inTail = touchedPool == bvhNode && usedNodes >= (Index)(1 << 20) && 2 * usedNodes <= tinybvh_min( touchedNodes, allocatedNodes );
+	BVHNode* tmpNodes = inTail ? bvhNode + usedNodes : (BVHNode*)AlignedAlloc( sizeof( BVHNode ) * allocatedNodes /* do *not* trim */ );
 	// don't trim primIdx either: a rebuild that fits allocatedNodes reuses it (see BVH::fragment).
 	Index* idx = (Index*)AlignedAlloc( sizeof( Index ) * tinybvh_max( idxCount, allocatedNodes / 2 ) );
 	memcpy( tmpNodes, bvhNode, 2 * sizeof( BVHNode ) );
@@ -5638,7 +5645,17 @@ TEMPLATED void BVH<Float, Index>::Compact()
 		ParallelFor( true, count, [&]( uint32_t k ) { CompactWalk<true, false>( tmpNodes, idx, sub[k], firstNode[k], firstIdx[k], 0, none ); } );
 	}
 	if (sub) AlignedFree( sub );
-	AlignedFree( bvhNode );
+	if (inTail)
+	{
+		const uint32_t slices = TaskCount( PoolAvailable(), nodePtr, MT_CONVERT_TASK_NODES, MT_CONVERT_MAX_TASKS );
+		ParallelFor( PoolAvailable(), slices, [&]( uint32_t s ) // [0, nodePtr) and the tail do not overlap: nodePtr <= usedNodes
+		{
+			const Index a = SliceStart( nodePtr, s, slices ), e = SliceStart( nodePtr, s + 1, slices );
+			memcpy( bvhNode + a, tmpNodes + a, (size_t)(e - a) * sizeof( BVHNode ) );
+		} );
+		tmpNodes = bvhNode;
+	}
+	else AlignedFree( bvhNode );
 	AlignedFree( primIdx );
 	newNodePtr = usedNodes = nodePtr, bvhNode = tmpNodes, primIdx = idx;
 	idxCount = idxPtr; // the entries the leaves reference; any beyond were never written.
