@@ -1650,6 +1650,9 @@ private:
 #ifndef DOBB_ALPHA
 #define DOBB_ALPHA 0.9f				// rotate a node if its oriented SA < alpha * AABB SA.
 #endif
+#ifndef DOBB_PAD
+#define DOBB_PAD 4e-6f				// child boxes grow by this times the node's largest coordinate.
+#endif
 
 static_assert( DOBB_ROTATION_COUNT < DOBB_AABB_ROTATION, "rotation indices are uint8_t and 255 means 'no rotation'" );
 
@@ -7983,6 +7986,10 @@ TEMPLATED void BVH_DOBB<Float, Index>::QuantizeNode( BVHNode& node, const bvhvec
 		minPoint = tinybvh_min( minPoint, childMinPoint[childIdx] );
 		maxPoint = tinybvh_max( maxPoint, childMaxPoint[childIdx] );
 	}
+	// pad: the reprojection, the ray transform and the slab test round, which loses hits at faces and corners
+	const bvhvec3 m = tinybvh_max( tinybvh_max( minPoint, -minPoint ), tinybvh_max( maxPoint, -maxPoint ) );
+	const float pad = tinybvh_max( tinybvh_max( m.x, m.y ), m.z ) * DOBB_PAD;
+	minPoint = minPoint - bvhvec3( pad ), maxPoint = maxPoint + bvhvec3( pad );
 	node.nodeMinPoint = minPoint;
 	float inverseScale[3]; // 2^-exponent, exact
 	for (uint32_t axisIdx = 0; axisIdx < 3; axisIdx++)
@@ -8001,12 +8008,12 @@ TEMPLATED void BVH_DOBB<Float, Index>::QuantizeNode( BVHNode& node, const bvhvec
 	for (uint32_t childIdx = 0; childIdx < childCount; childIdx++)
 	{
 		// quantize, rounding outwards
-		node.qLo[0][childIdx] = (uint8_t)tinybvh_clamp( floorf( (childMinPoint[childIdx][0] - minPoint[0]) * inverseScale[0] ), 0.0f, 255.0f );
-		node.qLo[1][childIdx] = (uint8_t)tinybvh_clamp( floorf( (childMinPoint[childIdx][1] - minPoint[1]) * inverseScale[1] ), 0.0f, 255.0f );
-		node.qLo[2][childIdx] = (uint8_t)tinybvh_clamp( floorf( (childMinPoint[childIdx][2] - minPoint[2]) * inverseScale[2] ), 0.0f, 255.0f );
-		node.qHi[0][childIdx] = (uint8_t)tinybvh_clamp( ceilf( (childMaxPoint[childIdx][0] - minPoint[0]) * inverseScale[0] ), 0.0f, 255.0f );
-		node.qHi[1][childIdx] = (uint8_t)tinybvh_clamp( ceilf( (childMaxPoint[childIdx][1] - minPoint[1]) * inverseScale[1] ), 0.0f, 255.0f );
-		node.qHi[2][childIdx] = (uint8_t)tinybvh_clamp( ceilf( (childMaxPoint[childIdx][2] - minPoint[2]) * inverseScale[2] ), 0.0f, 255.0f );
+		node.qLo[0][childIdx] = (uint8_t)tinybvh_clamp( floorf( (childMinPoint[childIdx][0] - pad - minPoint[0]) * inverseScale[0] ), 0.0f, 255.0f );
+		node.qLo[1][childIdx] = (uint8_t)tinybvh_clamp( floorf( (childMinPoint[childIdx][1] - pad - minPoint[1]) * inverseScale[1] ), 0.0f, 255.0f );
+		node.qLo[2][childIdx] = (uint8_t)tinybvh_clamp( floorf( (childMinPoint[childIdx][2] - pad - minPoint[2]) * inverseScale[2] ), 0.0f, 255.0f );
+		node.qHi[0][childIdx] = (uint8_t)tinybvh_clamp( ceilf( (childMaxPoint[childIdx][0] + pad - minPoint[0]) * inverseScale[0] ), 0.0f, 255.0f );
+		node.qHi[1][childIdx] = (uint8_t)tinybvh_clamp( ceilf( (childMaxPoint[childIdx][1] + pad - minPoint[1]) * inverseScale[1] ), 0.0f, 255.0f );
+		node.qHi[2][childIdx] = (uint8_t)tinybvh_clamp( ceilf( (childMaxPoint[childIdx][2] + pad - minPoint[2]) * inverseScale[2] ), 0.0f, 255.0f );
 	}
 }
 
