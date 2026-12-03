@@ -67,3 +67,6 @@ using PrecomputedTri = bvh::v2::PrecomputedTri<float>;
 // Forward declarations
 void PrintHeader();
 bool InitOpenCL( const char* gpuVendor = 0 ); // gpuVendor: e.g. "AMD", "Intel", "NVIDIA"; 0: the first capable GPU
+#ifdef ENABLE_OPENCL
+void PrintKernelResources( tinyocl::Kernel* k, const char* label ); // tom-009: AMD register / scratch counts, with BENCH_ISA set
+#endif

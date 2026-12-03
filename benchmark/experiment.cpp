@@ -1,5 +1,7 @@
 #include "headers.h"
 #include "cwbvh4_scratch.h"
+#include <algorithm>
+#include <memory>
 
 #if defined _WIN32 && defined _MSC_VER
 
@@ -220,6 +222,64 @@ void Experiment::RunTraceExperiment()
 		Ray s( O[i] + D[i] * tmin[i], D[i], tmax[i] - tmin[i] );
 		memcpy( extensionRays + 64 * i, &r, 64 );
 		memcpy( shadowRays + 64 * i, &s, 64 );
+	}
+	// tom-009: with BENCH_STEPS set, the per-ray work of the GPU layouts, from the CPU traversal of the same tree (its
+	// return value: c_trav per node visit plus c_int per triangle test); wave32 / wave64: the sum over groups of 32 or 64
+	// consecutive rays of the group's maximum, over the plain sum (what lockstep execution would cost)
+	if (getenv( "BENCH_STEPS" ) && (flags & USE_GPU))
+	{
+		// rays with a direction component that is exactly zero (or denormal): 1 / D is inf there
+		uint32_t zeroAxis[3] = {}, anyZero = 0;
+		for (int i = 0; i < N; i++)
+		{
+			bool z = false;
+			for (int a = 0; a < 3; a++) if (fabsf( D[i][a] ) < 1.17549435e-38f) zeroAxis[a]++, z = true;
+			anyZero += z;
+		}
+		printf( "zero direction components %s: %u rays (x %u, y %u, z %u) of %d\n", cachedRaySet[primSet][raySet]->shrt, anyZero, zeroAxis[0], zeroAxis[1], zeroAxis[2], N );
+		// rays that are not finite: NaN or inf in O, D or the t range
+		uint32_t bad = 0, firstBad = ~0u;
+		for (int i = 0; i < N; i++)
+		{
+			const float v[8] = { O[i].x, O[i].y, O[i].z, D[i].x, D[i].y, D[i].z, tmin[i], tmax[i] };
+			bool ok = true;
+			for (int a = 0; a < 8; a++) ok = ok && std::isfinite( v[a] );
+			if (!ok) { bad++; if (firstBad == ~0u) firstBad = i; }
+		}
+		printf( "non-finite rays %s: %u of %d", cachedRaySet[primSet][raySet]->shrt, bad, N );
+		if (bad) printf( " (first %u: O %g %g %g D %g %g %g t %g..%g)", firstBad, O[firstBad].x, O[firstBad].y, O[firstBad].z,
+			D[firstBad].x, D[firstBad].y, D[firstBad].z, tmin[firstBad], tmax[firstBad] );
+		printf( "\n" );
+		BVHBase* b = bvh->GetBVH();
+		std::vector<float> cost( N );
+		bool known = true;
+		for (int i = 0; i < N && known; i++)
+		{
+			Ray r = *(Ray*)(extensionRays + 64 * i);
+			switch (bvh->layout)
+			{
+			case GPU_BVH: cost[i] = (float)((BVH_GPU*)b)->Intersect( r ); break;
+			case GPU_BVH4: cost[i] = (float)((BVH4_GPU*)b)->Intersect( r ); break;
+			case CWBVH: cost[i] = (float)((BVH8_CWBVH*)b)->Intersect( r ); break;
+			case AMD_HWRT: cost[i] = (float)((BVH4_AMD_HW*)b)->Intersect( r ); break;
+			case AMD_HWRT8: cost[i] = (float)((CWBVH8_AMD_HW*)b)->Intersect( r ); break;
+			default: known = false;
+			}
+		}
+		if (known)
+		{
+			double sum = 0, w32 = 0, w64 = 0;
+			for (int i = 0; i < N; i++) sum += cost[i];
+			for (int g = 0; g < N; g += 32) { float m = 0; for (int i = g; i < g + 32 && i < N; i++) m = tinybvh_max( m, cost[i] ); w32 += m * tinybvh_min( 32, N - g ); }
+			for (int g = 0; g < N; g += 64) { float m = 0; for (int i = g; i < g + 64 && i < N; i++) m = tinybvh_max( m, cost[i] ); w64 += m * tinybvh_min( 64, N - g ); }
+			std::vector<float> s = cost;
+			std::sort( s.begin(), s.end() );
+			double top = 0;
+			for (int i = N - N / 100; i < N; i++) top += s[i];
+			printf( "steps %s: mean %.1f p50 %.1f p90 %.1f p99 %.1f p99.9 %.1f max %.1f; top 1%% of rays %.1f%% of the work; wave32 %.2fx wave64 %.2fx\n",
+				bvh->shrt, sum / N, s[N / 2], s[N * 9 / 10], s[N * 99 / 100], s[N - N / 1000], s[N - 1], 100 * top / sum, w32 / sum, w64 / sum );
+			fflush( stdout );
+		}
 	}
 	// trace extension rays
 	float traceTime, raysPerSecond;
@@ -580,6 +640,48 @@ void Experiment::WriteImage( char* raySet, const char* tracedHits )
 
 #ifdef ENABLE_OPENCL
 
+// tom-009: the node and triangle buffers. BENCH_DEVONLY=1 creates them without host access (CL_MEM_HOST_NO_ACCESS, data
+// copied at creation), so the driver has to place them in device memory.
+static unsigned NodeBufferFlags() { return tinyocl::Buffer::READONLY | (getenv( "BENCH_DEVONLY" ) ? tinyocl::Buffer::DEVICEONLY : 0); }
+
+// tom-009: a node or triangle buffer for a run. By default a new one per run (freed afterwards, as before); with BENCH_KEEP
+// set, one per host array and size for the whole process, created and uploaded on first use, so later rounds allocate nothing.
+static std::vector<cl_mem> runMems; // the buffers of the current run, for BENCH_MIGRATE
+static tinyocl::Buffer* RunBuffer( const size_t bytes, void* host, std::unique_ptr<tinyocl::Buffer>& own )
+{
+	static std::vector<std::pair<std::pair<void*, size_t>, tinyocl::Buffer*>> kept;
+	tinyocl::Buffer* b = 0;
+	if (getenv( "BENCH_KEEP" ))
+	{
+		for (auto& k : kept) if (k.first.first == host && k.first.second == bytes) b = k.second;
+		if (!b)
+		{
+			b = new tinyocl::Buffer( (uint32_t)bytes, host, NodeBufferFlags() );
+			b->CopyToDevice();
+			kept.push_back( { { host, bytes }, b } );
+		}
+	}
+	else
+	{
+		own.reset( new tinyocl::Buffer( (uint32_t)bytes, host, NodeBufferFlags() ) );
+		own->CopyToDevice();
+		b = own.get();
+	}
+	runMems.push_back( *b->GetDevicePtr() );
+	return b;
+}
+
+// tom-009: with BENCH_ISA set, the sizes of the buffers a layout's kernel reads (bytes), once per layout and size
+static void ReportBuffers( const char* layout, const size_t a, const size_t b = 0 )
+{
+	static char last[256] = "";
+	char line[256];
+	snprintf( line, sizeof( line ), "buffers %s: %zu + %zu bytes (%.1f MB)", layout, a, b, (a + b) / 1048576.0 );
+	if (!getenv( "BENCH_ISA" ) || !strcmp( line, last )) return;
+	strcpy( last, line );
+	printf( "%s\n", line ), fflush( stdout );
+}
+
 void PrepareRayData( char* raySet, const int N )
 {
 	if (!gpuRayData)
@@ -597,11 +699,22 @@ void PrepareRayData( char* raySet, const int N )
 		dst[4] = r.D.x, dst[5] = r.D.y, dst[6] = r.D.z, dst[7] = 0;
 	}
 	gpuRayData->CopyToDevice();
+	runMems.push_back( *gpuRayData->GetDevicePtr() ), runMems.push_back( *gpuHitData->GetDevicePtr() );
 }
 
 // the _packed kernels leave their input untouched, so passes need no reset in between
 int ExperimentCore( tinyocl::Kernel* kernel, const int N, uint64_t& traceTime )
 {
+	// tom-009: with BENCH_MIGRATE set, ask the driver to move this run's buffers (nodes, triangles, rays, hits) to the device
+	// before the warm-up: clEnqueueMigrateMemObjects with flags 0 (to the queue's device)
+	if (getenv( "BENCH_MIGRATE" ) && !runMems.empty())
+	{
+		const cl_int err = clEnqueueMigrateMemObjects( kernel->GetQueue(), (cl_uint)runMems.size(), runMems.data(), 0, 0, 0, 0 );
+		clFinish( kernel->GetQueue() );
+		static bool told = false;
+		if (!told) printf( "migrate: %zu buffers, error %d\n", runMems.size(), err ), told = true;
+	}
+	runMems.clear();
 	// warm up for gpuWarmup (0.5 s) of GPU time: laptop GPUs need that to reach their sustained clocks (20 short passes left
 	// timings 25% apart from run to run); the same rule as the VULKAN_RT layout
 	if (gpuTimingHook) gpuTimingHook( 0, 0 );
@@ -630,6 +743,52 @@ int ExperimentCore( tinyocl::Kernel* kernel, const int N, uint64_t& traceTime )
 		clReleaseEvent( events[pass] );
 	}
 	if (gpuTimingHook) gpuTimingHook( 3, 0 );
+	// tom-009: with BENCH_BISECT set, once per kernel: time the kernel on the two halves of the ray range, follow the
+	// slower half down to 64 rays, print the times and that range's rays; then restore the full set (and its hits)
+	static std::vector<tinyocl::Kernel*> bisected;
+	if (getenv( "BENCH_BISECT" ) && batchAmplifier == 1 && std::find( bisected.begin(), bisected.end(), kernel ) == bisected.end())
+	{
+		bisected.push_back( kernel );
+		float* host = (float*)gpuRayData->GetHostPtr();
+		std::vector<float> full( host, host + (size_t)N * 8 );
+		auto timeRange = [&]( const int first, const int count ) -> double
+		{
+			memcpy( host, full.data() + (size_t)first * 8, (size_t)count * 32 );
+			gpuRayData->CopyToDevice();
+			double best = 1e30;
+			for (int pass = 0; pass < 5; pass++)
+			{
+				cl_event e;
+				kernel->Run( count, 64, 0, &e );
+				clWaitForEvents( 1, &e );
+				clGetEventProfilingInfo( e, CL_PROFILING_COMMAND_START, sizeof( cl_ulong ), &startTime, 0 );
+				clGetEventProfilingInfo( e, CL_PROFILING_COMMAND_END, sizeof( cl_ulong ), &endTime, 0 );
+				clReleaseEvent( e );
+				best = tinybvh_min( best, (endTime - startTime) * 1e-6 );
+			}
+			return best;
+		};
+		int lo = 0, n = N;
+		printf( "bisect: all %d rays %.3f ms", N, timeRange( 0, N ) );
+		while (n > 64)
+		{
+			const int h = n / 2;
+			const double a = timeRange( lo, h ), b = timeRange( lo + h, n - h );
+			printf( "; [%d +%d] %.3f / %.3f", lo, h, a, b );
+			if (b > a) lo += h;
+			n = (b > a) ? n - h : h;
+		}
+		printf( "\nbisect: slowest 64-ray range starts at ray %d\n", lo );
+		for (int i = lo; i < lo + n && i < lo + 4; i++)
+		{
+			const float* r = full.data() + (size_t)i * 8;
+			printf( "bisect ray %d: O %.9g %.9g %.9g tmax %g D %.9g %.9g %.9g\n", i, r[0], r[1], r[2], r[3], r[4], r[5], r[6] );
+		}
+		memcpy( host, full.data(), (size_t)N * 32 );
+		gpuRayData->CopyToDevice();
+		kernel->Run( N, 64 ), clFinish( kernel->GetQueue() ); // the hits of the full set again, for the hit check
+		fflush( stdout );
+	}
 	return ocl_runs;
 }
 
@@ -638,10 +797,10 @@ float Experiment::RunGPU_BVH2( char* rayData, const int N, bool anyHit )
 	// trace 'first hit' rays on GPU
 	BVH_GPU* bvh_gpu = (BVH_GPU*)bvh->GetBVH();
 	// create OpenCL buffers for the BVH data calculated by tiny_bvh.h
-	tinyocl::Buffer gpuNodes( bvh_gpu->usedNodes * sizeof( BVH_GPU::BVHNode ), bvh_gpu->bvhNode, tinyocl::Buffer::READONLY );
-	tinyocl::Buffer triData( bvh_gpu->idxCount * sizeof( tinybvh::bvhvec4 ) * 3, (bvhvec4*)bvh_gpu->orderedVerts.data, tinyocl::Buffer::READONLY );
-	gpuNodes.CopyToDevice();
-	triData.CopyToDevice();
+	std::unique_ptr<tinyocl::Buffer> ownNodes, ownTris;
+	tinyocl::Buffer* gpuNodes = RunBuffer( bvh_gpu->usedNodes * sizeof( BVH_GPU::BVHNode ), bvh_gpu->bvhNode, ownNodes );
+	tinyocl::Buffer* triData = RunBuffer( bvh_gpu->idxCount * sizeof( tinybvh::bvhvec4 ) * 3, (bvhvec4*)bvh_gpu->orderedVerts.data, ownTris );
+	ReportBuffers( "GPU_BVH", gpuNodes->size, triData->size );
 	PrepareRayData( rayData, N );
 	// start kernel on gpu
 	uint64_t traceTime = 0;
@@ -651,9 +810,9 @@ float Experiment::RunGPU_BVH2( char* rayData, const int N, bool anyHit )
 		bvhvec4 r[3];
 		kernel = anyHit ? RotatedKernel( kernel_any_rotated, "batch_any_rotated_packed", bvh_gpu->orientation, r )
 			: RotatedKernel( kernel_nearest_rotated, "batch_nearest_rotated_packed", bvh_gpu->orientation, r );
-		kernel->SetArguments( &gpuNodes, &triData, gpuRayData, gpuHitData, r[0], r[1], r[2] );
+		kernel->SetArguments( gpuNodes, triData, gpuRayData, gpuHitData, r[0], r[1], r[2] );
 	}
-	else kernel->SetArguments( &gpuNodes, &triData, gpuRayData, gpuHitData );
+	else kernel->SetArguments( gpuNodes, triData, gpuRayData, gpuHitData );
 	ExperimentCore( kernel, N, traceTime );
 	// get results from GPU for verification
 	gpuHitData->CopyFromDevice(); // after timing: nearest hits, or occlusion words, for HitCheck
@@ -664,8 +823,9 @@ float Experiment::RunGPU_BVH4( char* rayData, const int N, bool anyHit )
 {
 	// trace 'first hit' rays on GPU using a 4-wide BVH
 	BVH4_GPU* bvh4_gpu = (BVH4_GPU*)bvh->GetBVH();
-	tinyocl::Buffer gpuNodes( bvh4_gpu->usedBlocks * sizeof( tinybvh::bvhvec4 ), bvh4_gpu->bvh4Data, tinyocl::Buffer::READONLY );
-	gpuNodes.CopyToDevice();
+	std::unique_ptr<tinyocl::Buffer> ownNodes;
+	tinyocl::Buffer* gpuNodes = RunBuffer( bvh4_gpu->usedBlocks * sizeof( tinybvh::bvhvec4 ), bvh4_gpu->bvh4Data, ownNodes );
+	ReportBuffers( "GPU_BVH4", gpuNodes->size );
 	PrepareRayData( rayData, N );
 	// start timer and start kernel on gpu
 	uint64_t traceTime = 0;
@@ -675,9 +835,9 @@ float Experiment::RunGPU_BVH4( char* rayData, const int N, bool anyHit )
 		bvhvec4 r[3];
 		kernel = anyHit ? RotatedKernel( gpu4way_kernel_any_rotated, "batch_gpu4way_any_rotated_packed", bvh4_gpu->orientation, r )
 			: RotatedKernel( gpu4way_kernel_rotated, "batch_gpu4way_rotated_packed", bvh4_gpu->orientation, r );
-		kernel->SetArguments( &gpuNodes, gpuRayData, gpuHitData, r[0], r[1], r[2] );
+		kernel->SetArguments( gpuNodes, gpuRayData, gpuHitData, r[0], r[1], r[2] );
 	}
-	else kernel->SetArguments( &gpuNodes, gpuRayData, gpuHitData );
+	else kernel->SetArguments( gpuNodes, gpuRayData, gpuHitData );
 	ExperimentCore( kernel, N, traceTime );
 	// get results from GPU for verification.
 	gpuHitData->CopyFromDevice(); // after timing: nearest hits, or occlusion words, for HitCheck
@@ -698,12 +858,16 @@ float Experiment::RunGPU_CWBVH4( char* rayData, const int N, bool anyHit )
 	static bool reported = false;
 	if (!reported) printf( "CW4: %u nodes, %u tris, %.1f MB (BVH4_GPU: %.1f MB), max leaf %u, max node tris %u\n", stats.nodes, stats.tris,
 		data.size() * 16.0 / 1048576.0, bvh4_gpu->usedBlocks * 16.0 / 1048576.0, stats.maxLeaf, stats.maxNodeTris ), reported = true;
-	tinyocl::Buffer gpuNodes( (uint32_t)(data.size() * sizeof( tinybvh::bvhvec4 )), data.data(), tinyocl::Buffer::READONLY );
-	gpuNodes.CopyToDevice();
+	static std::vector<std::vector<bvhvec4>*> keptData; // BENCH_KEEP: the buffer may outlive this run, so its host data does too
+	std::vector<bvhvec4>* hostData = &data;
+	if (getenv( "BENCH_KEEP" )) keptData.push_back( new std::vector<bvhvec4>( data ) ), hostData = keptData.back();
+	std::unique_ptr<tinyocl::Buffer> ownNodes;
+	tinyocl::Buffer* gpuNodes = RunBuffer( hostData->size() * sizeof( tinybvh::bvhvec4 ), hostData->data(), ownNodes );
+	ReportBuffers( "GPU_CWBVH4", gpuNodes->size );
 	PrepareRayData( rayData, N );
 	uint64_t traceTime = 0;
 	tinyocl::Kernel* kernel = anyHit ? cw4_kernel_any : cw4_kernel;
-	kernel->SetArguments( &gpuNodes, gpuRayData, gpuHitData );
+	kernel->SetArguments( gpuNodes, gpuRayData, gpuHitData );
 	ExperimentCore( kernel, N, traceTime );
 	gpuHitData->CopyFromDevice(); // after timing: nearest hits, or occlusion words, for HitCheck
 	return (float)traceTime * 1e-9f;
@@ -713,14 +877,14 @@ float Experiment::RunGPU_CWBVH( char* rayData, const int N, bool anyHit )
 {
 	// trace 'first hit' rays on GPU using CWBVH
 	BVH8_CWBVH* cwbvh = (BVH8_CWBVH*)bvh->GetBVH();
-	tinyocl::Buffer cwbvhNodes( cwbvh->usedBlocks * sizeof( tinybvh::bvhvec4 ), cwbvh->bvh8Data, tinyocl::Buffer::READONLY );
+	std::unique_ptr<tinyocl::Buffer> ownNodes, ownTris;
+	tinyocl::Buffer* cwbvhNodes = RunBuffer( cwbvh->usedBlocks * sizeof( tinybvh::bvhvec4 ), cwbvh->bvh8Data, ownNodes );
 #ifdef CWBVH_COMPRESSED_TRIS
-	tinyocl::Buffer cwbvhTris( cwbvh->idxCount * 4 * sizeof( tinybvh::bvhvec4 ), cwbvh->bvh8Tris, tinyocl::Buffer::READONLY );
+	tinyocl::Buffer* cwbvhTris = RunBuffer( cwbvh->idxCount * 4 * sizeof( tinybvh::bvhvec4 ), cwbvh->bvh8Tris, ownTris );
 #else
-	tinyocl::Buffer cwbvhTris( cwbvh->idxCount * 3 * sizeof( tinybvh::bvhvec4 ), cwbvh->bvh8Tris, tinyocl::Buffer::READONLY );
+	tinyocl::Buffer* cwbvhTris = RunBuffer( cwbvh->idxCount * 3 * sizeof( tinybvh::bvhvec4 ), cwbvh->bvh8Tris, ownTris );
 #endif
-	cwbvhNodes.CopyToDevice();
-	cwbvhTris.CopyToDevice();
+	ReportBuffers( "CWBVH", cwbvhNodes->size, cwbvhTris->size );
 	PrepareRayData( rayData, N );
 	// start timer and start kernel on gpu
 	uint64_t traceTime = 0;
@@ -730,9 +894,9 @@ float Experiment::RunGPU_CWBVH( char* rayData, const int N, bool anyHit )
 		bvhvec4 r[3];
 		kernel = anyHit ? RotatedKernel( cwbvh_kernel_any_rotated, "batch_cwbvh_any_rotated_packed", cwbvh->orientation, r )
 			: RotatedKernel( cwbvh_kernel_rotated, "batch_cwbvh_rotated_packed", cwbvh->orientation, r );
-		kernel->SetArguments( &cwbvhNodes, &cwbvhTris, gpuRayData, gpuHitData, r[0], r[1], r[2] );
+		kernel->SetArguments( cwbvhNodes, cwbvhTris, gpuRayData, gpuHitData, r[0], r[1], r[2] );
 	}
-	else kernel->SetArguments( &cwbvhNodes, &cwbvhTris, gpuRayData, gpuHitData );
+	else kernel->SetArguments( cwbvhNodes, cwbvhTris, gpuRayData, gpuHitData );
 	ExperimentCore( kernel, N, traceTime );
 	// get results from GPU for verification.
 	gpuHitData->CopyFromDevice(); // after timing: nearest hits, or occlusion words, for HitCheck
@@ -742,17 +906,18 @@ float Experiment::RunGPU_CWBVH( char* rayData, const int N, bool anyHit )
 float Experiment::RunGPU_AMD4( char* rayData, const int N, bool anyHit )
 {
 	// load AMD-specific kernel
-	if (!amd4way_kernel) amd4way_kernel = new tinyocl::Kernel( "kernels/traverse_amd_hw.cl", "batch_gpu4wayHW_packed" );
+	if (!amd4way_kernel) amd4way_kernel = new tinyocl::Kernel( "kernels/traverse_amd_hw.cl", "batch_gpu4wayHW_packed" ), PrintKernelResources( amd4way_kernel, "traverse_amd_hw.cl" );
 	if (!amd4way_kernel_any) amd4way_kernel_any = new tinyocl::Kernel( "kernels/traverse_amd_hw.cl", "batch_gpu4wayHW_any_packed" );
 	// trace 'first hit' rays on GPU using a 4-wide BVH
 	BVH4_AMD_HW* bvh4_gpu = (BVH4_AMD_HW*)bvh->GetBVH();
-	tinyocl::Buffer gpuNodes( bvh4_gpu->usedBlocks * sizeof( tinybvh::bvhvec4 ), bvh4_gpu->bvh4Data, tinyocl::Buffer::READONLY );
-	gpuNodes.CopyToDevice();
+	std::unique_ptr<tinyocl::Buffer> ownNodes;
+	tinyocl::Buffer* gpuNodes = RunBuffer( bvh4_gpu->usedBlocks * sizeof( tinybvh::bvhvec4 ), bvh4_gpu->bvh4Data, ownNodes );
+	ReportBuffers( "AMD_HWRT", gpuNodes->size );
 	PrepareRayData( rayData, N );
 	// start timer and start kernel on gpu
 	uint64_t traceTime = 0;
 	tinyocl::Kernel* kernel = anyHit ? amd4way_kernel_any : amd4way_kernel;
-	kernel->SetArguments( &gpuNodes, gpuRayData, gpuHitData );
+	kernel->SetArguments( gpuNodes, gpuRayData, gpuHitData );
 	ExperimentCore( kernel, N, traceTime );
 	// get results from GPU for verification.
 	gpuHitData->CopyFromDevice(); // after timing: nearest hits, or occlusion words, for HitCheck
@@ -762,17 +927,18 @@ float Experiment::RunGPU_AMD4( char* rayData, const int N, bool anyHit )
 float Experiment::RunGPU_AMD8( char* rayData, const int N, bool anyHit )
 {
 	// load AMD-specific kernel
-	if (!amd8way_kernel) amd8way_kernel = new tinyocl::Kernel( "kernels/traverse_amd_hw.cl", "batch_gpu8wayHW_packed" );
+	if (!amd8way_kernel) amd8way_kernel = new tinyocl::Kernel( "kernels/traverse_amd_hw.cl", "batch_gpu8wayHW_packed" ), PrintKernelResources( amd8way_kernel, "traverse_amd_hw.cl" );
 	if (!amd8way_kernel_any) amd8way_kernel_any = new tinyocl::Kernel( "kernels/traverse_amd_hw.cl", "batch_gpu8wayHW_any_packed" );
 	// trace 'first hit' rays on GPU using an 8-wide BVH
 	CWBVH8_AMD_HW* bvh8_gpu = (CWBVH8_AMD_HW*)bvh->GetBVH();
-	tinyocl::Buffer gpuNodes( bvh8_gpu->usedBlocks * sizeof( tinybvh::bvhvec4 ), bvh8_gpu->bvh8Data, tinyocl::Buffer::READONLY );
-	gpuNodes.CopyToDevice();
+	std::unique_ptr<tinyocl::Buffer> ownNodes;
+	tinyocl::Buffer* gpuNodes = RunBuffer( bvh8_gpu->usedBlocks * sizeof( tinybvh::bvhvec4 ), bvh8_gpu->bvh8Data, ownNodes );
+	ReportBuffers( "AMD_HWRT8", gpuNodes->size );
 	PrepareRayData( rayData, N );
 	// start timer and start kernel on gpu
 	uint64_t traceTime = 0;
 	tinyocl::Kernel* kernel = anyHit ? amd8way_kernel_any : amd8way_kernel;
-	kernel->SetArguments( &gpuNodes, gpuRayData, gpuHitData );
+	kernel->SetArguments( gpuNodes, gpuRayData, gpuHitData );
 	ExperimentCore( kernel, N, traceTime );
 	// get results from GPU for verification.
 	gpuHitData->CopyFromDevice(); // after timing: nearest hits, or occlusion words, for HitCheck
