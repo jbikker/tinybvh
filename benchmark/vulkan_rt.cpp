@@ -403,10 +403,14 @@ void VulkanRT::Build( const int quality )
 	qpi.queryType = VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR, qpi.queryCount = 1;
 	VkQueryPool sizePool;
 	VK_TRY( vkCreateQueryPool( device, &qpi, 0, &sizePool ) );
+	// albert-003: GPU time of the BLAS build (timestamps 0, 1) and of the compacting copy (2, 3)
 	VkCommandBuffer cb = Begin();
 	vkCmdResetQueryPool( cb, sizePool, 0, 1 );
+	vkCmdResetQueryPool( cb, queryPool, 0, 4 );
+	vkCmdWriteTimestamp( cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, queryPool, 0 );
 	vkCmdBuildAccelerationStructuresKHR( cb, 1, &bi, &ranges );
 	Barrier( cb );
+	vkCmdWriteTimestamp( cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queryPool, 1 );
 	vkCmdWriteAccelerationStructuresPropertiesKHR( cb, 1, &fullAS, VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR, sizePool, 0 );
 	Submit( cb );
 	VkDeviceSize compact = 0;
@@ -418,8 +422,19 @@ void VulkanRT::Build( const int quality )
 	VkCopyAccelerationStructureInfoKHR copy = { VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR };
 	copy.src = fullAS, copy.dst = m.blas, copy.mode = VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR;
 	cb = Begin();
+	vkCmdWriteTimestamp( cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, queryPool, 2 );
 	vkCmdCopyAccelerationStructureKHR( cb, &copy );
+	Barrier( cb );
+	vkCmdWriteTimestamp( cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queryPool, 3 );
 	Submit( cb );
+	uint64_t bts[4];
+	VK_TRY( vkGetQueryPoolResults( device, queryPool, 0, 4, sizeof( bts ), bts, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT ) );
+	const double buildMs = (double)((bts[1] - bts[0]) & timestampMask) * timestampPeriod * 1e-6;
+	const double copyMs = (double)((bts[3] - bts[2]) & timestampMask) * timestampPeriod * 1e-6;
+	static const char* qualityName[3] = { "PREFER_FAST_BUILD", "none", "PREFER_FAST_TRACE" };
+	printf( "vk blas: %s, gpu build %.3f ms, compact copy %.3f ms, %llu bytes compacted, %llu uncompacted\n",
+		qualityName[quality < 0 ? 0 : quality > 2 ? 2 : quality], buildMs, copyMs, (unsigned long long)compact,
+		(unsigned long long)sz.accelerationStructureSize );
 	vkDestroyAccelerationStructureKHR( device, fullAS, 0 );
 	FreeBuf( full );
 	// TLAS: one instance with the given transform
