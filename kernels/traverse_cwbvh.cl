@@ -153,7 +153,7 @@ float4 traverse_cwbvh( global const float4* cwbvhNodes, global const float4* cwb
 			const unsigned nodeIndex = child_node_base_index + relative_index;
 			const unsigned child_node_index = nodeIndex * 5;
 		#ifdef USE_VLOAD_VSTORE
-			const float* p = (float*)&cwbvhNodes[child_node_index + 0];
+			const global float* p = (const global float*)&cwbvhNodes[child_node_index + 0];
 			float4 n0 = vload4( 0, p ), n1 = vload4( 1, p ), n2 = vload4( 2, p );
 			float4 n3 = vload4( 3, p ), n4 = vload4( 4, p );
 		#else
@@ -378,7 +378,7 @@ bool isoccluded_cwbvh( global const float4* cwbvhNodes, global const float4* cwb
 			const unsigned nodeIndex = child_node_base_index + relative_index;
 			const unsigned child_node_index = nodeIndex * 5;
 		#ifdef USE_VLOAD_VSTORE
-			const float* p = (float*)&cwbvhNodes[child_node_index + 0];
+			const global float* p = (const global float*)&cwbvhNodes[child_node_index + 0];
 			float4 n0 = vload4( 0, p ), n1 = vload4( 1, p ), n2 = vload4( 2, p );
 			float4 n3 = vload4( 3, p ), n4 = vload4( 4, p );
 		#else
