@@ -65,11 +65,34 @@ void hit_prim( const uint i, const float3 O, const float3 D, float4* hit, const 
 }
 #endif
 
-// Nearest hit: (t, u, -, primitive index (segments) or curve index (curve pieces)); .w = ~0 on a miss.
-// With HAIR_STATS, .z holds node visits << 16 + primitive tests.
-float4 traverse_hair( const global float4* nodes, const float3 O, const float3 D, const float3 rD, const float tmax, const global float4* prims, const global float4* curves )
+// Reciprocal without infinities: a zero component would give inf - inf = NaN in the slab test
+float3 hair_rcp3( const float3 d ) { return (float3)( 1.0f ) / select( d, copysign( (float3)( 1e-20f ), d ), fabs( d ) < 1e-20f ); }
+
+// triangle i: vertices in tris[3 i .. 3 i + 2] (Moller-Trumbore)
+void hit_tri( const uint i, const float3 O, const float3 D, float4* hit, const global float4* tris )
 {
-	const float3 rO = O * -rD;
+	const float3 v0 = tris[3 * i].xyz, e1 = tris[3 * i + 1].xyz - v0, e2 = tris[3 * i + 2].xyz - v0;
+	const float3 h = cross( D, e2 );
+	const float a = dot( e1, h );
+	if (fabs( a ) < 1e-12f) return;
+	const float f = 1 / a;
+	const float3 s = O - v0;
+	const float u = f * dot( s, h );
+	if (u < 0 || u > 1) return;
+	const float3 q = cross( s, e1 );
+	const float v = f * dot( D, q );
+	if (v < 0 || u + v > 1) return;
+	const float t = f * dot( e2, q );
+	if (t > 0 && t < hit->x) *hit = (float4)(t, u, v, as_float( i ));
+}
+
+// Nearest hit (anyHit false) or any hit closer than tmax, over hair primitives or triangles (tris true).
+// Result: (t, u, -, primitive index (segments, triangles) or curve index (curve pieces)); .w = ~0 on a miss.
+// With HAIR_STATS, .z holds node visits << 16 + primitive tests.
+float4 trace_bvh( const global float4* nodes, const float3 O, const float3 D, const float tmax, const global float4* prims,
+	const global float4* curves, const bool tris, const bool anyHit )
+{
+	const float3 rD = hair_rcp3( D ), rO = O * -rD;
 	float4 hit = (float4)( tmax, 0, 0, as_float( ~0u ) );
 #if HAIR_SEGMENTS
 	const float3 X = rocap_ort1( D ), Y = cross( D, X );
@@ -87,11 +110,15 @@ float4 traverse_hair( const global float4* nodes, const float3 O, const float3 D
 			primTests += count;
 		#endif
 			for (uint i = 0; i < count; i++)
+			{
+				if (tris) hit_tri( first + i, O, D, &hit, prims ); else
 			#if HAIR_SEGMENTS
 				hit_prim( first + i, O, X, Y, D, &hit, prims );
 			#else
 				hit_prim( first + i, O, D, &hit, prims, curves );
 			#endif
+			}
+			if (anyHit && hit.x < tmax) return hit;
 			if (stackPtr == 0) break;
 			nodeIdx = stack[--stackPtr];
 			continue;
@@ -148,13 +175,11 @@ float4 traverse_hair( const global float4* nodes, const float3 O, const float3 D
 	return hit;
 }
 
-// Reciprocal without infinities: a zero component would give inf - inf = NaN in the slab test
-float3 hair_rcp3( const float3 d ) { return (float3)( 1.0f ) / select( d, copysign( (float3)( 1e-20f ), d ), fabs( d ) < 1e-20f ); }
 
-// Primary ray through pixel (x, y)
-void primary_ray( const uint x, const uint y, const float4 eye, const float4 p0, const float4 p1, const float4 p2, float3* O, float3* D )
+// Primary ray through pixel (x + jx, y + jy)
+void primary_ray( const float x, const float y, const float4 eye, const float4 p0, const float4 p1, const float4 p2, float3* O, float3* D )
 {
-	const float u = (float)x / get_global_size( 0 ), v = (float)y / get_global_size( 1 );
+	const float u = x / get_global_size( 0 ), v = y / get_global_size( 1 );
 	const float4 P = p0 + u * (p1 - p0) + v * (p2 - p0);
 	*O = eye.xyz, *D = normalize( (P - eye).xyz );
 }
@@ -166,31 +191,92 @@ void kernel Trace( global float4* hits, const global float4* nodes, const global
 	const uint x = get_global_id( 0 ), y = get_global_id( 1 );
 	float3 O, D;
 	primary_ray( x, y, eye, p0, p1, p2, &O, &D );
-	hits[x + y * get_global_size( 0 )] = traverse_hair( nodes, O, D, hair_rcp3( D ), 1e30f, prims, curves );
+	hits[x + y * get_global_size( 0 )] = trace_bvh( nodes, O, D, 1e30f, prims, curves, false, false );
 }
 
-// Shade the hits with their normals
-void kernel Shade( global uint* pixels, const global float4* hits, const global float4* prims, const global float4* curves,
-	const float4 eye, const float4 p0, const float4 p1, const float4 p2 )
+// Equirectangular sky lookup (RGB floats), oriented as in the foliage example
+float3 sky_radiance( const global float* sky, const int w, const int h, const float3 D )
+{
+	float phi = atan2( D.z, D.x );
+	if (phi < 0) phi += 2 * PI;
+	const int u = min( (int)(w * phi * (0.5f / PI)), w - 1 ), v = min( (int)(h * acos( clamp( D.y, -1.0f, 1.0f ) ) * (1 / PI)), h - 1 );
+	const uint i = (uint)(u + v * w) * 3;
+	return (float3)(sky[i], sky[i + 1], sky[i + 2]);
+}
+
+// Cosine-weighted direction around N: N plus a uniform point on the unit sphere
+float3 cosine_dir( const float3 N, uint* seed )
+{
+	const float z = 2 * RandomFloat( seed ) - 1, phi = 2 * PI * RandomFloat( seed ), r = sqrt( max( 0.0f, 1 - z * z ) );
+	const float3 R = N + (float3)(r * cos( phi ), r * sin( phi ), z);
+	const float l2 = dot( R, R );
+	return l2 > 1e-12f ? R * rsqrt( l2 ) : N;
+}
+
+// One path per pixel: jittered primary ray (bunny body, then hair up to the body), then up to HAIR_BOUNCES
+// cosine-weighted diffuse bounces off opaque white tubes (hair) and the grey body; the last bounce is a shadow ray
+// to the sky.
+// Accumulated while frame > 0.
+#ifndef HAIR_BOUNCES
+#define HAIR_BOUNCES 3
+#endif
+#ifndef HAIR_SKYLIGHT
+#define HAIR_SKYLIGHT 1.0f // scale on the sky as a light source; the sky seen directly is not scaled
+#endif
+#ifndef HAIR_ALBEDO
+#define HAIR_ALBEDO 0.85f
+#endif
+void kernel Render( global float4* accum, global uint* pixels, const uint frame, const global float4* nodes, const global float4* prims,
+	const global float4* curves, const global float4* meshNodes, const global float4* tris, const int hasMesh, const global float* sky,
+	const int skyW, const int skyH, const float exposure, const float4 eye, const float4 p0, const float4 p1, const float4 p2 )
 {
 	const uint x = get_global_id( 0 ), y = get_global_id( 1 ), pixelIdx = x + y * get_global_size( 0 );
+	uint seed = WangHash( pixelIdx * 17 + frame * 1000003 + 1 );
 	float3 O, D;
-	primary_ray( x, y, eye, p0, p1, p2, &O, &D );
-	const float4 hit = hits[pixelIdx];
-	float4 p = (float4)( 0 );
-	if (hit.x < 1e30f)
+	primary_ray( x + RandomFloat( &seed ), y + RandomFloat( &seed ), eye, p0, p1, p2, &O, &D );
+	float3 color = (float3)0, T = (float3)1;
+	for (int depth = 0;; depth++)
 	{
-		// normal: from the axis point at the hit's u to the hit point
-	#if HAIR_SEGMENTS
-		const uint i = as_uint( hit.w );
-		const float3 N = normalize( O + hit.x * D - mix( prims[2 * i].xyz, prims[2 * i + 1].xyz, hit.y ) );
-	#else
-		const uint curve = as_uint( hit.w );
-		const float4 a = curves[curve * 4], b = curves[curve * 4 + 1], c = curves[curve * 4 + 2], d = curves[curve * 4 + 3];
-		const float3 N = normalize( O + hit.x * D - curve_pos( a, b, c, d, hit.y ).xyz );
-	#endif
-		p = (float4)( (N + 1) * 0.5f, 1 );
+		const float4 body = hasMesh ? trace_bvh( meshNodes, O, D, 1e30f, tris, curves, true, false ) : (float4)(1e30f, 0, 0, 0);
+		const float4 hit = trace_bvh( nodes, O, D, body.x, prims, curves, false, false );
+		if (hit.x >= 1e30f) { color += T * sky_radiance( sky, skyW, skyH, D ) * (depth ? HAIR_SKYLIGHT : 1.0f); break; }
+		float3 N, P = O + hit.x * D;
+		if (hit.x < body.x)
+		{
+			// hair: normal from the axis point at the hit's u to the hit point
+		#if HAIR_SEGMENTS
+			const uint i = as_uint( hit.w );
+			const float4 axis = mix( prims[2 * i], prims[2 * i + 1], hit.y );
+		#else
+			const uint curve = as_uint( hit.w );
+			const float4 a = curves[curve * 4], b = curves[curve * 4 + 1], c = curves[curve * 4 + 2], d = curves[curve * 4 + 3];
+			const float4 axis = curve_pos( a, b, c, d, hit.y );
+		#endif
+			N = normalize( P - axis.xyz );
+			T *= HAIR_ALBEDO; // white hair, diffuse and opaque
+		}
+		else
+		{
+			// bunny body: geometric normal, facing the ray
+			const uint i = as_uint( body.w );
+			N = normalize( cross( tris[3 * i + 1].xyz - tris[3 * i].xyz, tris[3 * i + 2].xyz - tris[3 * i].xyz ) );
+			if (dot( N, D ) > 0) N = -N;
+			T *= 0.5f;
+		}
+		// cosine-weighted bounce; the cosine pdf cancels the Lambert term. The last one is a shadow ray to the sky.
+		const float3 L = cosine_dir( N, &seed ), S = P + N * 1e-4f;
+		if (depth == HAIR_BOUNCES - 1)
+		{
+			const bool blocked = (hasMesh && trace_bvh( meshNodes, S, L, 1e30f, tris, curves, true, true ).x < 1e30f) ||
+				trace_bvh( nodes, S, L, 1e30f, prims, curves, false, true ).x < 1e30f;
+			if (!blocked) color += T * HAIR_SKYLIGHT * sky_radiance( sky, skyW, skyH, L );
+			break;
+		}
+		O = S, D = L;
 	}
-	int3 rgb = convert_int3( min( sqrt( p.xyz ), (float3)(1.0f, 1.0f, 1.0f) ) * 255.0f );
+	const float4 sum = (frame ? accum[pixelIdx] : (float4)0) + (float4)(color, 1);
+	accum[pixelIdx] = sum;
+	const float3 c = pow( clamp( aces( exposure * sum.xyz / sum.w ), 0.0f, 1.0f ), (float3)(1 / 2.2f) );
+	const int3 rgb = convert_int3( c * 255.0f );
 	pixels[pixelIdx] = (rgb.x << 16) + (rgb.y << 8) + rgb.z;
 }
