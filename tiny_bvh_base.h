@@ -2095,7 +2095,7 @@ public:
 	{
 		float chordTolerance = 0.25f;		// maximum chord error of a piece, relative to the local radius
 		uint32_t maxLeafPieces = 2;			// 1..15: larger leaves are split; below it, SAH (c_int, c_trav) decides
-		Storage storage = STORE_COMPACT;	// explicit: capsules plus the piece table; compact: the table (and the curves)
+		Storage storage = STORE_EXPLICIT;	// explicit: capsules plus the piece table; compact: the table (and the curves); tom-011: explicit
 		Primitive primitive = PRIM_CAPSULES;
 	} hairSettings;
 	// GPU upload layouts (may change between versions). Node: 4-wide, 112 bytes, child boxes SoA, then the
@@ -2137,7 +2137,29 @@ public:
 	const void* GetPieces() const { return hairSettings.storage == STORE_EXPLICIT ? (const void*)capsule : (const void*)pieceTable; }
 	const Piece* GetPieceTable() const { return pieceTable; } // in leaf order; both storage forms
 	const bvhvec4* GetCurves() const { return curveData; }
+	// Traversal. A hit sets hit.t, hit.u (the curve parameter), hit.v = 0 and hit.prim = the piece, through
+	// Ray::SetHitPrim, so a TLAS adds the instance. A piece is hit at the nearest root of its capsule (the two
+	// end spheres and their tangent cone) at a distance d > 1e-3 * r along the ray, r the radius at the root;
+	// exit roots count, so a ray that starts inside a piece hits it where it leaves. The 1e-3 r rule does not
+	// absorb the float error of a hit point: at a distance of about 20 that error exceeds 1e-3 r, so a ray
+	// spawned exactly at a hit point is often inside its own capsule and finds its exit (3-7% of pixels in
+	// tom-011, on the CPU and in both GPU kernels; 16% of random secondary rays in ruben-007). Callers must offset
+	// secondary origins: the hit point plus GetNormal times 1e-2 r (r: CurvePoint( curve, hit.u ).w) removed every
+	// self-hit in ruben-007's test, where 1e-3 r still left 2.4%. Both storage forms give bit-identical hits.
+	// Returns the number of nodes visited.
+	int32_t Intersect( Ray& ray ) const;
+	bool IsOccluded( const Ray& ray ) const;
+	TEMPLATED int32_t Intersect( impl::Ray<Float, Index>& ) const; // TLAS dispatch: single precision rays only
+	TEMPLATED bool IsOccluded( const impl::Ray<Float, Index>& ) const;
+	// The leaf test of traversal on one piece (for a brute-force reference); 1 if it found a nearer hit.
+	int32_t IntersectPiece( Ray& ray, const uint32_t piece ) const;
+	// Unit surface normal at the hit of 'ray' (after Intersect), turned to face the ray.
+	bvhvec3 GetNormal( const Ray& ray ) const;
 private:
+	struct HairRay; // per-ray data of the leaf test
+	void PieceEnds( const uint32_t piece, bvhvec4& a, bvhvec4& b ) const;
+	bool PieceHit( const HairRay& r, const uint32_t piece, const float dmax, float& d, float& u ) const;
+	template <bool ANY> int32_t Traverse( Ray& ray ) const;
 	static float ChordError( const bvhvec4* bezier, const float ta, const float tb );
 	template <class F> static uint32_t CutCurve( const bvhvec4* bezier, const float tolerance, const F& emit );
 	void MakeCapsules();
@@ -5328,6 +5350,9 @@ TEMPLATED int32_t tinybvh_blas_intersect( const BVHBase<Float, Index>* blas, Ray
 #ifdef ENABLE_VOXEL_SUPPORT
 	if (blas->layout == LAYOUT_VOXELSET) return ((const VoxelSet*)blas)->Intersect( ray );
 #endif
+#ifdef ENABLE_HAIR_SUPPORT
+	if (blas->layout == LAYOUT_HAIR) return ((const BVH_Hair*)blas)->Intersect( ray );
+#endif
 	if constexpr (bvh_traits<Float>::wide_layouts)
 	{
 		if (blas->layout == LAYOUT_BVH4_CPU) return ((const BVH4_CPU<Float, Index>*)blas)->Intersect( ray );
@@ -5346,6 +5371,9 @@ TEMPLATED bool tinybvh_blas_occluded( const BVHBase<Float, Index>* blas, const R
 	if (blas->layout == LAYOUT_BVH_MOTION) return ((const BVH_Motion<Float, Index>*)blas)->IsOccluded( ray );
 #ifdef ENABLE_VOXEL_SUPPORT
 	if (blas->layout == LAYOUT_VOXELSET) return ((const VoxelSet*)blas)->IsOccluded( ray );
+#endif
+#ifdef ENABLE_HAIR_SUPPORT
+	if (blas->layout == LAYOUT_HAIR) return ((const BVH_Hair*)blas)->IsOccluded( ray );
 #endif
 	if constexpr (bvh_traits<Float>::wide_layouts)
 	{
@@ -10483,6 +10511,13 @@ BVH_Hair& BVH_Hair::operator=( BVH_Hair&& other ) noexcept
 	return *this;
 }
 
+// Out of line on purpose: one compiled copy serves the build (explicit capsules) and compact traversal, so the
+// two storage forms stay bit-identical also under -ffast-math, where inlined copies may contract differently.
+#if defined _MSC_VER
+__declspec(noinline)
+#elif defined __GNUC__ || defined __clang__
+__attribute__((noinline))
+#endif
 bvhvec4 BVH_Hair::CurvePoint( const bvhvec4* b, const float t )
 {
 	const float s = 1 - t;
@@ -10699,6 +10734,261 @@ bool BVH_Hair::Load( const char* fileName, const bvhvec4* curves, const uint32_t
 	if (curveCount) memcpy( curveData, curves, (size_t)curveCount * 4 * sizeof( bvhvec4 ) );
 	MakeCapsules();
 	return true;
+}
+
+// BVH_Hair traversal (ruben-007)
+// ----------------------------------------------------------------------------
+
+#ifndef BVH_HAIR_SORT_CHILDREN
+// nearest hit: 1 visits a node's children nearest first, by sorted entry distances; 0 in slot order (about 10x
+// slower on the bunny, ruben-007); 2 by the child box's corner along the ray, the order BVH4_CPU's perm stores
+#define BVH_HAIR_SORT_CHILDREN 1
+#endif
+
+// Per ray, once: the slab test uses O and rD (t in units of D); the leaf test works in distances along the
+// unit direction, which keeps the capsule test's precision independent of the length of D.
+struct BVH_Hair::HairRay
+{
+	bvhvec3 O, rD, dir;
+	float len, invLen;
+	HairRay( const Ray& ray ) : O( ray.O ), rD( ray.rD )
+	{
+		len = tinybvh_length( ray.D ), invLen = len > 0 ? 1 / len : 0;
+		dir = ray.D * invLen;
+	}
+};
+
+void BVH_Hair::PieceEnds( const uint32_t piece, bvhvec4& a, bvhvec4& b ) const
+{
+	if (capsule) { a = capsule[piece].p0, b = capsule[piece].p1; return; }
+	const Piece& p = pieceTable[piece];
+	a = CurvePoint( curveData + p.curve * 4, PieceT( p.t0 ) ), b = CurvePoint( curveData + p.curve * 4, PieceT( p.t1 ) );
+}
+
+// The capsule of a piece: spheres (a, a.w) and (b, b.w) and their tangent cone. Every root, entry and exit,
+// of the body and of both spheres is considered; the nearest with 1e-3 * r < d < dmax wins. The origin is
+// first moved along the ray to its closest approach to the capsule's axis line, so that the quadratics are
+// solved near the capsule; distances are then measured from there and the shift is added back.
+#ifndef BVH_HAIR_EARLY_OUT
+#define BVH_HAIR_EARLY_OUT 1 // reject pieces whose axis line the ray's line passes farther than the larger radius (tom-012)
+#endif
+bool BVH_Hair::PieceHit( const HairRay& r, const uint32_t piece, const float dmax, float& d, float& u ) const
+{
+	bvhvec4 a4, b4;
+	PieceEnds( piece, a4, b4 );
+	const bvhvec3 pa( a4 ), pb( b4 ), rd = r.dir;
+	const float ra = a4.w, rb = b4.w;
+	const bvhvec3 ba = pb - pa, w0 = r.O - pa;
+#if BVH_HAIR_EARLY_OUT
+	// The capsule lies within max( ra, rb ) of its axis line: a ray whose line passes farther cannot hit it.
+	// The distance |w0 . n| / |n| (n = rd x ba) carries an error of a few ulps of w0, hence the margin, which
+	// keeps the test from rejecting anything the full test below would hit.
+	{
+		const bvhvec3 n = tinybvh_cross( rd, ba );
+		const float wn = tinybvh_dot( w0, n );
+		const float margin = 1.02f * tinybvh_max( ra, rb ) + 1e-6f * tinybvh_max( fabsf( w0.x ), tinybvh_max( fabsf( w0.y ), fabsf( w0.z ) ) );
+		if (wn * wn > margin * margin * tinybvh_dot( n, n )) return false;
+	}
+#endif
+	// the shift: to the ray's closest approach to the capsule's axis line, or, for a ray along the axis,
+	// to the point nearest the first end.
+	const float c0 = tinybvh_dot( rd, ba ), c1 = tinybvh_dot( ba, ba ), denom = c1 - c0 * c0;
+	const float shift = denom > 1e-4f * c1 ? (c0 * tinybvh_dot( ba, w0 ) - c1 * tinybvh_dot( rd, w0 )) / denom : -tinybvh_dot( rd, w0 );
+	const bvhvec3 ro = r.O + shift * rd;
+	const bvhvec3 oa = ro - pa, ob = ro - pb;
+	const float rr = ra - rb, m0 = tinybvh_dot( ba, ba ), m1 = tinybvh_dot( ba, oa ), m2 = tinybvh_dot( ba, rd );
+	const float m3 = tinybvh_dot( rd, oa ), m6 = tinybvh_dot( ob, rd );
+	const float d2 = m0 - rr * rr, invM0 = m0 > 0 ? 1 / m0 : 0;
+	// Pieces can be 1000 radii long: differences of products such as m0 m5 - m1 m1 would cancel to about
+	// (L / r)^2 float epsilons. They are formed as cross products instead (Lagrange identities), which keeps
+	// every term of the order of the result.
+	const bvhvec3 baXrd = tinybvh_cross( ba, rd ), baXoa = tinybvh_cross( ba, oa ), oaXrd = tinybvh_cross( oa, rd ), obXrd = tinybvh_cross( ob, rd );
+	float best = dmax, bestS = 0;
+	bool found = false;
+	auto consider = [&]( const float t )
+	{
+		const float dist = shift + t;
+		if (!(dist < best)) return;
+		const float s = tinybvh_min( 1.0f, tinybvh_max( 0.0f, (m1 + t * m2) * invM0 ) );
+		if (!(dist > 1e-3f * (ra + (rb - ra) * s))) return; // self-hit rule
+		best = dist, bestS = s, found = true;
+	};
+	// a sphere: mb = dot( o, rd ), perp = |o x rd|^2, o the origin relative to its center. side: -1 a, 1 b, 0 any
+	auto sphere = [&]( const float mb, const float perp, const float rad, const int side )
+	{
+		const float h = rad * rad - perp;
+		if (h < 0) return;
+		const float q = sqrtf( h ), roots[2] = { -mb - q, -mb + q };
+		for (const float t : roots)
+		{
+			const float y = m1 - ra * rr + t * m2;
+			if (side == 0 || (side < 0 && y <= 0) || (side > 0 && y >= d2)) consider( t );
+		}
+	};
+	if (!(d2 > 0))
+	{
+		// one sphere holds the other: the capsule is the larger sphere
+		if (ra >= rb) sphere( m3, tinybvh_dot( oaXrd, oaXrd ), ra, 0 ); else sphere( m6, tinybvh_dot( obXrd, obXrd ), rb, 0 );
+	}
+	else
+	{
+		// the body's quadratic k2 t^2 + 2 k1 t + k0 = 0, with
+		// k2 = m0 - m2^2 - rr^2, k1 = m0 m3 - m1 m2 - rr^2 m3 + rr ra m2, k0 = m0 m5 - m1^2 - |rr oa - ra ba|^2
+		const bvhvec3 cone = rr * oa - ra * ba;
+		const float k2 = tinybvh_dot( baXrd, baXrd ) - rr * rr;
+		const float k1 = tinybvh_dot( baXrd, baXoa ) - rr * rr * m3 + rr * ra * m2;
+		const float k0 = tinybvh_dot( baXoa, baXoa ) - tinybvh_dot( cone, cone );
+		const float h = k1 * k1 - k0 * k2;
+		if (h >= 0 && k2 != 0)
+		{
+			const float q = sqrtf( h ), ik2 = 1 / k2, roots[2] = { (-k1 - q) * ik2, (-k1 + q) * ik2 };
+			for (const float t : roots)
+			{
+				const float y = m1 - ra * rr + t * m2;
+				if (y > 0 && y < d2) consider( t );
+			}
+		}
+		sphere( m3, tinybvh_dot( oaXrd, oaXrd ), ra, -1 ), sphere( m6, tinybvh_dot( obXrd, obXrd ), rb, 1 );
+	}
+	if (!found) return false;
+	const Piece& p = pieceTable[piece];
+	const float t0 = PieceT( p.t0 ), t1 = PieceT( p.t1 );
+	d = best, u = t0 + bestS * (t1 - t0);
+	return true;
+}
+
+int32_t BVH_Hair::IntersectPiece( Ray& ray, const uint32_t piece ) const
+{
+	const HairRay r( ray );
+	float d, u;
+	if (!PieceHit( r, piece, ray.hit.t * r.len, d, u )) return 0;
+	ray.hit.t = d * r.invLen, ray.hit.u = u, ray.hit.v = 0, ray.SetHitPrim( piece );
+	return 1;
+}
+
+// Nearest hit (ANY false) or any hit (ANY true, returns 1 if occluded). The four child boxes are tested
+// at once; leaves among the children are tested on the spot, interior children go on a stack with their
+// entry distance, which culls them when they come off it behind the current hit.
+template <bool ANY> int32_t BVH_Hair::Traverse( Ray& ray ) const
+{
+	if (!hairNode || pieceCount == 0) return 0;
+	const HairRay r( ray );
+	float dmax = ray.hit.t * r.len, tmax = ray.hit.t; // the current hit as a distance, and in units of D
+	uint32_t bestPiece = ~0u, node = 0, sp = 0;
+	float bestU = 0;
+	int32_t visits = 0;
+	struct Entry { uint32_t node; float t; };
+	Entry stack[3 * TINYBVH_STACK_SIZE];
+#ifdef BVH_USESSE
+	const __m128 ox = _mm_set1_ps( r.O.x ), oy = _mm_set1_ps( r.O.y ), oz = _mm_set1_ps( r.O.z );
+	const __m128 rx = _mm_set1_ps( r.rD.x ), ry = _mm_set1_ps( r.rD.y ), rz = _mm_set1_ps( r.rD.z ), zero = _mm_setzero_ps();
+#endif
+	while (1)
+	{
+		visits++;
+		const Node& n = hairNode[node];
+		ALIGNED( 16 ) float tn[4];
+		uint32_t mask;
+	#ifdef BVH_USESSE
+		const __m128 x0 = _mm_mul_ps( _mm_sub_ps( _mm_loadu_ps( n.xmin ), ox ), rx ), x1 = _mm_mul_ps( _mm_sub_ps( _mm_loadu_ps( n.xmax ), ox ), rx );
+		const __m128 y0 = _mm_mul_ps( _mm_sub_ps( _mm_loadu_ps( n.ymin ), oy ), ry ), y1 = _mm_mul_ps( _mm_sub_ps( _mm_loadu_ps( n.ymax ), oy ), ry );
+		const __m128 z0 = _mm_mul_ps( _mm_sub_ps( _mm_loadu_ps( n.zmin ), oz ), rz ), z1 = _mm_mul_ps( _mm_sub_ps( _mm_loadu_ps( n.zmax ), oz ), rz );
+		const __m128 tmin = _mm_max_ps( _mm_max_ps( _mm_min_ps( x0, x1 ), _mm_min_ps( y0, y1 ) ), _mm_max_ps( _mm_min_ps( z0, z1 ), zero ) );
+		const __m128 tfar = _mm_min_ps( _mm_min_ps( _mm_max_ps( x0, x1 ), _mm_max_ps( y0, y1 ) ), _mm_max_ps( z0, z1 ) );
+		_mm_store_ps( tn, tmin );
+		mask = (uint32_t)_mm_movemask_ps( _mm_and_ps( _mm_cmple_ps( tmin, tfar ), _mm_cmplt_ps( tmin, _mm_set1_ps( tmax ) ) ) );
+	#else
+		mask = 0;
+		for (int k = 0; k < 4; k++)
+		{
+			const float x0 = (n.xmin[k] - r.O.x) * r.rD.x, x1 = (n.xmax[k] - r.O.x) * r.rD.x;
+			const float y0 = (n.ymin[k] - r.O.y) * r.rD.y, y1 = (n.ymax[k] - r.O.y) * r.rD.y;
+			const float z0 = (n.zmin[k] - r.O.z) * r.rD.z, z1 = (n.zmax[k] - r.O.z) * r.rD.z;
+			const float tmin = tinybvh_max( tinybvh_max( tinybvh_min( x0, x1 ), tinybvh_min( y0, y1 ) ), tinybvh_max( tinybvh_min( z0, z1 ), 0.0f ) );
+			const float tfar = tinybvh_min( tinybvh_min( tinybvh_max( x0, x1 ), tinybvh_max( y0, y1 ) ), tinybvh_max( z0, z1 ) );
+			tn[k] = tmin;
+			if (tmin <= tfar && tmin < tmax) mask |= 1u << k;
+		}
+	#endif
+		// the children hit, nearest first for a nearest-hit query
+		uint32_t order[4], count = 0;
+		for (uint32_t k = 0; k < 4; k++) if ((mask >> k) & 1 && n.child[k]) order[count++] = k;
+	#if BVH_HAIR_SORT_CHILDREN == 2
+		float key[4]; // the box corner nearest the ray's origin side, projected on the direction
+		for (uint32_t k = 0; k < 4; k++) key[k] = (r.rD.x > 0 ? n.xmin[k] : n.xmax[k]) * r.dir.x + (r.rD.y > 0 ? n.ymin[k] : n.ymax[k]) * r.dir.y + (r.rD.z > 0 ? n.zmin[k] : n.zmax[k]) * r.dir.z;
+	#else
+		const float* key = tn;
+	#endif
+		if (!ANY && BVH_HAIR_SORT_CHILDREN) for (uint32_t i = 1; i < count; i++)
+			for (uint32_t j = i; j > 0 && key[order[j]] < key[order[j - 1]]; j--) { const uint32_t h = order[j]; order[j] = order[j - 1], order[j - 1] = h; }
+		uint32_t inner[4], innerCount = 0;
+		for (uint32_t i = 0; i < count; i++)
+		{
+			const uint32_t k = order[i], c = n.child[k];
+			if (!(c & LEAF_BIT)) { inner[innerCount++] = k; continue; }
+			if (!ANY && !(tn[k] < tmax)) continue; // behind a hit found in this node
+			const uint32_t first = c & (MAX_PIECES - 1), last = first + ((c >> 27) & 15) + 1;
+			for (uint32_t p = first; p < last; p++)
+			{
+				float d, u;
+				if (!PieceHit( r, p, dmax, d, u )) continue;
+				if (ANY) return 1;
+				dmax = d, tmax = d * r.invLen, bestPiece = p, bestU = u;
+			}
+		}
+		// interior children: the nearest is visited next, the others wait on the stack, farthest deepest
+		for (uint32_t i = innerCount; i-- > 0;)
+		{
+			const uint32_t k = inner[i];
+			if (!ANY && !(tn[k] < tmax)) continue;
+			BVH_FATAL_ERROR_IF( sp == 3 * TINYBVH_STACK_SIZE, "BVH_Hair::Intersect( .. ), stack overflow." );
+			stack[sp++] = { n.child[k], tn[k] };
+		}
+		bool more = false;
+		while (sp && !more)
+		{
+			const Entry& e = stack[--sp];
+			if (ANY || e.t < tmax) node = e.node, more = true;
+		}
+		if (!more) break;
+	}
+	if (!ANY && bestPiece != ~0u) ray.hit.t = tmax, ray.hit.u = bestU, ray.hit.v = 0, ray.SetHitPrim( bestPiece );
+	return ANY ? 0 : visits;
+}
+
+int32_t BVH_Hair::Intersect( Ray& ray ) const { return Traverse<false>( ray ); }
+bool BVH_Hair::IsOccluded( const Ray& ray ) const { Ray r = ray; return Traverse<true>( r ) != 0; }
+
+TEMPLATED int32_t BVH_Hair::Intersect( impl::Ray<Float, Index>& ) const
+{
+	BVH_FATAL_ERROR( "BVH_Hair::Intersect, a BVH_Hair can only be traversed with a single precision ray." );
+}
+TEMPLATED bool BVH_Hair::IsOccluded( const impl::Ray<Float, Index>& ) const
+{
+	BVH_FATAL_ERROR( "BVH_Hair::IsOccluded, a BVH_Hair can only be traversed with a single precision ray." );
+}
+
+bvhvec3 BVH_Hair::GetNormal( const Ray& ray ) const
+{
+	const uint32_t piece = ray.hit.prim & PRIM_IDX_MASK;
+	bvhvec4 a4, b4;
+	PieceEnds( piece, a4, b4 );
+	const bvhvec3 pa( a4 ), pb( b4 ), P = ray.O + ray.hit.t * ray.D, ba = pb - pa, w = P - pa;
+	const float ra = a4.w, rb = b4.w, rr = ra - rb, m0 = tinybvh_dot( ba, ba ), d2 = m0 - rr * rr;
+	const float y = tinybvh_dot( w, ba ) - ra * rr; // the leaf test's region measure: <= 0 sphere a, >= d2 sphere b
+	bvhvec3 N;
+	if (!(d2 > 0)) N = ra >= rb ? w : P - pb;
+	else if (y <= 0) N = w;
+	else if (y >= d2) N = P - pb;
+	else
+	{
+		// on the cone: the radial direction, tilted towards the thin end by the taper
+		const float L = sqrtf( m0 );
+		const bvhvec3 axis = ba * (1 / L), radial = tinybvh_normalize( w - tinybvh_dot( w, axis ) * axis );
+		N = radial * (sqrtf( d2 ) / L) + axis * (rr / L);
+	}
+	N = tinybvh_normalize( N );
+	return tinybvh_dot( N, ray.D ) > 0 ? -N : N;
 }
 
 #endif
