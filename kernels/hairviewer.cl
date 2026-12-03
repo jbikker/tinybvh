@@ -31,6 +31,18 @@ struct Strand { uint offset, N; };
 // Hair specifics
 #include "rocap.cl"
 
+// HAIR_LIB 1: the hair is a tinybvh::BVH_Hair (kernels/traverse_hair.cl): nodes = GetNodes(), prims = GetPieces(),
+// curves = GetCurves(); HAIR_COMPACT selects the storage form. HAIR_LIB 0: the example's own segments and curve pieces.
+#ifndef HAIR_LIB
+#define HAIR_LIB 0
+#endif
+#if HAIR_LIB
+#include "traverse_hair.cl"
+#define HAIR_TRACE( O, D, tmax, anyHit ) hair_trace( (const global struct HairNode*)nodes, prims, curves, O, D, tmax, anyHit )
+#else
+#define HAIR_TRACE( O, D, tmax, anyHit ) trace_bvh( nodes, O, D, tmax, prims, curves, false, anyHit )
+#endif
+
 // Power-basis cubic and its derivative
 float4 curve_pos( const float4 a, const float4 b, const float4 c, const float4 d, const float t ) { return fma( fma( fma( d, t, c ), t, b ), t, a ); }
 float4 curve_vel( const float4 b, const float4 c, const float4 d, const float t ) { return fma( fma( 3.0f * d, t, 2.0f * c ), t, b ); }
@@ -66,7 +78,9 @@ void hit_prim( const uint i, const float3 O, const float3 D, float4* hit, const 
 #endif
 
 // Reciprocal without infinities: a zero component would give inf - inf = NaN in the slab test
+#ifndef HAIR_HAVE_RCP3 // traverse_hair.cl defines the same
 float3 hair_rcp3( const float3 d ) { return (float3)( 1.0f ) / select( d, copysign( (float3)( 1e-20f ), d ), fabs( d ) < 1e-20f ); }
+#endif
 
 // triangle i: vertices in tris[3 i .. 3 i + 2] (Moller-Trumbore)
 void hit_tri( const uint i, const float3 O, const float3 D, float4* hit, const global float4* tris )
@@ -191,7 +205,7 @@ void kernel Trace( global float4* hits, const global float4* nodes, const global
 	const uint x = get_global_id( 0 ), y = get_global_id( 1 );
 	float3 O, D;
 	primary_ray( x, y, eye, p0, p1, p2, &O, &D );
-	hits[x + y * get_global_size( 0 )] = trace_bvh( nodes, O, D, 1e30f, prims, curves, false, false );
+	hits[x + y * get_global_size( 0 )] = HAIR_TRACE( O, D, 1e30f, false );
 }
 
 // Equirectangular sky lookup (RGB floats), oriented as in the foliage example
@@ -238,13 +252,17 @@ void kernel Render( global float4* accum, global uint* pixels, const uint frame,
 	for (int depth = 0;; depth++)
 	{
 		const float4 body = hasMesh ? trace_bvh( meshNodes, O, D, 1e30f, tris, curves, true, false ) : (float4)(1e30f, 0, 0, 0);
-		const float4 hit = trace_bvh( nodes, O, D, body.x, prims, curves, false, false );
+		const float4 hit = HAIR_TRACE( O, D, body.x, false );
 		if (hit.x >= 1e30f) { color += T * sky_radiance( sky, skyW, skyH, D ) * (depth ? HAIR_SKYLIGHT : 1.0f); break; }
 		float3 N, P = O + hit.x * D;
 		if (hit.x < body.x)
 		{
 			// hair: normal from the axis point at the hit's u to the hit point
-		#if HAIR_SEGMENTS
+		#if HAIR_LIB
+			float4 A, B;
+			hair_piece_ends( as_uint( hit.w ), prims, curves, &A, &B );
+			const float4 axis = mix( A, B, hit.y );
+		#elif HAIR_SEGMENTS
 			const uint i = as_uint( hit.w );
 			const float4 axis = mix( prims[2 * i], prims[2 * i + 1], hit.y );
 		#else
@@ -268,7 +286,7 @@ void kernel Render( global float4* accum, global uint* pixels, const uint frame,
 		if (depth == HAIR_BOUNCES - 1)
 		{
 			const bool blocked = (hasMesh && trace_bvh( meshNodes, S, L, 1e30f, tris, curves, true, true ).x < 1e30f) ||
-				trace_bvh( nodes, S, L, 1e30f, prims, curves, false, true ).x < 1e30f;
+				HAIR_TRACE( S, L, 1e30f, true ).x < 1e30f;
 			if (!blocked) color += T * HAIR_SKYLIGHT * sky_radiance( sky, skyW, skyH, L );
 			break;
 		}

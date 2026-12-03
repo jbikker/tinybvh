@@ -19,6 +19,11 @@
 //   hit.w  on output: primitive index with the instance index in the high
 //          bits, as uint bits; for 'any hit', 1 when occluded, 0 otherwise.
 //
+// BVH_Hair BLASses (BLAS_HAIR 1): hit.y is u along the curve, hit.z is zero, and the primitive index is the
+// piece index (leaf order; BVH_Hair::GetCurve gives the curve). HAIR_COMPACT (default 1) selects the storage
+// form of every hair BLAS. BLASDesc: nodeOffset into the node pool, primOffset into the capsule pool (explicit),
+// dummy[0] into the piece table pool, dummy[1] into the curve pool; all in 16-byte blocks.
+//
 // VoxelSet BLASses (BLAS_VOXELSET 1): a hit stores the voxel value instead of
 // a primitive index (masked to PRIM_IDX_MASK, like tinybvh's CPU TLAS), and
 // hit.y, hit.z are zero; the face follows from the hit point, as in
@@ -57,6 +62,9 @@
 #ifndef BLAS_VOXELSET
 #define BLAS_VOXELSET 0 // tinybvh::VoxelSet; adds two pool arguments to the kernels.
 #endif
+#ifndef BLAS_HAIR
+#define BLAS_HAIR 0 // tinybvh::BVH_Hair (kernels/traverse_hair.cl); adds four pool arguments to the kernels.
+#endif
 
 // Software traversal stack size, used by the TLAS and by the BVH_GPU BLAS. On AMD, a value above 16
 // also enables the local-memory stack of the BVH_GPU BLAS (see traverse_bvh2).
@@ -79,6 +87,7 @@
 #define BLASTYPE_AMD_HW_BVH4	2
 #define BLASTYPE_AMD_HW_CWBVH8	3
 #define BLASTYPE_VOXELSET		4
+#define BLASTYPE_HAIR			5
 
 // Low-level optimizations for specific platforms.
 #ifdef ISINTEL // Iris Xe, Arc, ..
@@ -1476,12 +1485,36 @@ float4 traverse_voxelset( const global uint* grids, const global uint* bricks,
 #define BLAS_VOXEL_ARGS
 #endif
 
+#if BLAS_HAIR
+#include "traverse_hair.cl"
+// four pools at the end of the list, only when enabled: nodes, capsules (explicit storage), piece table, curves
+#define BLAS_HAIR_PARAMS , const global float4* hrNodes, const global float4* hrPieces, const global float4* hrTable, const global float4* hrCurves
+#define BLAS_HAIR_ARGS , hrNodes, hrPieces, hrTable, hrCurves
+// a hair BLAS in BLAS space: the capsule test needs a unit direction, so t is scaled in and out
+float4 hair_blas( const global struct BLASDesc* desc BLAS_HAIR_PARAMS, const float3 O, const float3 D, const float tmax, const bool anyHit )
+{
+	const float len = length( D ), scale = 1 / len;
+	const global uint2* table = (const global uint2*)(hrTable + desc->dummy[0]);
+#if HAIR_COMPACT
+	const global float4* pieces = hrTable + desc->dummy[0];
+#else
+	const global float4* pieces = hrPieces + desc->primOffset;
+#endif
+	float4 hit = hair_trace( (const global struct HairNode*)(hrNodes + desc->nodeOffset), pieces, hrCurves + desc->dummy[1], O, D * scale, tmax * len, anyHit );
+	if (as_uint( hit.w ) == ~0u) return (float4)( tmax, 0, 0, 0 );
+	return (float4)( hit.x * scale, hair_curve_u( table, hit ), 0, hit.w );
+}
+#else
+#define BLAS_HAIR_PARAMS
+#define BLAS_HAIR_ARGS
+#endif
+
 #define BLAS_POOL_PARAMS \
 	const global float4* alNodes, const global float4* alTris, \
 	const global float4* cwNodes, const global float4* cwTris, \
-	const global float4* amd4Nodes, const global float4* amd8Nodes BLAS_VOXEL_PARAMS
+	const global float4* amd4Nodes, const global float4* amd8Nodes BLAS_VOXEL_PARAMS BLAS_HAIR_PARAMS
 
-#define BLAS_POOL_ARGS alNodes, alTris, cwNodes, cwTris, amd4Nodes, amd8Nodes BLAS_VOXEL_ARGS
+#define BLAS_POOL_ARGS alNodes, alTris, cwNodes, cwTris, amd4Nodes, amd8Nodes BLAS_VOXEL_ARGS BLAS_HAIR_ARGS
 
 #if BLAS_HW_STACK
 #define BLAS_STACK_PARAM , __local uint* hwStack
@@ -1542,6 +1575,9 @@ float4 IntersectBLAS( const global struct BLASDesc* desc, BLAS_POOL_PARAMS,
 	if (blasType == BLASTYPE_VOXELSET)
 		return traverse_voxelset( vxGrids + desc->nodeOffset * 4, vxBricks + desc->primOffset * 4, O, D, tmax );
 #endif
+#if BLAS_HAIR
+	if (blasType == BLASTYPE_HAIR) return hair_blas( desc BLAS_HAIR_ARGS, O, D, tmax, false );
+#endif
 	return (float4)(tmax, 0, 0, 0); // unsupported layout: report a miss.
 }
 
@@ -1583,6 +1619,9 @@ bool IsOccludedBLAS( const global struct BLASDesc* desc, BLAS_POOL_PARAMS,
 #if BLAS_VOXELSET
 	if (blasType == BLASTYPE_VOXELSET)
 		return traverse_voxelset( vxGrids + desc->nodeOffset * 4, vxBricks + desc->primOffset * 4, O, D, tmax ).x < tmax;
+#endif
+#if BLAS_HAIR
+	if (blasType == BLASTYPE_HAIR) return hair_blas( desc BLAS_HAIR_ARGS, O, D, tmax, true ).x < tmax;
 #endif
 	return false; // unsupported layout: report a miss.
 }
