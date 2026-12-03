@@ -130,6 +130,49 @@ void Experiment::Run()
 	bvh->ReleaseGPU();
 }
 
+// ruben-005: GPU results against a CPU BVH on the same rays. nearest: 16 bytes per ray (t, u, v, prim);
+// occl: one word per ray, nonzero when occluded, at occlStride words. Prints one 'hit check' line.
+static void HitCheck( PrimitiveSet* ps, const int scene, const int raySet, const char* rays, const int N,
+	const float* nearest, const uint32_t* occl, const int occlStride )
+{
+	static int refScene = -1, refRays = -1;
+	static std::vector<float> refT, refTmax;
+	static std::vector<uint32_t> refPrim;
+	static float tol = 0;
+	if (refScene != scene || refRays != raySet || (int)refT.size() != N)
+	{
+		BVH ref;
+		ref.Build( ps->verts, ps->primCount );
+		const bvhvec3 e = ref.aabbMax - ref.aabbMin;
+		tol = e[tinybvh_maxdim( e )] * 1e-6f;
+		refT.resize( N ), refTmax.resize( N ), refPrim.resize( N );
+		for (int i = 0; i < N; i++)
+		{
+			Ray r = *(const Ray*)(rays + i * 64);
+			refTmax[i] = r.hit.t;
+			ref.Intersect( r );
+			refT[i] = r.hit.t, refPrim[i] = r.hit.prim;
+		}
+		refScene = scene, refRays = raySet;
+	}
+	int hitMiss = 0, tDiff = 0, primDiff = 0, occlDiff = 0;
+	for (int i = 0; i < N; i++)
+	{
+		const bool refHit = refT[i] < refTmax[i];
+		if (nearest)
+		{
+			const float t = nearest[i * 4];
+			const bool hit = t < refTmax[i];
+			if (hit != refHit) hitMiss++;
+			else if (hit && fabsf( t - refT[i] ) > 1e-3f * refT[i] + tol) tDiff++;
+			else if (hit && ((const uint32_t*)nearest)[i * 4 + 3] != refPrim[i]) primDiff++;
+		}
+		if (occl && ((occl[i * occlStride] != 0) != refHit)) occlDiff++;
+	}
+	printf( "hit check: %i rays; nearest %i differ (hit/miss %i, t %i), same t other prim %i; any hit %i differ\n",
+		N, nearest ? hitMiss + tDiff : -1, nearest ? hitMiss : -1, nearest ? tDiff : -1, nearest ? primDiff : -1, occl ? occlDiff : -1 );
+}
+
 void Experiment::RunTraceExperiment()
 {
 	// Traversal experiment.
@@ -182,11 +225,16 @@ void Experiment::RunTraceExperiment()
 	float traceTime, raysPerSecond;
 	Timer t;
 	int runs = 0;
+	std::vector<float> gpuNearest; // GPU layouts: nearest hits and occlusion words for HitCheck
+	std::vector<uint32_t> occlWords;
+	const bool gpuLayout = bvh->layout == VULKAN_RT || ((flags & USE_GPU) && (bvh->layout == GPU_BVH || bvh->layout == GPU_BVH4 ||
+		bvh->layout == GPU_CWBVH4 || bvh->layout == CWBVH || bvh->layout == AMD_HWRT || bvh->layout == AMD_HWRT8));
 	if (bvh->layout == VULKAN_RT)
 	{
 		// fastest of ocl_runs dispatches after a warm-up, as for the OpenCL kernels
-		std::vector<float> hits( tgaFile ? (size_t)N * 4 : 0 );
-		traceTime = bvh->GetVulkan()->Trace( extensionRays, N, false, ocl_runs, tgaFile ? hits.data() : 0 );
+		std::vector<float> hits( (size_t)N * 4 );
+		traceTime = bvh->GetVulkan()->Trace( extensionRays, N, false, ocl_runs, hits.data() );
+		gpuNearest = hits;
 		raysPerSecond = (float)N / traceTime;
 		runs = ocl_runs;
 		if (tgaFile) WriteImage( 0, (const char*)hits.data() );
@@ -295,6 +343,13 @@ void Experiment::RunTraceExperiment()
 			raysPerSecond = (float)N / traceTime;
 		}
 	}
+#ifdef ENABLE_OPENCL
+	if (gpuLayout && bvh->layout != VULKAN_RT)
+	{
+		const float* h = (const float*)gpuHitData->GetHostPtr();
+		gpuNearest.assign( h, h + (size_t)N * 4 );
+	}
+#endif
 	float mraysPerSecond = raysPerSecond / RAY_BATCH_SIZE;
 	printf( "%s\nfind nearest: %.2fM, ", title, mraysPerSecond );
 	int mag = 6; // use the same scale for shadows rays.
@@ -318,7 +373,10 @@ void Experiment::RunTraceExperiment()
 	{
 		if (bvh->layout == VULKAN_RT)
 		{
-			traceTime = bvh->GetVulkan()->Trace( shadowRays, N, true, ocl_runs );
+			std::vector<float> occl( (size_t)N * 4 ); // t < 1e30 when occluded
+			traceTime = bvh->GetVulkan()->Trace( shadowRays, N, true, ocl_runs, occl.data() );
+			occlWords.resize( N );
+			for (int i = 0; i < N; i++) occlWords[i] = occl[(size_t)i * 4] < 1e29f ? 1 : 0;
 			raysPerSecond = (float)N / traceTime;
 			runs = ocl_runs;
 		}
@@ -416,6 +474,15 @@ void Experiment::RunTraceExperiment()
 			}
 		mraysPerSecond = raysPerSecond / RAY_BATCH_SIZE;
 		printf( "any hit: %.2fM\n", mraysPerSecond );
+#ifdef ENABLE_OPENCL
+		if (gpuLayout && bvh->layout != VULKAN_RT)
+		{
+			const uint32_t* w = (const uint32_t*)gpuHitData->GetHostPtr();
+			occlWords.assign( w, w + N );
+		}
+#endif
+		if (gpuLayout) HitCheck( cachedPrimSet[primSet], primSet, raySet, extensionRays, N, gpuNearest.size() == (size_t)N * 4 ? gpuNearest.data() : 0,
+			occlWords.size() == (size_t)N ? occlWords.data() : 0, 1 );
 		if (csv)
 		{
 			if (mag == 3) fprintf( csv, "%.2f,%i,K\n", raysPerSecond / 1000, runs );
@@ -589,7 +656,7 @@ float Experiment::RunGPU_BVH2( char* rayData, const int N, bool anyHit )
 	else kernel->SetArguments( &gpuNodes, &triData, gpuRayData, gpuHitData );
 	ExperimentCore( kernel, N, traceTime );
 	// get results from GPU for verification
-	if (!anyHit) gpuHitData->CopyFromDevice();
+	gpuHitData->CopyFromDevice(); // after timing: nearest hits, or occlusion words, for HitCheck
 	return (float)traceTime * 1e-9f;
 }
 
@@ -613,7 +680,7 @@ float Experiment::RunGPU_BVH4( char* rayData, const int N, bool anyHit )
 	else kernel->SetArguments( &gpuNodes, gpuRayData, gpuHitData );
 	ExperimentCore( kernel, N, traceTime );
 	// get results from GPU for verification.
-	if (!anyHit) gpuHitData->CopyFromDevice();
+	gpuHitData->CopyFromDevice(); // after timing: nearest hits, or occlusion words, for HitCheck
 	return (float)traceTime * 1e-9f;
 }
 
@@ -638,7 +705,7 @@ float Experiment::RunGPU_CWBVH4( char* rayData, const int N, bool anyHit )
 	tinyocl::Kernel* kernel = anyHit ? cw4_kernel_any : cw4_kernel;
 	kernel->SetArguments( &gpuNodes, gpuRayData, gpuHitData );
 	ExperimentCore( kernel, N, traceTime );
-	if (!anyHit) gpuHitData->CopyFromDevice();
+	gpuHitData->CopyFromDevice(); // after timing: nearest hits, or occlusion words, for HitCheck
 	return (float)traceTime * 1e-9f;
 }
 
@@ -668,7 +735,7 @@ float Experiment::RunGPU_CWBVH( char* rayData, const int N, bool anyHit )
 	else kernel->SetArguments( &cwbvhNodes, &cwbvhTris, gpuRayData, gpuHitData );
 	ExperimentCore( kernel, N, traceTime );
 	// get results from GPU for verification.
-	if (!anyHit) gpuHitData->CopyFromDevice();
+	gpuHitData->CopyFromDevice(); // after timing: nearest hits, or occlusion words, for HitCheck
 	return (float)traceTime * 1e-9f;
 }
 
@@ -688,7 +755,7 @@ float Experiment::RunGPU_AMD4( char* rayData, const int N, bool anyHit )
 	kernel->SetArguments( &gpuNodes, gpuRayData, gpuHitData );
 	ExperimentCore( kernel, N, traceTime );
 	// get results from GPU for verification.
-	if (!anyHit) gpuHitData->CopyFromDevice();
+	gpuHitData->CopyFromDevice(); // after timing: nearest hits, or occlusion words, for HitCheck
 	return (float)traceTime * 1e-9f;
 }
 
@@ -708,7 +775,7 @@ float Experiment::RunGPU_AMD8( char* rayData, const int N, bool anyHit )
 	kernel->SetArguments( &gpuNodes, gpuRayData, gpuHitData );
 	ExperimentCore( kernel, N, traceTime );
 	// get results from GPU for verification.
-	if (!anyHit) gpuHitData->CopyFromDevice();
+	gpuHitData->CopyFromDevice(); // after timing: nearest hits, or occlusion words, for HitCheck
 	return (float)traceTime * 1e-9f;
 }
 
