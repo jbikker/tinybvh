@@ -8,10 +8,85 @@
 
 #define CWBVH_STACK 24
 
+// tom-013: the NVIDIA-specific paths, each on its own switch (default: on for NVIDIA, as before). BITS: bfind and
+// popc in inline PTX; FMA: fma.rz in inline PTX; VSHL: the hitmask update with the vshl video instruction; UNPACK:
+// scalar instead of vector dequantization.
+#ifdef ISNVIDIA
+#define CWBVH_NV_DEFAULT 1
+#else
+#define CWBVH_NV_DEFAULT 0
+#endif
+#ifndef CWBVH_NV_BITS
+#define CWBVH_NV_BITS CWBVH_NV_DEFAULT
+#endif
+#ifndef CWBVH_NV_FMA
+#define CWBVH_NV_FMA CWBVH_NV_DEFAULT
+#endif
+#ifndef CWBVH_NV_VSHL
+#define CWBVH_NV_VSHL CWBVH_NV_DEFAULT
+#endif
+#ifndef CWBVH_NV_UNPACK
+#define CWBVH_NV_UNPACK CWBVH_NV_DEFAULT
+#endif
+// CWBVH_TRI_BRANCHLESS: the nearest-hit triangle test of traverse_bvh2.cl's NVIDIA path (native_recip, the hit
+// update as a select instead of early-outs).
+#ifndef CWBVH_TRI_BRANCHLESS
+#define CWBVH_TRI_BRANCHLESS 0
+#endif
+// CWBVH_IFIF 1: nearest-hit loop with one node or one triangle per iteration (as traverse_bvh2.cl), so a lane with
+// triangles left does not hold up the lanes that want the next node. CWBVH_IFIF 2 (NVIDIA, needs CWBVH_GSTACK 1):
+// Ylitie et al.'s triangle postponing; a lane pushes its triangle group when fewer than 20% of the warp's active
+// lanes test triangles, and pops it later as a group without child nodes.
+#ifndef CWBVH_IFIF
+#ifdef ISNVIDIA
+#define CWBVH_IFIF 2 // tom-013: RTX 5080 nearest +52-56% on first-bounce rays, -6% on Sponza primary
+#else
+#define CWBVH_IFIF 0
+#endif
+#endif
+#if CWBVH_IFIF == 2
+inline uint cw_activemask() { uint m; asm volatile ( "activemask.b32 %0;" : "=r"(m) ); return m; }
+inline uint cw_ballot( const uint m, const bool p ) { uint b; asm volatile ( "{ .reg .pred q; setp.ne.u32 q, %1, 0; vote.sync.ballot.b32 %0, q, %2; }" : "=r"(b) : "r"((uint)p), "r"(m) ); return b; }
+#endif
+
+// tom-013: CWBVH_LDS 1 keeps the traversal stack in local (on-chip shared) memory, [depth][work-group lane], instead of
+// a private array (which NVIDIA places in off-chip local memory). Needs work groups of CWBVH_WG work items.
+// CWBVH_GSTACK 1 pushes the whole node group (base index and mask, as tiny8.hlsl does) instead of the parent node
+// index plus mask, so a pop does not read the parent node from global memory again.
+#ifndef CWBVH_LDS
+#define CWBVH_LDS 0
+#endif
+#ifndef CWBVH_GSTACK
+#if CWBVH_IFIF == 2
+#define CWBVH_GSTACK 1
+#else
+#define CWBVH_GSTACK 0
+#endif
+#endif
+#define CWBVH_WG 64
+#if CWBVH_IFIF == 2 && !(CWBVH_GSTACK && defined( ISNVIDIA ))
+#error CWBVH_IFIF 2 needs CWBVH_GSTACK 1 and NVIDIA
+#endif
+#if CWBVH_LDS
+#define CWBVH_LSTACK_PARAM , local uint* lstack
+#define CWBVH_LSTACK_ARG , lstack
+#define CWBVH_LSTACK_DECL local uint lstack[(CWBVH_GSTACK ? 2 : 1) * CWBVH_STACK * CWBVH_WG];
+#define CWBVH_STACK_DECL
+#else
+#define CWBVH_LSTACK_PARAM
+#define CWBVH_LSTACK_ARG
+#define CWBVH_LSTACK_DECL
+#if CWBVH_GSTACK
+#define CWBVH_STACK_DECL uint2 stack[CWBVH_STACK];
+#else
+#define CWBVH_STACK_DECL uint stack[CWBVH_STACK];
+#endif
+#endif
+
 inline uint __bfind( const uint v ) // OpenCL alternative for CUDA's native __bfind
 {
 	// see https://docs.nvidia.com/cuda/parallel-thread-execution/#integer-arithmetic-instructions-bfind
-#ifdef ISNVIDIA
+#if CWBVH_NV_BITS
 	uint b;
 	asm ("bfind.u32 %0, %1; " : "=r"(b) : "r"(v));
 	return b;
@@ -23,7 +98,7 @@ inline uint __bfind( const uint v ) // OpenCL alternative for CUDA's native __bf
 inline uint __popc( const uint v ) // OpenCL alternative for CUDA's native __popc
 {
 	// CUDA documentation: "Count the number of bits that are set to 1 in an integer."
-#ifdef ISNVIDIA
+#if CWBVH_NV_BITS
 	int p;
 	asm ("popc.b32 %0, %1; " : "=r"(p) : "r"(v));
 	return p; // note: identical performance to OpenCL popcount?
@@ -34,7 +109,7 @@ inline uint __popc( const uint v ) // OpenCL alternative for CUDA's native __pop
 
 inline float _native_fma( const float a, const float b, const float c )
 {
-#ifdef ISNVIDIA
+#if CWBVH_NV_FMA
 	float d;
 	asm ("fma.rz.f32 %0, %1, %2, %3;" : "=f"(d) : "f"(a), "f"(b), "f"(c));
 	return d;
@@ -72,10 +147,23 @@ inline float fmax_fmax( const float a, const float b, const float c )
 #define TRI_STRIDE 3
 #endif
 
+#if CWBVH_LDS && CWBVH_GSTACK // x and y in two planes: consecutive lanes hit consecutive banks
+#define CW_POP(X) { const uint s_ = (--stackPtr) * CWBVH_WG + get_local_id( 0 ); X = (uint2)( lstack[s_], lstack[s_ + CWBVH_STACK * CWBVH_WG] ); }
+#define CW_PUSH(X) { const uint s_ = (stackPtr++) * CWBVH_WG + get_local_id( 0 ); lstack[s_] = (X).x, lstack[s_ + CWBVH_STACK * CWBVH_WG] = (X).y; }
+#elif CWBVH_LDS
+#define CW_POP(X) { X = lstack[(--stackPtr) * CWBVH_WG + get_local_id( 0 )]; }
+#define CW_PUSH(X) { lstack[(stackPtr++) * CWBVH_WG + get_local_id( 0 )] = X; }
+#else // private array
+#define CW_POP(X) { X = stack[--stackPtr]; }
+#define CW_PUSH(X) { stack[stackPtr++] = X; }
+#endif
+// the plain macros stay for traverse_dobb.cl
+#if 1
 #define STACK_POP(X) { X = stack[--stackPtr]; }
 #define STACK_PUSH(X) { stack[stackPtr++] = X; }
+#endif
 
-#ifdef ISNVIDIA
+#if CWBVH_NV_VSHL
 #define UPDATE_HITMASK asm( "vshl.u32.u32.u32.wrap.add %0,%1.b0, %2.b0, %3;" : "=r"(hitmask) : "r"(child_bits4), "r"(bit_index4), "r"(hitmask) );
 #define UPDATE_HITMASK0 asm( "vshl.u32.u32.u32.wrap.add %0,%1.b0, %2.b0, %3;" : "=r"(hitmask) : "r"(child_bits4), "r"(bit_index4), "r"(hitmask) );
 #define UPDATE_HITMASK1 asm( "vshl.u32.u32.u32.wrap.add %0,%1.b1, %2.b1, %3;" : "=r"(hitmask) : "r"(child_bits4), "r"(bit_index4), "r"(hitmask) );
@@ -102,7 +190,7 @@ inline float4 unpack_q8x4( const uint w )
 {
 #if QUNPACK_BITTRICK
 	const uint m = 0x007F8000u, b = 0x3F800000u; // mantissa slot 22..15, exponent 0
-#ifndef ISNVIDIA
+#if !CWBVH_NV_UNPACK
 	return as_float4( ((uint4)(w << 15, w << 7, w >> 1, w >> 9) & m) | b );
 #else
 	return (float4)(
@@ -123,13 +211,13 @@ inline float4 unpack_q8x4( const uint w )
 // cwbvh kernel - based on CUDA code by AlanWBFT https://github.com/AlanIWBFT
 
 #ifdef SIMD_AABBTEST
-float4 traverse_cwbvh( global const float4* cwbvhNodes, global const float4* cwbvhTris, const float4 O, const float4 D, const float4 rD, const float t )
+float4 traverse_cwbvh( global const float4* cwbvhNodes, global const float4* cwbvhTris, const float4 O, const float4 D, const float4 rD, const float t CWBVH_LSTACK_PARAM )
 #else
-float4 traverse_cwbvh( global const float4* cwbvhNodes, global const float4* cwbvhTris, const float3 O, const float3 D, const float3 rD, const float t )
+float4 traverse_cwbvh( global const float4* cwbvhNodes, global const float4* cwbvhTris, const float3 O, const float3 D, const float3 rD, const float t CWBVH_LSTACK_PARAM )
 #endif
 {
 	// prepare traversal
-	uint stack[CWBVH_STACK];
+	CWBVH_STACK_DECL
 	uint hitAddr = 0, stackPtr = 0;
 	float2 uv = (float2)(0);
 	float tmax = t;
@@ -139,13 +227,40 @@ float4 traverse_cwbvh( global const float4* cwbvhNodes, global const float4* cwb
 	uint parentNode = 0;
 	do
 	{
+	#if CWBVH_IFIF == 2
+		if (ngroup.y <= 0x00FFFFFF) tgroup = ngroup, ngroup = (uint2)(0); // a postponed triangle group
+		else
+		{
+	#endif
+	#if CWBVH_IFIF == 1
+		if (tgroup.y == 0 && ngroup.y <= 0x00FFFFFF)
+		{
+			if (stackPtr == 0) break;
+			// unpack: the node index gives back both missing fields
+		#if CWBVH_GSTACK
+			CW_POP( ngroup );
+		#else
+			uint entry; CW_POP( entry );
+			parentNode = entry >> 8;
+			const uint parentAddr = parentNode * 5;
+			ngroup.x = as_uint( cwbvhNodes[parentAddr + 1].x );
+			ngroup.y = ((entry & 255) << 24) | (as_uint( cwbvhNodes[parentAddr].w ) >> 24);
+		#endif
+		}
+		if (tgroup.y == 0)
+		{
+	#endif
 		const unsigned imask = ngroup.y;
 		const unsigned child_bit_index = __bfind( ngroup.y );
 		const unsigned child_node_base_index = ngroup.x;
 		ngroup.y &= ~(1 << child_bit_index);
 		if (ngroup.y > 0x00FFFFFF && stackPtr < CWBVH_STACK)
 		{
-			STACK_PUSH( (parentNode << 8) | (ngroup.y >> 24) );
+		#if CWBVH_GSTACK
+			CW_PUSH( ngroup );
+		#else
+			CW_PUSH( (parentNode << 8) | (ngroup.y >> 24) );
+		#endif
 		}
 		{
 			const unsigned slot_index = (child_bit_index - 24) ^ (octinv4 & 255);
@@ -290,8 +405,21 @@ float4 traverse_cwbvh( global const float4* cwbvhNodes, global const float4* cwb
 			ngroup.y = (hitmask & 0xFF000000) | (e4 >> 24), tgroup.y = hitmask & 0x00FFFFFF;
 		}
 		// process the triangles referenced by the current triangle group
+	#if CWBVH_IFIF == 2
+		}
+		const uint activeLanes = popcount( cw_activemask() );
+	#endif
+	#if CWBVH_IFIF == 1
+		}
+		else // one triangle per iteration
+	#else
 		while (tgroup.y != 0)
+	#endif
 		{
+		#if CWBVH_IFIF == 2
+			const uint m_ = cw_activemask();
+			if (popcount( m_ ) * 5 < activeLanes && stackPtr < CWBVH_STACK) { CW_PUSH( tgroup ); break; }
+		#endif
 			const unsigned triangleIndex = __bfind( tgroup.y );
 			const unsigned triAddr = tgroup.x + triangleIndex * TRI_STRIDE;
 			tgroup.y -= 1 << triangleIndex;
@@ -322,40 +450,57 @@ float4 traverse_cwbvh( global const float4* cwbvhNodes, global const float4* cwb
 			const float4 v0 = cwbvhTris[triAddr + 2];
 			const float3 r = cross( D.xyz, e1 );
 			const float a = dot( e2, r );
+		#if CWBVH_TRI_BRANCHLESS
+			const float f = native_recip( a );
+		#else
 			const float f = 1 / a;
+		#endif
 			const float3 s = O.xyz - v0.xyz;
 			const float u = f * dot( s, r );
 			const float3 q = cross( s, e2 );
 			const float v = f * dot( D.xyz, q );
+		#if CWBVH_TRI_BRANCHLESS
+			const float d = f * dot( e1, q );
+			const bool valid = u >= 0 && v >= 0 && u + v <= 1 && d > 0 && d < tmax;
+			uv = valid ? (float2)(u, v) : uv, tmax = valid ? d : tmax;
+			hitAddr = valid ? as_uint( v0.w ) : hitAddr;
+		#else
 			if (!(u >= 0 && v >= 0 && u + v <= 1)) continue;
 			const float d = f * dot( e1, q );
 			if (!(d > 0 && d < tmax)) continue;
 			uv = (float2)(u, v), tmax = d;
 			hitAddr = as_uint( v0.w );
 		#endif
+		#endif
 		}
+	#if CWBVH_IFIF != 1
 		if (ngroup.y <= 0x00FFFFFF)
 		{
 			if (stackPtr == 0) break;
 			// unpack: the node index gives back both missing fields
-			uint entry; STACK_POP( entry );
+		#if CWBVH_GSTACK
+			CW_POP( ngroup );
+		#else
+			uint entry; CW_POP( entry );
 			parentNode = entry >> 8;
 			const uint parentAddr = parentNode * 5;
 			ngroup.x = as_uint( cwbvhNodes[parentAddr + 1].x );
 			ngroup.y = ((entry & 255) << 24) | (as_uint( cwbvhNodes[parentAddr].w ) >> 24);
+		#endif
 		}
+	#endif
 	} while (true);
 	return (float4)(tmax, uv.x, uv.y, as_float( hitAddr ));
 }
 
 #ifdef SIMD_AABBTEST
-bool isoccluded_cwbvh( global const float4* cwbvhNodes, global const float4* cwbvhTris, const float4 O, const float4 D, const float4 rD, const float t )
+bool isoccluded_cwbvh( global const float4* cwbvhNodes, global const float4* cwbvhTris, const float4 O, const float4 D, const float4 rD, const float t CWBVH_LSTACK_PARAM )
 #else
-bool isoccluded_cwbvh( global const float4* cwbvhNodes, global const float4* cwbvhTris, const float3 O, const float3 D, const float3 rD, const float t )
+bool isoccluded_cwbvh( global const float4* cwbvhNodes, global const float4* cwbvhTris, const float3 O, const float3 D, const float3 rD, const float t CWBVH_LSTACK_PARAM )
 #endif
 {
 	// prepare traversal
-	uint stack[CWBVH_STACK];
+	CWBVH_STACK_DECL
 	uint stackPtr = 0;
 	const float tmax = t;
 	const uint octinv4 = (7 - ((D.x < 0 ? 4 : 0) | (D.y < 0 ? 2 : 0) | (D.z < 0 ? 1 : 0))) * 0x1010101;
@@ -370,7 +515,11 @@ bool isoccluded_cwbvh( global const float4* cwbvhNodes, global const float4* cwb
 		ngroup.y &= ~(1 << child_bit_index);
 		if (ngroup.y > 0x00FFFFFF && stackPtr < CWBVH_STACK)
 		{
-			STACK_PUSH( (parentNode << 8) | (ngroup.y >> 24) );
+		#if CWBVH_GSTACK
+			CW_PUSH( ngroup );
+		#else
+			CW_PUSH( (parentNode << 8) | (ngroup.y >> 24) );
+		#endif
 		}
 		{
 			const unsigned slot_index = (child_bit_index - 24) ^ (octinv4 & 255);
@@ -559,11 +708,15 @@ bool isoccluded_cwbvh( global const float4* cwbvhNodes, global const float4* cwb
 		{
 			if (stackPtr == 0) break;
 			// unpack: the node index gives back both missing fields
-			uint entry; STACK_POP( entry );
+		#if CWBVH_GSTACK
+			CW_POP( ngroup );
+		#else
+			uint entry; CW_POP( entry );
 			parentNode = entry >> 8;
 			const uint parentAddr = parentNode * 5;
 			ngroup.x = as_uint( cwbvhNodes[parentAddr + 1].x );
 			ngroup.y = ((entry & 255) << 24) | (as_uint( cwbvhNodes[parentAddr].w ) >> 24);
+		#endif
 		}
 	} while (true);
 	return false; // no occlusion found.
@@ -571,6 +724,7 @@ bool isoccluded_cwbvh( global const float4* cwbvhNodes, global const float4* cwb
 
 void kernel batch_cwbvh( global const float4* cwbvhNodes, global const float4* cwbvhTris, global struct Ray* rayData )
 {
+	CWBVH_LSTACK_DECL
 	// initialize ray
 	const unsigned threadId = get_global_id( 0 );
 #ifdef SIMD_AABBTEST
@@ -578,19 +732,20 @@ void kernel batch_cwbvh( global const float4* cwbvhNodes, global const float4* c
 	float4 D4 = rayData[threadId].D; D4.w = 0;
 	float4 rD4 = rayData[threadId].rD; rD4.w = 1;
 	float tmax = rayData[threadId].hit.x;
-	float4 hit = traverse_cwbvh( cwbvhNodes, cwbvhTris, O4, D4, rD4, tmax );
+	float4 hit = traverse_cwbvh( cwbvhNodes, cwbvhTris, O4, D4, rD4, tmax CWBVH_LSTACK_ARG );
 #else
 	const float4 O4 = rayData[threadId].O;
 	const float4 D4 = rayData[threadId].D;
 	const float4 rD4 = rayData[threadId].rD;
 	float tmax = rayData[threadId].hit.x;
-	float4 hit = traverse_cwbvh( cwbvhNodes, cwbvhTris, O4.xyz, D4.xyz, rD4.xyz, tmax );
+	float4 hit = traverse_cwbvh( cwbvhNodes, cwbvhTris, O4.xyz, D4.xyz, rD4.xyz, tmax CWBVH_LSTACK_ARG );
 #endif
 	rayData[threadId].hit = hit;
 }
 
 void kernel batch_cwbvh_any( global const float4* cwbvhNodes, global const float4* cwbvhTris, global struct Ray* rayData )
 {
+	CWBVH_LSTACK_DECL
 	// initialize ray
 	const unsigned threadId = get_global_id( 0 );
 #ifdef SIMD_AABBTEST
@@ -605,62 +760,66 @@ void kernel batch_cwbvh_any( global const float4* cwbvhNodes, global const float
 	const float tmax = rayData[threadId].hit.x;
 	float4 hit = 0;
 #ifdef SIMD_AABBTEST
-	if (isoccluded_cwbvh( cwbvhNodes, cwbvhTris, O4, D4, rD4, tmax )) hit.w = 1;
+	if (isoccluded_cwbvh( cwbvhNodes, cwbvhTris, O4, D4, rD4, tmax CWBVH_LSTACK_ARG )) hit.w = 1;
 #else
-	if (isoccluded_cwbvh( cwbvhNodes, cwbvhTris, O4.xyz, D4.xyz, rD4.xyz, tmax )) hit.w = 1;
+	if (isoccluded_cwbvh( cwbvhNodes, cwbvhTris, O4.xyz, D4.xyz, rD4.xyz, tmax CWBVH_LSTACK_ARG )) hit.w = 1;
 #endif
 	rayData[threadId].hit = hit;
 }
 
 void kernel batch_cwbvh_packed( global const float4* cwbvhNodes, global const float4* cwbvhTris, const global float4* rays, global float4* hits )
 {
+	CWBVH_LSTACK_DECL
 	const unsigned threadId = get_global_id( 0 );
 	const float4 O = rays[threadId * 2], D = rays[threadId * 2 + 1];
 	const float3 rD = safe_rcp3( D.xyz );
 #ifdef SIMD_AABBTEST
-	hits[threadId] = traverse_cwbvh( cwbvhNodes, cwbvhTris, (float4)( O.xyz, 1 ), (float4)( D.xyz, 0 ), (float4)( rD, 1 ), O.w );
+	hits[threadId] = traverse_cwbvh( cwbvhNodes, cwbvhTris, (float4)( O.xyz, 1 ), (float4)( D.xyz, 0 ), (float4)( rD, 1 ), O.w CWBVH_LSTACK_ARG );
 #else
-	hits[threadId] = traverse_cwbvh( cwbvhNodes, cwbvhTris, O.xyz, D.xyz, rD, O.w );
+	hits[threadId] = traverse_cwbvh( cwbvhNodes, cwbvhTris, O.xyz, D.xyz, rD, O.w CWBVH_LSTACK_ARG );
 #endif
 }
 
 void kernel batch_cwbvh_any_packed( global const float4* cwbvhNodes, global const float4* cwbvhTris, const global float4* rays, global uint* occluded )
 {
+	CWBVH_LSTACK_DECL
 	const unsigned threadId = get_global_id( 0 );
 	const float4 O = rays[threadId * 2], D = rays[threadId * 2 + 1];
 	const float3 rD = safe_rcp3( D.xyz );
 #ifdef SIMD_AABBTEST
-	occluded[threadId] = isoccluded_cwbvh( cwbvhNodes, cwbvhTris, (float4)( O.xyz, 1 ), (float4)( D.xyz, 0 ), (float4)( rD, 1 ), O.w ) ? 1 : 0;
+	occluded[threadId] = isoccluded_cwbvh( cwbvhNodes, cwbvhTris, (float4)( O.xyz, 1 ), (float4)( D.xyz, 0 ), (float4)( rD, 1 ), O.w CWBVH_LSTACK_ARG ) ? 1 : 0;
 #else
-	occluded[threadId] = isoccluded_cwbvh( cwbvhNodes, cwbvhTris, O.xyz, D.xyz, rD, O.w ) ? 1 : 0;
+	occluded[threadId] = isoccluded_cwbvh( cwbvhNodes, cwbvhTris, O.xyz, D.xyz, rD, O.w CWBVH_LSTACK_ARG ) ? 1 : 0;
 #endif
 }
 
 // BVH8_CWBVH built with settings.autoOrient: r0..r2 are the top three rows of BVH8_CWBVH::orientation.
 void kernel batch_cwbvh_rotated_packed( global const float4* cwbvhNodes, global const float4* cwbvhTris, const global float4* rays, global float4* hits, const float4 r0, const float4 r1, const float4 r2 )
 {
+	CWBVH_LSTACK_DECL
 	const unsigned threadId = get_global_id( 0 );
 	const float4 O4 = rays[threadId * 2], D4 = rays[threadId * 2 + 1];
 	const float3 O = (float3)( dot( r0.xyz, O4.xyz ), dot( r1.xyz, O4.xyz ), dot( r2.xyz, O4.xyz ) );
 	const float3 D = (float3)( dot( r0.xyz, D4.xyz ), dot( r1.xyz, D4.xyz ), dot( r2.xyz, D4.xyz ) );
 	const float3 rD = safe_rcp3( D );
 #ifdef SIMD_AABBTEST
-	hits[threadId] = traverse_cwbvh( cwbvhNodes, cwbvhTris, (float4)( O, 1 ), (float4)( D, 0 ), (float4)( rD, 1 ), O4.w );
+	hits[threadId] = traverse_cwbvh( cwbvhNodes, cwbvhTris, (float4)( O, 1 ), (float4)( D, 0 ), (float4)( rD, 1 ), O4.w CWBVH_LSTACK_ARG );
 #else
-	hits[threadId] = traverse_cwbvh( cwbvhNodes, cwbvhTris, O, D, rD, O4.w );
+	hits[threadId] = traverse_cwbvh( cwbvhNodes, cwbvhTris, O, D, rD, O4.w CWBVH_LSTACK_ARG );
 #endif
 }
 
 void kernel batch_cwbvh_any_rotated_packed( global const float4* cwbvhNodes, global const float4* cwbvhTris, const global float4* rays, global uint* occluded, const float4 r0, const float4 r1, const float4 r2 )
 {
+	CWBVH_LSTACK_DECL
 	const unsigned threadId = get_global_id( 0 );
 	const float4 O4 = rays[threadId * 2], D4 = rays[threadId * 2 + 1];
 	const float3 O = (float3)( dot( r0.xyz, O4.xyz ), dot( r1.xyz, O4.xyz ), dot( r2.xyz, O4.xyz ) );
 	const float3 D = (float3)( dot( r0.xyz, D4.xyz ), dot( r1.xyz, D4.xyz ), dot( r2.xyz, D4.xyz ) );
 	const float3 rD = safe_rcp3( D );
 #ifdef SIMD_AABBTEST
-	occluded[threadId] = isoccluded_cwbvh( cwbvhNodes, cwbvhTris, (float4)( O, 1 ), (float4)( D, 0 ), (float4)( rD, 1 ), O4.w ) ? 1 : 0;
+	occluded[threadId] = isoccluded_cwbvh( cwbvhNodes, cwbvhTris, (float4)( O, 1 ), (float4)( D, 0 ), (float4)( rD, 1 ), O4.w CWBVH_LSTACK_ARG ) ? 1 : 0;
 #else
-	occluded[threadId] = isoccluded_cwbvh( cwbvhNodes, cwbvhTris, O, D, rD, O4.w ) ? 1 : 0;
+	occluded[threadId] = isoccluded_cwbvh( cwbvhNodes, cwbvhTris, O, D, rD, O4.w CWBVH_LSTACK_ARG ) ? 1 : 0;
 #endif
 }
