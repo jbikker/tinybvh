@@ -227,12 +227,48 @@ float3 cosine_dir( const float3 N, uint* seed )
 	return l2 > 1e-12f ? R * rsqrt( l2 ) : N;
 }
 
+// Sky irradiance E(N): the sky's radiance times max(0, N.L), integrated over all directions L. The host precomputes it
+// for the texel centres of an equirect map (rgb in xyz, oriented as the sky); bilinear lookup.
+#ifndef HAIR_IRR_W
+#define HAIR_IRR_W 64
+#define HAIR_IRR_H 32
+#endif
+float3 sky_irradiance( const global float4* irr, const float3 N )
+{
+	float phi = atan2( N.z, N.x );
+	if (phi < 0) phi += 2 * PI;
+	const float fx = HAIR_IRR_W * phi * (0.5f / PI) - 0.5f, fy = HAIR_IRR_H * acos( clamp( N.y, -1.0f, 1.0f ) ) * (1 / PI) - 0.5f;
+	const float x0 = floor( fx ), y0 = floor( fy ), ax = fx - x0, ay = fy - y0;
+	const int xa = ((int)x0 + HAIR_IRR_W) % HAIR_IRR_W, xb = (xa + 1) % HAIR_IRR_W;
+	const int ya = max( (int)y0, 0 ) * HAIR_IRR_W, yb = min( (int)y0 + 1, HAIR_IRR_H - 1 ) * HAIR_IRR_W;
+	const float3 e0 = mix( irr[xa + ya].xyz, irr[xb + ya].xyz, ax ), e1 = mix( irr[xa + yb].xyz, irr[xb + yb].xyz, ax );
+	return mix( e0, e1, ay );
+}
+
+// Sky light through an open cone around N that holds the share v of the cosine-weighted hemisphere (half angle
+// asin( sqrt( v ) )). The host stores 4 maps after the full one, for v = 1, 1/2, 1/4, 1/8, each divided by its v;
+// interpolated in log2( v ), then times v.
+float3 sky_irradiance_cone( const global float4* irr, const float3 N, const float v )
+{
+	const float l = clamp( -log2( max( v, 1e-6f ) ), 0.0f, 3.0f ), l0 = floor( l );
+	const global float4* m = irr + (1 + (int)l0) * HAIR_IRR_W * HAIR_IRR_H;
+	const float3 e0 = sky_irradiance( m, N ), e1 = l0 < 3 ? sky_irradiance( m + HAIR_IRR_W * HAIR_IRR_H, N ) : e0;
+	return v * mix( e0, e1, l - l0 );
+}
+
 // One path per pixel: jittered primary ray (bunny body, then hair up to the body), then up to HAIR_BOUNCES
-// cosine-weighted diffuse bounces off opaque white tubes (hair) and the grey body; the last bounce is a shadow ray
-// to the sky.
+// cosine-weighted diffuse bounces off opaque white tubes (hair) and the grey body.
+// HAIR_LIGHTING: how a path vertex receives sky light.
+//   0: the cosine-weighted bounce ray finds the sky; the last bounce is a shadow ray to the sky.
+//   1: hair: the sky through the open cone of the hit's side of the piece (kernel Visibility bakes it), from the cone
+//      irradiance maps; bounce rays carry light from other surfaces only. Body: the irradiance map, if the bounce ray
+//      escapes. Much less noise in the first frames, but it converges to a slightly different image (tom-014).
 // Accumulated while frame > 0.
 #ifndef HAIR_BOUNCES
 #define HAIR_BOUNCES 3
+#endif
+#ifndef HAIR_LIGHTING
+#define HAIR_LIGHTING 0
 #endif
 #ifndef HAIR_SKYLIGHT
 #define HAIR_SKYLIGHT 1.0f // scale on the sky as a light source; the sky seen directly is not scaled
@@ -240,21 +276,32 @@ float3 cosine_dir( const float3 N, uint* seed )
 #ifndef HAIR_ALBEDO
 #define HAIR_ALBEDO 0.85f
 #endif
+// Shadow ray through body and hair (names as in the kernels below; L is used twice, so pass a variable)
+#define HAIR_OCCLUDED( S, L ) ((hasMesh && trace_bvh( meshNodes, S, L, 1e30f, tris, curves, true, true ).x < 1e30f) || HAIR_TRACE( S, L, 1e30f, true ).x < 1e30f)
 void kernel Render( global float4* accum, global uint* pixels, const uint frame, const global float4* nodes, const global float4* prims,
 	const global float4* curves, const global float4* meshNodes, const global float4* tris, const int hasMesh, const global float* sky,
-	const int skyW, const int skyH, const float exposure, const float4 eye, const float4 p0, const float4 p1, const float4 p2 )
+	const int skyW, const int skyH, const float exposure, const float4 eye, const float4 p0, const float4 p1, const float4 p2,
+	const global float4* irr, const global uint* vis )
 {
 	const uint x = get_global_id( 0 ), y = get_global_id( 1 ), pixelIdx = x + y * get_global_size( 0 );
 	uint seed = WangHash( pixelIdx * 17 + frame * 1000003 + 1 );
 	float3 O, D;
 	primary_ray( x + RandomFloat( &seed ), y + RandomFloat( &seed ), eye, p0, p1, p2, &O, &D );
-	float3 color = (float3)0, T = (float3)1;
+	float3 color = (float3)0, T = (float3)1, E = (float3)0; // E: the last vertex's sky light if its bounce ray escapes (HAIR_LIGHTING 1)
 	for (int depth = 0;; depth++)
 	{
 		const float4 body = hasMesh ? trace_bvh( meshNodes, O, D, 1e30f, tris, curves, true, false ) : (float4)(1e30f, 0, 0, 0);
 		const float4 hit = HAIR_TRACE( O, D, body.x, false );
-		if (hit.x >= 1e30f) { color += T * sky_radiance( sky, skyW, skyH, D ) * (depth ? HAIR_SKYLIGHT : 1.0f); break; }
-		float3 N, P = O + hit.x * D;
+		if (hit.x >= 1e30f)
+		{
+		#if HAIR_LIGHTING == 0
+			color += T * sky_radiance( sky, skyW, skyH, D ) * (depth ? HAIR_SKYLIGHT : 1.0f);
+		#else
+			color += depth ? E : sky_radiance( sky, skyW, skyH, D );
+		#endif
+			break;
+		}
+		float3 N, P = O + hit.x * D, axisDir = (float3)0;
 		if (hit.x < body.x)
 		{
 			// hair: normal from the axis point at the hit's u to the hit point
@@ -262,6 +309,7 @@ void kernel Render( global float4* accum, global uint* pixels, const uint frame,
 			float4 A, B;
 			hair_piece_ends( as_uint( hit.w ), prims, curves, &A, &B );
 			const float4 axis = mix( A, B, hit.y );
+			axisDir = B.xyz - A.xyz;
 		#elif HAIR_SEGMENTS
 			const uint i = as_uint( hit.w );
 			const float4 axis = mix( prims[2 * i], prims[2 * i + 1], hit.y );
@@ -282,15 +330,44 @@ void kernel Render( global float4* accum, global uint* pixels, const uint frame,
 			T *= 0.5f;
 		}
 		// cosine-weighted bounce; the cosine pdf cancels the Lambert term. The last one is a shadow ray to the sky.
-		const float3 L = cosine_dir( N, &seed ), S = P + N * 1e-4f;
+		const float3 S = P + N * 1e-4f;
+	#if HAIR_LIGHTING == 1
+		if (hit.x < body.x)
+		{
+			// hair: the baked open share v of the hit's quarter of the piece (Visibility below), as a cone around the
+			// piece's bent normal; then the bounce ray carries light from other surfaces only
+			const uint pv = vis[as_uint( hit.w )];
+			const float l2 = dot( axisDir, axisDir );
+			const float3 Z = l2 > 0 ? axisDir * rsqrt( l2 ) : (float3)(0, 1, 0), X = rocap_ort1( Z ), Y = cross( Z, X ); // as in Visibility
+			float phi = atan2( dot( N, Y ), dot( N, X ) );
+			if (phi < 0) phi += 2 * PI;
+			const float fb = phi * (2 / PI) - 0.5f, b0 = floor( fb );
+			const uint i0 = ((int)b0 + 4) & 3, i1 = (i0 + 1) & 3;
+			const float v = mix( (float)((pv >> (16 + 4 * i0)) & 15), (float)((pv >> (16 + 4 * i1)) & 15), fb - b0 ) * (1 / 15.0f);
+			float3 bent = (float3)((float)(pv & 255), (float)((pv >> 8) & 255), 0) * (2 / 255.0f) - 1; // octahedral
+			bent.z = 1 - fabs( bent.x ) - fabs( bent.y );
+			const float t = max( -bent.z, 0.0f );
+			bent.x += bent.x >= 0 ? -t : t, bent.y += bent.y >= 0 ? -t : t;
+			color += T * (HAIR_SKYLIGHT / PI) * sky_irradiance_cone( irr, normalize( bent ), v );
+			E = (float3)0;
+		}
+		else E = T * sky_irradiance( irr, N ) * (HAIR_SKYLIGHT / PI); // body: the bounce ray is its shadow ray
+		const float3 L = cosine_dir( N, &seed );
 		if (depth == HAIR_BOUNCES - 1)
 		{
-			const bool blocked = (hasMesh && trace_bvh( meshNodes, S, L, 1e30f, tris, curves, true, true ).x < 1e30f) ||
-				HAIR_TRACE( S, L, 1e30f, true ).x < 1e30f;
-			if (!blocked) color += T * HAIR_SKYLIGHT * sky_radiance( sky, skyW, skyH, L );
+			if (hit.x >= body.x && !HAIR_OCCLUDED( S, L )) color += E;
 			break;
 		}
 		O = S, D = L;
+	#else
+		const float3 L = cosine_dir( N, &seed );
+		if (depth == HAIR_BOUNCES - 1)
+		{
+			if (!HAIR_OCCLUDED( S, L )) color += T * HAIR_SKYLIGHT * sky_radiance( sky, skyW, skyH, L );
+			break;
+		}
+		O = S, D = L;
+	#endif
 	}
 	const float4 sum = (frame ? accum[pixelIdx] : (float4)0) + (float4)(color, 1);
 	accum[pixelIdx] = sum;
@@ -298,3 +375,40 @@ void kernel Render( global float4* accum, global uint* pixels, const uint frame,
 	const int3 rgb = convert_int3( c * 255.0f );
 	pixels[pixelIdx] = (rgb.x << 16) + (rgb.y << 8) + rgb.z;
 }
+
+// Baked sky visibility per hair piece (HAIR_LIGHTING 1): HAIR_VIS_RAYS shadow rays from points around the middle of
+// piece first + id, cosine-weighted around the surface normal there. Packs the mean escaping direction, the bent normal
+// (octahedral, bytes 0, 1), and the share that escapes per quarter of the circumference, 4 bits each (bits 16 + 4 b:
+// normals at angles 90 b..90 b + 90 from X, in the X, Y frame of rocap_ort1).
+#ifndef HAIR_VIS_RAYS
+#define HAIR_VIS_RAYS 32 // a multiple of 4
+#endif
+#if HAIR_LIB
+void kernel Visibility( global uint* vis, const uint first, const uint count, const global float4* nodes, const global float4* prims,
+	const global float4* curves, const global float4* meshNodes, const global float4* tris, const int hasMesh )
+{
+	if (get_global_id( 0 ) >= count) return;
+	const uint i = first + get_global_id( 0 );
+	float4 A, B;
+	hair_piece_ends( i, prims, curves, &A, &B );
+	const float3 M = 0.5f * (A.xyz + B.xyz), axis = B.xyz - A.xyz;
+	const float r = 0.5f * (A.w + B.w), l2 = dot( axis, axis );
+	const float3 Z = l2 > 0 ? axis * rsqrt( l2 ) : (float3)(0, 1, 0), X = rocap_ort1( Z ), Y = cross( Z, X );
+	uint seed = WangHash( i * 7 + 1 );
+	float3 bent = (float3)0;
+	uint open = 0, bins[4] = { 0, 0, 0, 0 };
+	for (uint k = 0; k < HAIR_VIS_RAYS; k++)
+	{
+		const float phi = (2 * PI / HAIR_VIS_RAYS) * (k + RandomFloat( &seed )); // stratified around the fibre
+		const float3 N = cos( phi ) * X + sin( phi ) * Y, S = M + N * (r + 1e-4f), L = cosine_dir( N, &seed );
+		if (!HAIR_OCCLUDED( S, L )) open++, bent += L, bins[min( (uint)(phi * (4 / (2 * PI))), 3u )]++;
+	}
+	const float s = 15.0f * 4 / HAIR_VIS_RAYS;
+	const float3 b = open ? normalize( bent ) : (float3)(0, 1, 0);
+	float2 o = b.xy * (1 / (fabs( b.x ) + fabs( b.y ) + fabs( b.z ))); // octahedral
+	if (b.z < 0) o = (1 - fabs( o.yx )) * (float2)(o.x >= 0 ? 1 : -1, o.y >= 0 ? 1 : -1);
+	const uint2 q = convert_uint2( o * 127.5f + 127.5f );
+	vis[i] = q.x | (q.y << 8) | ((uint)(bins[0] * s + 0.5f) << 16) | ((uint)(bins[1] * s + 0.5f) << 20) |
+		((uint)(bins[2] * s + 0.5f) << 24) | ((uint)(bins[3] * s + 0.5f) << 28);
+}
+#endif

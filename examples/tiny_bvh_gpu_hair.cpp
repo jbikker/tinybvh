@@ -2,14 +2,20 @@
 // into capsules (two end spheres and their tangent cone) under a 4-wide BVH. The buffers come straight from its
 // read-only accessors and are traced by kernels/traverse_hair.cl, included by kernels/hairviewer.cl.
 //
-// The viewer shows white hair and a grey bunny body under the sky_15 skydome: cosine-weighted diffuse bounces with a
-// shadow ray to the sky per pixel per frame, jittered primary rays, accumulated while the camera stands still.
+// The viewer shows white hair and a grey bunny body under the sky_15 skydome: one path per pixel per frame with
+// cosine-weighted diffuse bounces, jittered primary rays, accumulated while the camera stands still. Sky light
+// (HAIR_LIGHTING in kernels/hairviewer.cl):
+// - light 1, the interactive default: the hair is lit through its sky visibility, baked per hair piece at startup (a
+//   few seconds). Little noise from the first frames, but it converges to a slightly different image.
+// - light 0, the headless default: the bounce rays find the sky themselves; the reference image, slower to converge.
 // The first run writes BVH_Hair's own cache file (BVH_Hair::Save, cache/hair_*.hairbvh); later runs Load it. Delete
 // the file to rebuild. Research variants, hit checks and timing: tools/research/hairbench.cpp.
 //
 // Command line (no arguments: interactive viewer of the randomized bunny fur; WASD RF and the arrow keys move):
-//   [model <file>] [render] <hairx:k | hairc:k> ...: BVH_Hair, explicit or compact storage, at most k pieces per leaf
-//       (default hairx:2); models: TBHR .bin (pbrt's bunny fur), Cem Yuksel's .hair, the old strand .data files
+//   [gpu <vendor>] [model <file>] [light <0|1>] [render] <hairx:k | hairc:k> ...: BVH_Hair, explicit or compact
+//       storage, at most k pieces per leaf (default hairx:2); models: TBHR .bin (pbrt's bunny fur), Cem Yuksel's .hair,
+//       the old strand .data files; light: as above (default 1 in the viewer, 0 for render); gpu: the OpenCL platform
+//       by vendor, e.g. AMD (default: the first one)
 //   [model ..] render <variant> <frames> [bounces [exposure [skylight [reference]]]]   headless, per view: frame time
 //       and convergence (RMSE against the last frame), and against <reference><view>.ppm if given; writes cache/render<view>.ppm
 
@@ -64,8 +70,9 @@ static Kernel* render = 0;
 
 // Bunny body (triangles in leaf order, 4-wide nodes), skydome, frame buffers
 static std::vector<bvhvec4> meshSoup; // 3 vertices per triangle
-static Buffer* meshNodes = 0, * meshTris = 0, * skyBuf = 0, * pixels = 0, * accum = 0;
+static Buffer* meshNodes = 0, * meshTris = 0, * skyBuf = 0, * irrBuf = 0, * visBuf = 0, * pixels = 0, * accum = 0;
 static int skyW = 0, skyH = 0;
+static int lighting = -1; // HAIR_LIGHTING in kernels/hairviewer.cl: 0 sky rays, 1 baked hair visibility; -1: the default
 static uint32_t frame = 0;
 static float exposure = 1.5f;
 static int bounces = 3; // diffuse bounces per path; the last one is a shadow ray to the sky
@@ -110,6 +117,43 @@ void LoadSky( const char* file )
 	skyBuf = new Buffer( (uint32_t)(rgb.size() * 4), rgb.data() );
 	skyBuf->CopyToDevice();
 	printf( "%s: %d x %d\n", file, skyW, skyH );
+	if (lighting == 0) { irrBuf = skyBuf; return; } // not read
+	// Irradiance maps for the kernel's sky_irradiance (HAIR_LIGHTING 1): per texel centre N of a 64 x 32 equirect map,
+	// the sum of radiance x solid angle x max(0, N.L) over the sky reduced to 256 x 128 texels.
+	constexpr int DW = 256, DH = 128, IW = 64, IH = 32; // IW, IH: HAIR_IRR_W, HAIR_IRR_H in the kernel
+	const float PI = 3.14159265358979f;
+	const auto t0 = std::chrono::high_resolution_clock::now();
+	auto Dir = [&]( const float u, const float v, const int w, const int h ) {
+		const float phi = 2 * PI * u / w, theta = PI * v / h; // as sky_radiance: phi = atan2( z, x ), theta = acos( y )
+		return bvhvec3( sinf( theta ) * cosf( phi ), cosf( theta ), sinf( theta ) * sinf( phi ) );
+	};
+	std::vector<bvhvec3> power( DW * DH, bvhvec3( 0 ) ), dir( DW * DH );
+	for (int v = 0; v < skyH; v++)
+	{
+		const float dOmega = (2 * PI / skyW) * (PI / skyH) * sinf( PI * (v + 0.5f) / skyH );
+		bvhvec3* row = power.data() + (size_t)v * DH / skyH * DW;
+		for (int u = 0; u < skyW; u++) row[(size_t)u * DW / skyW] += bvhvec3( rgb[((size_t)v * skyW + u) * 3], rgb[((size_t)v * skyW + u) * 3 + 1], rgb[((size_t)v * skyW + u) * 3 + 2] ) * dOmega;
+	}
+	for (int v = 0; v < DH; v++) for (int u = 0; u < DW; u++) dir[v * DW + u] = Dir( u + 0.5f, v + 0.5f, DW, DH );
+	// map 0: the irradiance; maps 1..4 (sky_irradiance_cone): only directions within acos( sqrt( 1 - s ) ) of N, for
+	// s = 1, 1/2, 1/4, 1/8 of the cosine-weighted hemisphere, divided by s
+	static std::vector<bvhvec4> irr( IW * IH * 5 ); // the buffer points into it
+	for (int v = 0; v < IH; v++) for (int u = 0; u < IW; u++)
+	{
+		const bvhvec3 N = Dir( u + 0.5f, v + 0.5f, IW, IH );
+		bvhvec3 E[4] = { bvhvec3( 0 ), bvhvec3( 0 ), bvhvec3( 0 ), bvhvec3( 0 ) };
+		const float cosMin[4] = { 0, sqrtf( 0.5f ), sqrtf( 0.75f ), sqrtf( 0.875f ) };
+		for (int i = 0; i < DW * DH; i++)
+		{
+			const float c = tinybvh_dot( N, dir[i] );
+			if (c > 0) for (int k = 0; k < 4 && c >= cosMin[k]; k++) E[k] += power[i] * c;
+		}
+		irr[v * IW + u] = bvhvec4( E[0], 0 );
+		for (int k = 0; k < 4; k++) irr[(k + 1) * IW * IH + v * IW + u] = bvhvec4( E[k] * (float)(1 << k), 0 );
+	}
+	irrBuf = new Buffer( (uint32_t)(irr.size() * sizeof( bvhvec4 )), irr.data() );
+	irrBuf->CopyToDevice();
+	printf( "sky irradiance maps %d x %d: %.0f ms\n", IW, IH, std::chrono::duration<float>( std::chrono::high_resolution_clock::now() - t0 ).count() * 1000 );
 }
 
 // Polylines to cubic Bezier curves, one per polyline segment. catmullRom: uniform Catmull-Rom through the points
@@ -280,10 +324,24 @@ void BuildHair( const char* variant )
 	hairNodes->CopyToDevice(), hairPieces->CopyToDevice(), hairCurves->CopyToDevice();
 	printf( "BVH_Hair %s: %.2f pieces per curve, %.1f MB nodes + %.1f MB pieces\n", form == 'c' ? "compact" : "explicit",
 		(float)hair.PieceCount() / curveCount, hair.usedNodes * 112 / 1048576.0f, (float)hair.PieceCount() * hair.PieceBytes() / 1048576.0f );
-	char defines[256];
-	sprintf( defines, "#define HAIR_LIB 1\n#define HAIR_COMPACT %d\n#define HAIR_BOUNCES %d\n#define HAIR_SKYLIGHT %.3ff\n#define ROCAP_END_DUP 0\n",
-		form == 'c' ? 1 : 0, bounces, skyLight );
+	char defines[320];
+	sprintf( defines, "#define HAIR_LIB 1\n#define HAIR_COMPACT %d\n#define HAIR_BOUNCES %d\n#define HAIR_SKYLIGHT %.3ff\n#define HAIR_LIGHTING %d\n"
+		"#define ROCAP_END_DUP 0\n", form == 'c' ? 1 : 0, bounces, skyLight, lighting );
 	render = new Kernel( "kernels/hairviewer.cl", "Render", defines );
+	if (lighting == 0) { visBuf = irrBuf; return; } // not read
+	// HAIR_LIGHTING 1: bake each piece's sky visibility, in batches of 1M pieces
+	const auto t0 = std::chrono::high_resolution_clock::now();
+	const uint32_t count = hair.PieceCount(), batch = 1 << 20;
+	visBuf = new Buffer( count * 4 );
+	static Kernel* bake = new Kernel( "kernels/hairviewer.cl", "Visibility", defines );
+	for (uint32_t first = 0; first < count; first += batch)
+	{
+		const uint32_t n = tinybvh_min( batch, count - first );
+		bake->SetArguments( visBuf, first, n, hairNodes, hairPieces, hairCurves, meshNodes, meshTris, meshSoup.empty() ? 0 : 1 );
+		bake->Run( (size_t)((n + 63) & ~63u), (size_t)64 );
+		clFinish( Kernel::GetQueue() );
+	}
+	printf( "baked hair visibility: %u pieces, %.2f s\n", count, std::chrono::duration<float>( std::chrono::high_resolution_clock::now() - t0 ).count() );
 }
 
 // Render one sample per pixel into the accumulator (frame 0 restarts it) and the display pixels; returns the
@@ -291,7 +349,7 @@ void BuildHair( const char* variant )
 float RenderFrame( bool timed )
 {
 	render->SetArguments( accum, pixels, frame, hairNodes, hairPieces, hairCurves, meshNodes, meshTris, meshSoup.empty() ? 0 : 1,
-		skyBuf, skyW, skyH, exposure, rd.eye, rd.p0, rd.p1, rd.p2 );
+		skyBuf, skyW, skyH, exposure, rd.eye, rd.p0, rd.p1, rd.p2, irrBuf, visBuf );
 	cl_event e;
 	render->Run2D( oclint2( SCRWIDTH, SCRHEIGHT ), 0, 0, timed ? &e : 0 );
 	frame++;
@@ -342,8 +400,8 @@ static bool ReadPPM( const char* name, std::vector<uint32_t>& px )
 }
 
 // Headless render: per view, 'frames' frames from a fresh accumulator; prints the median frame time and the RMSE of
-// the image after 1, 4, 16, .. frames against the last one, and of the last one against <reference><view>.ppm if a
-// reference is given; writes cache/render<view>.ppm.
+// the image after 1, 2, 4, .. frames against the last one, and of those images and the last one against
+// <reference><view>.ppm if a reference is given; writes cache/render<view>.ppm.
 void RenderBench( const int frames, const char* reference )
 {
 	const int N = SCRWIDTH * SCRHEIGHT;
@@ -372,7 +430,12 @@ void RenderBench( const int frames, const char* reference )
 		for (size_t s = 0; s < snaps.size(); s++) printf( " %d:%.2f", at[s], RMSE( snaps[s].data(), last ) );
 		std::vector<uint32_t> ref;
 		snprintf( name, sizeof( name ), "%s%d.ppm", reference ? reference : "", w );
-		if (reference && ReadPPM( name, ref )) printf( "; vs %s: %.3f", name, RMSE( ref.data(), last ) );
+		if (reference && ReadPPM( name, ref ))
+		{
+			printf( "; vs %s:", name );
+			for (size_t s = 0; s < snaps.size(); s++) printf( " %d:%.2f", at[s], RMSE( snaps[s].data(), ref.data() ) );
+			printf( " %d:%.3f", frames, RMSE( ref.data(), last ) );
+		}
 		else if (reference) printf( "; no %s", name );
 		printf( "\n" );
 	}
@@ -385,19 +448,27 @@ void Init()
 	setvbuf( stdout, 0, _IONBF, 0 );
 	const auto t0 = std::chrono::high_resolution_clock::now();
 	const int N = SCRWIDTH * SCRHEIGHT;
-	pixels = new Buffer( N * sizeof( uint32_t ), new uint32_t[N] );
-	accum = new Buffer( N * sizeof( bvhvec4 ), new bvhvec4[N] );
 	int argc = __argc;
 	char** argv = __argv;
 	const char* model = "./testdata/hair/bunnyfur_random.bin"; // the randomized "plush" bunny; "model testdata/hair/bunnyfur.bin" for pbrt's original
-	if (argc >= 3 && !strcmp( argv[1], "model" )) model = argv[2], argc -= 2, argv += 2;
+	while (argc >= 3 && (!strcmp( argv[1], "model" ) || !strcmp( argv[1], "light" ) || !strcmp( argv[1], "gpu" )))
+	{
+		if (argv[1][0] == 'm') model = argv[2];
+		else if (argv[1][0] == 'l') lighting = atoi( argv[2] ) == 1 ? 1 : 0;
+		else Kernel::InitCL( argv[2] );
+		argc -= 2, argv += 2;
+	}
+	const bool headless = argc >= 4 && !strcmp( argv[1], "render" );
+	if (lighting < 0) lighting = headless ? 0 : 1; // the viewer: little noise early; render: the reference
+	printf( "light %d: %s\n", lighting, lighting ? "hair lit through its baked sky visibility" : "path-traced sky light" );
+	pixels = new Buffer( N * sizeof( uint32_t ), new uint32_t[N] );
+	accum = new Buffer( N * sizeof( bvhvec4 ), new bvhvec4[N] );
 	const size_t len = strlen( model );
 	if (len > 5 && !strcmp( model + len - 5, ".hair" )) LoadYukselHair( model ), ViewsFromBounds();
 	else if (len > 5 && !strcmp( model + len - 5, ".data" )) LoadStrandFile( model ), ViewsFromBounds();
 	else LoadBunnyFur( model, 100.0f ); // object space is about 0.2 units across
 	LoadSky( "./testdata/sky_15.hdr.bin" );
 	BuildMesh();
-	const bool headless = argc >= 4 && !strcmp( argv[1], "render" );
 	if (headless && argc >= 5) bounces = tinybvh_max( 1, atoi( argv[4] ) );
 	if (headless && argc >= 6) exposure = (float)atof( argv[5] );
 	if (headless && argc >= 7) skyLight = (float)atof( argv[6] );
