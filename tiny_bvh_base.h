@@ -698,7 +698,7 @@ struct BVHBuildSettings
 #endif
 	bool discardIntermediates = false; // do not keep original BVH after conversion.
 	bool minimizeMemUse = true;		// size intermediate data exactly, at a small cost in build time.
-	bool simdBounds = false;		// builds over boxes (BuildAABB, custom AABBs, TLAS, BVH_Hair) on the SIMD binned builder, if available.
+	bool simdBounds = true;			// builds over boxes (BuildAABB, custom AABBs, TLAS, BVH_Hair) on the SIMD binned builder, if available.
 };
 
 enum BVHType : uint32_t
@@ -1594,13 +1594,6 @@ public:
 		Float zmin[8], zmax[8];
 		uint32_t child[8];		// bit 30: leaf flag, bits 28..0: index of child node or leaf.
 		uint32_t unused[8];		// pads the node to four cache lines.
-	};
-	struct BVHNodeCompact
-	{
-		// Novel 128-byte 8-way BVH node.
-		uint32_t child[8], perm[8];									// 64
-		float d0, bminx, bminy, bminz, d1, bextx, bexty, bextz;		// 32
-		uint32_t cbminmaxx[4], cbminmaxy[4];						// 32, total: 128
 	};
 	struct ALIGNED( 64 ) CacheLine { uint8_t data[64]; };
 	BVH8_CPU( BVHContext ctx = {} ) { layout = LAYOUT_BVH8_SIMD; context = ctx; lQuads = true; }
