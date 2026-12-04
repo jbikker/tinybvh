@@ -35,7 +35,7 @@ endif()
 enable_testing()
 
 # CPU tests; the GPU and hardware-layout tests are not built here
-set(cpu_tests double_test tlas_state_test axis_ray_test simd_reference_test capsule_test motion_test orient_test dobb_layout_test)
+set(cpu_tests double_test tlas_state_test axis_ray_test simd_reference_test capsule_test motion_test orient_test dobb_layout_test hair_test)
 foreach (t ${cpu_tests}) # a test whose source is not in this checkout is skipped
 	if (NOT EXISTS ${CMAKE_CURRENT_LIST_DIR}/tests/tiny_bvh_${t}.cpp)
 		list(REMOVE_ITEM cpu_tests ${t})
@@ -230,6 +230,34 @@ if (TARGET cpu_baseline)
 	target_compile_options(cpu_baseline PRIVATE ${common_cxx_flags})
 	target_link_options(cpu_baseline PRIVATE ${common_link_flags})
 endif()
+
+# OpenCL tests (fred-011): built where an OpenCL loader is found (the vendored one on Windows); they skip without a device
+set(gpu_tests hair_gpu_test)
+if (WIN32)
+	set(gpu_test_opencl ${CMAKE_CURRENT_LIST_DIR}/external/OpenCL/lib/OpenCL.lib)
+elseif (UNIX AND NOT APPLE AND NOT EMSCRIPTEN)
+	find_library(gpu_test_opencl NAMES OpenCL libOpenCL.so.1)
+	find_package(Threads)
+endif()
+if (NOT gpu_test_opencl)
+	set(gpu_tests "")
+endif()
+foreach (t ${gpu_tests})
+	add_executable(tiny_bvh_${t} tests/tiny_bvh_${t}.cpp)
+	target_include_directories(tiny_bvh_${t} PRIVATE ${CMAKE_CURRENT_LIST_DIR} ${CMAKE_CURRENT_LIST_DIR}/external/OpenCL/inc)
+	target_compile_options(tiny_bvh_${t} PRIVATE ${common_cxx_flags})
+	target_link_options(tiny_bvh_${t} PRIVATE ${common_link_flags})
+	if (WIN32)
+		target_link_libraries(tiny_bvh_${t} ${gpu_test_opencl})
+		target_link_directories(tiny_bvh_${t} PRIVATE ${CMAKE_CURRENT_LIST_DIR}/external) # the relative pragma lib in tiny_ocl.h
+	else()
+		# tiny_ocl.h includes <CL/cl.h>; the vendored headers are flat, so give them a CL/ folder in the build tree
+		file(COPY ${CMAKE_CURRENT_LIST_DIR}/external/OpenCL/inc/ DESTINATION ${CMAKE_CURRENT_BINARY_DIR}/opencl_inc/CL)
+		target_include_directories(tiny_bvh_${t} PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/opencl_inc)
+		target_link_libraries(tiny_bvh_${t} ${gpu_test_opencl} Threads::Threads)
+	endif()
+	add_test(NAME "tests/tiny_bvh_${t}" COMMAND tiny_bvh_${t} WORKING_DIRECTORY ${CMAKE_CURRENT_LIST_DIR})
+endforeach()
 
 add_test(NAME "examples/tiny_bvh_minimal" COMMAND tiny_bvh_minimal)
 foreach (t ${cpu_tests})
