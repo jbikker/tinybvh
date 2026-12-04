@@ -5,7 +5,7 @@
 // On Windows this is a small window with a checkbox per part; given arguments, it runs as a
 // command-line tool instead (run it with --help). Elsewhere it is the command-line tool only.
 //
-// Parts that can be left out: each layout except BVH; VoxelSet; motion blur (BVH_Motion, moving
+// Parts that can be left out: each layout except BVH, BVH_Hair included; VoxelSet; motion blur (BVH_Motion, moving
 // TLAS instances and Ray::time); presplitting, the full-sweep and H-PLOC builders, the optimizer
 // and BVH::MergeLeafs; the collision queries (BVH::IntersectSphere, BVH::IntersectCapsule);
 // threading (the built-in thread pool, and the job hooks in BVHContext); the x86 (SSE / AVX /
@@ -821,7 +821,7 @@ static void RemoveSwitch( std::vector<std::string>& lines, const char* optout, c
 	throw ScanError{ std::string( "tiny_bvh.h: the switch for " ) + macro + " was not found" };
 }
 
-static void RewritePreamble( std::string& t, bool x86, bool arm, bool templates, bool voxels, bool threading, std::string& log )
+static void RewritePreamble( std::string& t, bool x86, bool arm, bool templates, bool voxels, bool hair, bool threading, std::string& log )
 {
 	std::vector<std::string> lines = SplitLines( t );
 	// the SIMD detection: "#if defined __x86_64__ ..." / "#elif defined __aarch64__ ..." / "#else ..."
@@ -851,6 +851,7 @@ static void RewritePreamble( std::string& t, bool x86, bool arm, bool templates,
 	}
 	if (!templates) RemoveSwitch( lines, "NO_DOUBLE_PRECISION_SUPPORT", "DOUBLE_PRECISION_SUPPORT" );
 	if (!voxels) RemoveSwitch( lines, "NO_VOXEL_SUPPORT", "ENABLE_VOXEL_SUPPORT" ), log += "VoxelSet: excluded\n";
+	if (!hair) RemoveSwitch( lines, "NO_HAIR_SUPPORT", "ENABLE_HAIR_SUPPORT" ), log += "BVH_Hair: excluded\n";
 	if (!threading) RemoveSwitch( lines, "NO_THREADED_BUILDS", "ENABLE_THREADED_BUILDS" ), log += "threading: excluded\n";
 	t = JoinLines( lines );
 }
@@ -1103,7 +1104,7 @@ struct CondTracker
 enum Toggle
 {
 	T_BVH_GPU, T_BVH4_GPU, T_BVH4_CPU, T_BVH8_CPU, T_BVH8_CWBVH, T_BVH4_AMD_HW, T_CWBVH8_AMD_HW, T_BVH_DOBB,
-	T_BVH6_INTEL_HW,
+	T_BVH6_INTEL_HW, T_BVH_HAIR,
 	T_MOTION,						// BVH_Motion, plus motion blur in the TLAS and the ray
 	T_MBVH, T_BVH_VERBOSE,			// intermediate layouts: forced on when something needs them
 	T_VOXELSET,
@@ -1123,6 +1124,7 @@ static const ToggleInfo kToggles[T_COUNT] = {
 	{ "cwbvh8_amd_hw", "CWBVH8_AMD_HW (AMD RT hardware)", "CWBVH8_AMD_HW" },
 	{ "bvh_dobb", "BVH_DOBB (8-wide, oriented boxes)", "BVH_DOBB" },
 	{ "bvh6_intel_hw", "BVH6_INTEL_HW (Intel RT hardware)", "BVH6_INTEL_HW" },
+	{ "bvh_hair", "BVH_Hair (hair curves BLAS)", "BVH_Hair" },
 	{ "motion", "Motion blur (BVH_Motion, moving instances)", "BVH_Motion" },
 	{ "mbvh", "MBVH (intermediate)", "MBVH" },
 	{ "bvh_verbose", "BVH_Verbose (intermediate)", "BVH_Verbose" },
@@ -1149,7 +1151,7 @@ struct Options
 
 // Which intermediate layouts the other choices require: MBVH for the layouts converted through it,
 // BVH_Verbose for the parts that work on it. Resolve, the Windows window and --describe read these.
-static const Toggle kNeedsMBVH[] = { T_BVH4_GPU, T_BVH4_CPU, T_BVH8_CPU, T_BVH8_CWBVH, T_BVH4_AMD_HW, T_CWBVH8_AMD_HW, T_BVH_DOBB, T_BVH6_INTEL_HW };
+static const Toggle kNeedsMBVH[] = { T_BVH4_GPU, T_BVH4_CPU, T_BVH8_CPU, T_BVH8_CWBVH, T_BVH4_AMD_HW, T_CWBVH8_AMD_HW, T_BVH_DOBB, T_BVH6_INTEL_HW, T_BVH_HAIR };
 static const Toggle kNeedsVerbose[] = { T_OPTIMIZER, T_MERGELEAFS };
 template <size_t N> static bool AnyOn( const Options& o, const Toggle( &list )[N] )
 {
@@ -1166,6 +1168,7 @@ static const Place kPlace[] = {
 	{ T_BVH_GPU, 0, 0, 0 }, { T_BVH4_GPU, 0, 0, 1 }, { T_BVH8_CWBVH, 0, 0, 2 }, { T_BVH4_AMD_HW, 0, 0, 3 }, { T_CWBVH8_AMD_HW, 0, 0, 4 },
 	{ T_BVH_DOBB, 0, 0, 5 }, { T_BVH6_INTEL_HW, 0, 0, 6 },
 	{ T_BVH4_CPU, 0, 1, 0 }, { T_BVH8_CPU, 0, 1, 1 }, { T_VOXELSET, 0, 1, 2 }, { T_MOTION, 0, 1, 3 }, { T_MBVH, 0, 1, 4 }, { T_BVH_VERBOSE, 0, 1, 5 },
+	{ T_BVH_HAIR, 0, 1, 6 },
 	{ T_PRESPLITTING, 1, 0, 0 }, { T_FULLSWEEP, 1, 0, 1 }, { T_HPLOC, 1, 0, 2 },
 	{ T_OPTIMIZER, 1, 1, 0 }, { T_MERGELEAFS, 1, 1, 1 },
 	{ T_THREADING, 2, 0, 0 }, { T_TEMPLATES, 2, 0, 1 }, { T_PHYSICS, 2, 0, 2 },
@@ -2371,7 +2374,7 @@ static GenResult Generate( const SourceSet& src, Options o )
 		for (const char* h : kHeaders) if (!src.files.count( h )) throw ScanError{ std::string( "missing " ) + h };
 		std::string t = Merge( src, res.log );
 		const std::string merged = t;
-		RewritePreamble( t, o.on[T_X86], o.on[T_ARM], o.on[T_TEMPLATES], o.on[T_VOXELSET], o.on[T_THREADING], res.log );
+		RewritePreamble( t, o.on[T_X86], o.on[T_ARM], o.on[T_TEMPLATES], o.on[T_VOXELSET], o.on[T_BVH_HAIR], o.on[T_THREADING], res.log );
 		RemovalPlan plan = PlanFor( o, res.log );
 		if (!o.on[T_MOTION]) plan.classes.insert( "tinybvh_motion_lerp" ); // a free function: goes like a class, not listed
 		// the hand-written edits come first, while the code of every platform is still there: a
@@ -2428,6 +2431,7 @@ static GenResult Generate( const SourceSet& src, Options o )
 		if (!o.on[T_ARM]) undef.insert( "BVH_USENEON" );
 		if (!o.on[T_TEMPLATES]) undef.insert( "DOUBLE_PRECISION_SUPPORT" );
 		if (!o.on[T_VOXELSET]) undef.insert( "ENABLE_VOXEL_SUPPORT" );
+		if (!o.on[T_BVH_HAIR]) undef.insert( "ENABLE_HAIR_SUPPORT" );
 		if (!o.on[T_THREADING]) undef.insert( "ENABLE_THREADED_BUILDS" );
 		t = Unifdef( t, undef, res.log );
 		RemoveCode( t, plan, res.log );
@@ -2479,6 +2483,7 @@ static GenResult Generate( const SourceSet& src, Options o )
 				}
 			}
 			if (!o.on[T_VOXELSET] && code.find( "ENABLE_VOXEL_SUPPORT" ) != std::string::npos) res.log += "error: ENABLE_VOXEL_SUPPORT is still used\n", problems++;
+			if (!o.on[T_BVH_HAIR] && code.find( "ENABLE_HAIR_SUPPORT" ) != std::string::npos) res.log += "error: ENABLE_HAIR_SUPPORT is still used\n", problems++;
 			// without motion blur, nothing may read a ray's time or an instance's second transform
 			if (!o.on[T_MOTION])
 			{
