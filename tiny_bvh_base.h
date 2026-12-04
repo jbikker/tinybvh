@@ -2209,6 +2209,15 @@ private:
 #endif
 #include "windows.h"
 #endif
+#if defined ENABLE_THREADED_BUILDS && !defined TINYBVH_NO_BUILTIN_POOL && defined _WIN32 && defined _MSC_VER
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include "windows.h" // the builtin pool names its threads; included here, outside namespace tinybvh
+#endif
 
 #ifdef _MSC_VER
 #pragma warning ( push )
@@ -11009,15 +11018,6 @@ bvhvec3 BVH_Hair::GetNormal( const Ray& ray ) const
 // unless you hook your own.
 #if defined ENABLE_THREADED_BUILDS && !defined TINYBVH_NO_BUILTIN_POOL
 
-#if defined _WIN32 && defined _MSC_VER
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include "windows.h"
-#endif // _WIN32 + _MSC_VER
 #if defined __linux__ || defined __FreeBSD__ // for naming the worker threads
 #include <pthread.h>
 #ifdef __FreeBSD__

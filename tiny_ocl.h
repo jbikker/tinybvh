@@ -438,6 +438,12 @@ using namespace tinyocl;
 #include <stdlib.h> // EXIT_FAILURE
 #include <string.h> // memset, strlen, strstr
 #include <ctype.h> // tolower
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h> // LoadLibraryA in InitCL
+#endif
 #ifdef _MSC_VER
 #include <direct.h>
 #define getcwd _getcwd
@@ -583,8 +589,9 @@ static cl_int getPlatformID( cl_platform_id* platform, const char* vendor = 0 )
 	cl_platform_id* clPlatformIDs;
 	cl_int error;
 	*platform = NULL;
-	CHECKCL( error = clGetPlatformIDs( 0, NULL, &num_platforms ) );
-	if (num_platforms == 0) CHECKCL( -1 );
+	error = clGetPlatformIDs( 0, NULL, &num_platforms ); // no ICD: CL_PLATFORM_NOT_FOUND_KHR
+	if (error != CL_SUCCESS) return error;
+	if (num_platforms == 0) return CL_INVALID_PLATFORM;
 	clPlatformIDs = (cl_platform_id*)malloc( num_platforms * sizeof( cl_platform_id ) );
 	error = clGetPlatformIDs( num_platforms, clPlatformIDs, NULL );
 	cl_uint deviceType[2] = { CL_DEVICE_TYPE_GPU, CL_DEVICE_TYPE_CPU };
@@ -641,7 +648,7 @@ void OpenCL::AlignedFree( void* ptr )
 // ----------------------------------------------------------------------------
 Buffer::Buffer( unsigned int N, void* ptr, unsigned int t )
 {
-	if (!Kernel::clStarted) Kernel::InitCL();
+	if (!Kernel::clStarted && !Kernel::InitCL()) FatalError( "No OpenCL platform found." );
 	type = t;
 	ownData = false;
 	int rwFlags = 0;
@@ -800,7 +807,7 @@ void Buffer::Clear()
 // ----------------------------------------------------------------------------
 Kernel::Kernel( const char* file, const char* entryPoint, const char* defines )
 {
-	if (!clStarted) InitCL();
+	if (!clStarted && !InitCL()) FatalError( "No OpenCL platform found." );
 	// see if we have seen this source file before
 	for (int s = (int)loadedKernels.size(), i = 0; i < s; i++)
 	{
@@ -1089,7 +1096,10 @@ bool Kernel::InitCL( const char* vendor )
 	cl_device_id* devices;
 	cl_uint devCount;
 	cl_int error;
-	if (!CHECKCL( error = getPlatformID( &platform, vendor ) )) return false;
+#ifdef _WIN32
+	if (!LoadLibraryA( "OpenCL.dll" )) return false; // no OpenCL runtime; the tests delay-load the DLL to start without it
+#endif
+	if (getPlatformID( &platform, vendor ) != CL_SUCCESS) return false;
 	if (!CHECKCL( error = clGetDeviceIDs( platform, CL_DEVICE_TYPE_ALL, 0, NULL, &devCount ) )) return false;
 	devices = new cl_device_id[devCount];
 	if (!CHECKCL( error = clGetDeviceIDs( platform, CL_DEVICE_TYPE_ALL, devCount, devices, NULL ) )) return false;

@@ -249,6 +249,10 @@ foreach (t ${gpu_tests})
 	target_link_options(tiny_bvh_${t} PRIVATE ${common_link_flags})
 	if (WIN32)
 		target_link_libraries(tiny_bvh_${t} ${gpu_test_opencl})
+		if (MSVC) # without an OpenCL runtime the test starts, and skips (InitCL returns false)
+			target_link_options(tiny_bvh_${t} PRIVATE /DELAYLOAD:OpenCL.dll)
+			target_link_libraries(tiny_bvh_${t} delayimp)
+		endif()
 		target_link_directories(tiny_bvh_${t} PRIVATE ${CMAKE_CURRENT_LIST_DIR}/external) # the relative pragma lib in tiny_ocl.h
 	else()
 		# tiny_ocl.h includes <CL/cl.h>; the vendored headers are flat, so give them a CL/ folder in the build tree
