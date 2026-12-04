@@ -698,6 +698,7 @@ struct BVHBuildSettings
 #endif
 	bool discardIntermediates = false; // do not keep original BVH after conversion.
 	bool minimizeMemUse = true;		// size intermediate data exactly, at a small cost in build time.
+	bool simdBounds = false;		// builds over boxes (BuildAABB, custom AABBs, TLAS, BVH_Hair) on the SIMD binned builder, if available.
 };
 
 enum BVHType : uint32_t
@@ -2722,8 +2723,20 @@ TEMPLATED template <typename F> void BVH<Float, Index>::BuildFromBounds( const I
 		root.aabbMin = tinybvh_min( root.aabbMin, f.bmin ), root.aabbMax = tinybvh_max( root.aabbMax, f.bmax );
 	}
 	newNodePtr = 2;
-	Build();
-	leafsSplit = settings.keepSplitting ? tinybvh_max( (Index)1, (Index)hqLeafPrims ) : 0; // the reference builder stops at hqLeafPrims
+	if (BVHSIMDBuilders<Float, Index>::available && settings.useSIMDifavailable && settings.simdBounds)
+	{
+		// the SIMD binned builder over the same fragments (don-011); the rest of PrepareSIMDBuild, for boxes:
+		// no presplitting, no orientation.
+		threadedBuild = UseThreads( n ), StartNodeCounter();
+		TouchNodePool( threadedBuild );
+		AlignedFree( scratchPad ), scratchPad = threadedBuild ? (Index*)AlignedAlloc( (size_t)n * sizeof( Index ) ) : 0;
+		ScopedFlag noPresplit( settings.usePresplitting, false );
+		BuildSIMDSubtree( 0u, 0u );
+		BuildSIMDFinalize();
+		bvhOverAabbs = (verts == 0); // as the reference builder sets it
+	}
+	else Build();
+	leafsSplit = settings.keepSplitting ? tinybvh_max( (Index)1, (Index)hqLeafPrims ) : 0; // both builders stop at hqLeafPrims
 }
 
 // Greedy maximum matching on the 'shares an edge and stays compact' graph, triangles with the fewest
@@ -10590,7 +10603,12 @@ void BVH_Hair::Build( const bvhvec4* curves, const uint32_t curveCount )
 {
 	BVH_FATAL_ERROR_IF( !curves && curveCount > 0, "BVH_Hair::Build( .. ), curves == 0." );
 	BVH_FATAL_ERROR_IF( hairSettings.maxLeafPieces < 1 || hairSettings.maxLeafPieces > 15, "BVH_Hair::Build( .. ), maxLeafPieces must be 1..15." );
-	BVH_FATAL_ERROR_IF( !(hairSettings.chordTolerance > 0), "BVH_Hair::Build( .. ), chordTolerance must be positive." );
+	{
+		// a bit test, as for the curves: under -ffast-math a compare may assume that NaN does not occur
+		uint32_t bits;
+		memcpy( &bits, &hairSettings.chordTolerance, 4 );
+		BVH_FATAL_ERROR_IF( (bits >> 31) || (bits & 0x7f800000u) == 0x7f800000u || bits == 0, "BVH_Hair::Build( .. ), chordTolerance must be positive and finite." );
+	}
 	BVH_FATAL_ERROR_IF( hairSettings.primitive != PRIM_CAPSULES, "BVH_Hair::Build( .. ), unsupported primitive." );
 	BVH_FATAL_ERROR_IF( hairSettings.storage != STORE_EXPLICIT && hairSettings.storage != STORE_COMPACT, "BVH_Hair::Build( .. ), unknown storage." );
 	Release();
