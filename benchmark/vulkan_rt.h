@@ -26,6 +26,9 @@ public:
 	float Trace( const char* rayData, const int rayCount, const bool anyHit, const int runs, float* hits = 0 );
 	uint64_t BlasBytes() const;
 private:
+	// albert-006: VKRT_UPDATE=1 runs, once per geometry and before the first trace, a study of BLAS updates under a
+	// synthetic smooth deformation: update GPU time vs a FAST_TRACE rebuild, and trace speed vs the rebuilt BLAS.
+	void UpdateStudy( const char* rayData, const int rayCount, const bool anyHit, const int runs );
 	struct Impl;
 	Impl* impl = 0;
 };

@@ -93,7 +93,31 @@ void PrintKernelResources( tinyocl::Kernel* k, const char* label )
 	std::vector<uint8_t> bin( size + 64 );
 	uint8_t* ptr = bin.data();
 	clGetProgramInfo( k->GetProgram(), CL_PROGRAM_BINARIES, sizeof( ptr ), &ptr, 0 );
-	auto find = [&]( const char* key, size_t from ) -> size_t {
+	if (size > 2 && bin[0] == '/' && bin[1] == '/')
+	{
+		// NVIDIA (tom-013): the binary is PTX text. Build it again with -cl-nv-verbose: the driver's ptxas then logs
+		// registers, spill stores and local memory (lmem, the private stack) per kernel. The PTX goes to cache/.
+		cl_context ctx; cl_device_id dev;
+		clGetProgramInfo( k->GetProgram(), CL_PROGRAM_CONTEXT, sizeof( ctx ), &ctx, 0 );
+		clGetProgramInfo( k->GetProgram(), CL_PROGRAM_DEVICES, sizeof( dev ), &dev, 0 );
+		char ptxName[256];
+		snprintf( ptxName, sizeof( ptxName ), "cache/%s.ptx", label );
+		if (FILE* f = fopen( ptxName, "wb" )) fwrite( bin.data(), 1, size, f ), fclose( f );
+		const unsigned char* b = bin.data();
+		cl_int status, err;
+		cl_program p = clCreateProgramWithBinary( ctx, 1, &dev, &size, &b, &status, &err );
+		if (err != CL_SUCCESS) { printf( "isa %s: clCreateProgramWithBinary failed (%d)\n", label, err ); return; }
+		clBuildProgram( p, 1, &dev, "-cl-nv-verbose", 0, 0 );
+		size_t logSize = 0;
+		clGetProgramBuildInfo( p, dev, CL_PROGRAM_BUILD_LOG, 0, 0, &logSize );
+		std::string log( logSize, 0 );
+		clGetProgramBuildInfo( p, dev, CL_PROGRAM_BUILD_LOG, logSize, log.data(), 0 );
+		clReleaseProgram( p );
+		printf( "isa %s (ptxas log, PTX in %s):\n%s\n", label, ptxName, log.c_str() );
+		fflush( stdout );
+		return;
+	}
+	auto find =[&]( const char* key, size_t from ) -> size_t {
 		const size_t n = strlen( key );
 		for (size_t i = from; i + n + 6 < size; i++) if (bin[i] == (0xa0 | n) && !memcmp( &bin[i + 1], key, n )) return i + 1 + n;
 		return size;

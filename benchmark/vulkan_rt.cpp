@@ -15,6 +15,7 @@
 #include <dlfcn.h>
 #endif
 #include <vector>
+#include <algorithm>
 
 extern FILE* csv;
 namespace tinybvh { extern float gpuWarmup; extern void (*gpuTimingHook)( int event, uint64_t value ); } // experiment.cpp
@@ -318,6 +319,12 @@ struct VulkanRT::Impl
 	bool indexed = false;
 	float xf[12] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 };
 	VkDeviceSize blasBytes = 0;
+	std::vector<bvhvec4> hostVerts; // albert-006: the undeformed vertices, for the update study
+	int lastQuality = 2;
+	bool studyDone = false;
+	double lastP25 = 0; // p25 of the last Trace's dispatch times, in seconds
+	double lastBuildMs = 0; // GPU time of the last BLAS build
+	void BuildTlas( VkAccelerationStructureKHR blasAS, Buf& mem, VkAccelerationStructureKHR& as );
 	void FreeAS()
 	{
 		if (blas) vkDestroyAccelerationStructureKHR( device, blas, 0 ), blas = 0;
@@ -371,6 +378,7 @@ void VulkanRT::SetGeometry( const bvhvec4* verts, const uint32_t* indices, const
 	if (indices) m.indices = MakeBuf( (VkDeviceSize)primCount * 12, input, false ), Upload( m.indices, indices, (VkDeviceSize)primCount * 12 );
 	const float identity[12] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 };
 	memcpy( m.xf, objectToWorld ? objectToWorld : identity, sizeof( m.xf ) );
+	m.hostVerts.assign( verts, verts + vc ), m.studyDone = false;
 }
 
 void VulkanRT::Build( const int quality )
@@ -378,6 +386,7 @@ void VulkanRT::Build( const int quality )
 	if (!available) return;
 	Impl& m = *impl;
 	m.FreeAS();
+	m.lastQuality = quality;
 	// BLAS over the triangles
 	VkAccelerationStructureGeometryKHR g = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR };
 	g.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR, g.flags = VK_GEOMETRY_OPAQUE_BIT_KHR;
@@ -431,15 +440,22 @@ void VulkanRT::Build( const int quality )
 	VK_TRY( vkGetQueryPoolResults( device, queryPool, 0, 4, sizeof( bts ), bts, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT ) );
 	const double buildMs = (double)((bts[1] - bts[0]) & timestampMask) * timestampPeriod * 1e-6;
 	const double copyMs = (double)((bts[3] - bts[2]) & timestampMask) * timestampPeriod * 1e-6;
+	m.lastBuildMs = buildMs;
 	static const char* qualityName[3] = { "PREFER_FAST_BUILD", "none", "PREFER_FAST_TRACE" };
 	printf( "vk blas: %s, gpu build %.3f ms, compact copy %.3f ms, %llu bytes compacted, %llu uncompacted\n",
 		qualityName[quality < 0 ? 0 : quality > 2 ? 2 : quality], buildMs, copyMs, (unsigned long long)compact,
 		(unsigned long long)sz.accelerationStructureSize );
 	vkDestroyAccelerationStructureKHR( device, fullAS, 0 );
 	FreeBuf( full );
-	// TLAS: one instance with the given transform
+	m.BuildTlas( m.blas, m.tlasMem, m.tlas );
+}
+
+// TLAS: one instance of 'blasAS' with the given transform
+void VulkanRT::Impl::BuildTlas( VkAccelerationStructureKHR blasAS, Buf& mem, VkAccelerationStructureKHR& as )
+{
+	Impl& m = *this;
 	VkAccelerationStructureDeviceAddressInfoKHR ai = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR };
-	ai.accelerationStructure = m.blas;
+	ai.accelerationStructure = blasAS;
 	VkAccelerationStructureInstanceKHR inst = {};
 	memcpy( inst.transform.matrix, m.xf, sizeof( m.xf ) );
 	inst.mask = 0xff, inst.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
@@ -456,11 +472,11 @@ void VulkanRT::Build( const int quality )
 	const uint32_t one = 1;
 	VkAccelerationStructureBuildSizesInfoKHR tsz = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR };
 	vkGetAccelerationStructureBuildSizesKHR( device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &ti, &one, &tsz );
-	m.tlas = m.MakeAS( m.tlasMem, tsz.accelerationStructureSize, VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR );
-	ti.dstAccelerationStructure = m.tlas, ti.scratchData.deviceAddress = m.Scratch( tsz.buildScratchSize );
+	as = m.MakeAS( mem, tsz.accelerationStructureSize, VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR );
+	ti.dstAccelerationStructure = as, ti.scratchData.deviceAddress = m.Scratch( tsz.buildScratchSize );
 	VkAccelerationStructureBuildRangeInfoKHR trange = { 1, 0, 0, 0 };
 	const VkAccelerationStructureBuildRangeInfoKHR* tranges = &trange;
-	cb = Begin();
+	VkCommandBuffer cb = Begin();
 	vkCmdBuildAccelerationStructuresKHR( cb, 1, &ti, &tranges );
 	Submit( cb );
 }
@@ -469,6 +485,11 @@ float VulkanRT::Trace( const char* rayData, const int rayCount, const bool anyHi
 {
 	if (!available || !impl->tlas) return 0;
 	Impl& m = *impl;
+	if (!m.studyDone && getenv( "VKRT_UPDATE" ))
+	{
+		m.studyDone = true; // before the study: it calls Trace itself
+		UpdateStudy( rayData, rayCount, anyHit, runs );
+	}
 	const int R = tinybvh_min( tinybvh_max( runs, 1 ), (int)MAX_RUNS );
 	// rays as 32 bytes each (O, tmax; D, 0), uploaded outside the measurement
 	if (m.rayCount != (uint32_t)rayCount)
@@ -526,6 +547,10 @@ float VulkanRT::Trace( const char* rayData, const int rayCount, const bool anyHi
 	VK_TRY( vkGetQueryPoolResults( device, queryPool, 0, R * 2, sizeof( ts ), ts, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT ) );
 	uint64_t fastest = ~0ull;
 	for (int i = 0; i < R; i++) fastest = tinybvh_min( fastest, (ts[i * 2 + 1] - ts[i * 2]) & timestampMask );
+	std::vector<uint64_t> sorted( R );
+	for (int i = 0; i < R; i++) sorted[i] = (ts[i * 2 + 1] - ts[i * 2]) & timestampMask;
+	std::sort( sorted.begin(), sorted.end() );
+	m.lastP25 = (double)sorted[R / 4] * timestampPeriod * 1e-9;
 	if (gpuTimingHook)
 	{
 		for (int i = 0; i < R; i++) gpuTimingHook( 2, (uint64_t)((double)((ts[i * 2 + 1] - ts[i * 2]) & timestampMask) * timestampPeriod) );
@@ -545,6 +570,113 @@ float VulkanRT::Trace( const char* rayData, const int rayCount, const bool anyHi
 	return (float)((double)fastest * timestampPeriod * 1e-9);
 }
 
+// albert-006: BLAS update vs rebuild under a smooth synthetic deformation (VKRT_UPDATE=<trace rounds per level>)
+void VulkanRT::UpdateStudy( const char* rayData, const int rayCount, const bool anyHit, const int runs )
+{
+	Impl& m = *impl;
+	const int rounds = tinybvh_max( atoi( getenv( "VKRT_UPDATE" ) ), 1 ), reps = 5;
+	const int quality = m.lastQuality;
+	float bmin[3] = { 1e30f, 1e30f, 1e30f }, bmax[3] = { -1e30f, -1e30f, -1e30f };
+	for (const bvhvec4& v : m.hostVerts) for (int a = 0; a < 3; a++) bmin[a] = tinybvh_min( bmin[a], v[a] ), bmax[a] = tinybvh_max( bmax[a], v[a] );
+	const float diag = sqrtf( (bmax[0] - bmin[0]) * (bmax[0] - bmin[0]) + (bmax[1] - bmin[1]) * (bmax[1] - bmin[1]) + (bmax[2] - bmin[2]) * (bmax[2] - bmin[2]) );
+	const float freq = 6.2831853f * 3 / diag; // three waves across the scene
+	const float amp[5] = { 0, 0.001f, 0.003f, 0.01f, 0.03f }; // fraction of the scene diagonal
+	auto Ms = [&]( uint64_t a, uint64_t b ) { return (double)((b - a) & timestampMask) * timestampPeriod * 1e-6; };
+	auto Median = []( std::vector<double> v ) { std::sort( v.begin(), v.end() ); return v[v.size() / 2]; };
+	// updatable BLAS over the current vertex buffer: FAST_TRACE + ALLOW_UPDATE, kept uncompacted (updated in place)
+	VkAccelerationStructureGeometryKHR g = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR };
+	g.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR, g.flags = VK_GEOMETRY_OPAQUE_BIT_KHR;
+	VkAccelerationStructureGeometryTrianglesDataKHR& t = g.geometry.triangles;
+	t.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
+	t.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT, t.vertexData.deviceAddress = m.verts.addr, t.vertexStride = 16;
+	t.maxVertex = m.vertCount - 1, t.indexType = m.indexed ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_NONE_KHR;
+	if (m.indexed) t.indexData.deviceAddress = m.indices.addr;
+	VkAccelerationStructureBuildGeometryInfoKHR bi = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR };
+	bi.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, bi.geometryCount = 1, bi.pGeometries = &g;
+	bi.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR | VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR |
+		VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR;
+	bi.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+	VkAccelerationStructureBuildSizesInfoKHR sz = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR };
+	vkGetAccelerationStructureBuildSizesKHR( device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &bi, &m.primCount, &sz );
+	Buf umem, utlasMem;
+	VkAccelerationStructureKHR uas = m.MakeAS( umem, sz.accelerationStructureSize, VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR ), utlas = 0;
+	const VkDeviceAddress scratch = m.Scratch( tinybvh_max( sz.buildScratchSize, sz.updateScratchSize ) );
+	VkAccelerationStructureBuildRangeInfoKHR range = { m.primCount, 0, 0, 0 };
+	const VkAccelerationStructureBuildRangeInfoKHR* ranges = &range;
+	VkQueryPoolCreateInfo qpi = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
+	qpi.queryType = VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR, qpi.queryCount = 1;
+	VkQueryPool sizePool;
+	VK_TRY( vkCreateQueryPool( device, &qpi, 0, &sizePool ) );
+	auto Run = [&]( const VkBuildAccelerationStructureModeKHR mode, const bool querySize ) { // one build or update, GPU ms
+		bi.mode = mode, bi.srcAccelerationStructure = mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR ? uas : 0;
+		bi.dstAccelerationStructure = uas, bi.scratchData.deviceAddress = scratch;
+		VkCommandBuffer cb = Begin();
+		vkCmdResetQueryPool( cb, queryPool, 0, 2 );
+		if (querySize) vkCmdResetQueryPool( cb, sizePool, 0, 1 );
+		vkCmdWriteTimestamp( cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, queryPool, 0 );
+		vkCmdBuildAccelerationStructuresKHR( cb, 1, &bi, &ranges );
+		Barrier( cb );
+		vkCmdWriteTimestamp( cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queryPool, 1 );
+		if (querySize) vkCmdWriteAccelerationStructuresPropertiesKHR( cb, 1, &uas, VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR, sizePool, 0 );
+		Submit( cb );
+		uint64_t ts[2];
+		VK_TRY( vkGetQueryPoolResults( device, queryPool, 0, 2, sizeof( ts ), ts, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT ) );
+		return Ms( ts[0], ts[1] );
+	};
+	std::vector<double> ub;
+	for (int i = 0; i < reps; i++) ub.push_back( Run( VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR, i == 0 ) );
+	VkDeviceSize ucompact = 0;
+	VK_TRY( vkGetQueryPoolResults( device, sizePool, 0, 1, sizeof( ucompact ), &ucompact, sizeof( ucompact ), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT ) );
+	vkDestroyQueryPool( device, sizePool, 0 );
+	printf( "vk update: ALLOW_UPDATE build gpu %.3f ms (median of %i), %llu bytes uncompacted, %llu compacted; FAST_TRACE compacted %llu bytes\n",
+		Median( ub ), reps, (unsigned long long)sz.accelerationStructureSize, (unsigned long long)ucompact, (unsigned long long)m.blasBytes );
+	std::vector<bvhvec4> moved( m.hostVerts.size() );
+	for (int L = 0; L < 5; L++)
+	{
+		const float a = amp[L] * diag;
+		for (size_t i = 0; i < moved.size(); i++)
+		{
+			const bvhvec4& v = m.hostVerts[i];
+			moved[i] = bvhvec4( v.x + a * sinf( freq * v.y + 1.3f ), v.y + a * sinf( freq * v.z + 0.7f ), v.z + a * sinf( freq * v.x + 2.1f ), v.w );
+		}
+		Upload( m.verts, moved.data(), (VkDeviceSize)moved.size() * 16 );
+		std::vector<double> um, rm, ratio, fresh;
+		for (int i = 0; i < reps; i++) um.push_back( Run( VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR, false ) );
+		if (utlas) vkDestroyAccelerationStructureKHR( device, utlas, 0 ), FreeBuf( utlasMem );
+		m.BuildTlas( uas, utlasMem, utlas );
+		for (int i = 0; i < reps; i++) Build( 2 ), rm.push_back( m.lastBuildMs ); // FAST_TRACE compacted, on the moved vertices
+		std::vector<float> hu( (size_t)rayCount * 4 ), hf( (size_t)rayCount * 4 ); // round 0: hits of both, compared below
+		for (int r = 0; r < rounds; r++)
+		{
+			double tu = 0, tf = 0;
+			for (int k = 0; k < 2; k++)
+			{
+				const bool upd = (k == 0) == (r % 2 == 0); // alternate which goes first
+				if (upd) std::swap( m.tlas, utlas );
+				Trace( rayData, rayCount, anyHit, runs, r == 0 ? (upd ? hu.data() : hf.data()) : 0 );
+				if (upd) std::swap( m.tlas, utlas ), tu = m.lastP25; else tf = m.lastP25;
+			}
+			ratio.push_back( tf / tu ), fresh.push_back( (double)rayCount / tf * 1e-6 );
+		}
+		int hitMiss = 0, tDiff = 0;
+		for (int i = 0; i < rayCount; i++)
+		{
+			const float a = hu[(size_t)i * 4], b = hf[(size_t)i * 4];
+			if ((a < 1e29f) != (b < 1e29f)) hitMiss++;
+			else if (a < 1e29f && fabsf( a - b ) > 1e-4f * tinybvh_max( 1.0f, fabsf( b ) )) tDiff++;
+		}
+		printf( "vk update: level %i (%.3f of diagonal), update gpu %.3f ms, rebuild gpu %.3f ms (medians of %i), trace updated/rebuilt %.3f (median of %i rounds:",
+			L, amp[L], Median( um ), Median( rm ), reps, Median( ratio ), rounds );
+		for (double x : ratio) printf( " %.3f", x );
+		printf( "), rebuilt %.0f Mrays/s (p25); hits updated vs rebuilt: %i hit/miss, %i t differ\n", Median( fresh ), hitMiss, tDiff );
+	}
+	vkDestroyAccelerationStructureKHR( device, uas, 0 ), FreeBuf( umem );
+	if (utlas) vkDestroyAccelerationStructureKHR( device, utlas, 0 ), FreeBuf( utlasMem );
+	Upload( m.verts, m.hostVerts.data(), (VkDeviceSize)m.hostVerts.size() * 16 ); // the experiment goes on with the original
+	Build( quality );
+	fflush( stdout );
+}
+
 } // namespace tinybvh
 
 #else // no Vulkan: the layout reports itself unavailable
@@ -559,6 +691,7 @@ void VulkanRT::SetGeometry( const bvhvec4*, const uint32_t*, const uint32_t, con
 void VulkanRT::Build( const int ) {}
 float VulkanRT::Trace( const char*, const int, const bool, const int, float* ) { return 0; }
 uint64_t VulkanRT::BlasBytes() const { return 0; }
+void VulkanRT::UpdateStudy( const char*, const int, const bool, const int ) {}
 } // namespace tinybvh
 
 #endif

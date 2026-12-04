@@ -223,6 +223,28 @@ void Experiment::RunTraceExperiment()
 		memcpy( extensionRays + 64 * i, &r, 64 );
 		memcpy( shadowRays + 64 * i, &s, 64 );
 	}
+	// albert-008: BENCH_DUMP=<dir> writes the scene's triangles (<scene>.bin: count, then 3 float4 per triangle) and the
+	// nearest-hit rays as the GPU layouts get them (<scene>_<rays>.rays: O, tmax, D, 0 per ray), for other tools.
+	if (const char* dir = getenv( "BENCH_DUMP" ))
+	{
+		char name[512];
+		const PrimitiveSet* ps = cachedPrimSet[primSet];
+		snprintf( name, sizeof( name ), "%s/%s.bin", dir, ps->shrt );
+		if (FILE* f = fopen( name, "wb" )) fwrite( &ps->primCount, 4, 1, f ), fwrite( ps->verts, 48, ps->primCount, f ), fclose( f );
+		snprintf( name, sizeof( name ), "%s/%s_%s.rays", dir, ps->shrt, cachedRaySet[primSet][raySet]->shrt );
+		for (char* c = name + strlen( dir ) + 1; *c; c++) if (*c == ' ') *c = '_'; // ray set names have spaces
+		if (FILE* f = fopen( name, "wb" ))
+		{
+			for (int i = 0; i < N; i++)
+			{
+				const Ray& r = *(const Ray*)(extensionRays + 64 * i);
+				const float p[8] = { r.O.x, r.O.y, r.O.z, r.hit.t, r.D.x, r.D.y, r.D.z, 0 };
+				fwrite( p, 4, 8, f );
+			}
+			fclose( f );
+		}
+		printf( "dumped %s (%u tris) and %i rays to %s\n", ps->shrt, ps->primCount, N, dir );
+	}
 	// tom-009: with BENCH_STEPS set, the per-ray work of the GPU layouts, from the CPU traversal of the same tree (its
 	// return value: c_trav per node visit plus c_int per triangle test); wave32 / wave64: the sum over groups of 32 or 64
 	// consecutive rays of the group's maximum, over the plain sum (what lockstep execution would cost)
