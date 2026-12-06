@@ -3,6 +3,9 @@
 #ifdef ENABLE_VULKAN
 
 #include "../external/vulkan/vk_min.h" // the declarations used here, from the Khronos headers (tools/gen_vk_min.py)
+#if defined( __GNUC__ ) || defined( __clang__ )
+#pragma GCC diagnostic ignored "-Wmissing-field-initializers" // the Vulkan idiom: info = { sType }, the rest zero
+#endif
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -661,9 +664,9 @@ void VulkanRT::UpdateStudy( const char* rayData, const int rayCount, const bool 
 		int hitMiss = 0, tDiff = 0;
 		for (int i = 0; i < rayCount; i++)
 		{
-			const float a = hu[(size_t)i * 4], b = hf[(size_t)i * 4];
-			if ((a < 1e29f) != (b < 1e29f)) hitMiss++;
-			else if (a < 1e29f && fabsf( a - b ) > 1e-4f * tinybvh_max( 1.0f, fabsf( b ) )) tDiff++;
+			const float tu8 = hu[(size_t)i * 4], tf8 = hf[(size_t)i * 4]; // updated, rebuilt
+			if ((tu8 < 1e29f) != (tf8 < 1e29f)) hitMiss++;
+			else if (tu8 < 1e29f && fabsf( tu8 - tf8 ) > 1e-4f * tinybvh_max( 1.0f, fabsf( tf8 ) )) tDiff++;
 		}
 		printf( "vk update: level %i (%.3f of diagonal), update gpu %.3f ms, rebuild gpu %.3f ms (medians of %i), trace updated/rebuilt %.3f (median of %i rounds:",
 			L, amp[L], Median( um ), Median( rm ), reps, Median( ratio ), rounds );

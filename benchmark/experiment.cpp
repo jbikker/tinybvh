@@ -381,7 +381,7 @@ void Experiment::RunTraceExperiment()
 				embreeRay[i].ray.org_x = r.O.x, embreeRay[i].ray.org_y = r.O.y, embreeRay[i].ray.org_z = r.O.z;
 				embreeRay[i].ray.dir_x = r.D.x, embreeRay[i].ray.dir_y = r.D.y, embreeRay[i].ray.dir_z = r.D.z;
 				embreeRay[i].ray.tnear = 0, embreeRay[i].ray.tfar = r.hit.t;
-				embreeRay[i].ray.mask = -1, embreeRay[i].ray.flags = 0;
+				embreeRay[i].ray.mask = ~0u, embreeRay[i].ray.flags = 0;
 				embreeRay[i].hit.geomID = RTC_INVALID_GEOMETRY_ID;
 				embreeRay[i].hit.instID[0] = RTC_INVALID_GEOMETRY_ID;
 			}
@@ -515,7 +515,7 @@ void Experiment::RunTraceExperiment()
 					embreeRay[i].org_x = r.O.x, embreeRay[i].org_y = r.O.y, embreeRay[i].org_z = r.O.z;
 					embreeRay[i].dir_x = r.D.x, embreeRay[i].dir_y = r.D.y, embreeRay[i].dir_z = r.D.z;
 					embreeRay[i].tnear = 0, embreeRay[i].tfar = r.hit.t;
-					embreeRay[i].mask = -1, embreeRay[i].flags = RTC_RAY_QUERY_FLAG_COHERENT;
+					embreeRay[i].mask = ~0u, embreeRay[i].flags = RTC_RAY_QUERY_FLAG_COHERENT;
 				}
 				t.reset();
 				while (runs < 5 || t.elapsed() < 1.5f /* at least 5, or whatever fits in a 1.5 seconds. */)
@@ -637,7 +637,7 @@ void Experiment::RunBuildExperiment()
 	}
 }
 
-void Experiment::WriteImage( char* raySet, const char* tracedHits )
+void Experiment::WriteImage( char* rays, const char* tracedHits )
 {
 	const int imgSize = (int)sqrtf( RAY_BATCH_SIZE );
 	const int h[] = { 3 << 16, 8 << 24, 0, imgSize + (imgSize << 16), 8 };
@@ -653,7 +653,7 @@ void Experiment::WriteImage( char* raySet, const char* tracedHits )
 		int posInTile = (x & 3) + (y & 3) * 4;
 		int rayIdx = tile * 16 + posInTile;
 		// trace ray for pixel (x,y) - or use provided trace results
-		if (tracedHits) t = ((const float*)tracedHits)[rayIdx * 4]; else t = bvh->IntersectBatch( raySet + rayIdx * 64, 1 );
+		if (tracedHits) t = ((const float*)tracedHits)[rayIdx * 4]; else t = bvh->IntersectBatch( rays + rayIdx * 64, 1 );
 		int c = (int)(255 - tinybvh_min( 255.0f, t * distScale ));
 		fputc( c, f );
 	}

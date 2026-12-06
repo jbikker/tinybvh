@@ -345,14 +345,14 @@ BVHBase* AccStruc::Build( PrimitiveSet* prims )
 	}
 	case MADMANN91:
 	{
-		bvh::v2::ThreadPool thread_pool;
-		bvh::v2::ParallelExecutor executor( thread_pool );
+		bvh::v2::ThreadPool pool;
+		bvh::v2::ParallelExecutor exec( pool );
 		typename bvh::v2::DefaultBuilder<_Node>::Config config;
 		// abuse tinybvh flags to steer madmann91 build speed / quality tradeoff.
 		if (flags & MEDIUM) config.quality = bvh::v2::DefaultBuilder<_Node>::Quality::Medium;
 		else if (flags & HIGH) config.quality = bvh::v2::DefaultBuilder<_Node>::Quality::High;
 		else config.quality = bvh::v2::DefaultBuilder<_Node>::Quality::Low;
-		madmannbvh = bvh::v2::DefaultBuilder<_Node>::build( thread_pool, primSet->bboxes, primSet->centers, config );
+		madmannbvh = bvh::v2::DefaultBuilder<_Node>::build( pool, primSet->bboxes, primSet->centers, config );
 		break;
 	}
 	case EMBREE:
@@ -689,14 +689,14 @@ float AccStruc::IntersectBatch( char* rayData, int rayCount )
 	}
 	case EMBREE:
 	{
-		RTCRayHit embreeRay;
+		RTCRayHit embreeRay = {};
 		for (int i = 0; i < rayCount; i++)
 		{
 			const Ray& r = *(Ray*)(rayData + i * 64);
 			embreeRay.ray.org_x = r.O.x, embreeRay.ray.org_y = r.O.y, embreeRay.ray.org_z = r.O.z;
 			embreeRay.ray.dir_x = r.D.x, embreeRay.ray.dir_y = r.D.y, embreeRay.ray.dir_z = r.D.z;
 			embreeRay.ray.tnear = 0, embreeRay.ray.tfar = r.hit.t;
-			embreeRay.ray.mask = -1, embreeRay.ray.flags = 0;
+			embreeRay.ray.mask = ~0u, embreeRay.ray.flags = 0;
 			embreeRay.hit.geomID = RTC_INVALID_GEOMETRY_ID;
 			embreeRay.hit.instID[0] = RTC_INVALID_GEOMETRY_ID;
 			rtcIntersect1( embreeScene, &embreeRay );
@@ -832,7 +832,7 @@ void AccStruc::OcclusionBatch( char* rayData, int rayCount )
 			embreeRay.org_x = r.O.x, embreeRay.org_y = r.O.y, embreeRay.org_z = r.O.z;
 			embreeRay.dir_x = r.D.x, embreeRay.dir_y = r.D.y, embreeRay.dir_z = r.D.z;
 			embreeRay.tnear = 0, embreeRay.tfar = r.hit.t;
-			embreeRay.mask = -1, embreeRay.flags = RTC_RAY_QUERY_FLAG_COHERENT;
+			embreeRay.mask = ~0u, embreeRay.flags = RTC_RAY_QUERY_FLAG_COHERENT;
 			rtcOccluded1( embreeScene, &embreeRay );
 		}
 		break;
@@ -869,10 +869,10 @@ bvhvec3 AccStruc::SceneExtent()
 	if (layout == EMBREE || layout == MADMANN91 || layout == VULKAN_RT)
 	{
 		// hacky way to get scene extents, via a TinyBVH bvh.
-		BVH bvh;
-		if (flags & INDEXED) bvh.Build( primSet->verts, primSet->indices, primSet->primCount );
-		else bvh.Build( primSet->verts, primSet->primCount );
-		bvhvec3 extent = bvh.aabbMax - bvh.aabbMin;
+		BVH tmp;
+		if (flags & INDEXED) tmp.Build( primSet->verts, primSet->indices, primSet->primCount );
+		else tmp.Build( primSet->verts, primSet->primCount );
+		bvhvec3 extent = tmp.aabbMax - tmp.aabbMin;
 		return extent;
 	}
 	else return bvh->aabbMax - bvh->aabbMin;

@@ -8,7 +8,7 @@ bvh::v2::ParallelExecutor executor( thread_pool );
 RTCScene embreeScene;
 RTCDevice embreeDevice;
 RTCGeometry embreeGeom;
-void embreeError( void* userPtr, enum RTCError error, const char* str ) { printf( "error %d: %s\n", error, str ); }
+void embreeError( void*, enum RTCError error, const char* str ) { printf( "error %d: %s\n", error, str ); }
 
 PrimitiveSet::PrimitiveSet( uint32_t scene )
 {

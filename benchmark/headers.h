@@ -18,7 +18,11 @@ using namespace tinybvh;
 #include <cstdlib>
 #include <cstdio>
 
-// Madmann91's BVH traversal
+// Madmann91's BVH traversal (third party: its code generation warnings are not ours)
+#ifdef _MSC_VER
+#pragma warning( push )
+#pragma warning( disable: 4702 4714 )
+#endif
 #include "bvh/v2/bvh.h"
 #include "bvh/v2/vec.h"
 #include "bvh/v2/ray.h"
@@ -28,6 +32,9 @@ using namespace tinybvh;
 #include "bvh/v2/stack.h"
 #include "bvh/v2/tri.h"
 #include "bvh/v2/sphere.h"
+#ifdef _MSC_VER
+#pragma warning( pop )
+#endif
 using _Vec3 = bvh::v2::Vec<float, 3>;
 using _BBox = bvh::v2::BBox<float, 3>;
 using _Tri = bvh::v2::Tri<float, 3>;
