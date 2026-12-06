@@ -785,6 +785,7 @@ int main( void )
 	test_refit();
 	test_tlas();
 	test_bundle_bvh4();
+	test_batch();
 	test_custom();
 	test_errors();
 	test_out_of_memory();
