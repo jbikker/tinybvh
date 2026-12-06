@@ -57,6 +57,8 @@ namespace tinybvh {
 #pragma warning ( push )
 #pragma warning ( disable: 4201 /* nameless struct / union */ )
 #pragma warning ( disable: 4324 /* structure padding */ )
+#pragma warning ( disable: 4459 /* a name here hides a global of the including file */ )
+#pragma warning ( disable: 4723 /* potential divide by 0: tinybvh_safercp tests first */ )
 #endif
 
 #ifndef TINYBVH_USE_CUSTOM_VECTOR_TYPES
@@ -168,7 +170,7 @@ struct ALIGNED( 32 ) bvhaabb
 struct bvhvec4slice
 {
 	bvhvec4slice() = default;
-	bvhvec4slice( const bvhvec4* data, uint32_t count, uint32_t stride = sizeof( bvhvec4 ) );
+	bvhvec4slice( const bvhvec4* data, uint64_t count, uint32_t stride = sizeof( bvhvec4 ) ); // count: 64-bit index layouts pass theirs; 32 bits are kept
 	constexpr operator bool() const { return !!data; }
 	const bvhvec4& operator [] ( size_t i ) const;
 	const int8_t* data = nullptr;
@@ -514,6 +516,8 @@ template <typename Index> struct IntersectionInst<Index, true> {};
 #endif
 #define TEMPLATED_M template <int M, typename Float, typename Index>
 #define PER_OCTANT template <bool posX, bool posY, bool posZ>
+#define PER_OCTANT_FILTER template <bool posX, bool posY, bool posZ, bool FILTER>
+#define PER_OCTANT_FILTER_DECL template <bool posX, bool posY, bool posZ, bool FILTER = false>
 
 #if defined _MSC_VER || defined __GNUC__
 #pragma pack(push, 4) // is there a good alternative for Clang / EMSCRIPTEN?
@@ -547,13 +551,20 @@ TEMPLATED struct Intersection : IntersectionInst<Index>
 // By default the mask will be initialized to intersect all instances.
 #define RAY_MASK_INTERSECT_ALL 0xFFFF
 
+// Ray flags, in the upper 16 bits of Ray::mask. A front face is counterclockwise seen from the ray
+// origin: N = cross( v1 - v0, v2 - v0 ) points toward it. Supported by BVH, BVH4_CPU and BVH8_CPU.
+#define RAY_FLAG_CULL_BACK	0x10000		// skip triangles whose front faces away from the ray origin
+#define RAY_FLAG_CULL_FRONT	0x20000		// skip triangles whose front faces the ray origin
+#define RAY_FLAG_OPAQUE		0x40000		// do not call the filter hook
+#define RAY_FLAG_FIRST_HIT	0x80000		// Intersect: stop at the first accepted hit, not the nearest
+
 TEMPLATED struct ALIGNED( 64 ) Ray
 {
 	// Basic ray class. Note: For single blas traversal it is expected that Ray::rD is
 	// properly initialized. For tlas/blas traversal this is typically updated for each blas.
 	using Vec3 = typename bvh_traits<Float>::vec3;
 	Ray() = default;
-	Ray( Vec3 origin, Vec3 direction, Float t = bvh_far<Float>, uint32_t rayMask = RAY_MASK_INTERSECT_ALL, float rayTime = 0 )
+	Ray( Vec3 origin, Vec3 direction, Float t = bvh_far<Float>, uint32_t rayMask = RAY_MASK_INTERSECT_ALL, float rayTime = 0, uint32_t rayFlags = 0 )
 	{
 		O = origin;
 	#ifdef NORMALIZE_RAY_DIR
@@ -564,7 +575,7 @@ TEMPLATED struct ALIGNED( 64 ) Ray
 		rD = tinybvh_rcp( D );
 		hit.t = t, hit.u = hit.v = 0, hit.prim = 0;
 		if constexpr (!bvh_packed_inst<Index>) hit.inst = 0;
-		mask = rayMask & RAY_MASK_INTERSECT_ALL;
+		mask = (rayMask & RAY_MASK_INTERSECT_ALL) | (rayFlags & ~(uint32_t)RAY_MASK_INTERSECT_ALL);
 		time = rayTime;
 	}
 	void Normalize()
@@ -827,6 +838,15 @@ public:
 	uint32_t* opmap = 0;			// opacity micro maps; opmapN^2 bits per triangle.
 	bool hasOpacityMicroMaps() const { return opmapN > 0; }
 	void SetOpacityMicroMaps( uint32_t* mapData, uint32_t N ) { opmap = N ? mapData : nullptr, opmapN = N; } // N = 0: no maps
+	// Filter hook (BVH, BVH4_CPU, BVH8_CPU): called for each candidate triangle hit with t below the
+	// closest accepted hit, after culling and the opacity map; true accepts the hit. Calls come in no
+	// set order, possibly more than once per triangle, and concurrently under the batch calls. The
+	// ray is in the tree's space; ray.hit.auxData is free for per-ray data. A layout converted from
+	// another does not take its hook.
+	bool (*filter)( const Ray& ray, const Index prim, const Float t, const Float u, const Float v, void* userData ) = 0;
+	void* filterData = 0;			// passed to the hook as userData
+	// Hook or ray flags: the traversal takes the kernel variant that handles them.
+	bool UsesFilter( const Ray& ray ) const { return filter != 0 || (ray.mask & ~(uint32_t)RAY_MASK_INTERSECT_ALL) != 0; }
 	// First word of a BVH cache file: version, scalar and index width, and layout.
 	uint32_t CacheHeader() const { return uint32_t( TINY_BVH_CACHE_VERSION + (sizeof( Float ) << 16) + (sizeof( Index ) << 20) + (layout << 24) ); }
 protected:
@@ -894,6 +914,9 @@ protected:
 	template <typename V> TINYBVH_FORCEINLINE bool TriHit( const Ray& ray, const V& v0, const V& v1, const V& v2, Float& tHit, Float& uHit, Float& vHit ) const;
 	template <typename V> TINYBVH_FORCEINLINE void IntersectTri( Ray& ray, const Index triIdx, const V& v0, const V& v1, const V& v2 ) const;
 	template <typename V> TINYBVH_FORCEINLINE bool TriOccludes( const Ray& ray, const Index triIdx, const V& v0, const V& v1, const V& v2 ) const;
+	// TriOccludes and IntersectTri with ray flags and the filter hook; true for an accepted hit.
+	template <typename V> TINYBVH_FORCEINLINE bool TriAccepted( const Ray& ray, const Index triIdx, const V& v0, const V& v1, const V& v2, Float& t, Float& u, Float& v ) const;
+	template <typename V> TINYBVH_FORCEINLINE bool IntersectTriFiltered( Ray& ray, const Index triIdx, const V& v0, const V& v1, const V& v2 ) const;
 	static void PrecomputeTriangle( const Slice& vert, const Index i0, const Index i1, const Index i2, void* dst );
 	static Float SA( const Vec3& aabbMin, const Vec3& aabbMax );
 };
@@ -909,6 +932,7 @@ public:
 	using typename Base::Mat4;
 	using typename Base::Fragment;
 	using typename Base::Ray;
+	using typename Base::Intersection;
 	using typename Base::BVH_Verbose;
 	using typename Base::BLASInstance;
 	using Base::threadedBuild;
@@ -930,6 +954,9 @@ public:
 	using Base::aabbMax;
 	using Base::opmapN;
 	using Base::opmap;
+	using Base::filter;
+	using Base::filterData;
+	using Base::UsesFilter;
 protected:
 	using Base::refittable;
 	using Base::hasHoles;
@@ -950,6 +977,8 @@ protected:
 	using Base::SA;
 	using Base::IntersectTri;
 	using Base::TriOccludes;
+	using Base::TriAccepted;
+	using Base::IntersectTriFiltered;
 public:
 	template <typename, typename> friend class BVH_GPU;
 	template <typename, typename> friend class BVH4_CPU;
@@ -1014,8 +1043,30 @@ public:
 	void BuildSIMD( const Slice& vertices, const Index* indices, const Index primCount );
 	int32_t Intersect( Ray& ray ) const;
 	bool IsOccluded( const Ray& ray ) const;
-	bool IntersectSphere( const Vec3& pos, const Float r ) const;
-	bool IntersectCapsule( const Vec3& p0, const Vec3& p1, const Float r ) const; // segment p0-p1, radius r
+	// Intersect / IsOccluded for every ray of an array, over the BVHContext's parallel_for; maxThreads 0: all threads.
+	void IntersectBatch( Ray* rays, const uint32_t count, const uint32_t maxThreads = 0 ) const;
+	void IsOccludedBatch( const Ray* rays, const uint32_t count, bool* occluded, const uint32_t maxThreads = 0 ) const;
+	// Primitives touching a sphere, a box or a capsule (segment p0-p1, radius r); touching counts, world space for an
+	// oriented tree; triangle BLASes. The bool forms stop at the first. The others return the count and write the first
+	// 'capacity' primitive indices; after spatial splits or presplitting a count above capacity is an upper bound,
+	// and the entries past the count may be overwritten.
+	bool OverlapSphere( const Vec3& pos, const Float r ) const;
+	bool OverlapAABB( const Vec3& bmin, const Vec3& bmax ) const;
+	bool OverlapCapsule( const Vec3& p0, const Vec3& p1, const Float r ) const;
+	Index OverlapSphere( const Vec3& pos, const Float r, Index* prims, const Index capacity ) const;
+	Index OverlapAABB( const Vec3& bmin, const Vec3& bmax, Index* prims, const Index capacity ) const;
+	Index OverlapCapsule( const Vec3& p0, const Vec3& p1, const Float r, Index* prims, const Index capacity ) const;
+	// The point on any primitive nearest to p, within maxDist (inclusive): hit.t the distance, hit.u and hit.v its
+	// barycentrics (the point is v0 + u (v1 - v0) + v (v2 - v0), as for a ray hit), hit.prim. False and hit untouched
+	// when nothing is that near. World space for an oriented tree; triangle BLASes; a maxDist above 1e15 (double: 1e150) counts as that.
+	bool ClosestPoint( const Vec3& p, Intersection& hit, const Float maxDist = bvh_far<Float> ) const;
+	// First contact of a sphere of radius r moving from ray.O along ray.D, before ray.hit.t: written to ray.hit as
+	// Intersect writes a hit (t in units of |D|, which need not be 1; u and v the barycentrics of the contact point;
+	// the instance from ray.instIdx). A sphere that touches a triangle at the start gives t = 0. The contact normal
+	// points from the contact point to the sphere's center at t. False and ray.hit untouched without a contact.
+	bool SweepSphere( Ray& ray, const Float r ) const;
+	bool IntersectSphere( const Vec3& pos, const Float r ) const { return OverlapSphere( pos, r ); } // old name
+	bool IntersectCapsule( const Vec3& p0, const Vec3& p1, const Float r ) const { return OverlapCapsule( p0, p1, r ); } // old name
 	void ConvertFrom( const BVH_Verbose& original, bool compact = true );
 	void SplitLeafs( const Index maxPrims );
 	void FitLeafs( const Index primCount );
@@ -1023,6 +1074,14 @@ public:
 	Float EPOCost( const Index nodeIdx = 0, uint32_t depth = 0 ) const;
 	Index CollectNodes( const Index root, Index* list, const Index cap ) const;
 	void Refit( const Index nodeIdx = 0 );
+	// Box BVHs (BuildAABB, or Build with an AABB callback): new boxes for the same primitives, laid out as
+	// BuildAABB takes them (bmin, bmax per primitive). The tree keeps its topology; the boxes are kept for OverlapPairs.
+	void RefitAABB( const Vertex* aabbs );
+	// Touching boxes of box BVHs (touching counts): within this tree, pairs (a, b) with a < b; or between this tree
+	// and 'other', a in this tree and b in 'other'. Two indices per pair; returns the total and writes the first
+	// 'capacity' pairs, in unspecified order. Runs on the pool when settings.enableThreading allows.
+	uint64_t OverlapPairs( Index* pairs, const uint64_t capacity ) const;
+	uint64_t OverlapPairs( const BVH& other, Index* pairs, const uint64_t capacity ) const;
 	void Compact();
 	void Optimize( const uint32_t iterations = 25, uint32_t mu = 8, Float epsilon = Float( 0.1 ) );
 	void MergeLeafs( const Index maxLeafPrims = 8 );
@@ -1039,6 +1098,38 @@ private:
 	// Compact's depth-first walk, and the subtrees that spread work over the pool.
 	template <bool COPY, bool STOP, typename F> void CompactWalk( BVHNode* dst, Index* idx, Index node, Index& nodePtr, Index& idxPtr, const uint32_t stopDepth, F&& atStop ) const;
 	uint32_t CollectSubtreeRoots( const uint32_t target, Index* roots, uint32_t& depth ) const;
+	// OverlapPairs: its output, straight into the caller's array, or on the pool through a local buffer
+	// and an atomic slot counter; and its walk over node pairs.
+	struct PairSink
+	{
+		Index* out;
+		uint64_t capacity, count = 0;
+		std::atomic<uint64_t>* shared;
+		uint32_t n = 0;
+		Index buf[2 * 256];
+		PairSink( Index* o, const uint64_t cap, std::atomic<uint64_t>* s ) : out( o ), capacity( cap ), shared( s ) {}
+		void Add( const Index a, const Index b )
+		{
+			if (!shared) { if (count < capacity) out[2 * count] = a, out[2 * count + 1] = b; count++; return; }
+			buf[2 * n] = a, buf[2 * n + 1] = b;
+			if (++n == 256) Flush();
+		}
+		void Flush()
+		{
+			if (!n) return;
+			const uint64_t at = shared->fetch_add( n );
+			if (at < capacity) memcpy( out + 2 * at, buf, (size_t)((uint64_t)n < capacity - at ? n : capacity - at) * 2 * sizeof( Index ) );
+			n = 0;
+		}
+	};
+	template <bool SELF> void PairWalk( const BVH& other, Index a, Index b, PairSink& sink ) const;
+	uint64_t OverlapPairsFrom( const BVH& other, const bool self, Index* pairs, const uint64_t capacity ) const;
+	// Overlap queries: each shape's node and triangle tests in the tree's frame, and the walk over the nodes that
+	// touch the shape; with ANY, the walk stops at the first primitive.
+	template <bool ANY> Index OverlapSphereWalk( const Vec3& pos, const Float r, Index* prims, const Index capacity ) const;
+	template <bool ANY> Index OverlapAABBWalk( const Vec3& bmin, const Vec3& bmax, Index* prims, const Index capacity ) const;
+	template <bool ANY> Index OverlapCapsuleWalk( const Vec3& p0, const Vec3& p1, const Float r, Index* prims, const Index capacity ) const;
+	template <bool ANY, typename N, typename C, typename T> Index OverlapWalk( const N& nodeTest, const C& inside, const T& triTest, Index* prims, const Index capacity ) const;
 	Float InteriorArea() const;
 	// Recursive build entry points, scheduled via the threading hooks; the task trampolines are friends.
 	void Build( Index nodeIdx = 0, uint32_t depth = 0 );
@@ -1117,6 +1208,8 @@ private:
 	void RotateVertices( const Slice& src );
 	int32_t IntersectRotated( Ray& ray ) const;
 	bool IsOccludedRotated( const Ray& ray ) const;
+	TINYBVH_NOINLINE int32_t IntersectFiltered( Ray& ray ) const; // out of line: Intersect stays small enough to inline
+	TINYBVH_NOINLINE bool IsOccludedFiltered( const Ray& ray ) const;
 	template <typename F> void BuildFromBounds( const Index n, const F& bounds );
 	void PairTriangles( const Index triangles, const Float maxGrowth, uint32_t* partner );
 	void InitFragments( const Index first, const Index last, Vec3& bmin, Vec3& bmax );
@@ -1149,9 +1242,10 @@ private:
 	Float TriArea( const Index triIdx ) const;
 	Float PrimArea( const Index slot ) const;
 protected:
-	PER_OCTANT int32_t IntersectOctant( Ray& ray ) const;
+	// FILTER: the variant with the filter hook and ray flags.
+	PER_OCTANT_FILTER_DECL int32_t IntersectOctant( Ray& ray ) const;
 	PER_OCTANT int32_t IntersectTLASOctant( Ray& ray ) const;
-	PER_OCTANT bool IsOccludedOctant( const Ray& ray ) const;
+	PER_OCTANT_FILTER_DECL bool IsOccludedOctant( const Ray& ray ) const;
 	PER_OCTANT bool IsOccludedTLASOctant( const Ray& ray ) const;
 public:
 	// WiVeC bundle traversal over the TLAS: TINYBVH_BUNDLE_RAYS rays at a time.
@@ -1414,6 +1508,9 @@ public:
 	using typename Base::BVH;
 	using Base::opmap;
 	using Base::opmapN;
+	using Base::filter;
+	using Base::filterData;
+	using Base::UsesFilter;
 	using typename Base::Vec3;
 	using typename Base::Vertex;
 	using typename Base::Slice;
@@ -1473,9 +1570,17 @@ public:
 	void ConvertFrom( MBVH<4, Float, Index>& original );
 	int32_t Intersect( Ray& ray ) const;
 	bool IsOccluded( const Ray& ray ) const;
+	// Intersect / IsOccluded for every ray of an array, over the BVHContext's parallel_for; maxThreads 0: all threads.
+	void IntersectBatch( Ray* rays, const uint32_t count, const uint32_t maxThreads = 0 ) const;
+	void IsOccludedBatch( const Ray* rays, const uint32_t count, bool* occluded, const uint32_t maxThreads = 0 ) const;
 	// Traversal kernels specialized for the ray octant; the platform headers provide these.
 	PER_OCTANT int32_t IntersectOctant( Ray& ray ) const;
 	PER_OCTANT bool IsOccludedOctant( const Ray& ray ) const;
+	// The same with the filter hook and ray flags; a scalar version where no header has one.
+	PER_OCTANT int32_t IntersectOctantFiltered( Ray& ray ) const;
+	PER_OCTANT bool IsOccludedOctantFiltered( const Ray& ray ) const;
+	TINYBVH_NOINLINE int32_t IntersectFiltered( Ray& ray ) const; // out of line: Intersect stays small enough to inline
+	TINYBVH_NOINLINE bool IsOccludedFiltered( const Ray& ray ) const;
 	// WiVeC bundle traversal: TINYBVH_BUNDLE_RAYS rays at a time, closest hit.
 	int32_t IntersectBundle( Ray* rays ) const;
 	int32_t IsOccludedBundle( Ray* rays, bool* occluded ) const;
@@ -1526,9 +1631,17 @@ TEMPLATED struct ALIGNED( 64 ) BVHTriLeaf
 	// opacity map applied. Returns true for a hit in (0, tmax) and sets t, u and v.
 	inline bool Intersect( const uint32_t slot, const Ray<Float, Index>&ray, const Float tmax, Float & t, Float & u, Float & v, const uint32_t * opmap, const uint32_t opmapN ) const
 	{
+		Float det;
+		if (!Hit( slot, ray, tmax, t, u, v, det )) return false;
+		if (opmap && !tinybvh_opmap_opaque( opmap, opmapN, primIdx[slot], tinybvh_opmap_index( u, v, opmapN ) )) return false;
+		return true;
+	}
+	// The triangle test alone; det is positive for a front face.
+	inline bool Hit( const uint32_t slot, const Ray<Float, Index>&ray, const Float tmax, Float & t, Float & u, Float & v, Float & det ) const
+	{
 		const Vec3 e1( e1x[slot], e1y[slot], e1z[slot] ), e2( e2x[slot], e2y[slot], e2z[slot] );
 		const Vec3 h = tinybvh_cross( ray.D, e2 );
-		const Float det = tinybvh_dot( e1, h );
+		det = tinybvh_dot( e1, h );
 		if (det == 0) return false;
 		const Float f = 1 / det;
 		const Vec3 s = ray.O - Vec3( v0x[slot], v0y[slot], v0z[slot] );
@@ -1537,9 +1650,7 @@ TEMPLATED struct ALIGNED( 64 ) BVHTriLeaf
 		v = f * tinybvh_dot( ray.D, q );
 		if (!(u >= 0 && v >= 0 && u + v <= 1)) return false;
 		t = f * tinybvh_dot( e2, q );
-		if (!(t > 0 && t < tmax)) return false;
-		if (opmap && !tinybvh_opmap_opaque( opmap, opmapN, primIdx[slot], tinybvh_opmap_index( u, v, opmapN ) )) return false;
-		return true;
+		return t > 0 && t < tmax;
 	}
 };
 
@@ -1558,6 +1669,9 @@ public:
 	using typename Base::BVH;
 	using Base::opmap;
 	using Base::opmapN;
+	using Base::filter;
+	using Base::filterData;
+	using Base::UsesFilter;
 	using typename Base::Vec3;
 	using typename Base::Vertex;
 	using typename Base::Slice;
@@ -1618,9 +1732,17 @@ public:
 	void ConvertFrom( MBVH<8, Float, Index>& original );
 	int32_t Intersect( Ray& ray ) const;
 	bool IsOccluded( const Ray& ray ) const;
+	// Intersect / IsOccluded for every ray of an array, over the BVHContext's parallel_for; maxThreads 0: all threads.
+	void IntersectBatch( Ray* rays, const uint32_t count, const uint32_t maxThreads = 0 ) const;
+	void IsOccludedBatch( const Ray* rays, const uint32_t count, bool* occluded, const uint32_t maxThreads = 0 ) const;
 	// Traversal kernels specialized for the ray octant; the platform headers provide these.
 	PER_OCTANT int32_t IntersectOctant( Ray& ray ) const;
 	PER_OCTANT bool IsOccludedOctant( const Ray& ray ) const;
+	// The same with the filter hook and ray flags; a scalar version where no header has one.
+	PER_OCTANT int32_t IntersectOctantFiltered( Ray& ray ) const;
+	PER_OCTANT bool IsOccludedOctantFiltered( const Ray& ray ) const;
+	TINYBVH_NOINLINE int32_t IntersectFiltered( Ray& ray ) const; // out of line: Intersect stays small enough to inline
+	TINYBVH_NOINLINE bool IsOccludedFiltered( const Ray& ray ) const;
 	// BVH8 data
 	CacheLine* bvh8Data = 0;		// Interleaved interior (256b) and leaf (320b) data.
 	MBVH<8, Float, Index> bvh8;		// BVH8_CPU is created from BVH8 and uses its data.
@@ -1796,6 +1918,9 @@ public:
 	void ConvertFrom( const MBVH8& original ); // leaves may hold at most 3 triangles.
 	int32_t Intersect( Ray& ray ) const;
 	bool IsOccluded( const Ray& ray ) const;
+	// Intersect / IsOccluded for every ray of an array, over the BVHContext's parallel_for; maxThreads 0: all threads.
+	void IntersectBatch( Ray* rays, const uint32_t count, const uint32_t maxThreads = 0 ) const;
+	void IsOccludedBatch( const Ray* rays, const uint32_t count, bool* occluded, const uint32_t maxThreads = 0 ) const;
 	TINYBVH_FORCEINLINE void IntersectDOBBTri( Ray& ray, const uint32_t dobbTriIdx ) const;
 	TINYBVH_FORCEINLINE bool IsOccludedDOBBTri( const Ray& ray, const uint32_t dobbTriIdx ) const;
 	// the rotation tables, built on first use.
@@ -1884,6 +2009,9 @@ public:
 	void Refit();
 	int32_t Intersect( Ray& ray ) const;
 	bool IsOccluded( const Ray& ray ) const;
+	// Intersect / IsOccluded for every ray of an array, over the BVHContext's parallel_for; maxThreads 0: all threads.
+	void IntersectBatch( Ray* rays, const uint32_t count, const uint32_t maxThreads = 0 ) const;
+	void IsOccludedBatch( const Ray* rays, const uint32_t count, bool* occluded, const uint32_t maxThreads = 0 ) const;
 	// SAH cost for rays whose times are spread uniformly over the shutter interval.
 	Float SAHCost( const Index nodeIdx = 0 ) const;
 	// BVH data
@@ -2026,6 +2154,9 @@ public:
 	bvhvec3 GetNormal( const Ray& ray ) const;
 	int32_t Intersect( Ray& ray ) const;
 	bool IsOccluded( const Ray& ray ) const;
+	// Intersect / IsOccluded for every ray of an array, over the BVHContext's parallel_for; maxThreads 0: all threads.
+	void IntersectBatch( Ray* rays, const uint32_t count, const uint32_t maxThreads = 0 ) const;
+	void IsOccludedBatch( const Ray* rays, const uint32_t count, bool* occluded, const uint32_t maxThreads = 0 ) const;
 	// A VoxelSet can only be a BLAS in a single precision TLAS.
 	TEMPLATED int32_t Intersect( impl::Ray<Float, Index>& ) const;
 	TEMPLATED bool IsOccluded( const impl::Ray<Float, Index>& ) const;
@@ -2143,6 +2274,9 @@ public:
 	// Returns the number of nodes visited.
 	int32_t Intersect( Ray& ray ) const;
 	bool IsOccluded( const Ray& ray ) const;
+	// Intersect / IsOccluded for every ray of an array, over the BVHContext's parallel_for; maxThreads 0: all threads.
+	void IntersectBatch( Ray* rays, const uint32_t count, const uint32_t maxThreads = 0 ) const;
+	void IsOccludedBatch( const Ray* rays, const uint32_t count, bool* occluded, const uint32_t maxThreads = 0 ) const;
 	TEMPLATED int32_t Intersect( impl::Ray<Float, Index>& ) const; // TLAS dispatch: single precision rays only
 	TEMPLATED bool IsOccluded( const impl::Ray<Float, Index>& ) const;
 	// The leaf test of traversal on one piece (for a brute-force reference); 1 if it found a nearer hit.
@@ -2223,6 +2357,8 @@ private:
 #pragma warning ( push )
 #pragma warning ( disable: 4324 /* structure padding */ )
 #pragma warning ( disable: 4701 /* using possibly uninitialized variable */ )
+#pragma warning ( disable: 4459 /* a name here hides a global of the including file */ )
+#pragma warning ( disable: 4127 /* conditional expression is constant: template constants, C++17 */ )
 #endif
 
 namespace tinybvh {
@@ -2253,6 +2389,52 @@ struct ScopedFlag
 	bool& flag;
 	const bool saved;
 };
+
+// Batches: body( first, last ) over [0, count) in chunks that the tasks take from one counter, so fast and slow
+// cores balance: 64 to 1024 rays, at least 8 per task (64-ray chunks lost up to 9% to 1024 at 24 threads, ruben-010).
+// One task per hardware thread, at most maxThreads. Small batches, and builds without threading (as for the
+// builders), stay on the calling thread.
+template <typename F> void tinybvh_batch( const BVHContext& ctx, const uint32_t count, const uint32_t maxThreads, const F& body )
+{
+#ifdef ENABLE_THREADED_BUILDS
+	constexpr uint32_t minChunk = 64, maxChunk = 1024, serialBelow = 256;
+#ifndef TINYBVH_NO_BUILTIN_POOL
+	static const uint32_t hardwareThreads = tinybvh_max( 1u, (uint32_t)std::thread::hardware_concurrency() );
+#else
+	const uint32_t hardwareThreads = 64; // the pool's size is unknown; surplus tasks find no chunk left
+#endif
+	const uint32_t threads = maxThreads ? tinybvh_min( maxThreads, hardwareThreads ) : hardwareThreads;
+	const uint32_t chunk = tinybvh_min( maxChunk, tinybvh_max( minChunk, count / (threads * 8) ) );
+	const uint32_t chunks = count / chunk + (count % chunk ? 1 : 0);
+	const uint32_t tasks = tinybvh_min( threads, chunks );
+	if (ctx.parallel_for && tasks > 1 && count >= serialBelow)
+	{
+		std::atomic<uint32_t> next{ 0 };
+		tinybvh_parallel_for( ctx, tasks, [&]( uint32_t )
+		{
+			for (uint32_t c = next.fetch_add( 1, std::memory_order_relaxed ); c < chunks; c = next.fetch_add( 1, std::memory_order_relaxed ))
+			{
+				const uint32_t first = c * chunk;
+				body( first, first + tinybvh_min( count - first, chunk ) );
+			}
+		} );
+		return;
+	}
+#else
+	(void)ctx, (void)maxThreads;
+#endif
+	body( 0u, count );
+}
+template <class T, class R> void tinybvh_intersect_batch( const T& bvh, R* rays, const uint32_t count, const uint32_t maxThreads )
+{
+	BVH_FATAL_ERROR_IF( count > 0 && rays == nullptr, "IntersectBatch( .. ), rays == 0." );
+	tinybvh_batch( bvh.context, count, maxThreads, [&]( const uint32_t first, const uint32_t last ) { for (uint32_t i = first; i < last; i++) bvh.Intersect( rays[i] ); } );
+}
+template <class T, class R> void tinybvh_occluded_batch( const T& bvh, const R* rays, const uint32_t count, bool* occluded, const uint32_t maxThreads )
+{
+	BVH_FATAL_ERROR_IF( count > 0 && (rays == nullptr || occluded == nullptr), "IsOccludedBatch( .. ), rays or occluded == 0." );
+	tinybvh_batch( bvh.context, count, maxThreads, [&]( const uint32_t first, const uint32_t last ) { for (uint32_t i = first; i < last; i++) occluded[i] = bvh.IsOccluded( rays[i] ); } );
+}
 
 // Bit helpers; x != 0. tinybvh_bfind: highest set bit, tinybvh_ctz: lowest set bit, tinybvh_popc: set bits.
 TINYBVH_FORCEINLINE uint32_t tinybvh_bfind( uint32_t x ) // https://github.com/mackron/refcode/blob/master/lzcnt.c
@@ -2362,9 +2544,9 @@ bvhvec4::bvhvec4( const bvhvec3& a, float b ) { x = a.x; y = a.y; z = a.z; w = b
 
 #endif
 
-bvhvec4slice::bvhvec4slice( const bvhvec4* data, uint32_t count, uint32_t stride ) :
+bvhvec4slice::bvhvec4slice( const bvhvec4* data, uint64_t count, uint32_t stride ) :
 	data{ reinterpret_cast<const int8_t*>(data) },
-	count{ count }, stride{ stride } {
+	count{ (uint32_t)count }, stride{ stride } {
 }
 
 const bvhvec4& bvhvec4slice::operator[]( size_t i ) const
@@ -2393,6 +2575,40 @@ const bvhdbl3& bvhdbl3slice::operator[]( size_t i ) const
 #endif // DOUBLE_PRECISION_SUPPORT
 
 namespace impl {
+
+// Ray flag culling on det = dot( e1, cross( D, e2 ) ), the Moeller-Trumbore determinant: positive
+// for a front face. det == 0 is never culled.
+template <typename Float> TINYBVH_FORCEINLINE bool tinybvh_culled( const uint32_t flags, const Float det )
+{
+	return det < 0 ? (flags & RAY_FLAG_CULL_BACK) != 0 : det > 0 && (flags & RAY_FLAG_CULL_FRONT) != 0;
+}
+
+// Filter hook and ray flags for the hit lanes of one wide-layout leaf. Culling and the opacity map drop
+// lanes, and with a hook so do the copies of the last triangle that pad a short leaf; the hook then sees
+// the others in ascending t (ANY: in lane order) until it accepts one; equal t goes to the higher lane,
+// as in the SIMD kernels. Returns that lane, or -1. Not inlined: it runs only for leaves with a hit, and
+// keeps the traversal loop of the kernel that calls it as lean as the default one.
+template <bool ANY, typename Float, typename Index>
+TINYBVH_NOINLINE int32_t tinybvh_leaf_accept( const BVHBase<Float, Index>& bvh, const Ray<Float, Index>& ray, uint32_t lanes,
+	const Float* t, const Float* u, const Float* v, const Float* det, const Index* prim )
+{
+	const uint32_t flags = ray.mask;
+	const bool hook = bvh.filter != 0 && !(flags & RAY_FLAG_OPAQUE);
+	if (hook || bvh.opmap || (flags & (RAY_FLAG_CULL_BACK | RAY_FLAG_CULL_FRONT))) for (uint32_t m = lanes; m; m &= m - 1)
+	{
+		const uint32_t i = tinybvh_ctz( m );
+		if (tinybvh_culled( flags, det[i] ) || (hook && i > 0 && prim[i] == prim[i - 1]) || (bvh.opmap &&
+			!tinybvh_opmap_opaque( bvh.opmap, bvh.opmapN, prim[i], tinybvh_opmap_index( u[i], v[i], bvh.opmapN ) ))) lanes &= ~(1u << i);
+	}
+	while (lanes)
+	{
+		uint32_t lane = tinybvh_ctz( lanes );
+		if constexpr (!ANY) for (uint32_t m = lanes & (lanes - 1); m; m &= m - 1) { const uint32_t i = tinybvh_ctz( m ); if (t[i] <= t[lane]) lane = i; }
+		if (!hook || bvh.filter( ray, prim[lane], t[lane], u[lane], v[lane], bvh.filterData )) return (int32_t)lane;
+		lanes &= ~(1u << lane);
+	}
+	return -1;
+}
 
 // BVHBase implementation
 // ----------------------------------------------------------------------------
@@ -2441,10 +2657,12 @@ TEMPLATED template <class S, class T> bool BVHBase<Float, Index>::LoadCache( S& 
 	if (fileTriCount != expectedTris) return false;
 	// all checks passed: release what self holds, then overwrite it with the file's image.
 	uint32_t* opmapKeep = opmap, opmapNKeep = opmapN; // opacity maps are caller-owned; keep what was set.
+	auto filterKeep = filter; void* filterDataKeep = filterData; // so is the filter hook
 	self = T( tmp );
 	s.read( (char*)&self, sizeof( T ) );
 	context = tmp; // can't load context; function pointers will differ.
 	opmap = opmapKeep, opmapN = opmapNKeep;
+	filter = filterKeep, filterData = filterDataKeep;
 	return true;
 }
 
@@ -2558,6 +2776,7 @@ TEMPLATED bool BVH<Float, Index>::Load( const char* fileName, const Slice& verti
 	if (!s) return false;
 	BVHContext ctxBackup = context;
 	uint32_t* opmapBackup = opmap, opmapNBackup = opmapN;
+	auto filterBackup = filter; void* filterDataBackup = filterData;
 	bool expectIndexed = (indices != nullptr);
 	const bool useFileGeometry = !vertices && !indices; // no geometry handed in: take the file's
 	uint32_t header;
@@ -2590,6 +2809,7 @@ TEMPLATED bool BVH<Float, Index>::Load( const char* fileName, const Slice& verti
 	for (int32_t a = 0; a < 3; a++) sortedIdx[a] = 0, sortedBnds[a] = 0;
 	context = ctxBackup; // can't load context; function pointers will differ.
 	opmap = opmapBackup, opmapN = opmapNBackup; // opacity maps are caller-owned; keep what was set.
+	filter = filterBackup, filterData = filterDataBackup; // so is the filter hook
 	if (useFileGeometry) expectIndexed = fileIsIndexed;
 	if (expectIndexed != fileIsIndexed || fileIsTLAS)
 	{
@@ -2733,8 +2953,7 @@ TEMPLATED template <typename F> void BVH<Float, Index>::BuildFromBounds( const I
 		TouchNodePool( threadedBuild );
 		AlignedFree( scratchPad ), scratchPad = threadedBuild ? (Index*)AlignedAlloc( (size_t)n * sizeof( Index ) ) : 0;
 		ScopedFlag noPresplit( settings.usePresplitting, false );
-		BuildSIMDSubtree( 0u, 0u );
-		BuildSIMDFinalize();
+		if constexpr (BVHSIMDBuilders<Float, Index>::available) BuildSIMDSubtree( 0u, 0u ), BuildSIMDFinalize(); // the generic steps trap
 		bvhOverAabbs = (verts == 0); // as the reference builder sets it
 	}
 	else Build();
@@ -2873,7 +3092,7 @@ TEMPLATED void BVH<Float, Index>::PairTriangles( const Index triangles, const Fl
 TEMPLATED void BVH<Float, Index>::BuildPairs( const Slice& vertices, const Index* indices, const Index prims, const Float maxGrowth )
 {
 	if (ownsGeometry && vertices.data != verts.data) FreeGeometry();
-	const Index N = prims > 0 ? prims : vertices.count / 3;
+	const Index N = prims > 0 ? prims : (Index)(vertices.count / 3);
 	BVH_FATAL_ERROR_IF( N == 0, "BVH::BuildPairs( .. ), primCount == 0." );
 	BVH_FATAL_ERROR_IF( !indices && prims != 0, "BVH::BuildPairs( .. ), indices == 0." );
 	BVH_FATAL_ERROR_IF( indices && prims == 0, "BVH::BuildPairs( .. ), prims == 0." );
@@ -3173,7 +3392,7 @@ TEMPLATED void BVH<Float, Index>::BuildQuick( const Slice& vertices )
 {
 	// Basic single-function BVH builder, using mid-point splits.
 	BVH_FATAL_ERROR_IF( vertices.count < 3, "BVH::BuildQuick( .. ), primCount == 0." );
-	const Index primCount = vertices.count / 3;
+	const Index primCount = (Index)(vertices.count / 3);
 	ReserveNodes( primCount * 2 );
 	SetInput( vertices, 0, primCount ); // note: we're not copying this data; don't delete.
 	bvhOverIndices = false, bvhOverAabbs = false;
@@ -3258,7 +3477,7 @@ TEMPLATED void BVH<Float, Index>::InitFragments( const Index first, const Index 
 TEMPLATED void BVH<Float, Index>::PrepareBuild( const Slice& vertices, const Index* indices, const Index prims )
 {
 	// Allocate memory and prepare a list of fragments to build a BVH over.
-	const Index primCount = prims > 0 ? prims : vertices.count / 3;
+	const Index primCount = prims > 0 ? prims : (Index)(vertices.count / 3);
 	const Index splitBudget = settings.usePresplitting ? ((int)(primCount * settings.presplitFactor)) : 0;
 	ReserveNodes( (primCount + splitBudget) * 2 );
 	TouchNodePool( UseThreads( primCount ) ); // Build( 0, 0 ) decides threading the same way
@@ -3352,19 +3571,19 @@ TEMPLATED void BVH<Float, Index>::Build( Index nodeIdx, uint32_t depth )
 				for (Index i = from; i < to; i++)
 				{
 					const Fragment& frag = fragment[primIdx[i]];
-				const Vec3 fbmin = frag.bmin, fbmax = frag.bmax;
-				const Vec3 fbi = ((fbmin + fbmax) * 0.5f - nmin3) * rpd3;
-				bvhint3 bi( (int32_t)fbi.x, (int32_t)fbi.y, (int32_t)fbi.z );
-				bi.x = tinybvh_clamp( bi.x, 0, BVHBINS - 1 );
-				bi.y = tinybvh_clamp( bi.y, 0, BVHBINS - 1 );
-				bi.z = tinybvh_clamp( bi.z, 0, BVHBINS - 1 );
+					const Vec3 fbmin = frag.bmin, fbmax = frag.bmax;
+					const Vec3 fbi = ((fbmin + fbmax) * 0.5f - nmin3) * rpd3;
+					bvhint3 bi( (int32_t)fbi.x, (int32_t)fbi.y, (int32_t)fbi.z );
+					bi.x = tinybvh_clamp( bi.x, 0, BVHBINS - 1 );
+					bi.y = tinybvh_clamp( bi.y, 0, BVHBINS - 1 );
+					bi.z = tinybvh_clamp( bi.z, 0, BVHBINS - 1 );
 					b.bmin[0][bi.x] = tinybvh_min( b.bmin[0][bi.x], fbmin );
 					b.bmax[0][bi.x] = tinybvh_max( b.bmax[0][bi.x], fbmax ), b.count[0][bi.x]++;
 					b.bmin[1][bi.y] = tinybvh_min( b.bmin[1][bi.y], fbmin );
 					b.bmax[1][bi.y] = tinybvh_max( b.bmax[1][bi.y], fbmax ), b.count[1][bi.y]++;
 					b.bmin[2][bi.z] = tinybvh_min( b.bmin[2][bi.z], fbmin );
 					b.bmax[2][bi.z] = tinybvh_max( b.bmax[2][bi.z], fbmax ), b.count[2][bi.z]++;
-			}
+				}
 			};
 			// large nodes near the root are binned in slices on the pool (don-007), fewer per level as the
 			// subtree tasks take over; min, max and counts merge exactly, so the tree does not depend on it.
@@ -3759,7 +3978,7 @@ template <typename V> struct ALIGNED( 64 ) BVHSliceBounds { V bmin, bmax; };
 TEMPLATED void BVH<Float, Index>::PrepareHQBuild( const Slice& vertices, const Index* indices, const Index prims )
 {
 	BVH_FATAL_ERROR_IF( vertices.count == 0, "BVH::PrepareHQBuild( .. ), zero primitives." );
-	Index primCount = prims > 0 ? prims : vertices.count / 3;
+	Index primCount = prims > 0 ? prims : (Index)(vertices.count / 3);
 	const Index slack = primCount >> 1; // for split prims
 	ReserveNodes( primCount * 3 ); // room for primCount + slack fragments
 	SetInput( vertices, indices, primCount ); // note: we're not copying this data; don't delete.
@@ -4906,6 +5125,225 @@ TEMPLATED void BVH<Float, Index>::Refit( const Index /* unused */ )
 	aabbMin = bvhNode[0].aabbMin, aabbMax = bvhNode[0].aabbMax;
 }
 
+// Box BVHs (don-014): RefitAABB and OverlapPairs. A box build (BuildFromBounds) keeps box i in fragment i;
+// both read and write the boxes there. Touching counts.
+template <typename Vec3> inline bool tinybvh_boxes_touch( const Vec3& amin, const Vec3& amax, const Vec3& bmin, const Vec3& bmax )
+{
+	return amin.x <= bmax.x && bmin.x <= amax.x && amin.y <= bmax.y && bmin.y <= amax.y && amin.z <= bmax.z && bmin.z <= amax.z;
+}
+
+// RefitAABB: leaves take the union of their boxes, interior nodes that of their children. Serial: a backward
+// sweep, as Refit. On the pool: subtrees in parallel, each in post-order, then the nodes above them.
+TEMPLATED void BVH<Float, Index>::RefitAABB( const Vertex* aabbs )
+{
+	BVH_FATAL_ERROR_IF( bvhNode == 0 || fragment == 0, "BVH::RefitAABB( .. ), no box BVH; build it with BuildAABB first." );
+	BVH_FATAL_ERROR_IF( !bvhOverAabbs || isTLAS(), "BVH::RefitAABB( .. ), not a BuildAABB tree; refit triangle BVHs with Refit, rebuild a TLAS." );
+	BVH_FATAL_ERROR_IF( aabbs == 0, "BVH::RefitAABB( .. ), aabbs == 0." );
+	BVH_FATAL_ERROR_IF( idxCount != triCount, "BVH::RefitAABB( .. ), the tree references a box more than once." );
+	if (hasHoles || !orderedNodes) Compact(); // the sweep below needs every node in use, and children after parents
+	const bool threads = PoolAvailable() && usedNodes >= (Index)MT_CONVERT_MIN_NODES;
+	const uint32_t slices = TaskCount( threads, triCount, MT_PREP_TASK_PRIMS, MT_PREP_MAX_TASKS );
+	ParallelFor( threads, slices, [&]( uint32_t s )
+	{
+		for (Index i = SliceStart( triCount, s, slices ), e = SliceStart( triCount, s + 1, slices ); i < e; i++)
+			fragment[i].bmin = Vec3( aabbs[i * 2] ), fragment[i].bmax = Vec3( aabbs[i * 2 + 1] );
+	} );
+	auto fit = [&]( BVHNode& node )
+	{
+		if (node.isLeaf())
+		{
+			Vec3 bmin( bvh_far<Float> ), bmax( -bvh_far<Float> );
+			for (Index j = 0; j < node.triCount; j++)
+			{
+				const Fragment& f = fragment[primIdx[node.leftFirst + j]];
+				bmin = tinybvh_min( bmin, f.bmin ), bmax = tinybvh_max( bmax, f.bmax );
+			}
+			node.aabbMin = bmin, node.aabbMax = bmax;
+			return;
+		}
+		const BVHNode& left = bvhNode[node.leftFirst], & right = bvhNode[node.leftFirst + 1];
+		node.aabbMin = tinybvh_min( left.aabbMin, right.aabbMin ), node.aabbMax = tinybvh_max( left.aabbMax, right.aabbMax );
+	};
+	// post-order from 'root'; an interior node at 'stopDepth' (a subtree fitted on its own) is neither entered nor fitted
+	auto fitTree = [&]( const Index root, const uint32_t stopDepth )
+	{
+		struct Entry { Index node; uint32_t depth; bool entered; };
+		constexpr uint32_t STACK = 2 * TINYBVH_STACK_SIZE + 2; // a node waiting for its children, and its sibling
+		Entry stack[STACK];
+		uint32_t sp = 0;
+		stack[sp++] = { root, 0, false };
+		while (sp)
+		{
+			Entry& e = stack[sp - 1];
+			BVHNode& node = bvhNode[e.node];
+			if (!node.isLeaf() && e.depth == stopDepth) { sp--; continue; }
+			if (node.isLeaf() || e.entered) { fit( node ), sp--; continue; }
+			BVH_FATAL_ERROR_IF( sp + 2 > STACK, "BVH::RefitAABB( .. ), stack overflow; the tree is too deep." );
+			e.entered = true;
+			const uint32_t d = e.depth + 1;
+			stack[sp++] = { node.leftFirst + 1, d, false }, stack[sp++] = { node.leftFirst, d, false };
+		}
+	};
+	uint32_t count = 0, depth = 0;
+	Index* sub = 0;
+	if (threads)
+	{
+		const uint32_t target = 8 * TaskCount( true, usedNodes, MT_CONVERT_TASK_NODES, MT_CONVERT_MAX_TASKS );
+		sub = (Index*)AlignedAlloc( 2 * (size_t)target * sizeof( Index ) );
+		count = CollectSubtreeRoots( target, sub, depth );
+	}
+	if (count < 2) { for (int64_t i = (int64_t)usedNodes - 1; i >= 0; i--) if (i != 1) fit( bvhNode[i] ); }
+	else
+	{
+		ParallelFor( true, count, [&]( uint32_t k ) { fitTree( sub[k], ~0u ); } );
+		fitTree( 0, depth );
+	}
+	if (sub) AlignedFree( sub );
+	aabbMin = bvhNode[0].aabbMin, aabbMax = bvhNode[0].aabbMax;
+}
+
+// OverlapPairs' walk from the node pair (a, b), whose boxes touch. With SELF, 'other' is this tree, a == b
+// stands for a node with itself, and pairs come out as (smaller, larger); without, (this tree's, other's).
+// A node with itself gives its children with themselves and with each other; two nodes give their touching
+// children pairs, descending both when neither is a leaf.
+TEMPLATED template <bool SELF> void BVH<Float, Index>::PairWalk( const BVH& other, Index a, Index b, PairSink& sink ) const
+{
+	struct NodePair { Index a, b; };
+	constexpr uint32_t STACK = 6 * TINYBVH_STACK_SIZE + 4; // a step takes one pair and adds at most four; the walk descends both trees
+	NodePair stack[STACK];
+	uint32_t sp = 0;
+	const BVHNode* nodesB = other.bvhNode;
+	const Fragment* fragB = other.fragment;
+	const Index* idxB = other.primIdx;
+	auto push = [&]( const Index pa, const Index pb )
+	{
+		BVH_FATAL_ERROR_IF( sp == STACK, "BVH::OverlapPairs( .. ), stack overflow; the tree is too deep." );
+		stack[sp++] = { pa, pb };
+	};
+	auto add = [&]( const Index pa, const Index pb ) { if (SELF && pb < pa) sink.Add( pb, pa ); else sink.Add( pa, pb ); };
+	while (1)
+	{
+		const BVHNode& A = bvhNode[a];
+		if (SELF && a == b)
+		{
+			if (A.isLeaf()) for (Index i = 0; i + 1 < A.triCount; i++)
+			{
+				const Index pi = primIdx[A.leftFirst + i];
+				const Fragment& fi = fragment[pi];
+				for (Index j = i + 1; j < A.triCount; j++)
+				{
+					const Index pj = primIdx[A.leftFirst + j];
+					const Fragment& fj = fragment[pj];
+					if (tinybvh_boxes_touch( fi.bmin, fi.bmax, fj.bmin, fj.bmax )) add( pi, pj );
+				}
+			}
+			else
+			{
+				const Index l = A.leftFirst, r = l + 1;
+				if (tinybvh_aabbs_overlap( bvhNode[l], bvhNode[r] )) push( l, r );
+				push( r, r ), push( l, l );
+			}
+		}
+		else
+		{
+			const BVHNode& B = nodesB[b];
+			if (A.isLeaf() && B.isLeaf()) for (Index i = 0; i < A.triCount; i++)
+			{
+				const Index pi = primIdx[A.leftFirst + i];
+				const Fragment& fi = fragment[pi];
+				if (!tinybvh_boxes_touch( fi.bmin, fi.bmax, B.aabbMin, B.aabbMax )) continue;
+				for (Index j = 0; j < B.triCount; j++)
+				{
+					const Index pj = idxB[B.leftFirst + j];
+					const Fragment& fj = fragB[pj];
+					if (tinybvh_boxes_touch( fi.bmin, fi.bmax, fj.bmin, fj.bmax )) add( pi, pj );
+				}
+			}
+			else if (A.isLeaf())
+			{
+				for (Index c = B.leftFirst; c < B.leftFirst + 2; c++) if (tinybvh_aabbs_overlap( A, nodesB[c] )) push( a, c );
+			}
+			else if (B.isLeaf())
+			{
+				for (Index c = A.leftFirst; c < A.leftFirst + 2; c++) if (tinybvh_aabbs_overlap( bvhNode[c], B )) push( c, b );
+			}
+			else for (Index ca = A.leftFirst; ca < A.leftFirst + 2; ca++) for (Index cb = B.leftFirst; cb < B.leftFirst + 2; cb++)
+				if (tinybvh_aabbs_overlap( bvhNode[ca], nodesB[cb] )) push( ca, cb );
+		}
+		if (!sp) break;
+		sp--, a = stack[sp].a, b = stack[sp].b;
+	}
+}
+
+TEMPLATED uint64_t BVH<Float, Index>::OverlapPairs( Index* pairs, const uint64_t capacity ) const { return OverlapPairsFrom( *this, true, pairs, capacity ); }
+TEMPLATED uint64_t BVH<Float, Index>::OverlapPairs( const BVH& other, Index* pairs, const uint64_t capacity ) const { return OverlapPairsFrom( other, false, pairs, capacity ); }
+
+// Serial: one walk from the root pair. On the pool: the top of the walk is expanded breadth-first into node
+// pairs, the same steps the walk would take, until there are enough to share out; jobs then take them one
+// at a time. Each pair's walk is independent, so together they list every pair once.
+TEMPLATED uint64_t BVH<Float, Index>::OverlapPairsFrom( const BVH& other, const bool self, Index* pairs, const uint64_t capacity ) const
+{
+	BVH_FATAL_ERROR_IF( capacity && !pairs, "BVH::OverlapPairs( .. ), a capacity without an array." );
+	BVH_FATAL_ERROR_IF( bvhNode && triCount && (!bvhOverAabbs || !fragment), "BVH::OverlapPairs( .. ), not a box BVH; build it with BuildAABB." );
+	BVH_FATAL_ERROR_IF( other.bvhNode && other.triCount && (!other.bvhOverAabbs || !other.fragment), "BVH::OverlapPairs( .. ), 'other' is not a box BVH; build it with BuildAABB." );
+	if (!bvhNode || !triCount || !other.bvhNode || !other.triCount) return 0;
+	if (!self && !tinybvh_aabbs_overlap( bvhNode[0], other.bvhNode[0] )) return 0;
+	constexpr Index MT_PAIR_MIN_PRIMS = 8192; // smaller sets take well under a millisecond on one thread
+	const bool threads = PoolAvailable() && triCount + (self ? 0 : other.triCount) >= MT_PAIR_MIN_PRIMS;
+	if (!threads)
+	{
+		PairSink sink( pairs, capacity, 0 );
+		if (self) PairWalk<true>( *this, 0, 0, sink ); else PairWalk<false>( other, 0, 0, sink );
+		return sink.count;
+	}
+	struct NodePair { Index a, b; };
+	constexpr uint32_t JOBS = MT_CONVERT_MAX_TASKS, TARGET = 16 * JOBS, CAP = 4 * TARGET + 4; // a round adds at most 4 per pair
+	NodePair* buf = (NodePair*)AlignedAlloc( 2 * (size_t)CAP * sizeof( NodePair ) ), * items = buf, * next = buf + CAP;
+	uint32_t count = 1;
+	items[0] = { 0, 0 };
+	const BVHNode* nodesB = other.bvhNode;
+	while (count < TARGET && 4 * count <= CAP)
+	{
+		uint32_t n = 0;
+		bool grew = false;
+		for (uint32_t k = 0; k < count; k++)
+		{
+			const NodePair p = items[k];
+			const BVHNode& A = bvhNode[p.a];
+			if (self && p.a == p.b)
+			{
+				if (A.isLeaf()) { next[n++] = p; continue; }
+				const Index l = A.leftFirst, r = l + 1;
+				next[n++] = { l, l }, next[n++] = { r, r };
+				if (tinybvh_aabbs_overlap( bvhNode[l], bvhNode[r] )) next[n++] = { l, r };
+				grew = true;
+				continue;
+			}
+			const BVHNode& B = nodesB[p.b];
+			if (A.isLeaf() && B.isLeaf()) { next[n++] = p; continue; }
+			grew = true;
+			if (A.isLeaf()) { for (Index c = B.leftFirst; c < B.leftFirst + 2; c++) if (tinybvh_aabbs_overlap( A, nodesB[c] )) next[n++] = { p.a, c }; }
+			else if (B.isLeaf()) { for (Index c = A.leftFirst; c < A.leftFirst + 2; c++) if (tinybvh_aabbs_overlap( bvhNode[c], B )) next[n++] = { c, p.b }; }
+			else for (Index ca = A.leftFirst; ca < A.leftFirst + 2; ca++) for (Index cb = B.leftFirst; cb < B.leftFirst + 2; cb++)
+				if (tinybvh_aabbs_overlap( bvhNode[ca], nodesB[cb] )) next[n++] = { ca, cb };
+		}
+		NodePair* t = items;
+		items = next, next = t, count = n;
+		if (!grew) break;
+	}
+	std::atomic<uint64_t> total{ 0 };
+	std::atomic<uint32_t> nextItem{ 0 };
+	ParallelFor( true, tinybvh_min( JOBS, count ), [&]( uint32_t )
+	{
+		PairSink sink( pairs, capacity, &total );
+		for (uint32_t k; (k = nextItem.fetch_add( 1 )) < count;)
+			if (self) PairWalk<true>( *this, items[k].a, items[k].b, sink ); else PairWalk<false>( other, items[k].a, items[k].b, sink );
+		sink.Flush();
+	} );
+	AlignedFree( buf );
+	return total.load();
+}
+
 // CombineLeafs: Collapse subtrees if the summed leaf prim count does not
 // exceed the specified number. For BVH8_CPU construction.
 TEMPLATED void BVH<Float, Index>::CombineLeafs( const Index primCount )
@@ -5037,102 +5475,49 @@ TEMPLATED void BVH<Float, Index>::FitLeafs( const Index primCount )
 	newNodePtr = usedNodes = nodes + 2 * pairs, leafsSplit = primCount;
 }
 
-TEMPLATED bool BVH<Float, Index>::IntersectSphere( const Vec3& worldPos, const Float r ) const
-{
-	const Vec3 pos = oriented ? tinybvh_transform_vector( worldPos, orientation ) : worldPos;
-	const Vec3 bmin = pos - Vec3( r ), bmax = pos + Vec3( r );
-	BVHNode* node = &bvhNode[0], * stack[TINYBVH_STACK_SIZE];
-	Index stackPtr = 0;
-	const Float r2 = r * r;
-	while (1)
-	{
-		if (node->isLeaf())
-		{
-			// check if the leaf aabb overlaps the sphere: https://gamedev.stackexchange.com/a/156877
-			Float dist2 = 0;
-			if (pos.x < node->aabbMin.x) dist2 += (node->aabbMin.x - pos.x) * (node->aabbMin.x - pos.x);
-			if (pos.x > node->aabbMax.x) dist2 += (pos.x - node->aabbMax.x) * (pos.x - node->aabbMax.x);
-			if (pos.y < node->aabbMin.y) dist2 += (node->aabbMin.y - pos.y) * (node->aabbMin.y - pos.y);
-			if (pos.y > node->aabbMax.y) dist2 += (pos.y - node->aabbMax.y) * (pos.y - node->aabbMax.y);
-			if (pos.z < node->aabbMin.z) dist2 += (node->aabbMin.z - pos.z) * (node->aabbMin.z - pos.z);
-			if (pos.z > node->aabbMax.z) dist2 += (pos.z - node->aabbMax.z) * (pos.z - node->aabbMax.z);
-			if (dist2 <= r2)
-			{
-				// tri/sphere test: https://gist.github.com/yomotsu/d845f21e2e1eb49f647f#file-gistfile1-js-L223
-				for (Index i = 0; i < node->triCount; i++)
-				{
-					Index idx = primIdx[node->leftFirst + i];
-					Vec3 a, b, c;
-					if (!vertIdx) idx *= 3, a = verts[idx], b = verts[idx + 1], c = verts[idx + 2]; else
-					{
-						const Index i0 = vertIdx[idx * 3], i1 = vertIdx[idx * 3 + 1], i2 = vertIdx[idx * 3 + 2];
-						a = verts[i0], b = verts[i1], c = verts[i2];
-					}
-					const Vec3 A = a - pos, B = b - pos, C = c - pos;
-					const Float rr = r * r;
-					const Vec3 V = tinybvh_cross( B - A, C - A );
-					const Float d = tinybvh_dot( A, V ), e = tinybvh_dot( V, V );
-					if (d * d > rr * e) continue;
-					const Float aa = tinybvh_dot( A, A ), ab = tinybvh_dot( A, B ), ac = tinybvh_dot( A, C );
-					const Float bb = tinybvh_dot( B, B ), bc = tinybvh_dot( B, C ), cc = tinybvh_dot( C, C );
-					if ((aa > rr && ab > aa && ac > aa) || (bb > rr && ab > bb && bc > bb) ||
-						(cc > rr && ac > cc && bc > cc)) continue;
-					const Vec3 AB = B - A, BC = C - B, CA = A - C;
-					const Float d1 = ab - aa, d2 = bc - bb, d3 = ac - cc;
-					const Float e1 = tinybvh_dot( AB, AB ), e2 = tinybvh_dot( BC, BC ), e3 = tinybvh_dot( CA, CA );
-					const Vec3 Q1 = A * e1 - AB * d1, Q2 = B * e2 - BC * d2, Q3 = C * e3 - CA * d3;
-					const Vec3 QC = C * e1 - Q1, QA = A * e2 - Q2, QB = B * e3 - Q3;
-					if ((tinybvh_dot( Q1, Q1 ) > rr * e1 * e1 && tinybvh_dot( Q1, QC ) >= 0) ||
-						(tinybvh_dot( Q2, Q2 ) > rr * e2 * e2 && tinybvh_dot( Q2, QA ) >= 0) ||
-						(tinybvh_dot( Q3, Q3 ) > rr * e3 * e3 && tinybvh_dot( Q3, QB ) >= 0)) continue;
-					// const Float dist = sqrtf( d * d / e ) - r; // we're not using this.
-					return true;
-				}
-			}
-			if (stackPtr == 0) break; else node = stack[--stackPtr];
-			continue;
-		}
-		BVHNode* child1 = &bvhNode[node->leftFirst], * child2 = &bvhNode[node->leftFirst + 1];
-		bool hit1 = child1->Intersect( bmin, bmax ), hit2 = child2->Intersect( bmin, bmax );
-		if (hit1 && hit2) stack[stackPtr++] = child2, node = child1;
-		else if (hit1) node = child1; else if (hit2) node = child2;
-		else { if (stackPtr == 0) break; node = stack[--stackPtr]; }
-	}
-	return false;
-}
-
-// Squared distance between point p and triangle abc. Ericson, Real-Time Collision Detection, 5.1.5.
-template <typename V, typename F> static F tinybvh_point_tri_dist2( const V& p, const V& a, const V& b, const V& c )
+// Squared distance between point p and triangle abc; with UV also the closest point's barycentrics, as a + u (b - a)
+// + v (c - a). The regions of Ericson, Real-Time Collision Detection, 5.1.5, but on a long sliver his products of
+// dots (d1 d4 - d3 d2, ...) cancel to a few percent of the distance (ruben-013: 7% at 73 units). Here those terms are
+// cross products (Lagrange identity: n . (ap x bp), ...), each edge parameter divides by the edge's own length, and
+// the distance is measured from ap or bp.
+template <typename V, typename F, bool UV> static F tinybvh_point_tri_closest( const V& p, const V& a, const V& b, const V& c, F& u, F& v )
 {
 	const V ab = b - a, ac = c - a, ap = p - a;
 	const F d1 = tinybvh_dot( ab, ap ), d2 = tinybvh_dot( ac, ap );
-	V q;
-	if (d1 <= 0 && d2 <= 0) q = a; else
+	F s = 0, w = 0;
+	V d; // p minus the closest point
+	if (d1 <= 0 && d2 <= 0) d = ap; else
 	{
 		const V bp = p - b;
 		const F d3 = tinybvh_dot( ab, bp ), d4 = tinybvh_dot( ac, bp );
-		if (d3 >= 0 && d4 <= d3) q = b; else
+		if (d3 >= 0 && d4 <= d3) d = bp, s = 1; else
 		{
 			const V cp = p - c;
 			const F d5 = tinybvh_dot( ab, cp ), d6 = tinybvh_dot( ac, cp );
-			const F vc = d1 * d4 - d3 * d2, vb = d5 * d2 - d1 * d6, va = d3 * d6 - d5 * d4;
-			if (d6 >= 0 && d5 <= d6) q = c;
-			else if (vc <= 0 && d1 >= 0 && d3 <= 0) { const F den = d1 - d3; q = a + ab * (den > 0 ? d1 / den : F( 0 )); }
-			else if (vb <= 0 && d2 >= 0 && d6 <= 0) { const F den = d2 - d6; q = a + ac * (den > 0 ? d2 / den : F( 0 )); }
-			else if (va <= 0 && (d4 - d3) >= 0 && (d5 - d6) >= 0)
+			if (d6 >= 0 && d5 <= d6) d = cp, w = 1; else
 			{
-				const F den = (d4 - d3) + (d5 - d6);
-				q = b + (c - b) * (den > 0 ? (d4 - d3) / den : F( 0 ));
-			}
-			else
-			{
-				const F den = va + vb + vc;
-				if (den > 0) q = a + ab * (vb / den) + ac * (vc / den); else q = a; // degenerate: edges cover it
+				const V n = tinybvh_cross( ab, ac ), bc = c - b;
+				const F vc = tinybvh_dot( n, tinybvh_cross( ap, bp ) ), vb = tinybvh_dot( n, tinybvh_cross( cp, ap ) ), va = tinybvh_dot( n, tinybvh_cross( bp, cp ) );
+				const F e4 = tinybvh_dot( bc, bp ), e5 = -tinybvh_dot( bc, cp ); // d4 - d3 and d5 - d6
+				if (vc <= 0 && d1 >= 0 && d3 <= 0) { const F den = tinybvh_dot( ab, ab ); s = den > 0 ? d1 / den : F( 0 ); d = ap - ab * s; }
+				else if (vb <= 0 && d2 >= 0 && d6 <= 0) { const F den = tinybvh_dot( ac, ac ); w = den > 0 ? d2 / den : F( 0 ); d = ap - ac * w; }
+				else if (va <= 0 && e4 >= 0 && e5 >= 0) { const F den = tinybvh_dot( bc, bc ); w = den > 0 ? e4 / den : F( 0 ), s = 1 - w; d = bp - bc * w; }
+				else
+				{
+					// inside: from the barycentrics, not the plane distance (n itself cancels on a sliver)
+					const F den = va + vb + vc;
+					if (den > 0) s = vb / den, w = vc / den, d = ap - ab * s - ac * w; else d = ap; // degenerate: edges cover it
+				}
 			}
 		}
 	}
-	const V d = p - q;
+	if constexpr (UV) u = s, v = w; else (void)u, (void)v;
 	return tinybvh_dot( d, d );
+}
+template <typename V, typename F> static F tinybvh_point_tri_dist2( const V& p, const V& a, const V& b, const V& c )
+{
+	F u = 0, v = 0;
+	return tinybvh_point_tri_closest<V, F, false>( p, a, b, c, u, v );
 }
 
 // Squared distance between segments p0-p1 and q0-q1. Ericson, Real-Time Collision Detection, 5.1.9.
@@ -5158,21 +5543,193 @@ template <typename V, typename F> static F tinybvh_seg_seg_dist2( const V& p0, c
 	return tinybvh_dot( d, d );
 }
 
-TEMPLATED bool BVH<Float, Index>::IntersectCapsule( const Vec3& worldP0, const Vec3& worldP1, const Float r ) const
+// First contact of a sphere of radius r moving from O along the unit direction rd with triangle abc, before distance
+// dmax: the ray against the triangle grown by r, which is two faces offset by r, three edge cylinders and three
+// vertex spheres. A start inside the grown triangle is a contact at 0. The cylinders use the cross-product form of
+// BVH_Hair's capsule test with the origin shifted to the closest approach to the edge line (precision).
+template <typename V, typename F> static bool tinybvh_sweep_sphere_tri( const V& O, const V& rd, const F r, const V& a, const V& b, const V& c, const F dmax, F& d )
 {
+	F best = dmax;
+	bool found = false;
+	auto consider = [&]( const F t ) { if (t < best) best = t, found = true; };
+	// the faces: the plane distance reaches r while the foot point lies in the triangle
+	const V n = tinybvh_cross( b - a, c - a );
+	const F nn = tinybvh_dot( n, n );
+	if (nn > 0)
+	{
+		const F len = sqrt( nn ), rn = r * len, s0 = tinybvh_dot( n, O - a ), sd = tinybvh_dot( n, rd );
+		F t = -1;
+		if (s0 <= rn && s0 >= -rn) t = 0; else if (s0 > rn && sd < 0) t = (s0 - rn) / -sd; else if (s0 < -rn && sd > 0) t = (-rn - s0) / sd;
+		if (t >= 0 && t < best)
+		{
+			const V P = O + rd * t, x = P - n * (tinybvh_dot( n, P - a ) / nn); // foot point on the plane
+			if (tinybvh_dot( tinybvh_cross( b - a, x - a ), n ) >= 0 && tinybvh_dot( tinybvh_cross( c - b, x - b ), n ) >= 0 &&
+				tinybvh_dot( tinybvh_cross( a - c, x - c ), n ) >= 0) consider( t );
+		}
+	}
+	// the edges: entry into the cylinder of radius r around the segment; inside it at the start counts as 0
+	auto edge = [&]( const V& p, const V& q )
+	{
+		const V ba = q - p, w0 = O - p;
+		const F c1 = tinybvh_dot( ba, ba );
+		if (!(c1 > 0)) return;
+		const F c0 = tinybvh_dot( rd, ba ), denom = c1 - c0 * c0;
+		const F shift = denom > F( 1e-4 ) * c1 ? (c0 * tinybvh_dot( ba, w0 ) - c1 * tinybvh_dot( rd, w0 )) / denom : -tinybvh_dot( rd, w0 );
+		const V oa = w0 + rd * shift;
+		const V baXrd = tinybvh_cross( ba, rd ), baXoa = tinybvh_cross( ba, oa );
+		const F k2 = tinybvh_dot( baXrd, baXrd ), k1 = tinybvh_dot( baXrd, baXoa ), k0 = tinybvh_dot( baXoa, baXoa ) - r * r * c1;
+		const F m1 = tinybvh_dot( ba, oa ), m2 = tinybvh_dot( ba, rd );
+		if (k2 > F( 1e-12 ) * c1)
+		{
+			const F h = k1 * k1 - k0 * k2;
+			if (h < 0) return;
+			const F qh = sqrt( h ), t0 = (-k1 - qh) / k2, t1 = (-k1 + qh) / k2;
+			if (shift + t0 >= 0) { const F s = m1 + t0 * m2; if (s >= 0 && s <= c1) consider( shift + t0 ); return; }
+			if (shift + t1 < 0) return;
+		}
+		else if (k0 > 0) return; // along the edge, outside the cylinder: the end spheres take it
+		const V wc = tinybvh_cross( ba, w0 ); // the start: within r of the edge line, between the ends
+		const F s = tinybvh_dot( ba, w0 );
+		if (tinybvh_dot( wc, wc ) <= r * r * c1 && s >= 0 && s <= c1) consider( 0 );
+	};
+	// the vertices: entry into the sphere of radius r; inside it at the start counts as 0
+	auto vertex = [&]( const V& p )
+	{
+		const V oc = O - p, x = tinybvh_cross( oc, rd );
+		const F mb = tinybvh_dot( oc, rd ), h = r * r - tinybvh_dot( x, x );
+		if (h < 0) return;
+		const F qh = sqrt( h ), t0 = -mb - qh;
+		if (t0 >= 0) consider( t0 ); else if (-mb + qh >= 0) consider( 0 );
+	};
+	edge( a, b ), edge( b, c ), edge( c, a ), vertex( a ), vertex( b ), vertex( c );
+	if (found) d = best;
+	return found;
+}
+
+// Whether triangle abc touches box bmin-bmax: separating axis test (Akenine-Moller 2001) on the box's face normals, the
+// triangle's normal and the nine cross products of a triangle edge and a box axis. Touching counts.
+template <typename V, typename F> static bool tinybvh_aabb_tri_overlap( const V& bmin, const V& bmax, const V& a, const V& b, const V& c )
+{
+	// face normals on the input coordinates, so that touching a face is exact
+	if (tinybvh_min( a.x, tinybvh_min( b.x, c.x ) ) > bmax.x || tinybvh_max( a.x, tinybvh_max( b.x, c.x ) ) < bmin.x) return false;
+	if (tinybvh_min( a.y, tinybvh_min( b.y, c.y ) ) > bmax.y || tinybvh_max( a.y, tinybvh_max( b.y, c.y ) ) < bmin.y) return false;
+	if (tinybvh_min( a.z, tinybvh_min( b.z, c.z ) ) > bmax.z || tinybvh_max( a.z, tinybvh_max( b.z, c.z ) ) < bmin.z) return false;
+	const V m = (bmin + bmax) * F( 0.5 ), h = (bmax - bmin) * F( 0.5 ); // the rest relative to the box center
+	const V p = a - m, q = b - m, s = c - m, e[3] = { q - p, s - q, p - s };
+	const V n = tinybvh_cross( e[0], e[1] );
+	const F dn = tinybvh_dot( n, p ), rn = h.x * fabs( n.x ) + h.y * fabs( n.y ) + h.z * fabs( n.z );
+	if (dn > rn || dn < -rn) return false;
+	auto apart = []( const F pp, const F pq, const F ps, const F rad )
+	{
+		return tinybvh_min( pp, tinybvh_min( pq, ps ) ) > rad || tinybvh_max( pp, tinybvh_max( pq, ps ) ) < -rad;
+	};
+	for (int32_t i = 0; i < 3; i++)
+	{
+		const V& E = e[i];
+		const F ax = fabs( E.x ), ay = fabs( E.y ), az = fabs( E.z );
+		if (apart( E.y * p.z - E.z * p.y, E.y * q.z - E.z * q.y, E.y * s.z - E.z * s.y, h.y * az + h.z * ay )) return false; // x cross E
+		if (apart( E.z * p.x - E.x * p.z, E.z * q.x - E.x * q.z, E.z * s.x - E.x * s.z, h.x * az + h.z * ax )) return false; // y cross E
+		if (apart( E.x * p.y - E.y * p.x, E.x * q.y - E.y * q.x, E.x * s.y - E.y * s.x, h.x * ay + h.y * ax )) return false; // z cross E
+	}
+	return true;
+}
+
+TEMPLATED bool BVH<Float, Index>::OverlapSphere( const Vec3& pos, const Float r ) const { return OverlapSphereWalk<true>( pos, r, 0, 0 ) != 0; }
+TEMPLATED bool BVH<Float, Index>::OverlapAABB( const Vec3& bmin, const Vec3& bmax ) const { return OverlapAABBWalk<true>( bmin, bmax, 0, 0 ) != 0; }
+TEMPLATED bool BVH<Float, Index>::OverlapCapsule( const Vec3& p0, const Vec3& p1, const Float r ) const { return OverlapCapsuleWalk<true>( p0, p1, r, 0, 0 ) != 0; }
+TEMPLATED Index BVH<Float, Index>::OverlapSphere( const Vec3& pos, const Float r, Index* prims, const Index capacity ) const
+{
+	return OverlapSphereWalk<false>( pos, r, prims, capacity );
+}
+TEMPLATED Index BVH<Float, Index>::OverlapAABB( const Vec3& bmin, const Vec3& bmax, Index* prims, const Index capacity ) const
+{
+	return OverlapAABBWalk<false>( bmin, bmax, prims, capacity );
+}
+TEMPLATED Index BVH<Float, Index>::OverlapCapsule( const Vec3& p0, const Vec3& p1, const Float r, Index* prims, const Index capacity ) const
+{
+	return OverlapCapsuleWalk<false>( p0, p1, r, prims, capacity );
+}
+
+TEMPLATED template <bool ANY> Index BVH<Float, Index>::OverlapSphereWalk( const Vec3& worldPos, const Float r, Index* prims, const Index capacity ) const
+{
+	if (r < 0) return 0;
+	const Vec3 pos = oriented ? tinybvh_transform_vector( worldPos, orientation ) : worldPos;
+	const Float r2 = r * r;
+	const Vec3 bmin = pos - Vec3( r ), bmax = pos + Vec3( r );
+	auto nodeTest = [&]( const BVHNode& n ) -> Float // squared distance to the box; the sphere's box rejects most first
+	{
+		if (n.aabbMin.x > bmax.x || n.aabbMax.x < bmin.x || n.aabbMin.y > bmax.y || n.aabbMax.y < bmin.y ||
+			n.aabbMin.z > bmax.z || n.aabbMax.z < bmin.z) return Float( -1 );
+		const Vec3 d = tinybvh_max( tinybvh_max( n.aabbMin - pos, pos - n.aabbMax ), Vec3( 0 ) );
+		const Float d2 = tinybvh_dot( d, d );
+		return d2 <= r2 ? d2 : Float( -1 );
+	};
+	auto inside = [&]( const BVHNode& n )
+	{
+		if constexpr (ANY) return (void)n, false; else { const Vec3 f = tinybvh_max( pos - n.aabbMin, n.aabbMax - pos ); return tinybvh_dot( f, f ) <= r2; }
+	};
+	auto triTest = [&]( const Vec3& a, const Vec3& b, const Vec3& c )
+	{
+		const Vec3 N = tinybvh_cross( b - a, c - a );
+		const Float s = tinybvh_dot( N, pos - a );
+		if (s * s > r2 * tinybvh_dot( N, N )) return false; // farther than r from the plane
+		return tinybvh_point_tri_dist2<Vec3, Float>( pos, a, b, c ) <= r2;
+	};
+	return OverlapWalk<ANY>( nodeTest, inside, triTest, prims, capacity );
+}
+
+TEMPLATED template <bool ANY> Index BVH<Float, Index>::OverlapAABBWalk( const Vec3& worldMin, const Vec3& worldMax, Index* prims, const Index capacity ) const
+{
+	if (worldMin.x > worldMax.x || worldMin.y > worldMax.y || worldMin.z > worldMax.z) return 0;
+	// an oriented tree: its nodes take the box around the rotated box, its triangles go back to world space
+	Vec3 bmin = worldMin, bmax = worldMax;
+	Mat4 back = orientation;
+	if (oriented)
+	{
+		const Vec3 m = tinybvh_transform_vector( (worldMin + worldMax) * Float( 0.5 ), orientation ), h = (worldMax - worldMin) * Float( 0.5 );
+		Vec3 e;
+		e.x = fabs( orientation[0] ) * h.x + fabs( orientation[1] ) * h.y + fabs( orientation[2] ) * h.z;
+		e.y = fabs( orientation[4] ) * h.x + fabs( orientation[5] ) * h.y + fabs( orientation[6] ) * h.z;
+		e.z = fabs( orientation[8] ) * h.x + fabs( orientation[9] ) * h.y + fabs( orientation[10] ) * h.z;
+		bmin = m - e, bmax = m + e;
+		for (int32_t i = 0; i < 3; i++) for (int32_t j = 0; j < 3; j++) back[i * 4 + j] = orientation[j * 4 + i];
+	}
+	auto nodeTest = [&]( const BVHNode& n ) -> Float // no walk order: every key is 0
+	{
+		return n.aabbMin.x > bmax.x || n.aabbMax.x < bmin.x || n.aabbMin.y > bmax.y || n.aabbMax.y < bmin.y ||
+			n.aabbMin.z > bmax.z || n.aabbMax.z < bmin.z ? Float( -1 ) : Float( 0 );
+	};
+	auto inside = [&]( const BVHNode& n ) // not for an oriented tree: its bmin, bmax only bound the box
+	{
+		if constexpr (ANY) return (void)n, false; else return !oriented && n.aabbMin.x >= bmin.x && n.aabbMin.y >= bmin.y &&
+			n.aabbMin.z >= bmin.z && n.aabbMax.x <= bmax.x && n.aabbMax.y <= bmax.y && n.aabbMax.z <= bmax.z;
+	};
+	auto triTest = [&]( const Vec3& a, const Vec3& b, const Vec3& c )
+	{
+		if (!oriented) return tinybvh_aabb_tri_overlap<Vec3, Float>( worldMin, worldMax, a, b, c );
+		return tinybvh_aabb_tri_overlap<Vec3, Float>( worldMin, worldMax, tinybvh_transform_vector( a, back ),
+			tinybvh_transform_vector( b, back ), tinybvh_transform_vector( c, back ) );
+	};
+	return OverlapWalk<ANY>( nodeTest, inside, triTest, prims, capacity );
+}
+
+TEMPLATED template <bool ANY> Index BVH<Float, Index>::OverlapCapsuleWalk( const Vec3& worldP0, const Vec3& worldP1, const Float r, Index* prims, const Index capacity ) const
+{
+	if (r < 0) return 0;
 	const Vec3 cp0 = oriented ? tinybvh_transform_vector( worldP0, orientation ) : worldP0;
 	const Vec3 cp1 = oriented ? tinybvh_transform_vector( worldP1, orientation ) : worldP1;
 	const Vec3 bmin = tinybvh_min( cp0, cp1 ) - Vec3( r ), bmax = tinybvh_max( cp0, cp1 ) + Vec3( r );
 	const Vec3 D = cp1 - cp0;
 	const Float r2 = r * r;
-	// per-axis reciprocals for the slab test; tiny components fall back to an interval overlap test
+	// per-axis reciprocals for the slab test; tiny components fall back to the box test
 	const bool slabX = fabs( D.x ) > Float( 1e-20 ), slabY = fabs( D.y ) > Float( 1e-20 ), slabZ = fabs( D.z ) > Float( 1e-20 );
 	const Vec3 rD( slabX ? 1 / D.x : 0, slabY ? 1 / D.y : 0, slabZ ? 1 / D.z : 0 );
-	// conservative: segment vs node box grown by r
-	auto overlaps = [&]( const BVHNode* n ) -> bool
+	// conservative: the capsule's box, and the segment against the node box grown by r
+	auto nodeTest = [&]( const BVHNode& n ) -> Float // where the segment enters the grown box
 	{
-		if (!n->Intersect( bmin, bmax )) return false;
-		const Vec3 lo = n->aabbMin - Vec3( r ), hi = n->aabbMax + Vec3( r );
+		if (n.aabbMin.x > bmax.x || n.aabbMax.x < bmin.x || n.aabbMin.y > bmax.y || n.aabbMax.y < bmin.y ||
+			n.aabbMin.z > bmax.z || n.aabbMax.z < bmin.z) return Float( -1 );
+		const Vec3 lo = n.aabbMin - Vec3( r ), hi = n.aabbMax + Vec3( r );
 		Float tmin = 0, tmax = 1, t1, t2;
 		if (slabX)
 			t1 = (lo.x - cp0.x) * rD.x, t2 = (hi.x - cp0.x) * rD.x,
@@ -5183,52 +5740,294 @@ TEMPLATED bool BVH<Float, Index>::IntersectCapsule( const Vec3& worldP0, const V
 		if (slabZ)
 			t1 = (lo.z - cp0.z) * rD.z, t2 = (hi.z - cp0.z) * rD.z,
 			tmin = tinybvh_max( tmin, tinybvh_min( t1, t2 ) ), tmax = tinybvh_min( tmax, tinybvh_max( t1, t2 ) );
-		return tmin <= tmax;
+		return tmin <= tmax ? tmin : Float( -1 );
 	};
-	BVHNode* node = &bvhNode[0], * stack[TINYBVH_STACK_SIZE];
-	Index stackPtr = 0;
+	const Float dd = tinybvh_dot( D, D );
+	auto inside = [&]( const BVHNode& n ) // the capsule is convex: all eight corners within r of the segment
+	{
+		if constexpr (ANY) return (void)n, false; else
+		{
+			const Vec3 e = n.aabbMax - n.aabbMin;
+			if (tinybvh_dot( e, e ) > 4 * r2) return false;
+			for (int32_t i = 0; i < 8; i++)
+			{
+				const Vec3 p( i & 1 ? n.aabbMax.x : n.aabbMin.x, i & 2 ? n.aabbMax.y : n.aabbMin.y, i & 4 ? n.aabbMax.z : n.aabbMin.z );
+				const Vec3 q = p - (cp0 + D * (dd > 0 ? tinybvh_clamp( tinybvh_dot( p - cp0, D ) / dd, Float( 0 ), Float( 1 ) ) : Float( 0 )));
+				if (tinybvh_dot( q, q ) > r2) return false;
+			}
+			return true;
+		}
+	};
+	auto triTest = [&]( const Vec3& a, const Vec3& b, const Vec3& c )
+	{
+		// reject if both endpoints are more than r away on the same side of the plane
+		const Vec3 N = tinybvh_cross( b - a, c - a );
+		const Float nn = tinybvh_dot( N, N ), s0 = tinybvh_dot( N, cp0 - a ), s1 = tinybvh_dot( N, cp1 - a );
+		if (s0 * s1 > 0 && s0 * s0 > r2 * nn && s1 * s1 > r2 * nn) return false;
+		// segment crosses the triangle
+		if (s0 * s1 <= 0 && s0 != s1)
+		{
+			const Vec3 x = cp0 + D * (s0 / (s0 - s1));
+			if (tinybvh_dot( tinybvh_cross( b - a, x - a ), N ) >= 0 &&
+				tinybvh_dot( tinybvh_cross( c - b, x - b ), N ) >= 0 &&
+				tinybvh_dot( tinybvh_cross( a - c, x - c ), N ) >= 0) return true;
+		}
+		// otherwise the closest points involve a segment endpoint or a triangle edge
+		return tinybvh_point_tri_dist2<Vec3, Float>( cp0, a, b, c ) <= r2 || tinybvh_point_tri_dist2<Vec3, Float>( cp1, a, b, c ) <= r2 ||
+			tinybvh_seg_seg_dist2<Vec3, Float>( cp0, cp1, a, b ) <= r2 || tinybvh_seg_seg_dist2<Vec3, Float>( cp0, cp1, b, c ) <= r2 ||
+			tinybvh_seg_seg_dist2<Vec3, Float>( cp0, cp1, c, a ) <= r2;
+	};
+	return OverlapWalk<ANY>( nodeTest, inside, triTest, prims, capacity );
+}
+
+// The overlap walk: the nodes that pass nodeTest, and in their leaves the triangles that pass triTest. nodeTest returns
+// a key, negative for a node that does not touch the shape; with ANY, the child with the smaller key goes first. A node
+// whose box passes inside lies in the shape, so every primitive below it touches the shape: no triangle tests there.
+// Not after spatial splits or presplitting: a clipped fragment's box need not hold a point of its triangle.
+TEMPLATED template <bool ANY, typename N, typename C, typename T> Index BVH<Float, Index>::OverlapWalk( const N& nodeTest, const C& inside, const T& triTest, Index* prims, const Index capacity ) const
+{
+	BVH_FATAL_ERROR_IF( capacity && !prims, "BVH::Overlap*( .. ), a capacity without an array." );
+	if (!bvhNode || !triCount) return 0;
+	BVH_FATAL_ERROR_IF( isTLAS() || hasCustomGeom() || !verts, "BVH::Overlap*( .. ), not a triangle BVH." );
+	const BVHNode* node = &bvhNode[0], * stack[TINYBVH_STACK_SIZE];
+	if (nodeTest( *node ) < 0) return 0;
+	Index count = 0;
+	uint32_t stackPtr = 0;
+	const bool whole = refittable && idxCount == triCount; // node boxes bound whole primitives
+	while (1)
+	{
+		const bool all = whole && inside( *node );
+		if constexpr (ANY) if (all) return 1; // a node has at least one primitive below it
+		if (all && !node->isLeaf())
+		{
+			// every primitive of the subtree, on the stack above this walk's
+			uint32_t sp = stackPtr;
+			const BVHNode* sub = node;
+			while (1)
+			{
+				if (sub->isLeaf())
+				{
+					for (Index i = 0; i < sub->triCount; i++) { if (count < capacity) prims[count] = primIdx[sub->leftFirst + i]; count++; }
+					if (sp == stackPtr) break;
+					sub = stack[--sp];
+					continue;
+				}
+				stack[sp++] = &bvhNode[sub->leftFirst + 1], sub = &bvhNode[sub->leftFirst];
+			}
+			if (stackPtr == 0) break;
+			node = stack[--stackPtr];
+			continue;
+		}
+		if (node->isLeaf())
+		{
+			for (Index i = 0; i < node->triCount; i++)
+			{
+				const Index prim = primIdx[node->leftFirst + i];
+				if (!all)
+				{
+					Vec3 a, b, c;
+					if (!vertIdx) a = verts[prim * 3], b = verts[prim * 3 + 1], c = verts[prim * 3 + 2]; else
+						a = verts[vertIdx[prim * 3]], b = verts[vertIdx[prim * 3 + 1]], c = verts[vertIdx[prim * 3 + 2]];
+					if (!triTest( a, b, c )) continue;
+				}
+				if constexpr (ANY) return 1; else
+				{
+					if (count < capacity) prims[count] = prim;
+					count++;
+				}
+			}
+			if (stackPtr == 0) break;
+			node = stack[--stackPtr];
+			continue;
+		}
+		const BVHNode* child1 = &bvhNode[node->leftFirst], * child2 = child1 + 1;
+		const Float key1 = nodeTest( *child1 ), key2 = nodeTest( *child2 );
+		if (key1 >= 0 && key2 >= 0)
+		{
+			if constexpr (ANY) if (key2 < key1) std::swap( child1, child2 );
+			stack[stackPtr++] = child2, node = child1;
+		}
+		else if (key1 >= 0) node = child1; else if (key2 >= 0) node = child2;
+		else { if (stackPtr == 0) break; node = stack[--stackPtr]; }
+	}
+	// a primitive in several leaves (spatial splits, presplitting) is listed once, when the list fits; the spare
+	// capacity, where there is enough, holds a radix sort's second buffer
+	if constexpr (!ANY) if (count <= capacity && (!refittable || idxCount != triCount))
+	{
+		if (count > 256 && capacity - count >= count)
+		{
+			uint32_t bits = 1;
+			while (bits < 8 * sizeof( Index ) && (Index( 1 ) << bits) < triCount) bits++;
+			Index* a = prims, * b = prims + count, hist[2048];
+			for (uint32_t shift = 0; shift < bits; shift += 11)
+			{
+				memset( hist, 0, sizeof( hist ) );
+				for (Index i = 0; i < count; i++) hist[(a[i] >> shift) & 2047]++;
+				for (Index i = 0, sum = 0; i < 2048; i++) { const Index h = hist[i]; hist[i] = sum, sum += h; }
+				for (Index i = 0; i < count; i++) b[hist[(a[i] >> shift) & 2047]++] = a[i];
+				std::swap( a, b );
+			}
+			if (a != prims) memcpy( prims, a, (size_t)count * sizeof( Index ) );
+		}
+		else std::sort( prims, prims + count );
+		count = (Index)(std::unique( prims, prims + count ) - prims);
+	}
+	return count;
+}
+
+// Closest point: the overlap walk's sphere test with a radius that shrinks to the best distance so far, nearer child
+// first (on a tie the nearer box center); the stack keeps each node's box distance, so a node that the shrunk radius
+// excludes is dropped when popped.
+TEMPLATED bool BVH<Float, Index>::ClosestPoint( const Vec3& worldPos, Intersection& hit, const Float maxDist ) const
+{
+	if (!bvhNode || !triCount || maxDist < 0) return false;
+	BVH_FATAL_ERROR_IF( isTLAS() || hasCustomGeom() || !verts, "BVH::ClosestPoint( .. ), not a triangle BVH." );
+	const Vec3 pos = oriented ? tinybvh_transform_vector( worldPos, orientation ) : worldPos;
+	const Float limit = sizeof( Float ) == 4 ? Float( 1e15 ) : Float( 1e150 ); // its square stays finite (-Ofast)
+	Float best2 = maxDist < limit ? maxDist * maxDist : limit * limit, bestU = 0, bestV = 0;
+	Index bestPrim = 0;
+	bool found = false;
+	auto boxDist2 = [&]( const BVHNode& n )
+	{
+		const Vec3 d = tinybvh_max( tinybvh_max( n.aabbMin - pos, pos - n.aabbMax ), Vec3( 0 ) );
+		return tinybvh_dot( d, d );
+	};
+	struct Entry { const BVHNode* node; Float d2; } stack[TINYBVH_STACK_SIZE];
+	const BVHNode* node = &bvhNode[0];
+	if (boxDist2( *node ) > best2) return false;
+	uint32_t stackPtr = 0;
 	while (1)
 	{
 		if (node->isLeaf())
 		{
 			for (Index i = 0; i < node->triCount; i++)
 			{
-				Index idx = primIdx[node->leftFirst + i];
+				const Index prim = primIdx[node->leftFirst + i];
 				Vec3 a, b, c;
-				if (!vertIdx) idx *= 3, a = verts[idx], b = verts[idx + 1], c = verts[idx + 2]; else
-				{
-					const Index i0 = vertIdx[idx * 3], i1 = vertIdx[idx * 3 + 1], i2 = vertIdx[idx * 3 + 2];
-					a = verts[i0], b = verts[i1], c = verts[i2];
-				}
-				// reject if both endpoints are more than r away on the same side of the plane
+				if (!vertIdx) a = verts[prim * 3], b = verts[prim * 3 + 1], c = verts[prim * 3 + 2]; else
+					a = verts[vertIdx[prim * 3]], b = verts[vertIdx[prim * 3 + 1]], c = verts[vertIdx[prim * 3 + 2]];
 				const Vec3 N = tinybvh_cross( b - a, c - a );
-				const Float nn = tinybvh_dot( N, N ), s0 = tinybvh_dot( N, cp0 - a ), s1 = tinybvh_dot( N, cp1 - a );
-				if (s0 * s1 > 0 && s0 * s0 > r2 * nn && s1 * s1 > r2 * nn) continue;
-				// segment crosses the triangle
-				if (s0 * s1 <= 0 && s0 != s1)
-				{
-					const Vec3 x = cp0 + D * (s0 / (s0 - s1));
-					if (tinybvh_dot( tinybvh_cross( b - a, x - a ), N ) >= 0 &&
-						tinybvh_dot( tinybvh_cross( c - b, x - b ), N ) >= 0 &&
-						tinybvh_dot( tinybvh_cross( a - c, x - c ), N ) >= 0) return true;
-				}
-				// otherwise the closest points involve a segment endpoint or a triangle edge
-				if (tinybvh_point_tri_dist2<Vec3, Float>( cp0, a, b, c ) <= r2) return true;
-				if (tinybvh_point_tri_dist2<Vec3, Float>( cp1, a, b, c ) <= r2) return true;
-				if (tinybvh_seg_seg_dist2<Vec3, Float>( cp0, cp1, a, b ) <= r2) return true;
-				if (tinybvh_seg_seg_dist2<Vec3, Float>( cp0, cp1, b, c ) <= r2) return true;
-				if (tinybvh_seg_seg_dist2<Vec3, Float>( cp0, cp1, c, a ) <= r2) return true;
+				const Float s = tinybvh_dot( N, pos - a );
+				if (s * s > best2 * tinybvh_dot( N, N )) continue; // the plane is farther than the best so far
+				Float u, v;
+				const Float d2 = tinybvh_point_tri_closest<Vec3, Float, true>( pos, a, b, c, u, v );
+				if (d2 < best2 || (!found && d2 <= best2)) best2 = d2, bestU = u, bestV = v, bestPrim = prim, found = true;
 			}
-			if (stackPtr == 0) break; else node = stack[--stackPtr];
-			continue;
+			if (found && best2 <= 0) break; // on the surface
 		}
-		BVHNode* child1 = &bvhNode[node->leftFirst], * child2 = &bvhNode[node->leftFirst + 1];
-		bool hit1 = overlaps( child1 ), hit2 = overlaps( child2 );
-		if (hit1 && hit2) stack[stackPtr++] = child2, node = child1;
-		else if (hit1) node = child1; else if (hit2) node = child2;
-		else { if (stackPtr == 0) break; node = stack[--stackPtr]; }
+		else
+		{
+			const BVHNode* child1 = &bvhNode[node->leftFirst], * child2 = child1 + 1;
+			Float d1 = boxDist2( *child1 ), d2 = boxDist2( *child2 );
+			if (d2 < d1) std::swap( child1, child2 ), std::swap( d1, d2 );
+			else if (d1 == d2) // a tie, typically both boxes holding the point: the nearer box center first
+			{
+				const Vec3 c1 = child1->aabbMin + child1->aabbMax - pos * Float( 2 ), c2 = child2->aabbMin + child2->aabbMax - pos * Float( 2 );
+				if (tinybvh_dot( c2, c2 ) < tinybvh_dot( c1, c1 )) std::swap( child1, child2 );
+			}
+			if (d1 <= best2)
+			{
+				if (d2 <= best2) stack[stackPtr++] = { child2, d2 };
+				node = child1;
+				continue;
+			}
+		}
+		while (stackPtr > 0 && stack[stackPtr - 1].d2 > best2) stackPtr--;
+		if (stackPtr == 0) break;
+		node = stack[--stackPtr].node;
 	}
-	return false;
+	if (!found) return false;
+	hit.t = sqrt( best2 ), hit.u = bestU, hit.v = bestV, hit.prim = bestPrim;
+	if constexpr (!bvh_packed_inst<Index>) hit.inst = 0;
+	return true;
+}
+
+// Sphere sweep: a start that touches is found by ClosestPoint; else node boxes grown by r against the ray, nearer
+// entry first; the stack keeps each node's entry distance, so a node beyond the first contact found so far is dropped
+// when popped; in a leaf, the triangle's grown box first. Distances run along the unit direction.
+TEMPLATED bool BVH<Float, Index>::SweepSphere( Ray& ray, const Float r ) const
+{
+	if (!bvhNode || !triCount || r < 0) return false;
+	BVH_FATAL_ERROR_IF( isTLAS() || hasCustomGeom() || !verts, "BVH::SweepSphere( .. ), not a triangle BVH." );
+	const Vec3 O = oriented ? tinybvh_transform_vector( ray.O, orientation ) : ray.O;
+	const Vec3 D = oriented ? tinybvh_transform_vector( ray.D, orientation ) : ray.D;
+	const Float len = tinybvh_length( D );
+	Float best = 0;
+	Index bestPrim = 0;
+	bool found = false;
+	auto tri = [&]( const Index prim, Vec3& a, Vec3& b, Vec3& c )
+	{
+		if (!vertIdx) a = verts[prim * 3], b = verts[prim * 3 + 1], c = verts[prim * 3 + 2]; else
+			a = verts[vertIdx[prim * 3]], b = verts[vertIdx[prim * 3 + 1]], c = verts[vertIdx[prim * 3 + 2]];
+	};
+	if (!(ray.hit.t > 0)) return false;
+	{
+		// a sphere that touches a triangle at the start: a contact at 0, found faster by the closest-point walk
+		Intersection h;
+		if (ClosestPoint( ray.O, h, r )) { ray.hit.t = 0, ray.hit.u = h.u, ray.hit.v = h.v, ray.SetHitPrim( h.prim ); return true; }
+		if (!(len > 0)) return false; // no motion
+	}
+	const Float limit = sizeof( Float ) == 4 ? Float( 1e30 ) : Float( 1e300 );
+	best = ray.hit.t < limit / len ? ray.hit.t * len : limit; // the reach, along the unit direction
+	const Vec3 rd = D * (1 / len);
+	const bool slabX = fabs( rd.x ) > Float( 1e-20 ), slabY = fabs( rd.y ) > Float( 1e-20 ), slabZ = fabs( rd.z ) > Float( 1e-20 );
+	const Vec3 rD( slabX ? 1 / rd.x : 0, slabY ? 1 / rd.y : 0, slabZ ? 1 / rd.z : 0 );
+	auto entryBox = [&]( const Vec3& bmin, const Vec3& bmax ) -> Float // where the ray enters the box grown by r; past 'best': a miss
+	{
+		const Vec3 lo = bmin - Vec3( r ), hi = bmax + Vec3( r );
+		Float tmin = 0, tmax = best, t1, t2;
+		if (slabX) t1 = (lo.x - O.x) * rD.x, t2 = (hi.x - O.x) * rD.x, tmin = tinybvh_max( tmin, tinybvh_min( t1, t2 ) ), tmax = tinybvh_min( tmax, tinybvh_max( t1, t2 ) );
+		else if (O.x < lo.x || O.x > hi.x) return -1;
+		if (slabY) t1 = (lo.y - O.y) * rD.y, t2 = (hi.y - O.y) * rD.y, tmin = tinybvh_max( tmin, tinybvh_min( t1, t2 ) ), tmax = tinybvh_min( tmax, tinybvh_max( t1, t2 ) );
+		else if (O.y < lo.y || O.y > hi.y) return -1;
+		if (slabZ) t1 = (lo.z - O.z) * rD.z, t2 = (hi.z - O.z) * rD.z, tmin = tinybvh_max( tmin, tinybvh_min( t1, t2 ) ), tmax = tinybvh_min( tmax, tinybvh_max( t1, t2 ) );
+		else if (O.z < lo.z || O.z > hi.z) return -1;
+		return tmin <= tmax ? tmin : Float( -1 );
+	};
+	auto entry = [&]( const BVHNode& n ) { return entryBox( n.aabbMin, n.aabbMax ); };
+	struct Entry { const BVHNode* node; Float t; } stack[TINYBVH_STACK_SIZE];
+	const BVHNode* node = &bvhNode[0];
+	if (entry( *node ) < 0) return false;
+	uint32_t stackPtr = 0;
+	while (1)
+	{
+		if (node->isLeaf())
+		{
+			for (Index i = 0; i < node->triCount; i++)
+			{
+				const Index prim = primIdx[node->leftFirst + i];
+				Vec3 a, b, c;
+				tri( prim, a, b, c );
+				if (entryBox( tinybvh_min( a, tinybvh_min( b, c ) ), tinybvh_max( a, tinybvh_max( b, c ) ) ) < 0) continue; // the triangle's box
+				Float d;
+				if (tinybvh_sweep_sphere_tri<Vec3, Float>( O, rd, r, a, b, c, best, d )) best = d, bestPrim = prim, found = true;
+			}
+			if (found && best <= 0) break; // touching at the start (within rounding of ClosestPoint's test)
+		}
+		else
+		{
+			const BVHNode* child1 = &bvhNode[node->leftFirst], * child2 = child1 + 1;
+			Float t1 = entry( *child1 ), t2 = entry( *child2 );
+			if (t1 < 0 || (t2 >= 0 && t2 < t1)) std::swap( child1, child2 ), std::swap( t1, t2 );
+			if (t1 >= 0)
+			{
+				if (t2 >= 0) stack[stackPtr++] = { child2, t2 };
+				node = child1;
+				continue;
+			}
+		}
+		while (stackPtr > 0 && stack[stackPtr - 1].t > best) stackPtr--;
+		if (stackPtr == 0) break;
+		node = stack[--stackPtr].node;
+	}
+	if (!found) return false;
+	// the contact point: the triangle's point nearest the sphere's center at contact
+	Vec3 a, b, c;
+	tri( bestPrim, a, b, c );
+	Float u, v;
+	tinybvh_point_tri_closest<Vec3, Float, true>( O + rd * best, a, b, c, u, v );
+	ray.hit.t = best / len, ray.hit.u = u, ray.hit.v = v, ray.SetHitPrim( bestPrim );
+	return true;
 }
 
 // Slab test for the boxes of two siblings; sets dist1 / dist2 for the boxes the ray enters.
@@ -5264,6 +6063,18 @@ TEMPLATED bool BVH<Float, Index>::IntersectCapsule( const Vec3& worldP0, const V
 		if (posY) return posZ ? kernel<false, true, true>( ray ) : kernel<false, true, false>( ray ); \
 		return posZ ? kernel<false, false, true>( ray ) : kernel<false, false, false>( ray ); \
 	}
+// The same, to the variant with the filter hook and ray flags when the tree or the ray needs it.
+#define OCTANT_DISPATCH_FILTER( kernel, ray ) \
+	{ \
+		const bool posX = ray.rD.x >= 0, posY = ray.rD.y >= 0, posZ = ray.rD.z >= 0; \
+		if (posX) \
+		{ \
+			if (posY) return posZ ? kernel<true, true, true, true>( ray ) : kernel<true, true, false, true>( ray ); \
+			return posZ ? kernel<true, false, true, true>( ray ) : kernel<true, false, false, true>( ray ); \
+		} \
+		if (posY) return posZ ? kernel<false, true, true, true>( ray ) : kernel<false, true, false, true>( ray ); \
+		return posZ ? kernel<false, false, true, true>( ray ) : kernel<false, false, false, true>( ray ); \
+	}
 
 TEMPLATED int32_t BVH<Float, Index>::Intersect( Ray& ray ) const
 {
@@ -5272,6 +6083,7 @@ TEMPLATED int32_t BVH<Float, Index>::Intersect( Ray& ray ) const
 	BVH_FATAL_ERROR_IF( !isTLAS() && !verts && !customIntersect, "BVH::Intersect( .. ), no triangles and no customIntersect callback." );
 #endif
 	if (isTLAS()) OCTANT_DISPATCH( IntersectTLASOctant, ray )
+	else if (UsesFilter( ray )) ISUNLIKELY return IntersectFiltered( ray );
 	else if (oriented) return IntersectRotated( ray );
 	else OCTANT_DISPATCH( IntersectOctant, ray )
 }
@@ -5295,7 +6107,25 @@ TEMPLATED bool BVH<Float, Index>::IsOccludedRotated( const Ray& ray ) const
 	OCTANT_DISPATCH( IsOccludedOctant, local )
 }
 
-TEMPLATED PER_OCTANT int32_t BVH<Float, Index>::IntersectOctant( Ray& ray ) const
+// The filter hook or ray flags: the kernel variant that handles them, in a function of its own so the default
+// path stays as it was. An oriented tree gets the rotated ray.
+TEMPLATED int32_t BVH<Float, Index>::IntersectFiltered( Ray& ray ) const
+{
+	if (!oriented) OCTANT_DISPATCH_FILTER( IntersectOctant, ray )
+	Ray local = tinybvh_rotated_ray( ray, orientation );
+	const int32_t cost = [&]() -> int32_t { OCTANT_DISPATCH_FILTER( IntersectOctant, local ) }();
+	ray.hit = local.hit;
+	return cost;
+}
+
+TEMPLATED bool BVH<Float, Index>::IsOccludedFiltered( const Ray& ray ) const
+{
+	if (!oriented) OCTANT_DISPATCH_FILTER( IsOccludedOctant, ray )
+	const Ray local = tinybvh_rotated_ray( ray, orientation );
+	OCTANT_DISPATCH_FILTER( IsOccludedOctant, local )
+}
+
+TEMPLATED PER_OCTANT_FILTER int32_t BVH<Float, Index>::IntersectOctant( Ray& ray ) const
 {
 	BVHNode* node = &bvhNode[0], * stack[TINYBVH_STACK_SIZE];
 	Index stackPtr = 0;
@@ -5326,7 +6156,11 @@ TEMPLATED PER_OCTANT int32_t BVH<Float, Index>::IntersectOctant( Ray& ray ) cons
 			{
 				const Index pi = primIdx[node->leftFirst + i];
 				const Index i0 = vertIdx[pi * 3], i1 = vertIdx[pi * 3 + 1], i2 = vertIdx[pi * 3 + 2];
-				IntersectTri( ray, pi, verts, i0, i1, i2 );
+				if constexpr (FILTER)
+				{
+					if (IntersectTriFiltered( ray, pi, verts[i0], verts[i1], verts[i2] ) && (ray.mask & RAY_FLAG_FIRST_HIT)) return (int32_t)cost;
+				}
+				else IntersectTri( ray, pi, verts, i0, i1, i2 );
 			}
 			else if (customEnabled && customIntersect != 0) for (Index i = 0; i < node->triCount; i++, cost += c_int)
 			{
@@ -5335,7 +6169,11 @@ TEMPLATED PER_OCTANT int32_t BVH<Float, Index>::IntersectOctant( Ray& ray ) cons
 			else for (Index i = 0; i < node->triCount; i++, cost += c_int)
 			{
 				const Index pi = primIdx[node->leftFirst + i];
-				IntersectTri( ray, pi, verts, pi * 3, pi * 3 + 1, pi * 3 + 2 );
+				if constexpr (FILTER)
+				{
+					if (IntersectTriFiltered( ray, pi, verts[pi * 3], verts[pi * 3 + 1], verts[pi * 3 + 2] ) && (ray.mask & RAY_FLAG_FIRST_HIT)) return (int32_t)cost;
+				}
+				else IntersectTri( ray, pi, verts, pi * 3, pi * 3 + 1, pi * 3 + 2 );
 			}
 			if (stackPtr == 0) break; else node = stack[--stackPtr];
 			continue;
@@ -5424,7 +6262,7 @@ TEMPLATED PER_OCTANT int32_t BVH<Float, Index>::IntersectTLASOctant( Ray& ray ) 
 				const Index instIdx = primIdx[node->leftFirst + i];
 				const BLASInstance& inst = instList[instIdx];
 				// Check if the ray should intersect this BLAS Instance, otherwise skip it
-				if (!(inst.mask & ray.mask)) continue;
+				if (!(inst.mask & ray.mask & RAY_MASK_INTERSECT_ALL)) continue; // the low 16 bits; flags above
 				const BVHBase<Float, Index>* blas = blasList[inst.blasIdx];
 				const Mat4& invT = inst.Moves() ? (invAtTime = inst.InvTransformAt( ray.time )) : inst.invTransform;
 				if constexpr (bvh_traits<Float>::wide_layouts)
@@ -5483,11 +6321,15 @@ TEMPLATED bool BVH<Float, Index>::IsOccluded( const Ray& ray ) const
 	BVH_FATAL_ERROR_IF( !isTLAS() && !verts && !customIsOccluded, "BVH::IsOccluded( .. ), no triangles and no customIsOccluded callback." );
 #endif
 	if (isTLAS()) OCTANT_DISPATCH( IsOccludedTLASOctant, ray )
+	else if (UsesFilter( ray )) ISUNLIKELY return IsOccludedFiltered( ray );
 	else if (oriented) return IsOccludedRotated( ray );
 	else OCTANT_DISPATCH( IsOccludedOctant, ray )
 }
 
-TEMPLATED PER_OCTANT bool BVH<Float, Index>::IsOccludedOctant( const Ray& ray ) const
+TEMPLATED void BVH<Float, Index>::IntersectBatch( Ray* rays, const uint32_t count, const uint32_t maxThreads ) const { tinybvh_intersect_batch( *this, rays, count, maxThreads ); }
+TEMPLATED void BVH<Float, Index>::IsOccludedBatch( const Ray* rays, const uint32_t count, bool* occluded, const uint32_t maxThreads ) const { tinybvh_occluded_batch( *this, rays, count, occluded, maxThreads ); }
+
+TEMPLATED PER_OCTANT_FILTER bool BVH<Float, Index>::IsOccludedOctant( const Ray& ray ) const
 {
 	BVHNode* node = &bvhNode[0], * stack[TINYBVH_STACK_SIZE];
 	Index stackPtr = 0;
@@ -5512,7 +6354,8 @@ TEMPLATED PER_OCTANT bool BVH<Float, Index>::IsOccludedOctant( const Ray& ray ) 
 			{
 				const Index pi = primIdx[node->leftFirst + i], vi0 = pi * 3;
 				const Index i0 = vertIdx[vi0], i1 = vertIdx[vi0 + 1], i2 = vertIdx[vi0 + 2];
-				if (TriOccludes( ray, verts, pi, i0, i1, i2 )) return true;
+				if constexpr (FILTER) { Float t, u, v; if (TriAccepted( ray, pi, verts[i0], verts[i1], verts[i2], t, u, v )) return true; }
+				else if (TriOccludes( ray, verts, pi, i0, i1, i2 )) return true;
 			}
 			else if (customEnabled && customIsOccluded != 0)
 			{
@@ -5522,7 +6365,8 @@ TEMPLATED PER_OCTANT bool BVH<Float, Index>::IsOccludedOctant( const Ray& ray ) 
 			else for (Index i = 0; i < node->triCount; i++)
 			{
 				const Index pi = primIdx[node->leftFirst + i], vi0 = pi * 3;
-				if (TriOccludes( ray, verts, pi, vi0, vi0 + 1, vi0 + 2 )) return true;
+				if constexpr (FILTER) { Float t, u, v; if (TriAccepted( ray, pi, verts[vi0], verts[vi0 + 1], verts[vi0 + 2], t, u, v )) return true; }
+				else if (TriOccludes( ray, verts, pi, vi0, vi0 + 1, vi0 + 2 )) return true;
 			}
 			if (stackPtr == 0) break; else node = stack[--stackPtr];
 			continue;
@@ -5564,7 +6408,7 @@ TEMPLATED PER_OCTANT bool BVH<Float, Index>::IsOccludedTLASOctant( const Ray& ra
 				const Index instIdx = primIdx[node->leftFirst + i];
 				BLASInstance& inst = instList[instIdx];
 				// Check if the ray should intersect this BLAS Instance, otherwise skip it
-				if (!(inst.mask & ray.mask)) continue;
+				if (!(inst.mask & ray.mask & RAY_MASK_INTERSECT_ALL)) continue; // the low 16 bits; flags above
 				const BVHBase<Float, Index>* blas = blasList[inst.blasIdx];
 				const Mat4& invT = inst.Moves() ? (invAtTime = inst.InvTransformAt( ray.time )) : inst.invTransform;
 				// 1. Transform ray with the inverse of the instance transform
@@ -7377,6 +8221,7 @@ TEMPLATED void BVH8_CPU<Float, Index>::ConvertFrom( MBVH<8, Float, Index>& origi
 TEMPLATED int32_t BVH4_CPU<Float, Index>::Intersect( Ray& ray ) const
 {
 	VALIDATE_RAY( ray );
+	if (UsesFilter( ray )) ISUNLIKELY return IntersectFiltered( ray ); // hook or ray flags
 	if (!oriented) OCTANT_DISPATCH( IntersectOctant, ray )
 	Ray local = tinybvh_rotated_ray( ray, orientation );
 	const int32_t cost = [&]() -> int32_t { OCTANT_DISPATCH( IntersectOctant, local ) }();
@@ -7387,14 +8232,36 @@ TEMPLATED int32_t BVH4_CPU<Float, Index>::Intersect( Ray& ray ) const
 TEMPLATED bool BVH4_CPU<Float, Index>::IsOccluded( const Ray& ray ) const
 {
 	VALIDATE_RAY( ray );
+	if (UsesFilter( ray )) ISUNLIKELY return IsOccludedFiltered( ray );
 	if (!oriented) OCTANT_DISPATCH( IsOccludedOctant, ray )
 	const Ray local = tinybvh_rotated_ray( ray, orientation );
 	OCTANT_DISPATCH( IsOccludedOctant, local )
 }
 
+// The filter hook or ray flags, in functions of their own so the default path stays as it was.
+TEMPLATED int32_t BVH4_CPU<Float, Index>::IntersectFiltered( Ray& ray ) const
+{
+	if (!oriented) OCTANT_DISPATCH( IntersectOctantFiltered, ray )
+	Ray local = tinybvh_rotated_ray( ray, orientation );
+	const int32_t cost = [&]() -> int32_t { OCTANT_DISPATCH( IntersectOctantFiltered, local ) }();
+	ray.hit = local.hit;
+	return cost;
+}
+
+TEMPLATED bool BVH4_CPU<Float, Index>::IsOccludedFiltered( const Ray& ray ) const
+{
+	if (!oriented) OCTANT_DISPATCH( IsOccludedOctantFiltered, ray )
+	const Ray local = tinybvh_rotated_ray( ray, orientation );
+	OCTANT_DISPATCH( IsOccludedOctantFiltered, local )
+}
+
+TEMPLATED void BVH4_CPU<Float, Index>::IntersectBatch( Ray* rays, const uint32_t count, const uint32_t maxThreads ) const { tinybvh_intersect_batch( *this, rays, count, maxThreads ); }
+TEMPLATED void BVH4_CPU<Float, Index>::IsOccludedBatch( const Ray* rays, const uint32_t count, bool* occluded, const uint32_t maxThreads ) const { tinybvh_occluded_batch( *this, rays, count, occluded, maxThreads ); }
+
 TEMPLATED int32_t BVH8_CPU<Float, Index>::Intersect( Ray& ray ) const
 {
 	VALIDATE_RAY( ray );
+	if (UsesFilter( ray )) ISUNLIKELY return IntersectFiltered( ray ); // hook or ray flags
 	if (!oriented) OCTANT_DISPATCH( IntersectOctant, ray )
 	Ray local = tinybvh_rotated_ray( ray, orientation );
 	const int32_t cost = [&]() -> int32_t { OCTANT_DISPATCH( IntersectOctant, local ) }();
@@ -7405,10 +8272,31 @@ TEMPLATED int32_t BVH8_CPU<Float, Index>::Intersect( Ray& ray ) const
 TEMPLATED bool BVH8_CPU<Float, Index>::IsOccluded( const Ray& ray ) const
 {
 	VALIDATE_RAY( ray );
+	if (UsesFilter( ray )) ISUNLIKELY return IsOccludedFiltered( ray );
 	if (!oriented) OCTANT_DISPATCH( IsOccludedOctant, ray )
 	const Ray local = tinybvh_rotated_ray( ray, orientation );
 	OCTANT_DISPATCH( IsOccludedOctant, local )
 }
+
+// The filter hook or ray flags, in functions of their own so the default path stays as it was.
+TEMPLATED int32_t BVH8_CPU<Float, Index>::IntersectFiltered( Ray& ray ) const
+{
+	if (!oriented) OCTANT_DISPATCH( IntersectOctantFiltered, ray )
+	Ray local = tinybvh_rotated_ray( ray, orientation );
+	const int32_t cost = [&]() -> int32_t { OCTANT_DISPATCH( IntersectOctantFiltered, local ) }();
+	ray.hit = local.hit;
+	return cost;
+}
+
+TEMPLATED bool BVH8_CPU<Float, Index>::IsOccludedFiltered( const Ray& ray ) const
+{
+	if (!oriented) OCTANT_DISPATCH( IsOccludedOctantFiltered, ray )
+	const Ray local = tinybvh_rotated_ray( ray, orientation );
+	OCTANT_DISPATCH( IsOccludedOctantFiltered, local )
+}
+
+TEMPLATED void BVH8_CPU<Float, Index>::IntersectBatch( Ray* rays, const uint32_t count, const uint32_t maxThreads ) const { tinybvh_intersect_batch( *this, rays, count, maxThreads ); }
+TEMPLATED void BVH8_CPU<Float, Index>::IsOccludedBatch( const Ray* rays, const uint32_t count, bool* occluded, const uint32_t maxThreads ) const { tinybvh_occluded_batch( *this, rays, count, occluded, maxThreads ); }
 
 // DOBB_LUT implementation
 // ----------------------------------------------------------------------------
@@ -8039,11 +8927,11 @@ TEMPLATED void BVH_DOBB<Float, Index>::CalcKDop( const Index nodeIdx, DOBBSideba
 		GET_PRIM_INDICES_I0_I1_I2( bvh8.bvh, bvh8.bvh.primIdx[node.firstTri + triIdx] );
 		const bvhvec3 triVerts[3] = { bvh8.bvh.verts[i0], bvh8.bvh.verts[i1], bvh8.bvh.verts[i2] };
 		for (uint32_t vertIdx = 0; vertIdx < 3; vertIdx++) for (uint32_t axisIdx = 0; axisIdx < DOBB_AXIS_COUNT; axisIdx++)
-			{
-				const float projection = tinybvh_dot( DOBB_LUT::proxyKDopAxes[axisIdx], triVerts[vertIdx] );
+		{
+			const float projection = tinybvh_dot( DOBB_LUT::proxyKDopAxes[axisIdx], triVerts[vertIdx] );
 			entry.kDopNegExtents[axisIdx] = tinybvh_min( projection, entry.kDopNegExtents[axisIdx] );
 			entry.kDopPosExtents[axisIdx] = tinybvh_max( projection, entry.kDopPosExtents[axisIdx] );
-			}
+		}
 	}
 	else for (uint32_t childIdx = 0; childIdx < node.childCount; childIdx++)
 	{
@@ -8104,24 +8992,24 @@ TEMPLATED void BVH_DOBB<Float, Index>::ChildBoxes( const typename MBVH8::MBVHNod
 		const float* childNegExtents = sideband[node.child[childIdx]].kDopNegExtents;
 		const float* childPosExtents = sideband[node.child[childIdx]].kDopPosExtents;
 		// reproject the child's k-DOP onto each signed axis of the frame
-	float rotatedAxesExtents[6];
-	for (uint32_t rotatedAxesIdx = 0; rotatedAxesIdx < 6; rotatedAxesIdx++)
-	{
+		float rotatedAxesExtents[6];
+		for (uint32_t rotatedAxesIdx = 0; rotatedAxesIdx < 6; rotatedAxesIdx++)
+		{
 			const DOBB_LUT::ReprojectionEntry& reprojection = lut.reprojectionLUT[rotationIdx][rotatedAxesIdx];
-		// normals of the selected planes
-		const bvhvec3 v0 = DOBB_LUT::proxyKDopAxes[reprojection.axisIdx[0]] * (float)reprojection.sign[0];
-		const bvhvec3 v1 = DOBB_LUT::proxyKDopAxes[reprojection.axisIdx[1]] * (float)reprojection.sign[1];
-		const bvhvec3 v2 = DOBB_LUT::proxyKDopAxes[reprojection.axisIdx[2]] * (float)reprojection.sign[2];
-		// distances of the selected planes
-		const float h0 = reprojection.sign[0] == 1 ? childPosExtents[reprojection.axisIdx[0]] : -childNegExtents[reprojection.axisIdx[0]];
-		const float h1 = reprojection.sign[1] == 1 ? childPosExtents[reprojection.axisIdx[1]] : -childNegExtents[reprojection.axisIdx[1]];
-		const float h2 = reprojection.sign[2] == 1 ? childPosExtents[reprojection.axisIdx[2]] : -childNegExtents[reprojection.axisIdx[2]];
-		// apex point: intersection of the three planes
-		const bvhvec3 c0 = tinybvh_cross( v1, v2 );
-		const bvhvec3 apexPoint = (c0 * h0 + tinybvh_cross( v2, v0 ) * h1 + tinybvh_cross( v0, v1 ) * h2) / tinybvh_dot( v0, c0 );
-		// axis extent: projection of the apex point onto the axis
-		rotatedAxesExtents[rotatedAxesIdx] = tinybvh_dot( rotatedAxes[rotatedAxesIdx], apexPoint );
-	}
+			// normals of the selected planes
+			const bvhvec3 v0 = DOBB_LUT::proxyKDopAxes[reprojection.axisIdx[0]] * (float)reprojection.sign[0];
+			const bvhvec3 v1 = DOBB_LUT::proxyKDopAxes[reprojection.axisIdx[1]] * (float)reprojection.sign[1];
+			const bvhvec3 v2 = DOBB_LUT::proxyKDopAxes[reprojection.axisIdx[2]] * (float)reprojection.sign[2];
+			// distances of the selected planes
+			const float h0 = reprojection.sign[0] == 1 ? childPosExtents[reprojection.axisIdx[0]] : -childNegExtents[reprojection.axisIdx[0]];
+			const float h1 = reprojection.sign[1] == 1 ? childPosExtents[reprojection.axisIdx[1]] : -childNegExtents[reprojection.axisIdx[1]];
+			const float h2 = reprojection.sign[2] == 1 ? childPosExtents[reprojection.axisIdx[2]] : -childNegExtents[reprojection.axisIdx[2]];
+			// apex point: intersection of the three planes
+			const bvhvec3 c0 = tinybvh_cross( v1, v2 );
+			const bvhvec3 apexPoint = (c0 * h0 + tinybvh_cross( v2, v0 ) * h1 + tinybvh_cross( v0, v1 ) * h2) / tinybvh_dot( v0, c0 );
+			// axis extent: projection of the apex point onto the axis
+			rotatedAxesExtents[rotatedAxesIdx] = tinybvh_dot( rotatedAxes[rotatedAxesIdx], apexPoint );
+		}
 		// even: extent along +axis (max), odd: extent along -axis (-min)
 		childMinPoint[childIdx] = bvhvec3( -rotatedAxesExtents[1], -rotatedAxesExtents[3], -rotatedAxesExtents[5] );
 		childMaxPoint[childIdx] = bvhvec3( rotatedAxesExtents[0], rotatedAxesExtents[2], rotatedAxesExtents[4] );
@@ -8277,6 +9165,9 @@ TEMPLATED void BVH_DOBB<Float, Index>::IntersectDOBBTri( Ray& ray, const uint32_
 	ray.SetHitPrim( primIdx );
 }
 
+TEMPLATED void BVH_DOBB<Float, Index>::IntersectBatch( Ray* rays, const uint32_t count, const uint32_t maxThreads ) const { tinybvh_intersect_batch( *this, rays, count, maxThreads ); }
+TEMPLATED void BVH_DOBB<Float, Index>::IsOccludedBatch( const Ray* rays, const uint32_t count, bool* occluded, const uint32_t maxThreads ) const { tinybvh_occluded_batch( *this, rays, count, occluded, maxThreads ); }
+
 TEMPLATED bool BVH_DOBB<Float, Index>::IsOccluded( const Ray& ray ) const
 {
 	VALIDATE_RAY( ray );
@@ -8358,9 +9249,12 @@ TEMPLATED void BVH<Float, Index>::BuildSIMD( const Slice& v, const Index* i, con
 	// builder; the generic versions trap. Bonsai HQ prepares and finalizes itself.
 	if (settings.useSpatialSplits && !settings.binnedBVH) { BuildBonsaiHQ( v, i, p ); return; }
 	PrepareSIMDBuild( v, i, p );
-	if (!settings.binnedBVH) BuildBonsai(); else BuildSIMDSubtree( 0u, 0u );
-	BuildSIMDFinalize();
-	orderedNodes = settings.binnedBVH; // the Bonsai top tree refers back to cell roots with lower indices
+	if constexpr (BVHSIMDBuilders<Float, Index>::available)
+	{
+		if (!settings.binnedBVH) BuildBonsai(); else BuildSIMDSubtree( 0u, 0u );
+		BuildSIMDFinalize();
+		orderedNodes = settings.binnedBVH; // the Bonsai top tree refers back to cell roots with lower indices
+	}
 }
 
 // Bonsai builder: "Bonsai: Rapid Bounding Volume Hierarchy Generation using Mini Trees",
@@ -9034,8 +9928,10 @@ TEMPLATED void BVH<Float, Index>::BuildSIMDFinalize()
 	const Float tmin = tinybvh_max( tinybvh_max( tx1, ty1 ), tinybvh_max( tz1, Float( 0 ) ) ); \
 	const Float tmax = tinybvh_min( tinybvh_min( tx2, ty2 ), tinybvh_min( tz2, tfar ) );
 
-template <typename Layout, int W, bool posX, bool posY, bool posZ, typename Float, typename Index>
-int32_t tinybvh_wide_intersect( const typename Layout::CacheLine* data, Ray<Float, Index>& ray, const uint32_t* opmap, const uint32_t opmapN )
+// FILTER: with the filter hook and ray flags of 'bvh'.
+template <typename Layout, int W, bool posX, bool posY, bool posZ, bool FILTER = false, typename Float, typename Index>
+int32_t tinybvh_wide_intersect( const typename Layout::CacheLine* data, Ray<Float, Index>& ray, const uint32_t* opmap, const uint32_t opmapN,
+	const BVHBase<Float, Index>* bvh = 0 )
 {
 	using Node = typename Layout::BVHNode;
 	using Leaf = typename Layout::BVHTriLeaf;
@@ -9093,7 +9989,21 @@ int32_t tinybvh_wide_intersect( const typename Layout::CacheLine* data, Ray<Floa
 			do { if (!stackPtr) return (int32_t)steps; nodeIdx = nodeStack[--stackPtr]; } while (distStack[stackPtr] > tcur);
 		}
 		const Leaf* leaf = (const Leaf*)(data + (nodeIdx & 0x1fffffff));
-		for (uint32_t i = 0; i < Leaf::PRIMS; i++)
+		if constexpr (FILTER)
+		{
+			// all hits of the leaf first, then culling, the opacity map and the hook in ascending t
+			Float t[Leaf::PRIMS], u[Leaf::PRIMS], v[Leaf::PRIMS], det[Leaf::PRIMS];
+			uint32_t lanes = 0;
+			for (uint32_t i = 0; i < Leaf::PRIMS; i++) if (leaf->Hit( i, ray, tcur, t[i], u[i], v[i], det[i] )) lanes |= 1u << i;
+			const int32_t lane = lanes ? tinybvh_leaf_accept<false>( *bvh, ray, lanes, t, u, v, det, leaf->primIdx ) : -1;
+			if (lane >= 0)
+			{
+				ray.hit.t = tcur = t[lane], ray.hit.u = u[lane], ray.hit.v = v[lane];
+				ray.SetHitPrim( leaf->primIdx[lane] );
+				if (ray.mask & RAY_FLAG_FIRST_HIT) return (int32_t)steps;
+			}
+		}
+		else for (uint32_t i = 0; i < Leaf::PRIMS; i++)
 		{
 			Float t, u, v;
 			if (!leaf->Intersect( i, ray, tcur, t, u, v, opmap, opmapN )) continue;
@@ -9104,8 +10014,9 @@ int32_t tinybvh_wide_intersect( const typename Layout::CacheLine* data, Ray<Floa
 	}
 }
 
-template <typename Layout, int W, bool posX, bool posY, bool posZ, typename Float, typename Index>
-bool tinybvh_wide_occluded( const typename Layout::CacheLine* data, const Ray<Float, Index>& ray, const uint32_t* opmap, const uint32_t opmapN )
+template <typename Layout, int W, bool posX, bool posY, bool posZ, bool FILTER = false, typename Float, typename Index>
+bool tinybvh_wide_occluded( const typename Layout::CacheLine* data, const Ray<Float, Index>& ray, const uint32_t* opmap, const uint32_t opmapN,
+	const BVHBase<Float, Index>* bvh = 0 )
 {
 	using Node = typename Layout::BVHNode;
 	using Leaf = typename Layout::BVHTriLeaf;
@@ -9132,7 +10043,14 @@ bool tinybvh_wide_occluded( const typename Layout::CacheLine* data, const Ray<Fl
 			nodeIdx = nodeStack[--stackPtr];
 		}
 		const Leaf* leaf = (const Leaf*)(data + (nodeIdx & 0x1fffffff));
-		for (uint32_t i = 0; i < Leaf::PRIMS; i++)
+		if constexpr (FILTER)
+		{
+			Float t[Leaf::PRIMS], u[Leaf::PRIMS], v[Leaf::PRIMS], det[Leaf::PRIMS];
+			uint32_t lanes = 0;
+			for (uint32_t i = 0; i < Leaf::PRIMS; i++) if (leaf->Hit( i, ray, ray.hit.t, t[i], u[i], v[i], det[i] )) lanes |= 1u << i;
+			if (lanes && tinybvh_leaf_accept<true>( *bvh, ray, lanes, t, u, v, det, leaf->primIdx ) >= 0) return true;
+		}
+		else for (uint32_t i = 0; i < Leaf::PRIMS; i++)
 		{
 			Float t, u, v;
 			if (leaf->Intersect( i, ray, ray.hit.t, t, u, v, opmap, opmapN )) return true;
@@ -9159,6 +10077,22 @@ TEMPLATED PER_OCTANT int32_t BVH8_CPU<Float, Index>::IntersectOctant( Ray& ray )
 TEMPLATED PER_OCTANT bool BVH8_CPU<Float, Index>::IsOccludedOctant( const Ray& ray ) const
 {
 	return tinybvh_wide_occluded<BVH8_CPU, 8, posX, posY, posZ>( bvh8Data, ray, opmap, opmapN );
+}
+TEMPLATED PER_OCTANT int32_t BVH4_CPU<Float, Index>::IntersectOctantFiltered( Ray& ray ) const
+{
+	return tinybvh_wide_intersect<BVH4_CPU, 4, posX, posY, posZ, true>( bvh4Data, ray, opmap, opmapN, this );
+}
+TEMPLATED PER_OCTANT bool BVH4_CPU<Float, Index>::IsOccludedOctantFiltered( const Ray& ray ) const
+{
+	return tinybvh_wide_occluded<BVH4_CPU, 4, posX, posY, posZ, true>( bvh4Data, ray, opmap, opmapN, this );
+}
+TEMPLATED PER_OCTANT int32_t BVH8_CPU<Float, Index>::IntersectOctantFiltered( Ray& ray ) const
+{
+	return tinybvh_wide_intersect<BVH8_CPU, 8, posX, posY, posZ, true>( bvh8Data, ray, opmap, opmapN, this );
+}
+TEMPLATED PER_OCTANT bool BVH8_CPU<Float, Index>::IsOccludedOctantFiltered( const Ray& ray ) const
+{
+	return tinybvh_wide_occluded<BVH8_CPU, 8, posX, posY, posZ, true>( bvh8Data, ray, opmap, opmapN, this );
 }
 
 // BVH_Motion implementation
@@ -9567,6 +10501,9 @@ TEMPLATED PER_OCTANT int32_t BVH_Motion<Float, Index>::IntersectOctant( Ray& ray
 	return (int32_t)cost;
 }
 
+TEMPLATED void BVH_Motion<Float, Index>::IntersectBatch( Ray* rays, const uint32_t count, const uint32_t maxThreads ) const { tinybvh_intersect_batch( *this, rays, count, maxThreads ); }
+TEMPLATED void BVH_Motion<Float, Index>::IsOccludedBatch( const Ray* rays, const uint32_t count, bool* occluded, const uint32_t maxThreads ) const { tinybvh_occluded_batch( *this, rays, count, occluded, maxThreads ); }
+
 TEMPLATED bool BVH_Motion<Float, Index>::IsOccluded( const Ray& ray ) const
 {
 	VALIDATE_RAY( ray );
@@ -9872,6 +10809,29 @@ TEMPLATED template <typename V> bool BVHBase<Float, Index>::TriOccludes( const R
 	if (!TriHit( ray, v0, v1, v2, t, u, v )) return false;
 	// occluded, unless the opacity map says otherwise.
 	return !opmap || tinybvh_opmap_opaque( opmap, opmapN, triIdx, tinybvh_opmap_index( u, v, opmapN ) );
+}
+
+// TriAccepted: the triangle test, culling, the opacity map, then the filter hook.
+TEMPLATED template <typename V> bool BVHBase<Float, Index>::TriAccepted( const Ray& ray, const Index triIdx, const V& v0, const V& v1, const V& v2, Float& t, Float& u, Float& v ) const
+{
+	if (!TriHit( ray, v0, v1, v2, t, u, v )) return false;
+	const uint32_t flags = ray.mask;
+	if (flags & (RAY_FLAG_CULL_BACK | RAY_FLAG_CULL_FRONT))
+	{
+		// the facing as the Moeller-Trumbore test sees it, also under WATERTIGHT_TRITEST
+		const Vec3 p0 = v0, e1 = Vec3( v1 ) - p0, e2 = Vec3( v2 ) - p0;
+		if (tinybvh_culled( flags, tinybvh_dot( e1, tinybvh_cross( ray.D, e2 ) ) )) return false;
+	}
+	if (opmap && !tinybvh_opmap_opaque( opmap, opmapN, triIdx, tinybvh_opmap_index( u, v, opmapN ) )) return false;
+	return !filter || (flags & RAY_FLAG_OPAQUE) || filter( ray, triIdx, t, u, v, filterData );
+}
+TEMPLATED template <typename V> bool BVHBase<Float, Index>::IntersectTriFiltered( Ray& ray, const Index triIdx, const V& v0, const V& v1, const V& v2 ) const
+{
+	Float t, u, v;
+	if (!TriAccepted( ray, triIdx, v0, v1, v2, t, u, v )) return false;
+	ray.hit.t = t, ray.hit.u = u, ray.hit.v = v;
+	ray.SetHitPrim( triIdx );
+	return true;
 }
 
 // PrecomputeTriangle (helper), transforms a triangle to the format used in:
@@ -10357,6 +11317,9 @@ int32_t VoxelSet::Intersect( Ray& ray ) const
 	}
 	return 0;
 }
+
+void VoxelSet::IntersectBatch( Ray* rays, const uint32_t count, const uint32_t maxThreads ) const { tinybvh_intersect_batch( *this, rays, count, maxThreads ); }
+void VoxelSet::IsOccludedBatch( const Ray* rays, const uint32_t count, bool* occluded, const uint32_t maxThreads ) const { tinybvh_occluded_batch( *this, rays, count, occluded, maxThreads ); }
 
 bool VoxelSet::IsOccluded( const Ray& ray ) const
 {
@@ -10978,6 +11941,8 @@ template <bool ANY> int32_t BVH_Hair::Traverse( Ray& ray ) const
 
 int32_t BVH_Hair::Intersect( Ray& ray ) const { return Traverse<false>( ray ); }
 bool BVH_Hair::IsOccluded( const Ray& ray ) const { Ray r = ray; return Traverse<true>( r ) != 0; }
+void BVH_Hair::IntersectBatch( Ray* rays, const uint32_t count, const uint32_t maxThreads ) const { tinybvh_intersect_batch( *this, rays, count, maxThreads ); }
+void BVH_Hair::IsOccludedBatch( const Ray* rays, const uint32_t count, bool* occluded, const uint32_t maxThreads ) const { tinybvh_occluded_batch( *this, rays, count, occluded, maxThreads ); }
 
 TEMPLATED int32_t BVH_Hair::Intersect( impl::Ray<Float, Index>& ) const
 {
