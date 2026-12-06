@@ -3,7 +3,7 @@ This is the **development branch** of TinyBVH. Please submit your PRs here.
 
 # TinyBVH
 
-High-performance header-only BVH construction and traversal library, written in C++14 / "Sane C++" (or "C with classes"), with C++17 for threading. A C API is also provided. **This library has no dependencies.**
+High-performance header-only BVH construction and traversal library, written in C++14 / "Sane C++" (or "C with classes"), with C++17 for threading. A C API is also provided. **This library has no dependencies.** s
 
 Current version: **1.9.3**.
 
