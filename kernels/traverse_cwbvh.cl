@@ -147,6 +147,11 @@ inline float fmax_fmax( const float a, const float b, const float c )
 #define TRI_STRIDE 3
 #endif
 
+#include "traverse_filter.cl"
+#if defined( CWBVH_COMPRESSED_TRIS ) && defined( TINYBVH_CULLING )
+#error "RAY_FLAG_CULL_BACK / RAY_FLAG_CULL_FRONT: CWBVH_COMPRESSED_TRIS triangles do not keep their facing"
+#endif
+
 #if CWBVH_LDS && CWBVH_GSTACK // x and y in two planes: consecutive lanes hit consecutive banks
 #define CW_POP(X) { const uint s_ = (--stackPtr) * CWBVH_WG + get_local_id( 0 ); X = (uint2)( lstack[s_], lstack[s_ + CWBVH_STACK * CWBVH_WG] ); }
 #define CW_PUSH(X) { const uint s_ = (stackPtr++) * CWBVH_WG + get_local_id( 0 ); lstack[s_] = (X).x, lstack[s_ + CWBVH_STACK * CWBVH_WG] = (X).y; }
@@ -211,9 +216,9 @@ inline float4 unpack_q8x4( const uint w )
 // cwbvh kernel - based on CUDA code by AlanWBFT https://github.com/AlanIWBFT
 
 #ifdef SIMD_AABBTEST
-float4 traverse_cwbvh( global const float4* cwbvhNodes, global const float4* cwbvhTris, const float4 O, const float4 D, const float4 rD, const float t CWBVH_LSTACK_PARAM )
+float4 traverse_cwbvh( global const float4* cwbvhNodes, global const float4* cwbvhTris, const float4 O, const float4 D, const float4 rD, const float t CWBVH_LSTACK_PARAM TINYBVH_FILTER_PARAMS )
 #else
-float4 traverse_cwbvh( global const float4* cwbvhNodes, global const float4* cwbvhTris, const float3 O, const float3 D, const float3 rD, const float t CWBVH_LSTACK_PARAM )
+float4 traverse_cwbvh( global const float4* cwbvhNodes, global const float4* cwbvhTris, const float3 O, const float3 D, const float3 rD, const float t CWBVH_LSTACK_PARAM TINYBVH_FILTER_PARAMS )
 #endif
 {
 	// prepare traversal
@@ -439,9 +444,12 @@ float4 traverse_cwbvh( global const float4* cwbvhNodes, global const float4* cwb
 			const float3or4 I = O + d * D;
 			const float u = T0.x * I.x + T0.y * I.y + T0.z * I.z + T0.w;
 			const float v = T1.x * I.x + T1.y * I.y + T1.z * I.z + T1.w;
-			if (!(u >= 0 && v >= 0 && u + v < 1)) continue;
+			if (!(u >= 0 && v >= 0 && u + v < 1 TINYBVH_AND_ACCEPT( O, D, as_uint( cwbvhTris[triAddr + 3].w ), d, u, v ))) continue;
 			uv = (float2)(u, v), tmax = d;
 			hitAddr = as_uint( cwbvhTris[triAddr + 3].w );
+		#ifdef TINYBVH_FIRST_HIT
+			break; // RAY_FLAG_FIRST_HIT: the first accepted hit ends the query
+		#endif
 		#else
 			// Moeller-Trumbore, iquilezles.org version. Tris are stored as 3x16 bytes:
 			// two edges plus vertex 0, whose w holds the original primitive index.
@@ -461,18 +469,30 @@ float4 traverse_cwbvh( global const float4* cwbvhNodes, global const float4* cwb
 			const float v = f * dot( D.xyz, q );
 		#if CWBVH_TRI_BRANCHLESS
 			const float d = f * dot( e1, q );
-			const bool valid = u >= 0 && v >= 0 && u + v <= 1 && d > 0 && d < tmax;
+			bool valid = u >= 0 && v >= 0 && u + v <= 1 && d > 0 && d < tmax TINYBVH_AND_FACING( a );
+		#ifdef TINYBVH_HOOK
+			if (valid) valid = TINYBVH_ACCEPT( O, D, as_uint( v0.w ), d, u, v );
+		#endif
 			uv = valid ? (float2)(u, v) : uv, tmax = valid ? d : tmax;
 			hitAddr = valid ? as_uint( v0.w ) : hitAddr;
+		#ifdef TINYBVH_FIRST_HIT
+			if (valid) break; // RAY_FLAG_FIRST_HIT: the first accepted hit ends the query
+		#endif
 		#else
-			if (!(u >= 0 && v >= 0 && u + v <= 1)) continue;
+			if (!(u >= 0 && v >= 0 && u + v <= 1 TINYBVH_AND_FACING( a ))) continue;
 			const float d = f * dot( e1, q );
-			if (!(d > 0 && d < tmax)) continue;
+			if (!(d > 0 && d < tmax TINYBVH_AND_ACCEPT( O, D, as_uint( v0.w ), d, u, v ))) continue;
 			uv = (float2)(u, v), tmax = d;
 			hitAddr = as_uint( v0.w );
+		#ifdef TINYBVH_FIRST_HIT
+			break; // RAY_FLAG_FIRST_HIT: the first accepted hit ends the query
+		#endif
 		#endif
 		#endif
 		}
+	#ifdef TINYBVH_FIRST_HIT
+		if (tmax < t) break; // an accepted hit shortened the ray
+	#endif
 	#if CWBVH_IFIF != 1
 		if (ngroup.y <= 0x00FFFFFF)
 		{
@@ -494,9 +514,9 @@ float4 traverse_cwbvh( global const float4* cwbvhNodes, global const float4* cwb
 }
 
 #ifdef SIMD_AABBTEST
-bool isoccluded_cwbvh( global const float4* cwbvhNodes, global const float4* cwbvhTris, const float4 O, const float4 D, const float4 rD, const float t CWBVH_LSTACK_PARAM )
+bool isoccluded_cwbvh( global const float4* cwbvhNodes, global const float4* cwbvhTris, const float4 O, const float4 D, const float4 rD, const float t CWBVH_LSTACK_PARAM TINYBVH_FILTER_PARAMS )
 #else
-bool isoccluded_cwbvh( global const float4* cwbvhNodes, global const float4* cwbvhTris, const float3 O, const float3 D, const float3 rD, const float t CWBVH_LSTACK_PARAM )
+bool isoccluded_cwbvh( global const float4* cwbvhNodes, global const float4* cwbvhTris, const float3 O, const float3 D, const float3 rD, const float t CWBVH_LSTACK_PARAM TINYBVH_FILTER_PARAMS )
 #endif
 {
 	// prepare traversal
@@ -685,7 +705,7 @@ bool isoccluded_cwbvh( global const float4* cwbvhNodes, global const float4* cwb
 			const float3or4 I = O + d * D;
 			const float u = T0.x * I.x + T0.y * I.y + T0.z * I.z + T0.w;
 			const float v = T1.x * I.x + T1.y * I.y + T1.z * I.z + T1.w;
-			if (u >= 0 && v >= 0 && u + v < 1) return true;
+			if (u >= 0 && v >= 0 && u + v < 1 TINYBVH_AND_ACCEPT( O, D, as_uint( cwbvhTris[triAddr + 3].w ), d, u, v )) return true;
 		#else
 			// Moeller-Trumbore, iquilezles.org version. Tris are stored as 3x16 bytes:
 			// two edges plus vertex 0, whose w holds the original primitive index.
@@ -699,9 +719,9 @@ bool isoccluded_cwbvh( global const float4* cwbvhNodes, global const float4* cwb
 			const float u = f * dot( s, r );
 			const float3 q = cross( s, e2 );
 			const float v = f * dot( D.xyz, q );
-			if (!(u >= 0 && v >= 0 && u + v <= 1)) continue;
+			if (!(u >= 0 && v >= 0 && u + v <= 1 TINYBVH_AND_FACING( a ))) continue;
 			const float d = f * dot( e1, q );
-			if (d > 0 && d < tmax) return true;
+			if (d > 0 && d < tmax TINYBVH_AND_ACCEPT( O, D, as_uint( cwbvhTris[triAddr + 2].w ), d, u, v )) return true;
 		#endif
 		}
 		if (ngroup.y <= 0x00FFFFFF)
@@ -722,7 +742,7 @@ bool isoccluded_cwbvh( global const float4* cwbvhNodes, global const float4* cwb
 	return false; // no occlusion found.
 }
 
-void kernel batch_cwbvh( global const float4* cwbvhNodes, global const float4* cwbvhTris, global struct Ray* rayData )
+void kernel batch_cwbvh( global const float4* cwbvhNodes, global const float4* cwbvhTris, global struct Ray* rayData TINYBVH_FILTER_KERNEL_PARAMS )
 {
 	CWBVH_LSTACK_DECL
 	// initialize ray
@@ -732,18 +752,18 @@ void kernel batch_cwbvh( global const float4* cwbvhNodes, global const float4* c
 	float4 D4 = rayData[threadId].D; D4.w = 0;
 	float4 rD4 = rayData[threadId].rD; rD4.w = 1;
 	float tmax = rayData[threadId].hit.x;
-	float4 hit = traverse_cwbvh( cwbvhNodes, cwbvhTris, O4, D4, rD4, tmax CWBVH_LSTACK_ARG );
+	float4 hit = traverse_cwbvh( cwbvhNodes, cwbvhTris, O4, D4, rD4, tmax CWBVH_LSTACK_ARG TINYBVH_FILTER_KERNEL_ARGS );
 #else
 	const float4 O4 = rayData[threadId].O;
 	const float4 D4 = rayData[threadId].D;
 	const float4 rD4 = rayData[threadId].rD;
 	float tmax = rayData[threadId].hit.x;
-	float4 hit = traverse_cwbvh( cwbvhNodes, cwbvhTris, O4.xyz, D4.xyz, rD4.xyz, tmax CWBVH_LSTACK_ARG );
+	float4 hit = traverse_cwbvh( cwbvhNodes, cwbvhTris, O4.xyz, D4.xyz, rD4.xyz, tmax CWBVH_LSTACK_ARG TINYBVH_FILTER_KERNEL_ARGS );
 #endif
 	rayData[threadId].hit = hit;
 }
 
-void kernel batch_cwbvh_any( global const float4* cwbvhNodes, global const float4* cwbvhTris, global struct Ray* rayData )
+void kernel batch_cwbvh_any( global const float4* cwbvhNodes, global const float4* cwbvhTris, global struct Ray* rayData TINYBVH_FILTER_KERNEL_PARAMS )
 {
 	CWBVH_LSTACK_DECL
 	// initialize ray
@@ -760,41 +780,44 @@ void kernel batch_cwbvh_any( global const float4* cwbvhNodes, global const float
 	const float tmax = rayData[threadId].hit.x;
 	float4 hit = 0;
 #ifdef SIMD_AABBTEST
-	if (isoccluded_cwbvh( cwbvhNodes, cwbvhTris, O4, D4, rD4, tmax CWBVH_LSTACK_ARG )) hit.w = 1;
+	if (isoccluded_cwbvh( cwbvhNodes, cwbvhTris, O4, D4, rD4, tmax CWBVH_LSTACK_ARG TINYBVH_FILTER_KERNEL_ARGS )) hit.w = 1;
 #else
-	if (isoccluded_cwbvh( cwbvhNodes, cwbvhTris, O4.xyz, D4.xyz, rD4.xyz, tmax CWBVH_LSTACK_ARG )) hit.w = 1;
+	if (isoccluded_cwbvh( cwbvhNodes, cwbvhTris, O4.xyz, D4.xyz, rD4.xyz, tmax CWBVH_LSTACK_ARG TINYBVH_FILTER_KERNEL_ARGS )) hit.w = 1;
 #endif
 	rayData[threadId].hit = hit;
 }
 
-void kernel batch_cwbvh_packed( global const float4* cwbvhNodes, global const float4* cwbvhTris, const global float4* rays, global float4* hits )
+void kernel batch_cwbvh_packed( global const float4* cwbvhNodes, global const float4* cwbvhTris, const global float4* rays, global float4* hits TINYBVH_FILTER_KERNEL_PARAMS )
 {
 	CWBVH_LSTACK_DECL
 	const unsigned threadId = get_global_id( 0 );
 	const float4 O = rays[threadId * 2], D = rays[threadId * 2 + 1];
 	const float3 rD = safe_rcp3( D.xyz );
 #ifdef SIMD_AABBTEST
-	hits[threadId] = traverse_cwbvh( cwbvhNodes, cwbvhTris, (float4)( O.xyz, 1 ), (float4)( D.xyz, 0 ), (float4)( rD, 1 ), O.w CWBVH_LSTACK_ARG );
+	hits[threadId] = traverse_cwbvh( cwbvhNodes, cwbvhTris, (float4)( O.xyz, 1 ), (float4)( D.xyz, 0 ), (float4)( rD, 1 ), O.w CWBVH_LSTACK_ARG TINYBVH_FILTER_KERNEL_ARGS );
 #else
-	hits[threadId] = traverse_cwbvh( cwbvhNodes, cwbvhTris, O.xyz, D.xyz, rD, O.w CWBVH_LSTACK_ARG );
+	hits[threadId] = traverse_cwbvh( cwbvhNodes, cwbvhTris, O.xyz, D.xyz, rD, O.w CWBVH_LSTACK_ARG TINYBVH_FILTER_KERNEL_ARGS );
 #endif
 }
 
-void kernel batch_cwbvh_any_packed( global const float4* cwbvhNodes, global const float4* cwbvhTris, const global float4* rays, global uint* occluded )
+#ifndef OCCLUDED_T
+#define OCCLUDED_T uint // the packed any-hit output; tiny_bvh_ocl.h compiles these kernels with uchar
+#endif
+void kernel batch_cwbvh_any_packed( global const float4* cwbvhNodes, global const float4* cwbvhTris, const global float4* rays, global OCCLUDED_T* occluded TINYBVH_FILTER_KERNEL_PARAMS )
 {
 	CWBVH_LSTACK_DECL
 	const unsigned threadId = get_global_id( 0 );
 	const float4 O = rays[threadId * 2], D = rays[threadId * 2 + 1];
 	const float3 rD = safe_rcp3( D.xyz );
 #ifdef SIMD_AABBTEST
-	occluded[threadId] = isoccluded_cwbvh( cwbvhNodes, cwbvhTris, (float4)( O.xyz, 1 ), (float4)( D.xyz, 0 ), (float4)( rD, 1 ), O.w CWBVH_LSTACK_ARG ) ? 1 : 0;
+	occluded[threadId] = isoccluded_cwbvh( cwbvhNodes, cwbvhTris, (float4)( O.xyz, 1 ), (float4)( D.xyz, 0 ), (float4)( rD, 1 ), O.w CWBVH_LSTACK_ARG TINYBVH_FILTER_KERNEL_ARGS ) ? 1 : 0;
 #else
-	occluded[threadId] = isoccluded_cwbvh( cwbvhNodes, cwbvhTris, O.xyz, D.xyz, rD, O.w CWBVH_LSTACK_ARG ) ? 1 : 0;
+	occluded[threadId] = isoccluded_cwbvh( cwbvhNodes, cwbvhTris, O.xyz, D.xyz, rD, O.w CWBVH_LSTACK_ARG TINYBVH_FILTER_KERNEL_ARGS ) ? 1 : 0;
 #endif
 }
 
 // BVH8_CWBVH built with settings.autoOrient: r0..r2 are the top three rows of BVH8_CWBVH::orientation.
-void kernel batch_cwbvh_rotated_packed( global const float4* cwbvhNodes, global const float4* cwbvhTris, const global float4* rays, global float4* hits, const float4 r0, const float4 r1, const float4 r2 )
+void kernel batch_cwbvh_rotated_packed( global const float4* cwbvhNodes, global const float4* cwbvhTris, const global float4* rays, global float4* hits, const float4 r0, const float4 r1, const float4 r2 TINYBVH_FILTER_KERNEL_PARAMS )
 {
 	CWBVH_LSTACK_DECL
 	const unsigned threadId = get_global_id( 0 );
@@ -803,13 +826,13 @@ void kernel batch_cwbvh_rotated_packed( global const float4* cwbvhNodes, global 
 	const float3 D = (float3)( dot( r0.xyz, D4.xyz ), dot( r1.xyz, D4.xyz ), dot( r2.xyz, D4.xyz ) );
 	const float3 rD = safe_rcp3( D );
 #ifdef SIMD_AABBTEST
-	hits[threadId] = traverse_cwbvh( cwbvhNodes, cwbvhTris, (float4)( O, 1 ), (float4)( D, 0 ), (float4)( rD, 1 ), O4.w CWBVH_LSTACK_ARG );
+	hits[threadId] = traverse_cwbvh( cwbvhNodes, cwbvhTris, (float4)( O, 1 ), (float4)( D, 0 ), (float4)( rD, 1 ), O4.w CWBVH_LSTACK_ARG TINYBVH_FILTER_KERNEL_ARGS );
 #else
-	hits[threadId] = traverse_cwbvh( cwbvhNodes, cwbvhTris, O, D, rD, O4.w CWBVH_LSTACK_ARG );
+	hits[threadId] = traverse_cwbvh( cwbvhNodes, cwbvhTris, O, D, rD, O4.w CWBVH_LSTACK_ARG TINYBVH_FILTER_KERNEL_ARGS );
 #endif
 }
 
-void kernel batch_cwbvh_any_rotated_packed( global const float4* cwbvhNodes, global const float4* cwbvhTris, const global float4* rays, global uint* occluded, const float4 r0, const float4 r1, const float4 r2 )
+void kernel batch_cwbvh_any_rotated_packed( global const float4* cwbvhNodes, global const float4* cwbvhTris, const global float4* rays, global OCCLUDED_T* occluded, const float4 r0, const float4 r1, const float4 r2 TINYBVH_FILTER_KERNEL_PARAMS )
 {
 	CWBVH_LSTACK_DECL
 	const unsigned threadId = get_global_id( 0 );
@@ -818,8 +841,8 @@ void kernel batch_cwbvh_any_rotated_packed( global const float4* cwbvhNodes, glo
 	const float3 D = (float3)( dot( r0.xyz, D4.xyz ), dot( r1.xyz, D4.xyz ), dot( r2.xyz, D4.xyz ) );
 	const float3 rD = safe_rcp3( D );
 #ifdef SIMD_AABBTEST
-	occluded[threadId] = isoccluded_cwbvh( cwbvhNodes, cwbvhTris, (float4)( O, 1 ), (float4)( D, 0 ), (float4)( rD, 1 ), O4.w CWBVH_LSTACK_ARG ) ? 1 : 0;
+	occluded[threadId] = isoccluded_cwbvh( cwbvhNodes, cwbvhTris, (float4)( O, 1 ), (float4)( D, 0 ), (float4)( rD, 1 ), O4.w CWBVH_LSTACK_ARG TINYBVH_FILTER_KERNEL_ARGS ) ? 1 : 0;
 #else
-	occluded[threadId] = isoccluded_cwbvh( cwbvhNodes, cwbvhTris, O, D, rD, O4.w CWBVH_LSTACK_ARG ) ? 1 : 0;
+	occluded[threadId] = isoccluded_cwbvh( cwbvhNodes, cwbvhTris, O, D, rD, O4.w CWBVH_LSTACK_ARG TINYBVH_FILTER_KERNEL_ARGS ) ? 1 : 0;
 #endif
 }
