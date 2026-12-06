@@ -7,7 +7,7 @@
 //
 // Parts that can be left out: each layout except BVH, BVH_Hair included; VoxelSet; motion blur (BVH_Motion, moving
 // TLAS instances and Ray::time); presplitting, the full-sweep and H-PLOC builders, the optimizer
-// and BVH::MergeLeafs; the collision queries (BVH::IntersectSphere, BVH::IntersectCapsule);
+// and BVH::MergeLeafs; the collision queries (BVH::OverlapSphere, OverlapAABB, OverlapCapsule and the old names, ClosestPoint, SweepSphere);
 // threading (the built-in thread pool, and the job hooks in BVHContext); the x86 (SSE / AVX /
 // AVX2) and ARM (NEON) code; and the
 // templating on <Float, Index>, in which case the float / uint32_t code is emitted as plain,
@@ -1135,7 +1135,7 @@ static const ToggleInfo kToggles[T_COUNT] = {
 	{ "fullsweep", "Full-sweep builder (useFullSweep)", 0 },
 	{ "hploc", "H-PLOC builder (useHPLOC)", 0 },
 	{ "threading", "Threading (thread pool, job hooks)", 0 },
-	{ "physics", "Collision queries (sphere, capsule)", 0 },
+	{ "physics", "Collision queries (sphere, box, capsule, closest point, sweep)", 0 },
 	{ "x86", "x86 SIMD code (SSE, AVX, AVX2)", 0 },
 	{ "arm", "ARM NEON code", 0 },
 	{ "templates", "Templates (float and double precision)", 0 },
@@ -1776,9 +1776,11 @@ static const Rewrite kRewrites[] = {
 	{ "-presplitting", "// presplitting", 0, true },
 	// a guard that switches presplitting off for one build; matched after FoldFalse made the flag 'false'
 	{ "-presplitting", "ScopedFlag keep( settings.keepSplitting, true ), noPresplit( false, false );", "ScopedFlag keep( settings.keepSplitting, true );", false },
+	{ "-presplitting", "ScopedFlag noPresplit( false, false );", 0, false }, // BuildFromBounds (don-011)
 	// no motion blur: the ray loses its time, instances their second transform, the TLAS its flag
-	{ "-motion", "Ray( Vec3 origin, Vec3 direction, Float t = bvh_far<Float>, uint32_t rayMask = RAY_MASK_INTERSECT_ALL, float rayTime = 0 )",
-		"Ray( Vec3 origin, Vec3 direction, Float t = bvh_far<Float>, uint32_t rayMask = RAY_MASK_INTERSECT_ALL )", false },
+	// (the time argument stays, unnamed, so that rayFlags keeps its place)
+	{ "-motion", "Ray( Vec3 origin, Vec3 direction, Float t = bvh_far<Float>, uint32_t rayMask = RAY_MASK_INTERSECT_ALL, float rayTime = 0, uint32_t rayFlags = 0 )",
+		"Ray( Vec3 origin, Vec3 direction, Float t = bvh_far<Float>, uint32_t rayMask = RAY_MASK_INTERSECT_ALL, float /* time */ = 0, uint32_t rayFlags = 0 )", false },
 	{ "-motion", "time = rayTime;", 0, false },
 	{ "-motion", "// Motion blur: the ray's time in the shutter interval, in [0, 1]. Type is always float.", 0, true },
 	{ "-motion", "float time = 0;", 0, false },
@@ -2355,7 +2357,8 @@ static RemovalPlan PlanFor( const Options& o, std::string& log )
 		for (const char* m : { "InvTransformAt", "TransformAt", "SRTAt", "SRT", "srt", "Moves" }) plan.classMembers.insert( { "BLASInstance", m } );
 		for (const char* m : { "Matrix", "InverseMatrix" }) plan.classMembers.insert( { "SRT", m } ); // BLASInstance::SRT's, defined outside it
 	}
-	if (!o.on[T_PHYSICS]) for (const char* m : { "IntersectSphere", "IntersectCapsule" }) plan.members.insert( m );
+	if (!o.on[T_PHYSICS]) for (const char* m : { "IntersectSphere", "IntersectCapsule", "OverlapSphere", "OverlapAABB", "OverlapCapsule",
+		"OverlapSphereWalk", "OverlapAABBWalk", "OverlapCapsuleWalk", "OverlapWalk", "ClosestPoint", "SweepSphere" }) plan.members.insert( m );
 	// without threading, BVHContext loses its job hooks; the built-in pool and the threaded build
 	// paths go with ENABLE_THREADED_BUILDS
 	if (!o.on[T_THREADING]) for (const char* m : { "spawn", "barrier", "parallel_for" }) plan.classMembers.insert( { "BVHContext", m } );
