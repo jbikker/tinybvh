@@ -105,7 +105,7 @@ THE SOFTWARE.
 #define TINY_BVH_VERSION_SUB	3
 
 // Cached BVH file version - increases only when file layout changes.
-#define TINY_BVH_CACHE_VERSION	19305
+#define TINY_BVH_CACHE_VERSION	19306
 
 // Features
 #ifndef NO_DOUBLE_PRECISION_SUPPORT
@@ -302,10 +302,13 @@ __FILE__ "(" EMIT_COMPILER_WARNING_STRINGIFY1(__LINE__) "): " type ": "
 // Inlining.
 #if defined _MSC_VER
 #define TINYBVH_FORCEINLINE __forceinline
+#define TINYBVH_NOINLINE __declspec(noinline)
 #elif defined __GNUC__ || defined __clang__
 #define TINYBVH_FORCEINLINE __attribute__((always_inline)) inline
+#define TINYBVH_NOINLINE __attribute__((noinline))
 #else
 #define TINYBVH_FORCEINLINE inline
+#define TINYBVH_NOINLINE
 #endif
 
 // SSE/AVX/AVX2/NEON support.
