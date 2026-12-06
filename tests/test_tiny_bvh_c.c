@@ -378,6 +378,75 @@ static void test_bundle_bvh4( void )
 	tbvh_destroy( b8 ), tbvh_destroy( bvh ), test_free( bundle );
 }
 
+/* Batches: byte-identical to the per-ray calls on every CPU layout, for several thread caps; errors otherwise. */
+static void test_batch( void )
+{
+	const tbvh_geometry g = { soup, TRIS * 3, 0, NULL, 0 };
+	const tbvh_layout ls[] = { TBVH_LAYOUT_BVH, TBVH_LAYOUT_BVH4_CPU, TBVH_LAYOUT_BVH8_CPU, TBVH_LAYOUT_BVH_DOBB };
+	tbvh_ray* ref = (tbvh_ray*)test_alloc( 64, RAYS * sizeof( tbvh_ray ) );
+	tbvh_ray* b = (tbvh_ray*)test_alloc( 64, RAYS * sizeof( tbvh_ray ) );
+	uint8_t* occRef = (uint8_t*)malloc( RAYS ), * occ = (uint8_t*)malloc( RAYS );
+	for (int l = 0; l < (int)(sizeof( ls ) / sizeof( ls[0] )); l++)
+	{
+		if (!tbvh_layout_supported( ls[l] )) continue;
+		tbvh_bvh* bvh;
+		OK( tbvh_create( ls[l], NULL, &bvh ) );
+		OK( tbvh_build( bvh, &g, TBVH_QUALITY_DEFAULT ) );
+		memcpy( ref, rays, RAYS * sizeof( tbvh_ray ) );
+		for (int i = 0; i < RAYS; i++) tbvh_intersect( bvh, ref + i ), occRef[i] = (uint8_t)tbvh_is_occluded( bvh, rays + i );
+		for (uint32_t m = 0; m < 3; m++)
+		{
+			memcpy( b, rays, RAYS * sizeof( tbvh_ray ) );
+			CHECK( tbvh_intersect_batch( bvh, b, RAYS, m ) == 0, "layout %d batch: %s", (int)ls[l], tbvh_get_last_error() );
+			CHECK( memcmp( b, ref, RAYS * sizeof( tbvh_ray ) ) == 0, "layout %d batch differs, max_threads %u", (int)ls[l], m );
+			memset( occ, 2, RAYS );
+			CHECK( tbvh_is_occluded_batch( bvh, rays, RAYS, occ, m ) == 0, "layout %d occluded batch: %s", (int)ls[l], tbvh_get_last_error() );
+			CHECK( memcmp( occ, occRef, RAYS ) == 0, "layout %d occluded batch differs, max_threads %u", (int)ls[l], m );
+		}
+		CHECK( tbvh_intersect_batch( bvh, NULL, 0, 0 ) == 0, "layout %d: empty batch refused", (int)ls[l] );
+		CHECK( tbvh_intersect_batch( bvh, (tbvh_ray*)((char*)b + 16), 8, 0 ) == -TBVH_ERROR_INVALID_ARGUMENT, "unaligned batch accepted" );
+		CHECK( tbvh_is_occluded_batch( bvh, rays, 8, NULL, 0 ) == -TBVH_ERROR_INVALID_ARGUMENT, "null occluded accepted" );
+		CHECK( tbvh_intersect_batchd( bvh, (tbvh_rayd*)b, 1, 0 ) == -TBVH_ERROR_WRONG_PRECISION, "double batch on a float layout" );
+		tbvh_destroy( bvh );
+	}
+	if (tbvh_layout_supported( TBVH_LAYOUT_BVH_GPU ))
+	{
+		tbvh_bvh* gpu;
+		OK( tbvh_create( TBVH_LAYOUT_BVH_GPU, NULL, &gpu ) );
+		OK( tbvh_build( gpu, &g, TBVH_QUALITY_DEFAULT ) );
+		CHECK( tbvh_intersect_batch( gpu, b, 8, 0 ) == -TBVH_ERROR_UNSUPPORTED, "BVH_GPU batch accepted" );
+		tbvh_destroy( gpu );
+	}
+	if (tbvh_layout_supported( TBVH_LAYOUT_BVH_DOUBLE ))
+	{
+		double* dv = (double*)malloc( TRIS * 3 * 3 * sizeof( double ) );
+		for (int i = 0; i < TRIS * 3; i++) for (int a = 0; a < 3; a++) dv[i * 3 + a] = soup[i * 4 + a];
+		const tbvh_geometryd gd = { dv, TRIS * 3, 0, NULL, 0 };
+		tbvh_rayd* dr = (tbvh_rayd*)test_alloc( 64, RAYS * sizeof( tbvh_rayd ) );
+		tbvh_rayd* dref = (tbvh_rayd*)test_alloc( 64, RAYS * sizeof( tbvh_rayd ) );
+		tbvh_rayd* db = (tbvh_rayd*)test_alloc( 64, RAYS * sizeof( tbvh_rayd ) );
+		for (int i = 0; i < RAYS; i++) tbvh_rayd_init( dr + i, rays[i].O[0], rays[i].O[1], rays[i].O[2], rays[i].D[0], rays[i].D[1], rays[i].D[2], TBVH_DBL_FAR );
+		const tbvh_layout dls[] = { TBVH_LAYOUT_BVH_DOUBLE, TBVH_LAYOUT_BVH4_CPU_DOUBLE };
+		for (int l = 0; l < 2; l++)
+		{
+			tbvh_bvh* bvh;
+			OK( tbvh_create( dls[l], NULL, &bvh ) );
+			OK( tbvh_buildd( bvh, &gd, TBVH_QUALITY_DEFAULT ) );
+			memcpy( dref, dr, RAYS * sizeof( tbvh_rayd ) ), memcpy( db, dr, RAYS * sizeof( tbvh_rayd ) );
+			for (int i = 0; i < RAYS; i++) tbvh_intersectd( bvh, dref + i ), occRef[i] = (uint8_t)tbvh_is_occludedd( bvh, dr + i );
+			CHECK( tbvh_intersect_batchd( bvh, db, RAYS, 0 ) == 0, "double layout %d batch: %s", (int)dls[l], tbvh_get_last_error() );
+			CHECK( memcmp( db, dref, RAYS * sizeof( tbvh_rayd ) ) == 0, "double layout %d batch differs", (int)dls[l] );
+			memset( occ, 2, RAYS );
+			CHECK( tbvh_is_occluded_batchd( bvh, dr, RAYS, occ, 0 ) == 0, "double layout %d occluded batch: %s", (int)dls[l], tbvh_get_last_error() );
+			CHECK( memcmp( occ, occRef, RAYS ) == 0, "double layout %d occluded batch differs", (int)dls[l] );
+			CHECK( tbvh_intersect_batch( bvh, b, 1, 0 ) == -TBVH_ERROR_WRONG_PRECISION, "float batch on a double layout" );
+			tbvh_destroy( bvh );
+		}
+		test_free( dr ), test_free( dref ), test_free( db ), free( dv );
+	}
+	test_free( ref ), test_free( b ), free( occRef ), free( occ );
+}
+
 static void test_custom( void )
 {
 	for (int i = 0; i < 64; i++)
