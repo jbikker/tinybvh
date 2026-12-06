@@ -2,22 +2,27 @@
 // into capsules (two end spheres and their tangent cone) under a 4-wide BVH. The buffers come straight from its
 // read-only accessors and are traced by kernels/traverse_hair.cl, included by kernels/hairviewer.cl.
 //
-// The viewer shows white hair and a grey bunny body under the sky_15 skydome: one path per pixel per frame with
-// cosine-weighted diffuse bounces, jittered primary rays, accumulated while the camera stands still. Sky light
-// (HAIR_LIGHTING in kernels/hairviewer.cl):
-// - light 1, the interactive default: the hair is lit through its sky visibility, baked per hair piece at startup (a
-//   few seconds). Little noise from the first frames, but it converges to a slightly different image.
-// - light 0, the headless default: the bounce rays find the sky themselves; the reference image, slower to converge.
-// The first run writes BVH_Hair's own cache file (BVH_Hair::Save, cache/hair_*.hairbvh); later runs Load it. Delete
-// the file to rebuild. Research variants, hit checks and timing: tools/research/hairbench.cpp.
+// The viewer shows white hair and a grey bunny body on the Crater City landscape under the sky_15 skydome: one path
+// per pixel per frame with cosine-weighted diffuse bounces, jittered primary rays, accumulated while the camera stands
+// still. Sky light (HAIR_LIGHTING in kernels/hairviewer.cl):
+// - light 1: the hair is lit through its sky visibility, baked per hair piece (terrain and body block the sky). Little
+//   noise from the first frames, but it converges to a slightly different image.
+// - light 0: the bounce rays find the sky themselves; the reference image, slower to converge.
+// - light 2, the viewer's default: light 1 first, then light 0 from a fresh start, shown once it is the cleaner one.
+// The first run writes BVH_Hair's cache file (BVH_Hair::Save, cache/hair_*.hairbvh) and the baked visibility next to
+// it (*.vis); later runs load both. Delete them to rebuild. Research variants, hit checks and timing:
+// tools/research/hairbench.cpp. Terrain: "Crater City - Terrain" by artfromheath, CC-BY-4.0
+// (https://sketchfab.com/3d-models/crater-city-terrain-0bdacc08da824abda64701698dd5cdd1).
 //
-// Command line (no arguments: interactive viewer of the randomized bunny fur; WASD RF and the arrow keys move):
-//   [gpu <vendor>] [model <file>] [light <0|1>] [render] <hairx:k | hairc:k> ...: BVH_Hair, explicit or compact
-//       storage, at most k pieces per leaf (default hairx:2); models: TBHR .bin (pbrt's bunny fur), Cem Yuksel's .hair,
-//       the old strand .data files; light: as above (default 1 in the viewer, 0 for render); gpu: the OpenCL platform
-//       by vendor, e.g. AMD (default: the first one)
-//   [model ..] render <variant> <frames> [bounces [exposure [skylight [reference]]]]   headless, per view: frame time
-//       and convergence (RMSE against the last frame), and against <reference><view>.ppm if given; writes cache/render<view>.ppm
+// Command line (no arguments: interactive viewer of the randomized bunny fur; WASD RF and the arrow keys move, 1-3
+// pick a view, L the light mode):
+//   [gpu <vendor>] [model <file>] [light <0|1|2>] [terrain <0|1>] [render] <hairx:k | hairc:k> ...: BVH_Hair, explicit
+//       or compact storage, at most k pieces per leaf (default hairx:2); models: TBHR .bin (pbrt's bunny fur), Cem
+//       Yuksel's .hair, the old strand .data files; light: as above (default 2 in the viewer, 0 for render); terrain:
+//       the landscape (default 1 in the viewer, 0 for render); gpu: the OpenCL platform by vendor, e.g. AMD (default:
+//       the first one)
+//   [..] render <variant> <frames> [bounces [exposure [skylight [reference]]]]   headless, per view: frame time and
+//       convergence (RMSE against the last frame), and against <reference><view>.ppm if given; writes cache/render<view>.ppm
 
 #define FENSTER_APP_IMPLEMENTATION
 #define SCRWIDTH 1280
@@ -50,6 +55,15 @@ static View views[] = { // bunny fur; other models get views from their bounds
 	{ bvhvec4( -24.0f, 9.0f, 0.5f, 0 ), bvhvec4( 1.0f, -0.05f, 0, 0 ) }, // grazing, along the bunny's side
 };
 constexpr int viewCount = sizeof( views ) / sizeof( View );
+// The bunny on the landscape: the terrain spot that lands under its feet, the terrain's scale, and views
+static const bvhvec3 terrainSpot( 14.9f, 14.19f, 12.0f ); // a flat spot near the middle: the edges stay out of view
+static const float terrainScale = 3.0f;
+static const View terrainViews[viewCount] = {
+	{ bvhvec4( -14.0f, 8.0f, 40.0f, 0 ), bvhvec4( 14.0f, -2.5f, -40.0f, 0 ) }, // low and wide: the bunny in the snow, hills behind
+	// close-up and grazing as above
+	{ bvhvec4( -1.0f, 9.0f, 9.0f, 0 ), bvhvec4( 0.08f, -2.0f, -10.0f, 0 ) },
+	{ bvhvec4( -24.0f, 9.0f, 0.5f, 0 ), bvhvec4( 1.0f, -0.05f, 0, 0 ) },
+};
 struct RenderData { bvhvec4 eye, view, p0, p1, p2; } rd;
 
 // Camera pyramid from eye and view direction
@@ -66,14 +80,20 @@ static std::vector<bvhvec4> bezier;
 static uint32_t curveCount = 0;
 static BVH_Hair hair; // the buffers below point into it
 static Buffer* hairNodes = 0, * hairPieces = 0, * hairCurves = 0;
-static Kernel* render = 0;
 
-// Bunny body (triangles in leaf order, 4-wide nodes), skydome, frame buffers
+// Bunny body and terrain (triangles in leaf order, 4-wide nodes), skydome, frame buffers
 static std::vector<bvhvec4> meshSoup; // 3 vertices per triangle
-static Buffer* meshNodes = 0, * meshTris = 0, * skyBuf = 0, * irrBuf = 0, * visBuf = 0, * pixels = 0, * accum = 0;
+static Buffer* meshNodes = 0, * meshTris = 0, * skyBuf = 0, * irrBuf = 0, * visBuf = 0;
 static int skyW = 0, skyH = 0;
-static int lighting = -1; // HAIR_LIGHTING in kernels/hairviewer.cl: 0 sky rays, 1 baked hair visibility; -1: the default
-static uint32_t frame = 0;
+static int lighting = -1; // 0: sky rays, 1: baked hair visibility (HAIR_LIGHTING in kernels/hairviewer.cl), 2: hybrid; -1: the default
+static int terrain = -1; // 1: the bunny on the Crater City landscape; -1: the default
+static Kernel* renderKernel[2] = {}; // Render with HAIR_LIGHTING 0 and 1
+static Buffer* accum[2] = {}, * pixels[2] = {}; // per HAIR_LIGHTING
+static std::string hairCache; // BVH_Hair's cache file; the baked visibility is cached next to it
+static uint32_t frame = 0; // frames since the last restart (light 2: both phases)
+// light 2: light 1 for HYBRID_L1 frames, then light 0 from a fresh start while light 1's last image stays on screen;
+// after HYBRID_L0 frames light 0's error is below light 1's in all three views (lisa-001), and it fades in.
+constexpr uint32_t HYBRID_L1 = 64, HYBRID_L0 = 128, HYBRID_FADE = 16;
 static float exposure = 1.5f;
 static int bounces = 3; // diffuse bounces per path; the last one is a shadow ray to the sky
 static float skyLight = 2.5f; // scale on the sky as a light source (brighter hair); the visible sky is not scaled
@@ -101,6 +121,55 @@ void LoadBunnyFur( const char* file, const float scale )
 	meshSoup.resize( triCount * 3 );
 	for (uint32_t i = 0; i < triCount * 3; i++) meshSoup[i] = bvhvec4( V[idx[i]] * scale, 0 );
 	printf( "%s: %u curves, body %u triangles\n", file, curveCount, triCount );
+}
+
+// Terrain from a TBLB blob (tools/gltf2blob, read as LoadBlob in tiny_bvh_viewer.cpp): moved so that 'spot' lands
+// under the bunny's feet at the origin, then scaled. Each vertex gets the texture's albedo around it in its w, which
+// the kernel interpolates over the triangle (linear RGB 10:10:10, bits 30-31 = 01; the body keeps 0: grey).
+// "Crater City - Terrain" by artfromheath, CC-BY-4.0 (testdata/cratercity/license.txt).
+void LoadTerrain( const char* file, const bvhvec3 spot, const float scale )
+{
+	std::fstream s{ file, s.binary | s.in };
+	uint32_t hdr[6]; // magic "TBLB", version, triCount, materialCount, textureCount, texelCount
+	if (!s.read( (char*)hdr, sizeof( hdr ) ) || hdr[0] != 0x424c4254 || hdr[1] != 1) { printf( "%s: not a TBLB v1 blob\n", file ); exit( 1 ); }
+	struct Material { uint32_t color; int32_t texture; uint32_t flags; float opacity; };
+	struct Texture { uint32_t width, height, firstTexel, pad; };
+	const size_t first = meshSoup.size(), n = hdr[2];
+	meshSoup.resize( first + n * 3 );
+	std::vector<bvhvec2> uv( n * 3 );
+	std::vector<Material> mats( hdr[3] );
+	std::vector<Texture> texs( hdr[4] );
+	std::vector<uint32_t> texels( hdr[5] );
+	s.read( (char*)(meshSoup.data() + first), n * 48 ), s.read( (char*)uv.data(), n * 24 );
+	s.read( (char*)mats.data(), mats.size() * sizeof( Material ) ), s.read( (char*)texs.data(), texs.size() * sizeof( Texture ) );
+	s.read( (char*)texels.data(), texels.size() * 4 );
+	if (!s) { printf( "%s: truncated\n", file ); exit( 1 ); }
+	float lin[256]; // sRGB byte to linear
+	for (int i = 0; i < 256; i++) lin[i] = powf( i / 255.0f, 2.2f );
+	auto Linear = [&]( const uint32_t c ) { return bvhvec3( lin[(c >> 16) & 255], lin[(c >> 8) & 255], lin[c & 255] ); };
+	auto Bits = [&]( const float c ) { return (uint32_t)(tinybvh_clamp( c, 0.0f, 1.0f ) * 1023 + 0.5f); };
+	for (size_t t = 0; t < n; t++)
+	{
+		const Material& m = mats[tinybvh_as_uint( meshSoup[first + t * 3].w )];
+		for (int k = 0; k < 3; k++)
+		{
+			bvhvec3 albedo = Linear( m.color );
+			if (m.texture >= 0) // the mean of 3 x 3 texels around the vertex; the blob's v is 0 at the bottom (obj)
+			{
+				const Texture& tex = texs[m.texture];
+				const bvhvec2 q = uv[t * 3 + k];
+				const int x = (int)((q.x - floorf( q.x )) * tex.width), y = (int)((1 - (q.y - floorf( q.y ))) * tex.height);
+				bvhvec3 sum( 0 );
+				for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++)
+					sum += Linear( texels[tex.firstTexel + tinybvh_clamp( x + dx, 0, (int)tex.width - 1 ) + tinybvh_clamp( y + dy, 0, (int)tex.height - 1 ) * tex.width] );
+				albedo = albedo * sum * (1 / 9.0f);
+			}
+			const uint32_t packed = 0x40000000u | (Bits( albedo.x ) << 20) | (Bits( albedo.y ) << 10) | Bits( albedo.z );
+			bvhvec4& v = meshSoup[first + t * 3 + k];
+			v = bvhvec4( (bvhvec3( v ) - spot) * scale, tinybvh_as_float( packed ) );
+		}
+	}
+	printf( "%s: %zu triangles, albedo from a %u x %u texture\n", file, n, texs.empty() ? 0 : texs[0].width, texs.empty() ? 0 : texs[0].height );
 }
 
 // Skydome from the float cache of the foliage example's SkyDome (testdata/sky_15.hdr.bin): int width, int height,
@@ -248,25 +317,27 @@ static void SetBox4( Node4& n, const int i, const bvhvec3& bmin, const bvhvec3& 
 	n.xmin[i] = bmin.x, n.ymin[i] = bmin.y, n.zmin[i] = bmin.z, n.xmax[i] = bmax.x, n.ymax[i] = bmax.y, n.zmax[i] = bmax.z;
 }
 // Leaves of more than 16 triangles become nodes over groups.
-static uint32_t LeafRef4( std::vector<Node4>& out, const uint32_t first, const uint32_t count, const bvhvec3& bmin, const bvhvec3& bmax )
+static int meshDepth = 0; // levels of 4-wide nodes on the deepest path: the kernel's stack holds up to 3 per level
+static uint32_t LeafRef4( std::vector<Node4>& out, const uint32_t first, const uint32_t count, const bvhvec3& bmin, const bvhvec3& bmax, const int depth )
 {
+	meshDepth = tinybvh_max( meshDepth, depth );
 	if (count <= 16) return 0x80000000u | ((count - 1) << 27) | first;
 	const uint32_t slot = (uint32_t)out.size(), part = (count + 3) / 4;
 	out.push_back( {} );
 	uint32_t ref[4] = {}, at = first;
-	for (int i = 0; i < 4 && at < first + count; i++, at += part) ref[i] = LeafRef4( out, at, tinybvh_min( part, first + count - at ), bmin, bmax );
+	for (int i = 0; i < 4 && at < first + count; i++, at += part) ref[i] = LeafRef4( out, at, tinybvh_min( part, first + count - at ), bmin, bmax, depth + 1 );
 	Node4& n = out[slot];
 	for (int i = 0; i < 4; i++) SetBox4( n, i, bmin, bmax ), n.child[i] = ref[i];
 	return slot;
 }
-static uint32_t NodeRef4( std::vector<Node4>& out, const MBVH<4>& m, const uint32_t nodeIdx )
+static uint32_t NodeRef4( std::vector<Node4>& out, const MBVH<4>& m, const uint32_t nodeIdx, const int depth )
 {
 	const MBVH<4>::MBVHNode& n = m.mbvhNode[nodeIdx];
-	if (n.isLeaf()) return LeafRef4( out, n.firstTri, n.triCount, n.aabbMin, n.aabbMax );
+	if (n.isLeaf()) return LeafRef4( out, n.firstTri, n.triCount, n.aabbMin, n.aabbMax, depth );
 	const uint32_t slot = (uint32_t)out.size();
 	out.push_back( {} );
 	uint32_t ref[4] = {};
-	for (uint32_t i = 0; i < n.childCount; i++) ref[i] = NodeRef4( out, m, n.child[i] );
+	for (uint32_t i = 0; i < n.childCount; i++) ref[i] = NodeRef4( out, m, n.child[i], depth + 1 );
 	Node4& o = out[slot];
 	for (int i = 0; i < 4; i++)
 	{
@@ -283,19 +354,23 @@ void BuildMesh()
 		meshNodes = new Buffer( sizeof( Node4 ), new Node4[1] ), meshTris = new Buffer( 3 * sizeof( bvhvec4 ), new bvhvec4[3] );
 		return;
 	}
+	const auto t0 = std::chrono::high_resolution_clock::now();
 	BVH bvh;
 	bvh.Build( meshSoup.data(), (uint32_t)meshSoup.size() / 3 );
 	MBVH<4> m;
 	m.ConvertFrom( bvh );
 	static std::vector<Node4> out; // the buffers keep pointers to these
 	static std::vector<bvhvec4> tris;
-	out.clear(), NodeRef4( out, m, 0 );
+	out.clear(), NodeRef4( out, m, 0, 1 );
+	printf( "mesh BVH: %zu triangles, %.0f ms, depth %d\n", meshSoup.size() / 3, std::chrono::duration<float>( std::chrono::high_resolution_clock::now() - t0 ).count() * 1000, meshDepth );
 	tris.resize( bvh.idxCount * 3 );
 	for (uint32_t i = 0; i < bvh.idxCount; i++) for (int j = 0; j < 3; j++) tris[i * 3 + j] = meshSoup[bvh.primIdx[i] * 3 + j];
 	meshNodes = new Buffer( (uint32_t)(out.size() * sizeof( Node4 )), out.data() );
 	meshTris = new Buffer( (uint32_t)(tris.size() * sizeof( bvhvec4 )), tris.data() );
 	meshNodes->CopyToDevice(), meshTris->CopyToDevice();
 }
+
+void BakeVisibility( const char* defines );
 
 // BVH_Hair for the curves: Load from its cache file, or Build and Save; upload what its accessors give.
 // variant: hairx:k (explicit storage) or hairc:k (compact), k = maxLeafPieces 1..15.
@@ -311,13 +386,17 @@ void BuildHair( const char* variant )
 	for (size_t i = 0; i < bezier.size() * 4; i++) hash = (hash ^ w[i]) * 1099511628211ull;
 	char file[128];
 	snprintf( file, sizeof( file ), "cache/hair_%016llx_hair%c_%d.hairbvh", (unsigned long long)hash, form, k );
-	if (!hair.Load( file, bezier.data(), curveCount ))
+	hairCache = file;
+	const auto t0 = std::chrono::high_resolution_clock::now();
+	const bool loaded = hair.Load( file, bezier.data(), curveCount );
+	if (!loaded)
 	{
 		hair.Build( bezier.data(), curveCount );
 		std::error_code ec;
 		std::filesystem::create_directories( "cache", ec );
 		hair.Save( file );
 	}
+	printf( "BVH_Hair %s: %.2f s\n", loaded ? "loaded" : "built", std::chrono::duration<float>( std::chrono::high_resolution_clock::now() - t0 ).count() );
 	hairNodes = new Buffer( hair.usedNodes * (uint32_t)sizeof( BVH_Hair::Node ), (void*)hair.GetNodes() );
 	hairPieces = new Buffer( hair.PieceCount() * hair.PieceBytes(), (void*)hair.GetPieces() );
 	hairCurves = new Buffer( curveCount * 4 * (uint32_t)sizeof( bvhvec4 ), (void*)hair.GetCurves() );
@@ -325,34 +404,75 @@ void BuildHair( const char* variant )
 	printf( "BVH_Hair %s: %.2f pieces per curve, %.1f MB nodes + %.1f MB pieces\n", form == 'c' ? "compact" : "explicit",
 		(float)hair.PieceCount() / curveCount, hair.usedNodes * 112 / 1048576.0f, (float)hair.PieceCount() * hair.PieceBytes() / 1048576.0f );
 	char defines[320];
-	sprintf( defines, "#define HAIR_LIB 1\n#define HAIR_COMPACT %d\n#define HAIR_BOUNCES %d\n#define HAIR_SKYLIGHT %.3ff\n#define HAIR_LIGHTING %d\n"
-		"#define ROCAP_END_DUP 0\n", form == 'c' ? 1 : 0, bounces, skyLight, lighting );
-	render = new Kernel( "kernels/hairviewer.cl", "Render", defines );
-	if (lighting == 0) { visBuf = irrBuf; return; } // not read
-	// HAIR_LIGHTING 1: bake each piece's sky visibility, in batches of 1M pieces
-	const auto t0 = std::chrono::high_resolution_clock::now();
-	const uint32_t count = hair.PieceCount(), batch = 1 << 20;
-	visBuf = new Buffer( count * 4 );
-	static Kernel* bake = new Kernel( "kernels/hairviewer.cl", "Visibility", defines );
-	for (uint32_t first = 0; first < count; first += batch)
+	for (int light = 0; light < 2; light++) if (lighting == 2 || lighting == light)
 	{
-		const uint32_t n = tinybvh_min( batch, count - first );
-		bake->SetArguments( visBuf, first, n, hairNodes, hairPieces, hairCurves, meshNodes, meshTris, meshSoup.empty() ? 0 : 1 );
-		bake->Run( (size_t)((n + 63) & ~63u), (size_t)64 );
-		clFinish( Kernel::GetQueue() );
+		sprintf( defines, "#define HAIR_LIB 1\n#define HAIR_COMPACT %d\n#define HAIR_BOUNCES %d\n#define HAIR_SKYLIGHT %.3ff\n#define HAIR_LIGHTING %d\n"
+			"#define ROCAP_END_DUP 0\n", form == 'c' ? 1 : 0, bounces, skyLight, light );
+		renderKernel[light] = new Kernel( "kernels/hairviewer.cl", "Render", defines );
 	}
-	printf( "baked hair visibility: %u pieces, %.2f s\n", count, std::chrono::duration<float>( std::chrono::high_resolution_clock::now() - t0 ).count() );
+	if (lighting == 0) { visBuf = irrBuf; return; } // not read
+	BakeVisibility( defines );
 }
 
-// Render one sample per pixel into the accumulator (frame 0 restarts it) and the display pixels; returns the
-// kernel time in ms if timed.
-float RenderFrame( bool timed )
+// HAIR_LIGHTING 1: each hair piece's sky visibility (one uint per piece, in BVH_Hair's piece order), baked by the
+// Visibility kernel or read from its cache file next to BVH_Hair's. The file name holds a hash of the mesh (body and
+// terrain) and of the kernel sources, so a change to either bakes again.
+static uint64_t Fnv( const void* data, const size_t words, uint64_t hash = 14695981039346656037ull )
 {
-	render->SetArguments( accum, pixels, frame, hairNodes, hairPieces, hairCurves, meshNodes, meshTris, meshSoup.empty() ? 0 : 1,
-		skyBuf, skyW, skyH, exposure, rd.eye, rd.p0, rd.p1, rd.p2, irrBuf, visBuf );
+	for (size_t i = 0; i < words; i++) hash = (hash ^ ((const uint32_t*)data)[i]) * 1099511628211ull;
+	return hash;
+}
+void BakeVisibility( const char* defines )
+{
+	const auto t0 = std::chrono::high_resolution_clock::now();
+	uint64_t hash = 14695981039346656037ull;
+	for (const bvhvec4& v : meshSoup) hash = Fnv( &v, 3, hash ); // positions only: the albedo in w does not change the bake
+	for (const char* src : { "hairviewer.cl", "traverse_hair.cl", "rocap.cl", "tools.cl" })
+	{
+		std::ifstream f( std::string( "kernels/" ) + src, std::ios::binary );
+		std::string text( (std::istreambuf_iterator<char>( f )), std::istreambuf_iterator<char>() );
+		text.resize( (text.size() + 3) & ~(size_t)3 );
+		hash = Fnv( text.data(), text.size() / 4, hash );
+	}
+	const uint32_t count = hair.PieceCount();
+	static std::vector<uint32_t> vis; // the buffer points into it
+	vis.resize( count );
+	visBuf = new Buffer( count * 4, vis.data() );
+	char file[256];
+	snprintf( file, sizeof( file ), "%.*s_%016llx.vis", (int)hairCache.size() - 8, hairCache.c_str(), (unsigned long long)hash );
+	std::fstream in{ file, in.binary | in.in };
+	uint32_t n = 0;
+	if (in.read( (char*)&n, 4 ) && n == count && in.read( (char*)vis.data(), (size_t)count * 4 ))
+	{
+		visBuf->CopyToDevice();
+		printf( "hair visibility: %s, %.2f s\n", file, std::chrono::duration<float>( std::chrono::high_resolution_clock::now() - t0 ).count() );
+		return;
+	}
+	printf( "baking hair visibility for %u pieces (first run only)", count );
+	static Kernel* bake = new Kernel( "kernels/hairviewer.cl", "Visibility", defines );
+	for (uint32_t first = 0, batch = 1 << 20; first < count; first += batch)
+	{
+		const uint32_t m = tinybvh_min( batch, count - first );
+		bake->SetArguments( visBuf, first, m, hairNodes, hairPieces, hairCurves, meshNodes, meshTris, meshSoup.empty() ? 0 : 1 );
+		bake->Run( (size_t)((m + 63) & ~63u), (size_t)64 );
+		clFinish( Kernel::GetQueue() );
+		if ((first / batch) % 8 == 7) printf( "." );
+	}
+	printf( " %.2f s\n", std::chrono::duration<float>( std::chrono::high_resolution_clock::now() - t0 ).count() );
+	visBuf->CopyFromDevice();
+	std::fstream out{ file, out.binary | out.out };
+	out.write( (const char*)&count, 4 ), out.write( (const char*)vis.data(), (size_t)count * 4 );
+	if (!out) printf( "cannot write %s\n", file );
+}
+
+// Render one sample per pixel with HAIR_LIGHTING 'light' into its accumulator (f = 0 restarts it) and its pixels;
+// returns the kernel time in ms if timed.
+float RenderFrame( const int light, const uint32_t f, const bool timed )
+{
+	renderKernel[light]->SetArguments( accum[light], pixels[light], f, hairNodes, hairPieces, hairCurves, meshNodes, meshTris,
+		meshSoup.empty() ? 0 : 1, skyBuf, skyW, skyH, exposure, rd.eye, rd.p0, rd.p1, rd.p2, irrBuf, visBuf );
 	cl_event e;
-	render->Run2D( oclint2( SCRWIDTH, SCRHEIGHT ), 0, 0, timed ? &e : 0 );
-	frame++;
+	renderKernel[light]->Run2D( oclint2( SCRWIDTH, SCRHEIGHT ), 0, 0, timed ? &e : 0 );
 	if (!timed) return 0;
 	clWaitForEvents( 1, &e );
 	cl_ulong start, end;
@@ -360,6 +480,36 @@ float RenderFrame( bool timed )
 	clGetEventProfilingInfo( e, CL_PROFILING_COMMAND_END, sizeof( cl_ulong ), &end, 0 );
 	clReleaseEvent( e );
 	return (end - start) * 1e-6f;
+}
+
+// One frame in the current light mode (frame 0 restarts); returns the image to show, in host memory, if 'show'.
+const uint32_t* Frame( float& ms, const bool timed, const bool show = true )
+{
+	const uint32_t n = frame++;
+	if (lighting < 2 || n < HYBRID_L1)
+	{
+		const int light = lighting ? 1 : 0; // light 2 starts with light 1
+		ms = RenderFrame( light, n, timed );
+		if (!show && !(lighting == 2 && n == HYBRID_L1 - 1)) return 0;
+		pixels[light]->CopyFromDevice();
+		return (const uint32_t*)pixels[light]->GetHostPtr();
+	}
+	ms = RenderFrame( 0, n - HYBRID_L1, timed );
+	const uint32_t* still = (const uint32_t*)pixels[1]->GetHostPtr(); // light 1's last image
+	if (n < HYBRID_L1 + HYBRID_L0) return still;
+	if (!show) return 0;
+	pixels[0]->CopyFromDevice();
+	const uint32_t* pt = (const uint32_t*)pixels[0]->GetHostPtr();
+	const uint32_t a = (n - HYBRID_L1 - HYBRID_L0 + 1) * 256 / HYBRID_FADE; // light 0's share, of 256
+	if (a >= 256) return pt;
+	static std::vector<uint32_t> mix( SCRWIDTH * SCRHEIGHT );
+	for (int i = 0; i < SCRWIDTH * SCRHEIGHT; i++)
+	{
+		const uint32_t rb = ((still[i] & 0xff00ff) * (256 - a) + (pt[i] & 0xff00ff) * a) >> 8;
+		const uint32_t g = ((still[i] & 0xff00) * (256 - a) + (pt[i] & 0xff00) * a) >> 8;
+		mix[i] = (rb & 0xff00ff) | (g & 0xff00);
+	}
+	return mix.data();
 }
 
 // RMSE of two images (display values, 0..255, over the three channels)
@@ -374,14 +524,12 @@ static double RMSE( const uint32_t* a, const uint32_t* b )
 	return sqrt( e2 / (3.0 * SCRWIDTH * SCRHEIGHT) );
 }
 
-// Binary PPM: write the display pixels, or read one of the same size (false if there is none)
-void WritePPM( const char* name )
+// Binary PPM: write an image, or read one of the same size (false if there is none)
+void WritePPM( const char* name, const uint32_t* px )
 {
-	pixels->CopyFromDevice();
 	FILE* f = fopen( name, "wb" );
 	if (!f) { printf( "cannot write %s\n", name ); exit( 1 ); }
 	fprintf( f, "P6 %d %d 255\n", SCRWIDTH, SCRHEIGHT );
-	const uint32_t* px = (uint32_t*)pixels->GetHostPtr();
 	for (int i = 0; i < SCRWIDTH * SCRHEIGHT; i++) { const uint8_t c[3] = { (uint8_t)(px[i] >> 16), (uint8_t)(px[i] >> 8), (uint8_t)px[i] }; fwrite( c, 1, 3, f ); }
 	fclose( f );
 }
@@ -412,19 +560,19 @@ void RenderBench( const int frames, const char* reference )
 		std::vector<float> ms;
 		std::vector<std::vector<uint32_t>> snaps;
 		std::vector<int> at;
+		const uint32_t* last = 0;
 		for (int i = 1; i <= frames; i++)
 		{
-			ms.push_back( RenderFrame( true ) );
-			if ((i & (i - 1)) == 0 && i < frames) // powers of two
-			{
-				pixels->CopyFromDevice();
-				snaps.emplace_back( (uint32_t*)pixels->GetHostPtr(), (uint32_t*)pixels->GetHostPtr() + N ), at.push_back( i );
-			}
+			const bool snap = (i & (i - 1)) == 0 && i < frames; // powers of two
+			float t;
+			const uint32_t* px = Frame( t, true, snap || i == frames );
+			ms.push_back( t );
+			if (snap) snaps.emplace_back( px, px + N ), at.push_back( i );
+			if (i == frames) last = px;
 		}
 		char name[256];
 		snprintf( name, sizeof( name ), "cache/render%d.ppm", w );
-		WritePPM( name );
-		const uint32_t* last = (uint32_t*)pixels->GetHostPtr();
+		WritePPM( name, last );
 		std::sort( ms.begin(), ms.end() );
 		printf( "view %d: %d frames, median %.3f ms per frame (min %.3f); RMSE vs frame %d:", w, frames, ms[ms.size() / 2], ms[0], frames );
 		for (size_t s = 0; s < snaps.size(); s++) printf( " %d:%.2f", at[s], RMSE( snaps[s].data(), last ) );
@@ -451,22 +599,29 @@ void Init()
 	int argc = __argc;
 	char** argv = __argv;
 	const char* model = "./testdata/hair/bunnyfur_random.bin"; // the randomized "plush" bunny; "model testdata/hair/bunnyfur.bin" for pbrt's original
-	while (argc >= 3 && (!strcmp( argv[1], "model" ) || !strcmp( argv[1], "light" ) || !strcmp( argv[1], "gpu" )))
+	while (argc >= 3 && (!strcmp( argv[1], "model" ) || !strcmp( argv[1], "light" ) || !strcmp( argv[1], "gpu" ) || !strcmp( argv[1], "terrain" )))
 	{
 		if (argv[1][0] == 'm') model = argv[2];
-		else if (argv[1][0] == 'l') lighting = atoi( argv[2] ) == 1 ? 1 : 0;
+		else if (argv[1][0] == 'l') lighting = tinybvh_clamp( atoi( argv[2] ), 0, 2 );
+		else if (argv[1][0] == 't') terrain = atoi( argv[2] ) ? 1 : 0;
 		else Kernel::InitCL( argv[2] );
 		argc -= 2, argv += 2;
 	}
 	const bool headless = argc >= 4 && !strcmp( argv[1], "render" );
-	if (lighting < 0) lighting = headless ? 0 : 1; // the viewer: little noise early; render: the reference
-	printf( "light %d: %s\n", lighting, lighting ? "hair lit through its baked sky visibility" : "path-traced sky light" );
-	pixels = new Buffer( N * sizeof( uint32_t ), new uint32_t[N] );
-	accum = new Buffer( N * sizeof( bvhvec4 ), new bvhvec4[N] );
+	// the viewer: hybrid light on the landscape; render: the reference, the bunny alone, as earlier measurements
+	if (lighting < 0) lighting = headless ? 0 : 2;
+	if (terrain < 0) terrain = headless ? 0 : 1;
+	const char* mode[3] = { "path-traced sky light", "hair lit through its baked sky visibility", "hybrid: light 1, then light 0 once it is cleaner" };
+	printf( "light %d: %s\n", lighting, mode[lighting] );
+	for (int light = 0; light < 2; light++) if (lighting == 2 || lighting == light)
+		pixels[light] = new Buffer( N * sizeof( uint32_t ), new uint32_t[N] ), accum[light] = new Buffer( N * sizeof( bvhvec4 ), new bvhvec4[N] );
 	const size_t len = strlen( model );
+	const bool bunny = !(len > 5 && (!strcmp( model + len - 5, ".hair" ) || !strcmp( model + len - 5, ".data" )));
 	if (len > 5 && !strcmp( model + len - 5, ".hair" )) LoadYukselHair( model ), ViewsFromBounds();
 	else if (len > 5 && !strcmp( model + len - 5, ".data" )) LoadStrandFile( model ), ViewsFromBounds();
 	else LoadBunnyFur( model, 100.0f ); // object space is about 0.2 units across
+	if (terrain) LoadTerrain( "./testdata/cratercity/cratercity.blob", terrainSpot, terrainScale );
+	if (terrain && bunny) memcpy( views, terrainViews, sizeof( views ) );
 	LoadSky( "./testdata/sky_15.hdr.bin" );
 	BuildMesh();
 	if (headless && argc >= 5) bounces = tinybvh_max( 1, atoi( argv[4] ) );
@@ -504,11 +659,26 @@ bool UpdateCamera( float delta_time_s, fenster& f )
 // Application Tick
 void Tick( float delta_time_s, fenster& f, uint32_t* buf )
 {
-	// handle user input and update camera
+	// handle user input and update camera; 1-3: views; L: next light mode (if the viewer started in light 2)
+	static bool down[256] = {};
+	auto Pressed = [&]( int k ) { const bool p = f.keys[k] && !down[k]; down[k] = f.keys[k] != 0; return p; };
 	if (UpdateCamera( delta_time_s, f )) frame = 0; // restart the accumulation
-	RenderFrame( false );
-	pixels->CopyFromDevice();
-	memcpy( buf, pixels->GetHostPtr(), SCRWIDTH * SCRHEIGHT * sizeof( uint32_t ) );
+	for (int v = 0; v < viewCount; v++) if (Pressed( '1' + v )) SetView( views[v].eye, views[v].view ), frame = 0;
+	static const bool hybrid = lighting == 2;
+	if (Pressed( 'L' ) && hybrid) lighting = (lighting + 2) % 3, frame = 0; // 2, 1, 0, 2, ..
+	float ms;
+	memcpy( buf, Frame( ms, false ), SCRWIDTH * SCRHEIGHT * sizeof( uint32_t ) );
+	// help line in the window title, four times per second
+	static float sinceTitle = 1, avg = 0;
+	avg = avg > 0 ? 0.9f * avg + 0.1f * delta_time_s : delta_time_s;
+	if ((sinceTitle += delta_time_s) < 0.25f) return;
+	sinceTitle = 0;
+	const char* shown = lighting == 0 ? "path tracer" : lighting == 1 || frame <= HYBRID_L1 ? "baked sky visibility" :
+		frame <= HYBRID_L1 + HYBRID_L0 ? "baked sky visibility (path tracer converging)" : "path tracer";
+	char title[256];
+	snprintf( title, sizeof( title ), "TinyBVH hair | %s | frame %u | %.1f ms | WASD RF arrows: move, 1-3: views%s%s", shown, frame,
+		avg * 1000, hybrid ? ", L: light" : "", terrain ? " | Crater City terrain by artfromheath, CC-BY-4.0" : "" );
+	fenster_update_title( &f, title );
 }
 
 // Application Shutdown
