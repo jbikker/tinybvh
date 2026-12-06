@@ -504,7 +504,7 @@ struct Config
 	bool shadow;
 	Buffer* rays, * out;
 	uint32_t n;
-	std::vector<double> best; // per round, ms
+	std::vector<double> best = {}; // per round, ms
 };
 
 int main( int argc, char** argv )
