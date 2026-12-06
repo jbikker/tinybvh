@@ -2,6 +2,7 @@
 // leaves of 3 triangles, Save/Load (also into a built object), Refit, and small scenes.
 // Usage: tiny_bvh_dobb_layout_test [scene] - default ./testdata/cryteksponza.bin.
 
+#define _CRT_SECURE_NO_WARNINGS // fopen
 #define TINYBVH_IMPLEMENTATION
 #include "tiny_bvh.h"
 #include <cstdio>

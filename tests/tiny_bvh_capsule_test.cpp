@@ -8,6 +8,7 @@
 //
 // Usage: tiny_bvh_capsule_test [scene] - default ./testdata/cryteksponza.bin.
 
+#define _CRT_SECURE_NO_WARNINGS // fopen
 #define TINYBVH_IMPLEMENTATION
 #include "tiny_bvh.h"
 #include <cstdio>

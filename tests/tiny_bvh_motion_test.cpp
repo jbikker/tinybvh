@@ -8,6 +8,7 @@
 // Usage: tiny_bvh_motion_test [scene] - default ./testdata/cryteksponza.bin. Without a scene
 // file a procedural triangle soup is used, so the test also runs without the test data.
 
+#define _CRT_SECURE_NO_WARNINGS // fopen
 #define TINYBVH_IMPLEMENTATION
 #include "tiny_bvh.h"
 #include <cstdio>
