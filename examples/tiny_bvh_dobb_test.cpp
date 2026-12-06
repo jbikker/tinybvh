@@ -449,9 +449,9 @@ void IntersectionInstrumented(const BVH_DOBB& bvh, Ray& ray, TraversalStats* sta
 			if (!countAllLeaves) {
 				// Intersect triangles
 				const uint32_t firstTri = currNode.triBaseIndex + (currNode.meta[slot] & 31);
-				const uint32_t triCount = tinybvh_popc(currNode.meta[slot] >> 5);
+				const uint32_t leafTris = tinybvh_popc(currNode.meta[slot] >> 5);
 
-				for (uint32_t triIdx = 0; triIdx < triCount; triIdx++) {
+				for (uint32_t triIdx = 0; triIdx < leafTris; triIdx++) {
 					if (stats) stats->triTests++;
 
 					bvh.IntersectDOBBTri(ray, firstTri + triIdx);
@@ -538,9 +538,9 @@ bool isOccludedInstrumented(const BVH_DOBB& bvh, const Ray& ray, TraversalStats*
 
 			// Intersect triangles
 			const uint32_t firstTri = currNode.triBaseIndex + (currNode.meta[slot] & 31);
-			const uint32_t triCount = tinybvh_popc(currNode.meta[slot] >> 5);
+			const uint32_t leafTris = tinybvh_popc(currNode.meta[slot] >> 5);
 
-			for (uint32_t triIdx = 0; triIdx < triCount; triIdx++) {
+			for (uint32_t triIdx = 0; triIdx < leafTris; triIdx++) {
 				if (stats) stats->triTests++;
 
 				if (bvh.IsOccludedDOBBTri(ray, firstTri + triIdx)) return true;
@@ -1030,7 +1030,7 @@ void Init() {
 }
 
 template <class BVHType>
-void RenderTick(const BVHType& bvh, float delta_time_s, fenster& f, uint32_t* buf)
+void RenderTick(const BVHType& bvh, float /* delta_time_s */, fenster& f, uint32_t* buf)
 {
 	// render tiles
 	const float scale = 1.0f / ++spp;

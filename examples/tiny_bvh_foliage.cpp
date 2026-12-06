@@ -125,7 +125,11 @@ void GetShadingData( const Ray& ray, bvhvec3& albedo, float& alpha, bvhvec3& N, 
 }
 
 // Main ray tracing function: Calculates the (floating point) color for a pixel.
-bvhvec3 Trace( Ray& ray, bool vox, const int depth = 0 )
+#ifdef _MSC_VER
+#pragma warning( push )
+#pragma warning( disable: 4702 ) // with the #if 1 below, the first loop ends after one pass
+#endif
+bvhvec3 Trace( Ray& ray, bool vox, const int /* depth */ = 0 )
 {
 	bvhvec3 albedo, N, iN;
 	if (!vox)
@@ -169,10 +173,13 @@ bvhvec3 Trace( Ray& ray, bool vox, const int depth = 0 )
 	return albedo * (shaded ? 0.3f : 1.0f) * (0.25f + tinybvh_max( 0.2f, tinybvh_dot( iN, L ) ));
 	// return (iN + 1) * 0.5f;
 }
+#ifdef _MSC_VER
+#pragma warning( pop )
+#endif
 
 // Render 20x20 pixel tiles using all cores.
 static std::atomic<int> jobCount( 0 );
-void WorkerThread( uint32_t* buf, bool voxels )
+void WorkerThread( uint32_t* buf, bool useVoxels )
 {
 	int xtiles = SCRWIDTH / 20, ytiles = SCRHEIGHT / 20, tile;
 tileloop:
@@ -184,7 +191,7 @@ tileloop:
 		const float u = (float)pixelx / SCRWIDTH, v = (float)pixely / SCRHEIGHT;
 		const bvhvec3 D = tinybvh_normalize( p1 + u * (p2 - p1) + v * (p3 - p1) - eye );
 		Ray ray( eye, D );
-		const bvhvec3 E = tinybvh_min( Trace( ray, voxels ), bvhvec3( 1 ) ) * 255.0f;
+		const bvhvec3 E = tinybvh_min( Trace( ray, useVoxels ), bvhvec3( 1 ) ) * 255.0f;
 		buf[pixelx + pixely * SCRWIDTH] = (int)E.x + ((int)E.y << 8) + ((int)E.z << 16);
 	}
 	goto tileloop;
@@ -199,7 +206,7 @@ void Init()
 	Tdrone[0] = Tdrone[5] = Tdrone[10] = 0.03f;
 	Ttree[0] = Ttree[5] = Ttree[10] = 2.0f, Ttree[3] = 5.0f, Ttree[7] = -2.9f;
 	// scene.AddScene( "./testdata/drone/scene.gltf", Tdrone );
-	int root = scene.AddScene( "./testdata/mangotree/scene.gltf", Ttree );
+	scene.AddScene( "./testdata/mangotree/scene.gltf", Ttree );
 	scene.SetSkyDome( new SkyDome( "./testdata/sky_15.hdr" ) );
 	// Load camera position / direction from file.
 	std::fstream t = std::fstream{ "camera.bin", t.binary | t.in };
@@ -270,11 +277,11 @@ void Tick( float delta_time_s, fenster& f, uint32_t* buf )
 	scene.UpdateSceneGraph( delta_time_s );
 	jobCount = SCRWIDTH * SCRHEIGHT / 400;
 	std::vector<std::thread> threads;
-	bool voxels = GetAsyncKeyState( 32 ) != 0;
+	bool useVoxels = GetAsyncKeyState( 32 ) != 0;
 #ifdef _DEBUG
-	for (unsigned i = 0; i < threadCount; i++) WorkerThread( buf, voxels ); // single thread in debug.
+	for (unsigned i = 0; i < threadCount; i++) WorkerThread( buf, useVoxels ); // single thread in debug.
 #else
-	for (unsigned i = 0; i < threadCount; i++) threads.emplace_back( &WorkerThread, buf, voxels );
+	for (unsigned i = 0; i < threadCount; i++) threads.emplace_back( &WorkerThread, buf, useVoxels );
 #endif
 	for (auto& thread : threads) thread.join();
 	// print frame time / rate in window title
