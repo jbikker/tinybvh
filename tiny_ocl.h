@@ -830,10 +830,10 @@ Kernel::Kernel( const char* file, const char* entryPoint, const char* defines )
 	}
 	// backup working folder
 	char dirBackup[2048];
-	getcwd( dirBackup, 2047 );
+	if (!getcwd( dirBackup, 2047 )) dirBackup[0] = 0;
 	// change directory
 	char* dir = new char[strlen( file ) + 1], * lastSlash, * fileName = dir;
-	strcpy( dir, file );
+	memcpy( dir, file, strlen( file ) + 1 );
 	lastSlash = strstr( dir, "/" );
 	if (!lastSlash) lastSlash = strstr( dir, "\\" );
 	while (lastSlash)
@@ -847,11 +847,11 @@ Kernel::Kernel( const char* file, const char* entryPoint, const char* defines )
 	{
 		*lastSlash = 0;
 		fileName = lastSlash + 1;
-		chdir( dir );
+		if (chdir( dir )) {} // a failure shows up as "File not found" below
 	}
 	// load a cl file
 	sourceFile = new char[strlen( file ) + 1];
-	strcpy( sourceFile, file );
+	memcpy( sourceFile, file, strlen( file ) + 1 );
 	string csText = ReadTextFile( fileName );
 	delete[] dir; // note: fileName points into dir; neither is valid past here
 	if (csText.size() == 0) FatalError( "File %s not found", file );
@@ -861,7 +861,7 @@ Kernel::Kernel( const char* file, const char* entryPoint, const char* defines )
 	if (defines && *defines)
 	{
 		sourceDefines = new char[strlen( defines ) + 1];
-		strcpy( sourceDefines, defines );
+		memcpy( sourceDefines, defines, strlen( defines ) + 1 );
 		string userText = defines;
 		if (userText.back() != '\n') userText += "\n";
 		vendorLines += LineCount( userText );
@@ -932,16 +932,10 @@ Kernel::Kernel( const char* file, const char* entryPoint, const char* defines )
 	// -cl-nv-maxrregcount=64 not faster than leaving it out (same for 128)
 	// -cl-no-subgroup-ifp ? fails on nvidia.
 	// AMD-compatible compilation, thanks Rosalie de Winther
-	char buildString[1024];
-	strcpy( buildString, "-cl-std=CL2.0 " );
-	strcat( buildString, "-cl-strict-aliasing " );
-	strcat( buildString, "-cl-fast-relaxed-math " );
-	strcat( buildString, "-cl-single-precision-constant " );
-	// strcat( buildString, "-cl-uniform-work-group-size " );
-	// strcat( buildString, "-cl-no-subgroup-ifp " );
-	if (isNVidia) strcat( buildString, "-cl-nv-opt-level=9 " );
-	// strcat( buildString, "-cl-nv-maxrregcount=32 " );
-	error = clBuildProgram( program, 0, NULL, buildString, NULL, NULL );
+	string buildString = "-cl-std=CL2.0 -cl-strict-aliasing -cl-fast-relaxed-math -cl-single-precision-constant ";
+	// not used: -cl-uniform-work-group-size, -cl-no-subgroup-ifp, -cl-nv-maxrregcount=32
+	if (isNVidia) buildString += "-cl-nv-opt-level=9 ";
+	error = clBuildProgram( program, 0, NULL, buildString.c_str(), NULL, NULL );
 	// handle errors
 	if (error == CL_SUCCESS)
 	{
@@ -983,12 +977,7 @@ Kernel::Kernel( const char* file, const char* entryPoint, const char* defines )
 			clGetProgramBuildInfo( program, getFirstDevice( context ), CL_PROGRAM_BUILD_LOG, logSize, log, 0 );
 		log[logSize] = 0;
 		// save error log for closer inspection
-		FILE* f = fopen( "errorlog.txt", "wb" );
-		if (f) // may fail: we chdir'ed into the kernel folder, which can be read-only.
-		{
-			fwrite( log, 1, strlen( log ), f );
-			fclose( f );
-		}
+		ofstream( "errorlog.txt", ios::binary ).write( log, strlen( log ) ); // may fail: we chdir'ed into the kernel folder, which can be read-only.
 	#if 0
 		// find and display the first errormat; just dump it to a window
 		log[2048] = 0; // truncate very long logs
@@ -1054,7 +1043,7 @@ Kernel::Kernel( const char* file, const char* entryPoint, const char* defines )
 	CHECKCL( error );
 	loadedKernels.push_back( this );
 	// restore working directory
-	chdir( dirBackup );
+	if (chdir( dirBackup )) {} // best effort
 }
 
 Kernel::Kernel( cl_program& existingProgram, char* entryPoint )
