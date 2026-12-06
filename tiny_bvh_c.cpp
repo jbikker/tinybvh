@@ -75,6 +75,9 @@ using namespace tinybvh;
 #pragma GCC diagnostic ignored "-Winvalid-offsetof" // Intersection is not standard-layout
 #endif
 
+#if defined( __GNUC__ ) || defined( __clang__ )
+#pragma GCC diagnostic ignored "-Winvalid-offsetof" // the C++ types are not standard-layout; the checks hold on all supported compilers
+#endif
 #define TBVH_SAME_OFFSET( C, CPP, cm, cppm ) \
 	static_assert( offsetof( C, cm ) == offsetof( CPP, cppm ), #C "::" #cm " does not match " #CPP "::" #cppm )
 #define TBVH_SAME_SIZE( C, CPP ) \
@@ -260,6 +263,7 @@ template <class T> constexpr bool IsBVH = std::is_same_v<T, impl::BVH<RealOf<T>,
 TBVH_DETECT( HasIntersect, std::declval<const T&>().Intersect( std::declval<RayOf<T>&>() ) )
 TBVH_DETECT( HasOccluded, std::declval<const T&>().IsOccluded( std::declval<const RayOf<T>&>() ) )
 TBVH_DETECT( HasBundle, std::declval<const T&>().IntersectBundle( std::declval<RayOf<T>*>() ) )
+TBVH_DETECT( HasBatch, std::declval<const T&>().IntersectBatch( std::declval<RayOf<T>*>(), 0u, 0u ) )
 TBVH_DETECT( HasBuildHQ, std::declval<T&>().BuildHQ( std::declval<const SliceOf<T>&>(), std::declval<const IndexOf<T>*>(), IndexOf<T>() ) )
 TBVH_DETECT( HasRefit, std::declval<T&>().Refit() )
 TBVH_DETECT( HasOptimize, std::declval<T&>().Optimize( 1u, 8u ) )
@@ -335,7 +339,7 @@ template <class T> tbvh_result BuildTriangles( T& o, const GeometryOf<T>& g, con
 	using Index = IndexOf<T>;
 	using Slice = SliceOf<T>;
 	using Vertex = typename bvh_traits<RealOf<T>>::vertex;
-	const auto stride = g.vertex_stride ? g.vertex_stride : sizeof( Vertex );
+	const auto stride = g.vertex_stride ? g.vertex_stride : (decltype( g.vertex_stride ))sizeof( Vertex );
 	const Index prims = g.indices ? (Index)g.prim_count : (Index)(g.prim_count ? g.prim_count : g.vertex_count / 3);
 	const Slice slice( (const Vertex*)g.vertices, g.indices ? g.vertex_count : prims * 3, stride );
 	const Index* idx = (const Index*)g.indices;
@@ -899,6 +903,51 @@ int32_t tbvh_is_occluded_bundle( const tbvh_bvh* h, tbvh_ray* rays, uint8_t* occ
 	return Bundle( h, rays, occluded, "tbvh_is_occluded_bundle" );
 }
 
+namespace {
+// IntersectBatch, or IsOccludedBatch for OCCLUSION, on the CPU layouts of precision Real.
+template <class Real, class CRay, bool OCCLUSION> int32_t Batch( const tbvh_bvh* h, CRay* rays, const uint32_t count, uint8_t* occluded, const uint32_t maxThreads, const char* fn )
+{
+	if (!Valid( h )) return AS_INT( BadHandle( h, fn ) );
+	if (count == 0) return TBVH_SUCCESS;
+	if (!rays || ((uintptr_t)rays & 63)) return AS_INT( Fail( TBVH_ERROR_INVALID_ARGUMENT, "%s: rays missing or not 64-byte aligned", fn ) );
+	TBVH_TRY
+	return Visit( h, [&]( auto& o ) -> int32_t
+	{
+		using T = std::decay_t<decltype(o)>;
+		if constexpr (!std::is_same_v<RealOf<T>, Real>) return AS_INT( Fail( TBVH_ERROR_WRONG_PRECISION, "%s: wrong precision", fn ) );
+		else if constexpr (!HasBatch<T>::value) return AS_INT( Fail( TBVH_ERROR_UNSUPPORTED, "%s: not a CPU layout", fn ) );
+		else
+		{
+			if (const tbvh_result r = CheckTraversable( o )) return AS_INT( r );
+			using R = RayOf<T>;
+			if constexpr (OCCLUSION) o.IsOccludedBatch( reinterpret_cast<const R*>(rays), count, reinterpret_cast<bool*>(occluded), maxThreads );
+			else o.IntersectBatch( reinterpret_cast<R*>(rays), count, maxThreads );
+			return TBVH_SUCCESS;
+		}
+	} );
+	TBVH_CATCH( AS_INT )
+}
+} // namespace
+
+int32_t tbvh_intersect_batch( const tbvh_bvh* h, tbvh_ray* rays, uint32_t count, uint32_t max_threads )
+{
+	return Batch<float, tbvh_ray, false>( h, rays, count, nullptr, max_threads, "tbvh_intersect_batch" );
+}
+int32_t tbvh_intersect_batchd( const tbvh_bvh* h, tbvh_rayd* rays, uint32_t count, uint32_t max_threads )
+{
+	return Batch<double, tbvh_rayd, false>( h, rays, count, nullptr, max_threads, "tbvh_intersect_batchd" );
+}
+int32_t tbvh_is_occluded_batch( const tbvh_bvh* h, const tbvh_ray* rays, uint32_t count, uint8_t* occluded, uint32_t max_threads )
+{
+	if (count > 0 && !occluded) return AS_INT( Fail( TBVH_ERROR_INVALID_ARGUMENT, "tbvh_is_occluded_batch: occluded is null" ) );
+	return Batch<float, const tbvh_ray, true>( h, rays, count, occluded, max_threads, "tbvh_is_occluded_batch" );
+}
+int32_t tbvh_is_occluded_batchd( const tbvh_bvh* h, const tbvh_rayd* rays, uint32_t count, uint8_t* occluded, uint32_t max_threads )
+{
+	if (count > 0 && !occluded) return AS_INT( Fail( TBVH_ERROR_INVALID_ARGUMENT, "tbvh_is_occluded_batchd: occluded is null" ) );
+	return Batch<double, const tbvh_rayd, true>( h, rays, count, occluded, max_threads, "tbvh_is_occluded_batchd" );
+}
+
 // ============================================================================
 // API: queries
 // ============================================================================
@@ -1034,7 +1083,7 @@ template <class G> tbvh_result Load( tbvh_bvh* h, const char* fileName, const G*
 			else
 			{
 				if (const tbvh_result r = CheckGeometry<G, RealOf<T>>( g, fn )) return r;
-				const auto stride = g->vertex_stride ? g->vertex_stride : sizeof( Vertex );
+				const auto stride = g->vertex_stride ? g->vertex_stride : (decltype( g->vertex_stride ))sizeof( Vertex );
 				const Index prims = g->indices ? (Index)g->prim_count : (Index)(g->prim_count ? g->prim_count : g->vertex_count / 3);
 				const SliceOf<T> slice( (const Vertex*)g->vertices, g->indices ? g->vertex_count : prims * 3, stride );
 				ok = o.Load( fileName, slice, (const Index*)g->indices, g->indices ? prims : 0 );

@@ -495,6 +495,14 @@ TBVH_API int32_t tbvh_is_occludedd( const tbvh_bvh* bvh, const tbvh_rayd* ray );
    negated tbvh_result. */
 TBVH_API int32_t tbvh_intersect_bundle( const tbvh_bvh* bvh, tbvh_ray* rays );
 TBVH_API int32_t tbvh_is_occluded_bundle( const tbvh_bvh* bvh, tbvh_ray* rays, uint8_t* occluded );
+/* count rays, as tbvh_intersect / tbvh_is_occluded per ray, over the handle context's parallel_for,
+   on at most max_threads threads (0: all); 64-byte aligned. The CPU layouts: BVH (a TLAS too), BVH4_CPU,
+   BVH8_CPU, BVH_DOBB and the double layouts. occluded receives one byte (0 / 1) per ray. Return 0 or a
+   negated tbvh_result. */
+TBVH_API int32_t tbvh_intersect_batch( const tbvh_bvh* bvh, tbvh_ray* rays, uint32_t count, uint32_t max_threads );
+TBVH_API int32_t tbvh_intersect_batchd( const tbvh_bvh* bvh, tbvh_rayd* rays, uint32_t count, uint32_t max_threads );
+TBVH_API int32_t tbvh_is_occluded_batch( const tbvh_bvh* bvh, const tbvh_ray* rays, uint32_t count, uint8_t* occluded, uint32_t max_threads );
+TBVH_API int32_t tbvh_is_occluded_batchd( const tbvh_bvh* bvh, const tbvh_rayd* rays, uint32_t count, uint8_t* occluded, uint32_t max_threads );
 
 /* ------------------------------------------------------------------------- */
 /* Queries                                                                   */
