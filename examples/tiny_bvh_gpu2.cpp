@@ -48,8 +48,6 @@ struct RenderData
 	uint32_t frameIdx, dummy1, dummy2, dummy3;
 } rd;
 
-static float uniform_rand() { return (float)rand() / (float)RAND_MAX; }
-
 // Scene management - Append a file, with optional position, scale and color override, tinyfied
 void AddMesh( const char* file, float scale = 1, bvhvec3 pos = {}, int c = 0, int N = 0 )
 {
