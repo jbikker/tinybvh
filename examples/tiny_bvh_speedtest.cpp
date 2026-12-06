@@ -300,13 +300,13 @@ static std::atomic<int> batchIdx( 0 );
 
 #if defined(TRAVERSE_2WAY_MT) || defined(ENABLE_OPENCL)
 
-void IntersectBvhWorkerThread( int batchCount, Ray* fullBatch, int threadIdx )
+void IntersectBvhWorkerThread( int batchCount, Ray* rays, int threadIdx )
 {
 	int batch = threadIdx;
 	while (batch < batchCount)
 	{
 		const int batchStart = batch * 10000;
-		for (int i = 0; i < 10000; i++) mybvh->Intersect( fullBatch[batchStart + i] );
+		for (int i = 0; i < 10000; i++) mybvh->Intersect( rays[batchStart + i] );
 		batch = batchIdx++;
 	}
 }
@@ -398,12 +398,12 @@ int main()
 	const std::string scene = "cryteksponza.bin";
 	std::string filename{ "./testdata/" };
 	filename += scene;
-	std::fstream s{ filename, s.binary | s.in };
-	s.seekp( 0 );
-	s.read( (char*)&verts, 4 );
+	std::fstream file{ filename, file.binary | file.in };
+	file.seekp( 0 );
+	file.read( (char*)&verts, 4 );
 	printf( "Loading triangle data (%i tris).\n", verts );
 	verts *= 3, triangles = (bvhvec4*)tinybvh::malloc64( verts * sizeof( bvhvec4 ) );
-	s.read( (char*)triangles, verts * 16 );
+	file.read( (char*)triangles, verts * 16 );
 
 	// setup view pyramid for a pinhole camera:
 	// eye, p1 (top-left), p2 (top-right) and p3 (bottom-left)
@@ -416,9 +416,9 @@ int main()
 		tinybvh_normalize( bvhvec3( 0.826f, -0.438f, -0.356f ) ),
 		tinybvh_normalize( bvhvec3( 0.9427, 0.0292, -0.3324 ) ),
 		tinybvh_normalize( bvhvec3( -0.9886, 0.0507, -0.1419 ) )
-	}, view = views[0];
-	bvhvec3 right = tinybvh_normalize( tinybvh_cross( bvhvec3( 0, 1, 0 ), view ) );
-	bvhvec3 up = 0.8f * tinybvh_cross( view, right ), C = eye + 2 * view;
+	}, fwd = views[0];
+	bvhvec3 right = tinybvh_normalize( tinybvh_cross( bvhvec3( 0, 1, 0 ), fwd ) );
+	bvhvec3 up = 0.8f * tinybvh_cross( fwd, right ), C = eye + 2 * fwd;
 	bvhvec3 p1 = C - right + up, p2 = C + right + up, p3 = C - right - up;
 
 	// generate primary rays in a cacheline-aligned buffer - and, for data locality:
@@ -820,8 +820,8 @@ int main()
 		const tinybvh::bvhvec3 lightPos( 0, 0, 0 );
 		for (unsigned i = 0; i < Nsmall; i++)
 		{
-			float t = tinybvh::tinybvh_min( 1000.0f, smallBatch[view][i].hit.t );
-			bvhvec3 I = smallBatch[view][i].O + t * smallBatch[view][i].D;
+			float hitT = tinybvh::tinybvh_min( 1000.0f, smallBatch[view][i].hit.t );
+			bvhvec3 I = smallBatch[view][i].O + hitT * smallBatch[view][i].D;
 			bvhvec3 D = tinybvh_normalize( lightPos - I );
 			shadowBatch[view][i] = Ray( I + D * shadowEpsilon, D, tinybvh_length( lightPos - I ) - shadowEpsilon );
 		}
