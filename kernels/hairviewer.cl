@@ -100,6 +100,9 @@ void hit_tri( const uint i, const float3 O, const float3 D, float4* hit, const g
 	if (t > 0 && t < hit->x) *hit = (float4)(t, u, v, as_float( i ));
 }
 
+// a body vertex's albedo, from its w: linear RGB in bits 20-29, 10-19, 0-9; present when bits 30-31 are 01
+float3 body_albedo( const uint a ) { return (float3)((a >> 20) & 1023, (a >> 10) & 1023, a & 1023) * (1 / 1023.0f); }
+
 // Nearest hit (anyHit false) or any hit closer than tmax, over hair primitives or triangles (tris true).
 // Result: (t, u, -, primitive index (segments, triangles) or curve index (curve pieces)); .w = ~0 on a miss.
 // With HAIR_STATS, .z holds node visits << 16 + primitive tests.
@@ -327,7 +330,18 @@ void kernel Render( global float4* accum, global uint* pixels, const uint frame,
 			const uint i = as_uint( body.w );
 			N = normalize( cross( tris[3 * i + 1].xyz - tris[3 * i].xyz, tris[3 * i + 2].xyz - tris[3 * i].xyz ) );
 			if (dot( N, D ) > 0) N = -N;
-			T *= 0.5f;
+			// albedo per vertex in w (body_albedo), interpolated with the hit's barycentrics; grey 0.5 without one
+			const uint a0 = as_uint( tris[3 * i].w );
+			if ((a0 >> 30) != 1) T *= 0.5f;
+			else
+			{
+			#ifdef HAIR_STATS
+				T *= body_albedo( a0 ); // .z holds the counters in a stats build
+			#else
+				const float u = body.y, v = body.z;
+				T *= (1 - u - v) * body_albedo( a0 ) + u * body_albedo( as_uint( tris[3 * i + 1].w ) ) + v * body_albedo( as_uint( tris[3 * i + 2].w ) );
+			#endif
+			}
 		}
 		// cosine-weighted bounce; the cosine pdf cancels the Lambert term. The last one is a shadow ray to the sky.
 		const float3 S = P + N * 1e-4f;
