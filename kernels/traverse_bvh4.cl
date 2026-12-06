@@ -306,7 +306,10 @@ void kernel batch_gpu4way_packed( const global float4* alt4Node, const global fl
 	hits[threadId] = traverse_gpu4way( alt4Node, O.xyz, D.xyz, safe_rcp3( D.xyz ), O.w );
 }
 
-void kernel batch_gpu4way_any_packed( const global float4* alt4Node, const global float4* rays, global uint* occluded )
+#ifndef OCCLUDED_T
+#define OCCLUDED_T uint // the packed any-hit output; tiny_bvh_ocl.h compiles these kernels with uchar
+#endif
+void kernel batch_gpu4way_any_packed( const global float4* alt4Node, const global float4* rays, global OCCLUDED_T* occluded )
 {
 	const unsigned threadId = get_global_id( 0 );
 	const float4 O = rays[threadId * 2], D = rays[threadId * 2 + 1];
@@ -323,7 +326,7 @@ void kernel batch_gpu4way_rotated_packed( const global float4* alt4Node, const g
 	hits[threadId] = traverse_gpu4way( alt4Node, O, D, safe_rcp3( D ), O4.w );
 }
 
-void kernel batch_gpu4way_any_rotated_packed( const global float4* alt4Node, const global float4* rays, global uint* occluded, const float4 r0, const float4 r1, const float4 r2 )
+void kernel batch_gpu4way_any_rotated_packed( const global float4* alt4Node, const global float4* rays, global OCCLUDED_T* occluded, const float4 r0, const float4 r1, const float4 r2 )
 {
 	const unsigned threadId = get_global_id( 0 );
 	const float4 O4 = rays[threadId * 2], D4 = rays[threadId * 2 + 1];

@@ -24,9 +24,12 @@ inline float3 safe_rcp3( const float3 d ) { return (float3)( safe_rcp( d.x ), sa
 #endif
 #define BVH2_DONE 0x7fffffffu // no node: interior nodes are below it, leaf references have the msb set
 
+#include "traverse_filter.cl"
+
 // Moller-Trumbore in accept form; with IEEE compares this also rejects the NaNs of degenerate triangles.
+// Order: triangle test, culling (f has the determinant's sign), opacity map, filter hook.
 inline bool intersect_bvh2_tri( const float4 vert0, const float4 edge1, const float4 edge2,
-	const float3 O, const float3 D, const global uint* opmap, float4* hit )
+	const float3 O, const float3 D, const global uint* opmap, float4* hit TINYBVH_FILTER_PARAMS )
 {
 				const float3 h = cross( D, edge2.xyz );
 	const float f = native_recip( dot( edge1.xyz, h ) );
@@ -36,9 +39,9 @@ inline bool intersect_bvh2_tri( const float4 vert0, const float4 edge1, const fl
 				const float v = f * dot( D, q );
 #ifdef BVH2_BRANCHLESS_TRI
 				const float d = f * dot( edge2.xyz, q );
-	bool valid = u >= 0 && v >= 0 && u + v <= 1 && d > 0 && d < (*hit).x;
+	bool valid = u >= 0 && v >= 0 && u + v <= 1 && d > 0 && d < (*hit).x TINYBVH_AND_FACING( f );
 #else
-	if (!(u >= 0 && v >= 0 && u + v <= 1)) return false;
+	if (!(u >= 0 && v >= 0 && u + v <= 1 TINYBVH_AND_FACING( f ))) return false;
 	const float d = f * dot( edge2.xyz, q );
 	if (!(d > 0 && d < (*hit).x)) return false;
 	bool valid = true;
@@ -50,6 +53,9 @@ inline bool intersect_bvh2_tri( const float4 vert0, const float4 edge1, const fl
 					const int idx = (row * row) + (int)( v * 32.0f ) + (diag - (31 - row));
 		valid = (opmap[triIdx * 32 + (idx >> 5)] & (1 << (idx & 31))) != 0;
 				}
+#ifdef TINYBVH_HOOK
+	if (valid) valid = TINYBVH_ACCEPT( O, D, as_uint( vert0.w ), d, u, v );
+#endif
 #ifdef BVH2_BRANCHLESS_TRI
 	*hit = valid ? (float4)( d, u, v, vert0.w ) : *hit;
 #else
@@ -73,8 +79,13 @@ inline bool intersect_bvh2_tri( const float4 vert0, const float4 edge1, const fl
 // leaf do not hold up the others. anyHit: return at the first hit closer than tmax.
 float4 traverse_bvh2( const global struct BVHNode* bvhNode, const global float4* orderedVerts,
 	const global uint* opmap, const float3 O, const float3 D, const float3 rD, const float tmax,
-	const bool anyHit, local uint* lstack, const bool localStack, uint* stepCount )
+	const bool anyHit, local uint* lstack, const bool localStack, uint* stepCount TINYBVH_FILTER_PARAMS )
 {
+#ifdef TINYBVH_FIRST_HIT
+	const bool firstHit = true; // RAY_FLAG_FIRST_HIT: a nearest query also ends at the first accepted hit
+#else
+	const bool firstHit = anyHit;
+#endif
 	const float3 rO = O * -rD; // precalculate for efficient slab test
 	float4 hit = (float4)( tmax, 0, 0, 0 );
 	uint nodeIdx = 0, stack[STACK_SIZE], stackPtr = 0, steps = 0;
@@ -92,12 +103,12 @@ float4 traverse_bvh2( const global struct BVHNode* bvhNode, const global float4*
 			if (triCount)
 			{
 			#ifdef BVH2_UNIFIED_FETCH
-				const bool found = intersect_bvh2_tri( f0, f1, f2, O, D, opmap, &hit );
+				const bool found = intersect_bvh2_tri( f0, f1, f2, O, D, opmap, &hit TINYBVH_FILTER_ARGS );
 			#else
 				const global float4* tri = orderedVerts + (size_t)(nodeIdx & 0xffffff) * 3;
-				const bool found = intersect_bvh2_tri( tri[0], tri[1], tri[2], O, D, opmap, &hit );
+				const bool found = intersect_bvh2_tri( tri[0], tri[1], tri[2], O, D, opmap, &hit TINYBVH_FILTER_ARGS );
 			#endif
-				if (anyHit && found) { if (stepCount) *stepCount += steps + 1; return hit; }
+				if (firstHit && found) { if (stepCount) *stepCount += steps + 1; return hit; }
 			}
 			nodeIdx += 1u - (1u << 24); // next triangle: first + 1, count - 1
 			pop = triCount <= 1, steps += pop;
@@ -139,19 +150,19 @@ float4 traverse_bvh2( const global struct BVHNode* bvhNode, const global float4*
 
 float4 traverse( const global struct BVHNode* bvhNode, 
 	const global float4* orderedVerts, const global uint* opmap,
-	const float3 O, const float3 D, const float3 rD, const float tmax, uint* stepCount )
+	const float3 O, const float3 D, const float3 rD, const float tmax, uint* stepCount TINYBVH_FILTER_PARAMS )
 {
 	// "find nearest" ray query using the BVH_GPU format.
-	return traverse_bvh2( bvhNode, orderedVerts, opmap, O, D, rD, tmax, false, 0, false, stepCount );
+	return traverse_bvh2( bvhNode, orderedVerts, opmap, O, D, rD, tmax, false, 0, false, stepCount TINYBVH_FILTER_ARGS );
 }
 
-bool isoccluded( 
-	const global struct BVHNode* bvhNode, 
-	const global float4* orderedVerts, const global uint* opmap, 
-	const float3 O, const float3 D, const float3 rD, const float tmax )
+bool isoccluded(
+	const global struct BVHNode* bvhNode,
+	const global float4* orderedVerts, const global uint* opmap,
+	const float3 O, const float3 D, const float3 rD, const float tmax TINYBVH_FILTER_PARAMS )
 {
 	// "any hit" ray query using the BVH_GPU format.
-	return traverse_bvh2( bvhNode, orderedVerts, opmap, O, D, rD, tmax, true, 0, false, 0 ).x < tmax;
+	return traverse_bvh2( bvhNode, orderedVerts, opmap, O, D, rD, tmax, true, 0, false, 0 TINYBVH_FILTER_ARGS ).x < tmax;
 }
 
 // The batch kernels below: on AMD with the local stack, when the workgroup fits it.
@@ -163,16 +174,17 @@ bool isoccluded(
 #define BVH2_LOCAL_STACK_PTR 0
 #endif
 inline float4 batch_traverse_bvh2( const global struct BVHNode* bvhNode, const global float4* orderedVerts,
-	const float3 O, const float3 D, const float3 rD, const float tmax, const bool anyHit, local uint* lstack )
+	const float3 O, const float3 D, const float3 rD, const float tmax, const bool anyHit, local uint* lstack TINYBVH_FILTER_PARAMS )
 {
 #ifdef BVH2_LOCAL_STACK
 	if (get_local_size( 0 ) <= BVH2_LOCAL_LANES && get_local_size( 1 ) * get_local_size( 2 ) == 1)
-		return traverse_bvh2( bvhNode, orderedVerts, 0, O, D, rD, tmax, anyHit, lstack + get_local_id( 0 ), true, 0 );
+		return traverse_bvh2( bvhNode, orderedVerts, 0, O, D, rD, tmax, anyHit, lstack + get_local_id( 0 ), true, 0 TINYBVH_FILTER_ARGS );
 #endif
-	return traverse_bvh2( bvhNode, orderedVerts, 0, O, D, rD, tmax, anyHit, 0, false, 0 );
+	return traverse_bvh2( bvhNode, orderedVerts, 0, O, D, rD, tmax, anyHit, 0, false, 0 TINYBVH_FILTER_ARGS );
 }
 
-void kernel batch_nearest( const global struct BVHNode* bvhNode, const global float4* orderedVerts, global struct Ray* rayData )
+// With TINYBVH_FILTER, every batch kernel takes two more arguments: the hook's userData and the first ray's index.
+void kernel batch_nearest( const global struct BVHNode* bvhNode, const global float4* orderedVerts, global struct Ray* rayData TINYBVH_FILTER_KERNEL_PARAMS )
 {
 	// fetch ray
 	const uint threadId = get_global_id( 0 );
@@ -182,11 +194,11 @@ void kernel batch_nearest( const global struct BVHNode* bvhNode, const global fl
 	const float3 D = rayData[threadId].D.xyz;
 	const float3 rD = rayData[threadId].rD.xyz;
 	const float tmax = rayData[threadId].hit.x;
-	float4 hit = batch_traverse_bvh2( bvhNode, orderedVerts, O, D, rD, tmax, false, BVH2_LOCAL_STACK_PTR );
+	float4 hit = batch_traverse_bvh2( bvhNode, orderedVerts, O, D, rD, tmax, false, BVH2_LOCAL_STACK_PTR TINYBVH_FILTER_KERNEL_ARGS );
 	rayData[threadId].hit = hit;
 }
 
-void kernel batch_any( const global struct BVHNode* bvhNode, const global float4* orderedVerts, global struct Ray* rayData )
+void kernel batch_any( const global struct BVHNode* bvhNode, const global float4* orderedVerts, global struct Ray* rayData TINYBVH_FILTER_KERNEL_PARAMS )
 {
 	// fetch ray
 	const uint threadId = get_global_id( 0 );
@@ -197,45 +209,48 @@ void kernel batch_any( const global struct BVHNode* bvhNode, const global float4
 	const float3 rD = rayData[threadId].rD.xyz;
 	const float tmax = rayData[threadId].hit.x;
 	float4 hit = 0;
-	if (batch_traverse_bvh2( bvhNode, orderedVerts, O, D, rD, tmax, true, BVH2_LOCAL_STACK_PTR ).x < tmax) hit.w = as_float( 1 );
+	if (batch_traverse_bvh2( bvhNode, orderedVerts, O, D, rD, tmax, true, BVH2_LOCAL_STACK_PTR TINYBVH_FILTER_KERNEL_ARGS ).x < tmax) hit.w = as_float( 1 );
 	rayData[threadId].hit = hit;
 }
 
-void kernel batch_nearest_packed( const global struct BVHNode* bvhNode, const global float4* orderedVerts, const global float4* rays, global float4* hits )
+void kernel batch_nearest_packed( const global struct BVHNode* bvhNode, const global float4* orderedVerts, const global float4* rays, global float4* hits TINYBVH_FILTER_KERNEL_PARAMS )
 {
 	const uint threadId = get_global_id( 0 );
 	BVH2_LOCAL_STACK_ARRAY;
 	const float4 O = rays[threadId * 2], D = rays[threadId * 2 + 1];
-	hits[threadId] = batch_traverse_bvh2( bvhNode, orderedVerts, O.xyz, D.xyz, safe_rcp3( D.xyz ), O.w, false, BVH2_LOCAL_STACK_PTR );
+	hits[threadId] = batch_traverse_bvh2( bvhNode, orderedVerts, O.xyz, D.xyz, safe_rcp3( D.xyz ), O.w, false, BVH2_LOCAL_STACK_PTR TINYBVH_FILTER_KERNEL_ARGS );
 }
 
-void kernel batch_any_packed( const global struct BVHNode* bvhNode, const global float4* orderedVerts, const global float4* rays, global uint* occluded )
+#ifndef OCCLUDED_T
+#define OCCLUDED_T uint // the packed any-hit output; tiny_bvh_ocl.h compiles these kernels with uchar
+#endif
+void kernel batch_any_packed( const global struct BVHNode* bvhNode, const global float4* orderedVerts, const global float4* rays, global OCCLUDED_T* occluded TINYBVH_FILTER_KERNEL_PARAMS )
 {
 	const uint threadId = get_global_id( 0 );
 	BVH2_LOCAL_STACK_ARRAY;
 	const float4 O = rays[threadId * 2], D = rays[threadId * 2 + 1];
-	occluded[threadId] = batch_traverse_bvh2( bvhNode, orderedVerts, O.xyz, D.xyz, safe_rcp3( D.xyz ), O.w, true, BVH2_LOCAL_STACK_PTR ).x < O.w ? 1 : 0;
+	occluded[threadId] = batch_traverse_bvh2( bvhNode, orderedVerts, O.xyz, D.xyz, safe_rcp3( D.xyz ), O.w, true, BVH2_LOCAL_STACK_PTR TINYBVH_FILTER_KERNEL_ARGS ).x < O.w ? 1 : 0;
 }
 
 // BVH_GPU built with settings.autoOrient: r0..r2 are the top three rows of BVH_GPU::orientation.
-void kernel batch_nearest_rotated_packed( const global struct BVHNode* bvhNode, const global float4* orderedVerts, const global float4* rays, global float4* hits, const float4 r0, const float4 r1, const float4 r2 )
+void kernel batch_nearest_rotated_packed( const global struct BVHNode* bvhNode, const global float4* orderedVerts, const global float4* rays, global float4* hits, const float4 r0, const float4 r1, const float4 r2 TINYBVH_FILTER_KERNEL_PARAMS )
 {
 	const uint threadId = get_global_id( 0 );
 	BVH2_LOCAL_STACK_ARRAY;
 	const float4 O4 = rays[threadId * 2], D4 = rays[threadId * 2 + 1];
 	const float3 O = (float3)( dot( r0.xyz, O4.xyz ), dot( r1.xyz, O4.xyz ), dot( r2.xyz, O4.xyz ) );
 	const float3 D = (float3)( dot( r0.xyz, D4.xyz ), dot( r1.xyz, D4.xyz ), dot( r2.xyz, D4.xyz ) );
-	hits[threadId] = batch_traverse_bvh2( bvhNode, orderedVerts, O, D, safe_rcp3( D ), O4.w, false, BVH2_LOCAL_STACK_PTR );
+	hits[threadId] = batch_traverse_bvh2( bvhNode, orderedVerts, O, D, safe_rcp3( D ), O4.w, false, BVH2_LOCAL_STACK_PTR TINYBVH_FILTER_KERNEL_ARGS );
 }
 
-void kernel batch_any_rotated_packed( const global struct BVHNode* bvhNode, const global float4* orderedVerts, const global float4* rays, global uint* occluded, const float4 r0, const float4 r1, const float4 r2 )
+void kernel batch_any_rotated_packed( const global struct BVHNode* bvhNode, const global float4* orderedVerts, const global float4* rays, global OCCLUDED_T* occluded, const float4 r0, const float4 r1, const float4 r2 TINYBVH_FILTER_KERNEL_PARAMS )
 {
 	const uint threadId = get_global_id( 0 );
 	BVH2_LOCAL_STACK_ARRAY;
 	const float4 O4 = rays[threadId * 2], D4 = rays[threadId * 2 + 1];
 	const float3 O = (float3)( dot( r0.xyz, O4.xyz ), dot( r1.xyz, O4.xyz ), dot( r2.xyz, O4.xyz ) );
 	const float3 D = (float3)( dot( r0.xyz, D4.xyz ), dot( r1.xyz, D4.xyz ), dot( r2.xyz, D4.xyz ) );
-	occluded[threadId] = batch_traverse_bvh2( bvhNode, orderedVerts, O, D, safe_rcp3( D ), O4.w, true, BVH2_LOCAL_STACK_PTR ).x < O4.w ? 1 : 0;
+	occluded[threadId] = batch_traverse_bvh2( bvhNode, orderedVerts, O, D, safe_rcp3( D ), O4.w, true, BVH2_LOCAL_STACK_PTR TINYBVH_FILTER_KERNEL_ARGS ).x < O4.w ? 1 : 0;
 }
 
 void kernel reset_rays( global struct Ray* rayData, float d )
