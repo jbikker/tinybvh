@@ -34,6 +34,8 @@ template <> uint32_t impl::BVH<float, uint32_t>::SplitFrag( const Fragment& orig
 template <> void impl::BVH<float, uint32_t>::ClipFragToBins( const Fragment& orig, const int32_t bin1, const int32_t bin2, const uint32_t axis, const float nodeMin, const float planeDist, BVHBinBox<float>* sbinBox ) const;
 template <> PER_OCTANT int32_t impl::BVH4_CPU<float, uint32_t>::IntersectOctant( Ray& ray ) const;
 template <> PER_OCTANT bool impl::BVH4_CPU<float, uint32_t>::IsOccludedOctant( const Ray& ray ) const;
+template <> PER_OCTANT int32_t impl::BVH4_CPU<float, uint32_t>::IntersectOctantFiltered( Ray& ray ) const;
+template <> PER_OCTANT bool impl::BVH4_CPU<float, uint32_t>::IsOccludedOctantFiltered( const Ray& ray ) const;
 #endif
 #ifdef BVH_USEAVX
 template <> void impl::BVH<float, uint32_t>::BinBoxClear( BVHBinBox<float>& b );
@@ -61,6 +63,8 @@ template <> void impl::BVH<float, uint32_t>::BonsaiHQDistribute( BonsaiHQState& 
 template <> void impl::BVH4_CPU<float, uint32_t>::EmitNode( impl::MBVH<4, float, uint32_t>& src, const uint32_t* base, uint32_t n );
 template <> PER_OCTANT int32_t impl::BVH8_CPU<float, uint32_t>::IntersectOctant( Ray& ray ) const;
 template <> PER_OCTANT bool impl::BVH8_CPU<float, uint32_t>::IsOccludedOctant( const Ray& ray ) const;
+template <> PER_OCTANT int32_t impl::BVH8_CPU<float, uint32_t>::IntersectOctantFiltered( Ray& ray ) const;
+template <> PER_OCTANT bool impl::BVH8_CPU<float, uint32_t>::IsOccludedOctantFiltered( const Ray& ray ) const;
 template <> int32_t impl::BVH4_CPU<float, uint32_t>::IntersectBundle( Ray* rays ) const;
 template <> int32_t impl::BVH<float, uint32_t>::IntersectBundle( Ray* rays ) const;
 template <> int32_t impl::BVH4_CPU<float, uint32_t>::IsOccludedBundle( Ray* rays, bool* occluded ) const;
@@ -80,6 +84,12 @@ template <> int32_t impl::BVH<float, uint32_t>::IsOccludedBundle( Ray* rays, boo
 #ifdef TINYBVH_IMPLEMENTATION
 #ifndef TINY_BVH_X86_FLOAT_H_IMPL
 #define TINY_BVH_X86_FLOAT_H_IMPL
+
+#ifdef _MSC_VER
+#pragma warning ( push )
+#pragma warning ( disable: 4701 /* using possibly uninitialized variable */ )
+#pragma warning ( disable: 4459 /* a name here hides a global of the including file */ )
+#endif
 
 namespace tinybvh {
 
@@ -655,6 +665,24 @@ struct tinybvh_leafray
 #endif
 };
 
+// Filter path of the leaf tests (filter hook and ray flags): tinybvh_leaf_hits* store t, u, v and the
+// determinant of every lane and return the hit mask; culling, the opacity map and the hook then pick
+// the lane (impl::tinybvh_leaf_accept). The closest-hit version updates the ray.
+static TINYBVH_FORCEINLINE bool tinybvh_leaf_pick_closest( const impl::BVHBase<float, uint32_t>& bvh, const BVHTriLeaf* leaf, Ray& ray,
+	const uint32_t imask, const float* t, const float* u, const float* v, const float* det )
+{
+	const int32_t lane = imask ? impl::tinybvh_leaf_accept<false>( bvh, ray, imask, t, u, v, det, leaf->primIdx ) : -1;
+	if (lane < 0) return false;
+	ray.hit.t = t[lane], ray.hit.u = u[lane], ray.hit.v = v[lane];
+	ray.SetHitPrim( leaf->primIdx[lane] );
+	return true;
+}
+static TINYBVH_FORCEINLINE bool tinybvh_leaf_pick_any( const impl::BVHBase<float, uint32_t>& bvh, const BVHTriLeaf* leaf, const Ray& ray,
+	const uint32_t imask, const float* t, const float* u, const float* v, const float* det )
+{
+	return imask && impl::tinybvh_leaf_accept<true>( bvh, ray, imask, t, u, v, det, leaf->primIdx ) >= 0;
+}
+
 #ifdef BVH_USEAVX
 
 // Opacity micro maps for eight barycentric pairs; the four-lane version does the halves.
@@ -762,6 +790,17 @@ static TINYBVH_FORCEINLINE bool tinybvh_leaf_occluded( const BVHTriLeaf* leaf, c
 	return false;
 }
 
+// Filter path: the eight edge tests, every lane stored.
+static TINYBVH_FORCEINLINE uint32_t tinybvh_leaf_hits( const BVHTriLeaf* leaf, const tinybvh_leafray& r, const float tfar,
+	float* t, float* u, float* v, float* det )
+{
+	TINYBVH_LEAF_MT8( leaf, r, tfar )
+		const uint32_t imask = (uint32_t)_mm256_movemask_ps( combined );
+	if (!imask) return 0;
+	_mm256_store_ps( t, ta8 ), _mm256_store_ps( u, u8 ), _mm256_store_ps( v, v8 ), _mm256_store_ps( det, det8 );
+	return imask;
+}
+
 #ifdef BVH_USEAVX2
 
 // The same eight edge tests for the BVH8_CPU kernels, which carry the determinant's sign rather
@@ -834,6 +873,21 @@ static TINYBVH_FORCEINLINE bool tinybvh_leaf_occluded_nodiv( const BVHTriLeaf* l
 	// proceed with scalar code for gather operation - TODO: better approach?
 	for (uint32_t i = 0; i < 8; i++) if ((imask & (1u << i)) && impl::tinybvh_opmap_opaque( opmap, opmapN, leaf->primIdx[i], idx[i] )) return true;
 	return false;
+}
+
+// Filter path for the BVH8_CPU kernels: the eight edge tests, every lane stored.
+static TINYBVH_FORCEINLINE uint32_t tinybvh_leaf_hits_nodiv( const BVHTriLeaf* leaf, const tinybvh_leafray& r, const float tfar,
+	float* t, float* u, float* v, float* det )
+{
+	TINYBVH_LEAF_MT8_NODIV( leaf, r, tfar )
+		const uint32_t imask = (uint32_t)_mm256_movemask_ps( combined );
+	if (!imask) return 0;
+	const __m256 invDet8 = _mm256_div_ps( _mm256_set1_ps( 1.0f ), absDet8 ), t8 = _mm256_mul_ps( T8, invDet8 );
+	_mm256_store_ps( t, t8 ), _mm256_store_ps( u, _mm256_mul_ps( U8, invDet8 ) );
+	_mm256_store_ps( v, _mm256_mul_ps( V8, invDet8 ) ), _mm256_store_ps( det, det8 );
+	// the division can round t up to tfar; the hook only sees t below the closest accepted hit
+	const __m256 inRange8 = _mm256_and_ps( _mm256_cmp_ps( t8, _mm256_set1_ps( tfar ), _CMP_LT_OQ ), _mm256_cmp_ps( t8, zero8, _CMP_GT_OQ ) );
+	return imask & (uint32_t)_mm256_movemask_ps( inRange8 );
 }
 
 #endif // BVH_USEAVX2
@@ -934,13 +988,50 @@ static TINYBVH_FORCEINLINE bool tinybvh_leaf_occluded( const BVHTriLeaf* leaf, c
 	return false;
 }
 
+// Filter path: both 4-lane batches against the same horizon, every lane stored.
+static TINYBVH_FORCEINLINE uint32_t tinybvh_leaf_hits( const BVHTriLeaf* leaf, const tinybvh_leafray& r, const float tfar,
+	float* t, float* u, float* v, float* det )
+{
+	const __m128 zero4 = _mm_setzero_ps(), one4 = _mm_set1_ps( 1.0f ), t4 = _mm_set1_ps( tfar );
+	uint32_t imask = 0;
+	for (uint32_t first = 0; first < BVHTriLeaf::PRIMS; first += 4)
+	{
+		const __m128 e1x4 = _mm_load_ps( leaf->e1x + first ), e1y4 = _mm_load_ps( leaf->e1y + first ), e1z4 = _mm_load_ps( leaf->e1z + first );
+		const __m128 e2x4 = _mm_load_ps( leaf->e2x + first ), e2y4 = _mm_load_ps( leaf->e2y + first ), e2z4 = _mm_load_ps( leaf->e2z + first );
+		const __m128 hx4 = _mm_sub_ps( _mm_mul_ps( r.dy, e2z4 ), _mm_mul_ps( r.dz, e2y4 ) );
+		const __m128 hy4 = _mm_sub_ps( _mm_mul_ps( r.dz, e2x4 ), _mm_mul_ps( r.dx, e2z4 ) );
+		const __m128 hz4 = _mm_sub_ps( _mm_mul_ps( r.dx, e2y4 ), _mm_mul_ps( r.dy, e2x4 ) );
+		const __m128 sx4 = _mm_sub_ps( r.ox, _mm_load_ps( leaf->v0x + first ) );
+		const __m128 sy4 = _mm_sub_ps( r.oy, _mm_load_ps( leaf->v0y + first ) );
+		const __m128 sz4 = _mm_sub_ps( r.oz, _mm_load_ps( leaf->v0z + first ) );
+		const __m128 det4 = _mm_add_ps( _mm_mul_ps( e1z4, hz4 ), _mm_add_ps( _mm_mul_ps( e1x4, hx4 ), _mm_mul_ps( e1y4, hy4 ) ) );
+		const __m128 qz4 = _mm_sub_ps( _mm_mul_ps( sx4, e1y4 ), _mm_mul_ps( sy4, e1x4 ) );
+		const __m128 qx4 = _mm_sub_ps( _mm_mul_ps( sy4, e1z4 ), _mm_mul_ps( sz4, e1y4 ) );
+		const __m128 qy4 = _mm_sub_ps( _mm_mul_ps( sz4, e1x4 ), _mm_mul_ps( sx4, e1z4 ) );
+		const __m128 invDet4 = _mm_div_ps( one4, det4 );
+		const __m128 u4 = _mm_mul_ps( _mm_add_ps( _mm_mul_ps( sz4, hz4 ), _mm_add_ps( _mm_mul_ps( sx4, hx4 ), _mm_mul_ps( sy4, hy4 ) ) ), invDet4 );
+		const __m128 v4 = _mm_mul_ps( _mm_add_ps( _mm_mul_ps( r.dz, qz4 ), _mm_add_ps( _mm_mul_ps( r.dx, qx4 ), _mm_mul_ps( r.dy, qy4 ) ) ), invDet4 );
+		const __m128 ta4 = _mm_mul_ps( _mm_add_ps( _mm_mul_ps( e2z4, qz4 ), _mm_add_ps( _mm_mul_ps( e2x4, qx4 ), _mm_mul_ps( e2y4, qy4 ) ) ), invDet4 );
+		const __m128 mask1 = _mm_and_ps( _mm_cmpge_ps( u4, zero4 ), _mm_cmpge_ps( v4, zero4 ) );
+		const __m128 mask2 = _mm_cmple_ps( _mm_add_ps( u4, v4 ), one4 );
+		const __m128 mask3 = _mm_and_ps( _mm_cmplt_ps( ta4, t4 ), _mm_cmpgt_ps( ta4, zero4 ) );
+		imask |= (uint32_t)_mm_movemask_ps( _mm_and_ps( _mm_and_ps( mask1, mask2 ), mask3 ) ) << first;
+		_mm_store_ps( t + first, ta4 ), _mm_store_ps( u + first, u4 ), _mm_store_ps( v + first, v4 ), _mm_store_ps( det + first, det4 );
+	}
+	return imask;
+}
+
 #endif // !BVH_USEAVX
 
 #define SSE_HIT( s ) ((m >> s) & 1)
 #define SSE_PUSH( c, s ) { nodeStack[stackPtr] = c; distStack[stackPtr] = tminSorted[s]; stackPtr++; }
 
-template <> PER_OCTANT int32_t impl::BVH4_CPU<float, uint32_t>::IntersectOctant( Ray& ray ) const
+// BVH4_CPU closest hit for one octant; FILTER: with the filter hook and ray flags.
+template <bool posX, bool posY, bool posZ, bool FILTER> static TINYBVH_FORCEINLINE int32_t tinybvh_bvh4_intersect( const BVH4_CPU& bvh, Ray& ray )
 {
+	using BVHNode = BVH4_CPU::BVHNode;
+	constexpr uint32_t LEAF_BIT = BVH4_CPU::LEAF_BIT;
+	BVH4_CPU::CacheLine* const bvh4Data = bvh.bvh4Data;
 	ALIGNED( 64 ) uint32_t nodeStack[TINYBVH_STACK_SIZE * 2 /* wide trees push more nodes per step */];
 	ALIGNED( 64 ) float distStack[TINYBVH_STACK_SIZE * 2];
 	ALIGNED( 16 ) float tminSorted[4];
@@ -1030,7 +1121,18 @@ template <> PER_OCTANT int32_t impl::BVH4_CPU<float, uint32_t>::IntersectOctant(
 		}
 		// Moeller-Trumbore ray/triangle intersection for the triangles of the leaf
 		const BVHTriLeaf* leaf = (BVHTriLeaf*)(bvh4Data + (nodeIdx & 0x1fffffff));
-		if (tinybvh_leaf_closest( leaf, leafRay, ray, opmap, opmapN )) t4 = _mm_set1_ps( ray.hit.t ), tcur = ray.hit.t;
+		bool leafHit;
+		if constexpr (FILTER)
+		{
+			ALIGNED( 32 ) float hitT[8], hitU[8], hitV[8], hitDet[8];
+			leafHit = tinybvh_leaf_pick_closest( bvh, leaf, ray, tinybvh_leaf_hits( leaf, leafRay, ray.hit.t, hitT, hitU, hitV, hitDet ), hitT, hitU, hitV, hitDet );
+		}
+		else leafHit = tinybvh_leaf_closest( leaf, leafRay, ray, bvh.opmap, bvh.opmapN );
+		if (leafHit)
+		{
+			t4 = _mm_set1_ps( ray.hit.t ), tcur = ray.hit.t;
+			if constexpr (FILTER) { if (ray.mask & RAY_FLAG_FIRST_HIT) goto the_end; }
+		}
 		// skip entries behind the current hit
 		do { if (!stackPtr) goto the_end; nodeIdx = nodeStack[--stackPtr]; } while (distStack[stackPtr] > tcur);
 	}
@@ -1042,10 +1144,24 @@ the_end:
 #endif
 }
 
+template <> PER_OCTANT int32_t impl::BVH4_CPU<float, uint32_t>::IntersectOctant( Ray& ray ) const
+{
+	return tinybvh_bvh4_intersect<posX, posY, posZ, false>( *this, ray );
+}
+template <> PER_OCTANT int32_t impl::BVH4_CPU<float, uint32_t>::IntersectOctantFiltered( Ray& ray ) const
+{
+	return tinybvh_bvh4_intersect<posX, posY, posZ, true>( *this, ray );
+}
+
 #undef SSE_PUSH
 
-template <> PER_OCTANT bool impl::BVH4_CPU<float, uint32_t>::IsOccludedOctant( const Ray& ray ) const
+// BVH4_CPU any hit for one octant; FILTER: with the filter hook and ray flags.
+template <bool posX, bool posY, bool posZ, bool FILTER> static TINYBVH_FORCEINLINE bool tinybvh_bvh4_occluded(
+	BVH4_CPU::CacheLine* const bvh4Data, const Ray& ray, const uint32_t* opmap, const uint32_t opmapN, const BVH4_CPU* bvh = 0 )
 {
+	(void)opmap, (void)opmapN, (void)bvh; // each variant uses some of these
+	using BVHNode = BVH4_CPU::BVHNode;
+	constexpr uint32_t LEAF_BIT = BVH4_CPU::LEAF_BIT;
 	ALIGNED( 64 ) uint32_t nodeStack[TINYBVH_STACK_SIZE * 2 /* wide trees push more nodes per step */];
 	int32_t stackPtr = 0;
 	uint32_t nodeIdx = 0;
@@ -1107,11 +1223,25 @@ template <> PER_OCTANT bool impl::BVH4_CPU<float, uint32_t>::IsOccludedOctant( c
 		}
 		// Moeller-Trumbore ray/triangle intersection for the triangles of the leaf
 		const BVHTriLeaf* leaf = (BVHTriLeaf*)(bvh4Data + (nodeIdx & 0x1fffffff));
-		if (tinybvh_leaf_occluded( leaf, leafRay, ray, opmap, opmapN )) return true;
+		if constexpr (FILTER)
+		{
+			ALIGNED( 32 ) float hitT[8], hitU[8], hitV[8], hitDet[8];
+			if (tinybvh_leaf_pick_any( *bvh, leaf, ray, tinybvh_leaf_hits( leaf, leafRay, ray.hit.t, hitT, hitU, hitV, hitDet ), hitT, hitU, hitV, hitDet )) return true;
+		}
+		else if (tinybvh_leaf_occluded( leaf, leafRay, ray, opmap, opmapN )) return true;
 		// we continue.
 		if (!stackPtr) return false;
 		nodeIdx = nodeStack[--stackPtr];
 	}
+}
+
+template <> PER_OCTANT bool impl::BVH4_CPU<float, uint32_t>::IsOccludedOctant( const Ray& ray ) const
+{
+	return tinybvh_bvh4_occluded<posX, posY, posZ, false>( bvh4Data, ray, opmap, opmapN );
+}
+template <> PER_OCTANT bool impl::BVH4_CPU<float, uint32_t>::IsOccludedOctantFiltered( const Ray& ray ) const
+{
+	return tinybvh_bvh4_occluded<posX, posY, posZ, true>( bvh4Data, ray, opmap, opmapN, this );
 }
 
 #undef SSE_HIT
@@ -1635,8 +1765,12 @@ ALIGNED( 64 ) static const uint32_t idxLUT256[256][8] = {
 	{ 0,1,0,0,0,0,0,0 }, { 1,0,0,0,0,0,0,0 }, { 0,0,0,0,0,0,0,0 }, { 0,0,0,0,0,0,0,0 }
 };
 
-template <> PER_OCTANT int32_t impl::BVH8_CPU<float, uint32_t>::IntersectOctant( Ray& ray ) const
+// BVH8_CPU closest hit for one octant; FILTER: with the filter hook and ray flags.
+template <bool posX, bool posY, bool posZ, bool FILTER> static TINYBVH_FORCEINLINE int32_t tinybvh_bvh8_intersect( const BVH8_CPU& bvh, Ray& ray )
 {
+	using BVHNode = BVH8_CPU::BVHNode;
+	constexpr uint32_t LEAF_BIT = BVH8_CPU::LEAF_BIT;
+	BVH8_CPU::CacheLine* const bvh8Data = bvh.bvh8Data;
 	ALIGNED( 64 ) uint32_t nodeStack[TINYBVH_STACK_SIZE * 4 /* wide trees push more nodes per step */ + 8];
 	ALIGNED( 64 ) float distStack[TINYBVH_STACK_SIZE * 4 + 8];
 	const __m256 zero8 = _mm256_setzero_ps();
@@ -1755,8 +1889,16 @@ template <> PER_OCTANT int32_t impl::BVH8_CPU<float, uint32_t>::IntersectOctant(
 		#endif
 				// Moeller-Trumbore ray/triangle intersection for the triangles of the leaf
 		const BVHTriLeaf* leaf = (BVHTriLeaf*)(bvh8Data + (nodeIdx & 0x1fffffff));
-		if (tinybvh_leaf_closest_nodiv( leaf, leafRay, ray, opmap, opmapN ))
+		bool leafHit;
+		if constexpr (FILTER)
 		{
+			ALIGNED( 32 ) float hitT[8], hitU[8], hitV[8], hitDet[8];
+			leafHit = tinybvh_leaf_pick_closest( bvh, leaf, ray, tinybvh_leaf_hits_nodiv( leaf, leafRay, ray.hit.t, hitT, hitU, hitV, hitDet ), hitT, hitU, hitV, hitDet );
+		}
+		else leafHit = tinybvh_leaf_closest_nodiv( leaf, leafRay, ray, bvh.opmap, bvh.opmapN );
+		if (leafHit)
+		{
+			if constexpr (FILTER) { if (ray.mask & RAY_FLAG_FIRST_HIT) goto the_end; }
 			t8 = _mm256_set1_ps( ray.hit.t );
 			// compress stack
 			int32_t outStackPtr = 0;
@@ -1786,10 +1928,21 @@ the_end:
 #endif
 }
 
-// BVH8_CPU any hit for one octant; farFirst: farthest hit child next, else highest hit lane next. IsOccludedOctant picks per ray.
-template <bool posX, bool posY, bool posZ, bool farFirst> static TINYBVH_FORCEINLINE bool tinybvh_bvh8_occluded(
-	const BVH8_CPU::CacheLine* bvh8Data, const Ray& ray, const uint32_t* opmap, const uint32_t opmapN )
+template <> PER_OCTANT int32_t impl::BVH8_CPU<float, uint32_t>::IntersectOctant( Ray& ray ) const
 {
+	return tinybvh_bvh8_intersect<posX, posY, posZ, false>( *this, ray );
+}
+template <> PER_OCTANT int32_t impl::BVH8_CPU<float, uint32_t>::IntersectOctantFiltered( Ray& ray ) const
+{
+	return tinybvh_bvh8_intersect<posX, posY, posZ, true>( *this, ray );
+}
+
+// BVH8_CPU any hit for one octant; farFirst: farthest hit child next, else highest hit lane next. IsOccludedOctant picks per ray.
+// FILTER: with the filter hook and ray flags.
+template <bool posX, bool posY, bool posZ, bool farFirst, bool FILTER> static TINYBVH_FORCEINLINE bool tinybvh_bvh8_occluded(
+	const BVH8_CPU::CacheLine* bvh8Data, const Ray& ray, const uint32_t* opmap, const uint32_t opmapN, const BVH8_CPU* bvh = 0 )
+{
+	(void)opmap, (void)opmapN, (void)bvh; // each variant uses some of these
 	ALIGNED( 64 ) uint32_t nodeStack[TINYBVH_STACK_SIZE * 4 /* wide trees push more nodes per step */ + 8];
 	int32_t stackPtr = 0;
 	uint32_t nodeIdx = 0;
@@ -1825,11 +1978,11 @@ template <bool posX, bool posY, bool posZ, bool farFirst> static TINYBVH_FORCEIN
 			{
 				if constexpr (!farFirst)
 				{
-				nodeIdx = (uint32_t)_mm_cvtsi128_si32( _mm256_castsi256_si128(
-					_mm256_permutevar8x32_epi32( c8, _mm256_set1_epi32( (int32_t)tinybvh_bfind( mask ) ) ) ) );
-				const __m256i cpi = _mm256_load_si256( (const __m256i*)idxLUT256[255 - mask] );
-				const __m256i child8 = _mm256_permutevar8x32_epi32( c8, cpi );
-				_mm256_storeu_si256( (__m256i*)(nodeStack + stackPtr), child8 );
+					nodeIdx = (uint32_t)_mm_cvtsi128_si32( _mm256_castsi256_si128(
+						_mm256_permutevar8x32_epi32( c8, _mm256_set1_epi32( (int32_t)tinybvh_bfind( mask ) ) ) ) );
+					const __m256i cpi = _mm256_load_si256( (const __m256i*)idxLUT256[255 - mask] );
+					const __m256i child8 = _mm256_permutevar8x32_epi32( c8, cpi );
+					_mm256_storeu_si256( (__m256i*)(nodeStack + stackPtr), child8 );
 				}
 				else if (validNodes == 2)
 				{
@@ -1871,14 +2024,19 @@ template <bool posX, bool posY, bool posZ, bool farFirst> static TINYBVH_FORCEIN
 				nodeIdx = nodeStack[--stackPtr];
 			}
 		}
-			if (stackPtr) ISLIKELY
-			{
-				const char* next = (const char*)(bvh8Data + (nodeStack[stackPtr - 1] & 0x1fffffff));
-				_mm_prefetch( next, _MM_HINT_T0 ), _mm_prefetch( next + 128, _MM_HINT_T0 );
-			}
-				// Moeller-Trumbore ray/triangle intersection for the triangles of the leaf
+		if (stackPtr) ISLIKELY
+		{
+			const char* next = (const char*)(bvh8Data + (nodeStack[stackPtr - 1] & 0x1fffffff));
+			_mm_prefetch( next, _MM_HINT_T0 ), _mm_prefetch( next + 128, _MM_HINT_T0 );
+		}
+		// Moeller-Trumbore ray/triangle intersection for the triangles of the leaf
 		const BVHTriLeaf* leaf = (const BVHTriLeaf*)(bvh8Data + (nodeIdx & 0x1fffffff));
-		if (tinybvh_leaf_occluded_nodiv( leaf, leafRay, ray, opmap, opmapN )) return true;
+		if constexpr (FILTER)
+		{
+			ALIGNED( 32 ) float hitT[8], hitU[8], hitV[8], hitDet[8];
+			if (tinybvh_leaf_pick_any( *bvh, leaf, ray, tinybvh_leaf_hits_nodiv( leaf, leafRay, ray.hit.t, hitT, hitU, hitV, hitDet ), hitT, hitU, hitV, hitDet )) return true;
+		}
+		else if (tinybvh_leaf_occluded_nodiv( leaf, leafRay, ray, opmap, opmapN )) return true;
 		// continue
 		if (!stackPtr) ISUNLIKELY return false;
 		nodeIdx = nodeStack[--stackPtr];
@@ -1893,8 +2051,19 @@ template <> PER_OCTANT bool impl::BVH8_CPU<float, uint32_t>::IsOccludedOctant( c
 	if (tclamp * tclamp * 100.0f > tinybvh_dot( extent, extent ) &&
 		ray.O.x >= this->aabbMin.x && ray.O.y >= this->aabbMin.y && ray.O.z >= this->aabbMin.z &&
 		ray.O.x <= this->aabbMax.x && ray.O.y <= this->aabbMax.y && ray.O.z <= this->aabbMax.z)
-		return tinybvh_bvh8_occluded<posX, posY, posZ, true>( bvh8Data, ray, opmap, opmapN );
-	return tinybvh_bvh8_occluded<posX, posY, posZ, false>( bvh8Data, ray, opmap, opmapN );
+		return tinybvh_bvh8_occluded<posX, posY, posZ, true, false>( bvh8Data, ray, opmap, opmapN );
+	return tinybvh_bvh8_occluded<posX, posY, posZ, false, false>( bvh8Data, ray, opmap, opmapN );
+}
+template <> PER_OCTANT bool impl::BVH8_CPU<float, uint32_t>::IsOccludedOctantFiltered( const Ray& ray ) const
+{
+	// the same choice of order, with the filter hook and ray flags
+	const bvhvec3 extent = this->aabbMax - this->aabbMin;
+	const float tclamp = tinybvh_min( ray.hit.t, 1e15f );
+	if (tclamp * tclamp * 100.0f > tinybvh_dot( extent, extent ) &&
+		ray.O.x >= this->aabbMin.x && ray.O.y >= this->aabbMin.y && ray.O.z >= this->aabbMin.z &&
+		ray.O.x <= this->aabbMax.x && ray.O.y <= this->aabbMax.y && ray.O.z <= this->aabbMax.z)
+		return tinybvh_bvh8_occluded<posX, posY, posZ, true, true>( bvh8Data, ray, opmap, opmapN, this );
+	return tinybvh_bvh8_occluded<posX, posY, posZ, false, true>( bvh8Data, ray, opmap, opmapN, this );
 }
 
 // WiVeC bundle traversal, AVX2. Fuetterling et al., HPG 2017, section 4, and
@@ -2288,7 +2457,7 @@ PER_OCTANT static int32_t tinybvh_bundle_tlas( const BVH& bvh, RayBundle& b, con
 			{
 				const uint32_t instIdx = bvh.primIdx[node.leftFirst + i];
 				const BLASInstance& inst = bvh.instList[instIdx];
-				if (!(inst.mask & b.mask)) continue;
+				if (!(inst.mask & b.mask & RAY_MASK_INTERSECT_ALL)) continue; // the low 16 bits; flags above
 				uint32_t vn = 0;
 				for (uint32_t a = active; a; a &= a - 1) visiting[vn++] = pk[tinybvh_ctz( a )];
 				b.TransformTo( obj, visiting, vn, inst.invTransform, instIdx << impl::bvh_inst_shift<uint32_t> );
@@ -2641,7 +2810,7 @@ PER_OCTANT static int32_t tinybvh_occluded_tlas( const BVH& bvh, RayBundle& b, c
 			{
 				const uint32_t instIdx = bvh.primIdx[node.leftFirst + i];
 				const BLASInstance& inst = bvh.instList[instIdx];
-				if (!(inst.mask & b.mask)) continue;
+				if (!(inst.mask & b.mask & RAY_MASK_INTERSECT_ALL)) continue; // the low 16 bits; flags above
 				uint32_t vn = 0;
 				for (uint32_t a = active & alive; a; a &= a - 1) visiting[vn++] = pk[tinybvh_ctz( a )];
 				if (!vn) continue;
@@ -2762,6 +2931,10 @@ template <> int32_t impl::BVH<float, uint32_t>::IsOccludedBundle( Ray* rays, boo
 #endif // BVH_USEAVX
 
 } // namespace tinybvh
+
+#ifdef _MSC_VER
+#pragma warning ( pop )
+#endif
 
 #endif // TINY_BVH_X86_FLOAT_H_IMPL
 #endif // TINYBVH_IMPLEMENTATION
