@@ -16,6 +16,9 @@
 #include "tiny_bvh.h"
 
 #include <chrono>
+#ifdef _MSC_VER
+#pragma warning( disable: 4458 ) // Optimizer's steps take the settings, tree and refs under the members' own names
+#endif
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
@@ -4429,7 +4432,7 @@ static int RunWideTargets( const std::string& meshPath, const Optimizer::Setting
 			// The gate keeps a scratch tree of its own and is written to on every score, so one
 			// per worker rather than one shared between them.
 			std::vector<std::thread> pool;
-			for (uint32_t t = 0; t < workers; t++) pool.push_back( std::thread( [&]()
+			for (uint32_t k = 0; k < workers; k++) pool.push_back( std::thread( [&]()
 			{
 				RoundGate* own = (w.gate && gateable) ?
 					MakeGate( rep, g_target[rep], fit, cTrav, cInt, w.gateTime, w.timingRuns ) : 0;
@@ -4441,7 +4444,7 @@ static int RunWideTargets( const std::string& meshPath, const Optimizer::Setting
 				}
 				delete own;
 			} ) );
-			for (std::thread& t : pool) t.join();
+			for (std::thread& th : pool) th.join();
 		}
 		else for (uint32_t c = 0; c < w.candidates; c++) RunCandidate( c, gate );
 		delete gate;
