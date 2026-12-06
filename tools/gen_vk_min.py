@@ -4,8 +4,11 @@
 # Also writes vk_min_check.cpp, which prints the size and member offsets of every struct and the value of every
 # constant; compile it once with -DOFFICIAL (Vulkan SDK headers) and once without, and compare the outputs.
 #
-# usage: py -3 tools/gen_vk_min.py <path to vulkan_core.h> <out dir> <source files...>
+# usage: py -3 tools/gen_vk_min.py <path to vulkan_core.h> <out dir or out .h file> <source files...>
 # e.g.:  py -3 tools/gen_vk_min.py "%VULKAN_SDK%/Include/vulkan/vulkan_core.h" external/vulkan benchmark/vulkan_rt.cpp
+#        py -3 tools/gen_vk_min.py "%VULKAN_SDK%/Include/vulkan/vulkan_core.h" cache/vk/tiny_bvh_vk_min.h tiny_bvh_vk.h
+#        (the check program lands next to the output; then copy tiny_bvh_vk_min.h to the repository root)
+# The output keeps the Khronos copyright and license line, and adds the MIT text (the header is Apache-2.0 OR MIT).
 import re, sys, os
 
 TOKEN = re.compile( r'\b(?:Vk\w+|PFN_vk\w+|VK_\w+|vk[A-Z]\w*)\b' )
@@ -58,8 +61,29 @@ def parse( lines ):
 		i += 1
 	return decls, enumOf
 
+MIT = [ '', '// Used under the MIT option of that license:', '/*',
+	'Permission is hereby granted, free of charge, to any person obtaining a copy',
+	'of this software and associated documentation files (the "Software"), to deal',
+	'in the Software without restriction, including without limitation the rights',
+	'to use, copy, modify, merge, publish, distribute, sublicense, and/or sell',
+	'copies of the Software, and to permit persons to whom the Software is',
+	'furnished to do so, subject to the following conditions:', '',
+	'The above copyright notice and this permission notice shall be included in',
+	'all copies or substantial portions of the Software.', '',
+	'THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR',
+	'IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,',
+	'FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE',
+	'AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER',
+	'LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,',
+	'OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN',
+	'THE SOFTWARE.', '*/' ]
+
 def main():
-	header, outDir, sources = sys.argv[1], sys.argv[2], sys.argv[3:]
+	header, outArg, sources = sys.argv[1], sys.argv[2], sys.argv[3:]
+	# the output: a .h file, or a directory for vk_min.h; the check program goes next to it
+	outFile = outArg if outArg.endswith( '.h' ) else os.path.join( outArg, 'vk_min.h' )
+	outDir, outName = os.path.dirname( outFile ) or '.', os.path.basename( outFile )
+	guard = re.sub( r'\W', '_', outName ).upper() + '_'
 	lines = open( header, encoding='utf-8' ).read().splitlines()
 	decls, enumOf = parse( lines )
 	wanted = set()
@@ -92,9 +116,10 @@ def main():
 	for l in lines[2:]:
 		license.append( l )
 		if l.strip() == '*/': break
-	out = [ '#pragma once', '// Vulkan declarations used by the TinyBVH benchmark (benchmark/vulkan_rt.cpp), copied from the Khronos',
+	users = ', '.join( s.replace( '\\', '/' ) for s in sources )
+	out = [ '#ifndef ' + guard, '#define ' + guard, '// Vulkan declarations used by %s, copied from the Khronos' % users,
 		'// vulkan_core.h (header version %s) by tools/gen_vk_min.py. Enums hold only the values in use. Regenerate' % version,
-		'// after using more of the API; check with vk_min_check.cpp.' ] + license + [
+		'// after using more of the API; check with %s.' % outName.replace( '.h', '_check.cpp' ) ] + license + MIT + [
 		'', '#include <stddef.h>', '#include <stdint.h>', '',
 		'#if defined(_WIN32)', '#define VKAPI_ATTR', '#define VKAPI_CALL __stdcall', '#define VKAPI_PTR VKAPI_CALL',
 		'#else', '#define VKAPI_ATTR', '#define VKAPI_CALL', '#define VKAPI_PTR', '#endif', '',
@@ -102,8 +127,8 @@ def main():
 		'#if defined(__LP64__) || defined(_WIN64) || (defined(__x86_64__) && !defined(__ILP32__)) || defined(_M_X64) || defined(__ia64) || defined(_M_IA64) || defined(__aarch64__) || defined(__powerpc64__) || (defined(__riscv) && __riscv_xlen == 64)',
 		'#define VK_DEFINE_NON_DISPATCHABLE_HANDLE(object) typedef struct object##_T *object;', '#else',
 		'#define VK_DEFINE_NON_DISPATCHABLE_HANDLE(object) typedef uint64_t object;', '#endif', '' ]
-	check = [ '// Prints sizes, member offsets and constants of vk_min.h; compare a -DOFFICIAL build (Vulkan SDK) with a plain one.',
-		'#ifdef OFFICIAL', '#include <vulkan/vulkan_core.h>', '#else', '#include "vk_min.h"', '#endif',
+	check = [ '// Prints sizes, member offsets and constants of %s; compare a -DOFFICIAL build (Vulkan SDK) with a plain one.' % outName,
+		'#ifdef OFFICIAL', '#include <vulkan/vulkan_core.h>', '#else', '#include "%s"' % outName, '#endif',
 		'#include <cstdio>', '#include <cstddef>', 'int main()', '{' ]
 	for name in sorted( keep, key=lambda k: decls[k]['order'] ):
 		d = decls[name]
@@ -125,9 +150,10 @@ def main():
 				check.append( '\tprintf( "%s %%llu\\n", (unsigned long long)(%s) );' % (name, name) )
 		out.append( '' )
 	check += [ '\treturn 0;', '}', '' ]
+	out += [ '#endif // ' + guard ]
 	os.makedirs( outDir, exist_ok=True )
-	open( os.path.join( outDir, 'vk_min.h' ), 'w', newline='\r\n' ).write( '\n'.join( out ) + '\n' )
-	open( os.path.join( outDir, 'vk_min_check.cpp' ), 'w', newline='\r\n' ).write( '\n'.join( check ) )
-	print( 'vk_min.h: %d declarations, %d lines' % (len( keep ), len( out )) )
+	open( outFile, 'w', newline='\r\n' ).write( '\n'.join( out ) + '\n' )
+	open( os.path.join( outDir, outName.replace( '.h', '_check.cpp' ) ), 'w', newline='\r\n' ).write( '\n'.join( check ) )
+	print( '%s: %d declarations, %d lines' % (outName, len( keep ), len( out )) )
 
 main()
