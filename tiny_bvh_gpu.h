@@ -14,6 +14,7 @@
 #pragma warning ( push )
 #pragma warning ( disable: 4201 /* nameless struct / union */ )
 #pragma warning ( disable: 4324 /* structure padding */ )
+#pragma warning ( disable: 4459 /* a name here hides a global of the including file */ )
 #endif
 
 namespace tinybvh {
@@ -495,7 +496,7 @@ public:
 	void ConvertFrom( const MBVH<8, Float, Index>& original, bool compact = true );
 	// Greedy octant assignment for the children of one node, used by ConvertFrom.
 	// An AVX2 version of this function is in tiny_bvh_x86_float.h.
-	uint32_t SlotPermutation( const MBVH<8, Float, Index>& bvh8, const Index nodeIdx,
+	uint32_t SlotPermutation( const MBVH<8, Float, Index>& mbvh8, const Index nodeIdx,
 		const Vec3& nodeLo, const float rsx, const float rsy, const float rsz, uint8_t* const qbase ) const;
 	Float SAHCost( const Index nodeIdx = 0 ) const;
 	int32_t Intersect( Ray& ray ) const;
@@ -530,7 +531,7 @@ using BVH6_INTEL_HW = impl::BVH6_INTEL_HW<float, uint32_t>;
 using BVH8_CWBVH = impl::BVH8_CWBVH<float, uint32_t>;
 
 #ifdef BVH_USEAVX2
-template <> uint32_t impl::BVH8_CWBVH<float, uint32_t>::SlotPermutation( const impl::MBVH<8, float, uint32_t>& bvh8, const uint32_t nodeIdx,
+template <> uint32_t impl::BVH8_CWBVH<float, uint32_t>::SlotPermutation( const impl::MBVH<8, float, uint32_t>& mbvh8, const uint32_t nodeIdx,
 	const bvhvec3& nodeLo, const float rsx, const float rsy, const float rsz, uint8_t* const qbase ) const;
 #endif
 
@@ -556,6 +557,7 @@ template <> uint32_t impl::BVH8_CWBVH<float, uint32_t>::SlotPermutation( const i
 #pragma warning ( push )
 #pragma warning ( disable: 4324 /* structure padding */ )
 #pragma warning ( disable: 4701 /* using possibly uninitialized variable */ )
+#pragma warning ( disable: 4459 /* a name here hides a global of the including file */ )
 #endif
 
 namespace tinybvh {
@@ -2531,10 +2533,10 @@ static int32_t CWBVHQuantExp( const float extent )
 
 // SlotPermutation: greedy child node ordering from "Efficient Incoherent Ray
 // Traversal on GPUs Through Compressed Wide BVHs", Ylitie et al. 2017.
-TEMPLATED uint32_t BVH8_CWBVH<Float, Index>::SlotPermutation( const MBVH<8, Float, Index>& bvh8, const Index nodeIdx,
+TEMPLATED uint32_t BVH8_CWBVH<Float, Index>::SlotPermutation( const MBVH<8, Float, Index>& mbvh8, const Index nodeIdx,
 	const Vec3& nodeLo, const float rsx, const float rsy, const float rsz, uint8_t* const qbase ) const
 {
-	const typename MBVH<8, Float, Index>::MBVHNode* const orig = &bvh8.mbvhNode[nodeIdx];
+	const typename MBVH<8, Float, Index>::MBVHNode* const orig = &mbvh8.mbvhNode[nodeIdx];
 	const Vec3 nodeCentroid = (orig->aabbMin + orig->aabbMax) * 0.5f;
 	float cost[8][8];
 	int32_t assignment[8];
@@ -2543,7 +2545,7 @@ TEMPLATED uint32_t BVH8_CWBVH<Float, Index>::SlotPermutation( const MBVH<8, Floa
 	for (int32_t i = 0; i < 8; i++)
 	{
 		if (orig->child[i] == 0) { for (int32_t s = 0; s < 8; s++) cost[s][i] = bvh_far<float>; continue; }
-		const typename MBVH<8, Float, Index>::MBVHNode* const child = &bvh8.mbvhNode[orig->child[i]];
+		const typename MBVH<8, Float, Index>::MBVHNode* const child = &mbvh8.mbvhNode[orig->child[i]];
 		const Vec3 d = (child->aabbMin + child->aabbMax) * 0.5f - nodeCentroid;
 		for (int32_t s = 0; s < 8; s++)
 			cost[s][i] = (float)(((s & 4) ? -d.x : d.x) + ((s & 2) ? -d.y : d.y) + ((s & 1) ? -d.z : d.z));
@@ -2573,7 +2575,7 @@ TEMPLATED uint32_t BVH8_CWBVH<Float, Index>::SlotPermutation( const MBVH<8, Floa
 			qbase[i + 24] = qbase[i + 32] = qbase[i + 40] = 0;
 			continue;
 		}
-		const typename MBVH<8, Float, Index>::MBVHNode* const child = &bvh8.mbvhNode[orig->child[c]];
+		const typename MBVH<8, Float, Index>::MBVHNode* const child = &mbvh8.mbvhNode[orig->child[c]];
 		qbase[i + 0] = (uint8_t)tinybvh_clamp( (int32_t)floorf( (float)(child->aabbMin.x - nodeLo.x) * rsx ), 0, 255 );
 		qbase[i + 8] = (uint8_t)tinybvh_clamp( (int32_t)floorf( (float)(child->aabbMin.y - nodeLo.y) * rsy ), 0, 255 );
 		qbase[i + 16] = (uint8_t)tinybvh_clamp( (int32_t)floorf( (float)(child->aabbMin.z - nodeLo.z) * rsz ), 0, 255 );
