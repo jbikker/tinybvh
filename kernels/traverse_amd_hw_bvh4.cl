@@ -272,8 +272,11 @@ void kernel batch_gpu4wayHW_any( const global float4* alt4Node, global struct Ra
 	rayData[threadId].hit = hit;
 }
 
+#ifndef OCCLUDED_T
+#define OCCLUDED_T uint // the packed any-hit output; tiny_bvh_ocl.h compiles these kernels with uchar
+#endif
 __attribute__(( reqd_work_group_size( HW_BVH_WORKGROUP_SIZE, 1, 1 ) ))
-void kernel batch_gpu4wayHW_any_packed( const global float4* alt4Node, const global float4* rays, global uint* occluded )
+void kernel batch_gpu4wayHW_any_packed( const global float4* alt4Node, const global float4* rays, global OCCLUDED_T* occluded )
 {
 	const unsigned threadId = get_global_id( 0 );
 	const float4 O = rays[threadId * 2], D = rays[threadId * 2 + 1];
