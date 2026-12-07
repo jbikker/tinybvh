@@ -3975,12 +3975,25 @@ TEMPLATED void BVH<Float, Index>::BuildHQ( const Slice& v, const Index* i, Index
 // Parallel fragment setup for the SBVH builder.
 // Bounds of one slice of a threaded pass, a cache line each so that slices share none.
 template <typename V> struct ALIGNED( 64 ) BVHSliceBounds { V bmin, bmax; };
+#ifndef MT_HQ_NODE_BLOCK
+#define MT_HQ_NODE_BLOCK 32 // BuildHQTask takes nodes from the shared counter in blocks of this many (don-016)
+#endif
+#ifndef MT_HQ_SPAWN_DEPTH
+#define MT_HQ_SPAWN_DEPTH 16 // BuildHQTask spawns subtrees to this depth, past MT_SPAWN_DEPTH: fewer idle threads at the end (don-016)
+#endif
+#ifndef MT_HQ_PART_THRESHOLD
+#define MT_HQ_PART_THRESHOLD MT_HQ_BIN_THRESHOLD // BuildHQTask partitions nodes this large in the binning's slices (don-016)
+#endif
 TEMPLATED void BVH<Float, Index>::PrepareHQBuild( const Slice& vertices, const Index* indices, const Index prims )
 {
 	BVH_FATAL_ERROR_IF( vertices.count == 0, "BVH::PrepareHQBuild( .. ), zero primitives." );
 	Index primCount = prims > 0 ? prims : (Index)(vertices.count / 3);
 	const Index slack = primCount >> 1; // for split prims
-	ReserveNodes( primCount * 3 ); // room for primCount + slack fragments
+	// room for primCount + slack fragments, and a partly used node block per task: the root, then per spawn depth min( splits above, fragments / MT_SPAWN_MIN_PRIMS )
+	uint64_t blockTasks = 1;
+	for (uint32_t d = 1; d <= (uint32_t)MT_HQ_SPAWN_DEPTH; d++)
+		blockTasks += tinybvh_min( (uint64_t)1 << tinybvh_min( d - 1, 40u ), (uint64_t)(primCount + slack) / MT_SPAWN_MIN_PRIMS );
+	ReserveNodes( primCount * 3 + (Index)blockTasks * MT_HQ_NODE_BLOCK );
 	SetInput( vertices, indices, primCount ); // note: we're not copying this data; don't delete.
 	idxCount = primCount + slack, triCount = primCount;
 	// threading; decided here because fragment setup below is threaded too.
@@ -4025,7 +4038,7 @@ TEMPLATED void BVH<Float, Index>::BuildHQ()
 	AlignedFree( idxTmp );
 	aabbMin = bvhNode[0].aabbMin, aabbMax = bvhNode[0].aabbMax;
 	refittable = false; // can't refit an SBVH
-	hasHoles = false, orderedNodes = true; // there may be holes in the index list, but not in the node list; Compact removes them
+	hasHoles = false, orderedNodes = true; // holes in the index list, and between the tasks' node blocks; Compact removes them
 	StopNodeCounter( false ); // BuildHQTask waited for the spawned tasks
 #ifdef ENABLE_THREADED_BUILDS
 	if (threadedBuild) nextFrag = atomicNextFrag->load(), ContextDelete( atomicNextFrag );
@@ -4241,6 +4254,23 @@ TEMPLATED void BVH<Float, Index>::BuildHQTask( Index nodeIdx, uint32_t depth, In
 	const Float rootArea = tinybvh_halfarea( root.aabbMax - root.aabbMin );
 	const Vec3 minDim = (root.aabbMax - root.aabbMin) * 1e-7f /* don't touch, carefully picked */;
 	const bool rootTask = (depth == 0);
+	// node pairs from a block of this task's own: the shared counter is touched once per block (don-016).
+#ifdef ENABLE_THREADED_BUILDS
+	Index blockNext = 0, blockEnd = 0;
+#endif
+	auto AllocPair = [&]() -> Index
+	{
+	#ifdef ENABLE_THREADED_BUILDS
+		if (threadedBuild)
+		{
+			if (blockNext == blockEnd) blockNext = atomicNewNodePtr->fetch_add( MT_HQ_NODE_BLOCK, std::memory_order_relaxed ), blockEnd = blockNext + MT_HQ_NODE_BLOCK;
+			const Index n = blockNext;
+			blockNext += 2;
+			return n;
+		}
+	#endif
+		return AllocNodePair();
+	};
 	// keepSplitting: subdivide a node that SAH would leave alone.
 	auto ForceSplitHQ = [&]( const BVHNode& n, Index& A, Index& B )
 	{
@@ -4278,6 +4308,7 @@ TEMPLATED void BVH<Float, Index>::BuildHQTask( Index nodeIdx, uint32_t depth, In
 			BVHNode& node = bvhNode[nodeIdx];
 			if (node.triCount == 1 || node.triCount <= (Index)hqLeafPrims) { FinalizeLeaf( node ); break; }
 			Index A = sliceStart, B = sliceEnd;
+			uint32_t partSlices = 1; // nodes of MT_HQ_PART_THRESHOLD fragments: partition and copy back in the binning's slices
 			if (node.triCount <= (Index)HQ_EXACT_PRIMS)
 			{
 				// small node: exact sweep over the sorted fragments instead of bins.
@@ -4301,6 +4332,7 @@ TEMPLATED void BVH<Float, Index>::BuildHQTask( Index nodeIdx, uint32_t depth, In
 				const Vec3 rpd3 = Vec3( Vec3( (Float)binCount ) / (node.aabbMax - node.aabbMin) ), nmin3 = node.aabbMin;
 				// horizontal binning for large nodes: one slice of the fragment range per task.
 				const uint32_t slices = TaskCount( threadedBuild && node.triCount >= (Index)MT_HQ_BIN_THRESHOLD, node.triCount, MT_HQ_SLICE_PRIMS, MT_HQ_MAX_SLICES );
+				partSlices = node.triCount >= (Index)MT_HQ_PART_THRESHOLD ? slices : 1;
 				if (slices > 1 && !sliceBox)
 				{
 					sliceBox = (BinBox*)AlignedAlloc( maxSliceBins * sizeof( BinBox ) );
@@ -4395,6 +4427,133 @@ TEMPLATED void BVH<Float, Index>::BuildHQTask( Index nodeIdx, uint32_t depth, In
 				// double-buffered partition
 				Index src = node.leftFirst;
 				if (forced) ForceSplitHQ( node, A, B ); // keepSplitting: no split beats a leaf; split anyway.
+				else if (spatial && partSlices > 1)
+				{
+					// spatial partition in slices, exactly as the serial loop; codes 0 left, 1 right, 2 straddler: 3 split, 4 whole left, 5 whole right (don-016)
+					const Float planeDist = (node.aabbMax[bestAxis] - node.aabbMin[bestAxis]) / (binCount * 0.9999f);
+					const Float rPlaneDist = 1.0f / planeDist, nodeMin = node.aabbMin[bestAxis];
+					uint8_t* code = (uint8_t*)AlignedAlloc( count0 );
+					Index* strad = (Index*)AlignedAlloc( count0 * sizeof( Index ) ); // slice s lists its straddlers from SliceStart( s )
+					Index nS[MT_HQ_MAX_SLICES], kBase[MT_HQ_MAX_SLICES + 1], nB[MT_HQ_MAX_SLICES], nL[MT_HQ_MAX_SLICES], nR[MT_HQ_MAX_SLICES];
+					ParallelFor( true, slices, [&]( uint32_t t )
+					{
+						const Index from = SliceStart( count0, t, slices ), to = SliceStart( count0, t + 1, slices );
+						Index n = 0;
+						for (Index i = from; i < to; i++)
+						{
+							const Fragment& fr = fragment[primIdx[first0 + i]];
+							const uint32_t bin1 = (uint32_t)tinybvh_max( (fr.bmin[bestAxis] - nodeMin) * rPlaneDist, Float( 0 ) );
+							const uint32_t bin2 = (uint32_t)tinybvh_max( (fr.bmax[bestAxis] - nodeMin) * rPlaneDist, Float( 0 ) );
+							code[i] = bin2 <= bestPos ? 0 : (bin1 > bestPos ? 1 : 2);
+							if (code[i] == 2) strad[from + n++] = i;
+						}
+						nS[t] = n;
+					} );
+					kBase[0] = 0;
+					for (uint32_t t = 0; t < slices; t++) kBase[t + 1] = kBase[t] + nS[t];
+					const Index straddlers = tinybvh_max( (Index)1, kBase[slices] );
+					Float* splitAt = (Float*)AlignedAlloc( straddlers * sizeof( Float ) );
+					Fragment* part2 = (Fragment*)AlignedAlloc( straddlers * sizeof( Fragment ) );
+					// the straddlers in order: unsplitting, as in the serial loop below
+					for (uint32_t t = 0; t < slices; t++) for (Index j = 0; j < nS[t]; j++)
+					{
+						const Index i = strad[SliceStart( count0, t, slices ) + j], fragIdx = primIdx[first0 + i];
+						if (bestNR > 1)
+						{
+							Vec3 unsplitLMin = tinybvh_min( bestLMin, fragment[fragIdx].bmin );
+							Vec3 unsplitLMax = tinybvh_max( bestLMax, fragment[fragIdx].bmax );
+							Float AL = tinybvh_halfarea( unsplitLMax - unsplitLMin );
+							Float AR = tinybvh_halfarea( bestRMax - bestRMin );
+							Float CunsplitLeft = SplitCostSAH( rSAV, AL, bestNL, AR, bestNR - 1 );
+							if (CunsplitLeft <= splitCost)
+							{
+								bestNR--, splitCost = CunsplitLeft, code[i] = 4;
+								bestLMin = unsplitLMin, bestLMax = unsplitLMax;
+								continue;
+							}
+						}
+						if (bestNL > 1)
+						{
+							const Vec3 unsplitRMin = tinybvh_min( bestRMin, fragment[fragIdx].bmin );
+							const Vec3 unsplitRMax = tinybvh_max( bestRMax, fragment[fragIdx].bmax );
+							const Float AL = tinybvh_halfarea( bestLMax - bestLMin );
+							const Float AR = tinybvh_halfarea( unsplitRMax - unsplitRMin );
+							const Float CunsplitRight = SplitCostSAH( rSAV, AL, bestNL - 1, AR, bestNR );
+							if (CunsplitRight <= splitCost)
+							{
+								bestNL--, splitCost = CunsplitRight, code[i] = 5;
+								bestRMin = unsplitRMin, bestRMax = unsplitRMax;
+								continue;
+							}
+						}
+						code[i] = 3, splitAt[kBase[t] + j] = bestLMax[bestAxis];
+					}
+					// clip the straddlers that split; one that cannot be split stays whole, on a non-empty side.
+					ParallelFor( true, slices, [&]( uint32_t t )
+					{
+						Index n = 0;
+						for (Index j = 0; j < nS[t]; j++)
+						{
+							const Index i = strad[SliceStart( count0, t, slices ) + j];
+							if (code[i] != 3) continue;
+							const Index fragIdx = primIdx[first0 + i];
+							ALIGNED( 64 ) Fragment part1, p2; // keep all clipping in a single cacheline.
+							const uint32_t valid = SplitFrag( fragment[fragIdx], part1, p2, bestAxis, splitAt[kBase[t] + j] );
+							if (valid == 3) fragment[fragIdx] = part1, part2[kBase[t] + j] = p2, n++;
+							else code[i] = (valid & 1) ? 4 : 5;
+						}
+						nB[t] = n;
+					} );
+					// both sides from per-slice counts, in the serial loop's order; new fragments numbered in that order.
+					ParallelFor( true, slices, [&]( uint32_t t )
+					{
+						Index l = 0, r = 0;
+						for (Index i = SliceStart( count0, t, slices ), end = SliceStart( count0, t + 1, slices ); i < end; i++)
+						{
+							const uint8_t c = code[i];
+							l += (c == 0) | (c == 3) | (c == 4), r += (c == 1) | (c == 3) | (c == 5);
+						}
+						nL[t] = l, nR[t] = r;
+					} );
+					Index splits = 0, offL[MT_HQ_MAX_SLICES], offR[MT_HQ_MAX_SLICES], fBase[MT_HQ_MAX_SLICES];
+					for (uint32_t t = 0; t < slices; t++) splits += nB[t];
+				#ifdef ENABLE_THREADED_BUILDS
+					Index newFrag = threadedBuild ? atomicNextFrag->fetch_add( splits, std::memory_order_relaxed ) : (nextFrag += splits) - splits;
+				#else
+					Index newFrag = (nextFrag += splits) - splits;
+				#endif
+					for (uint32_t t = 0; t < slices; t++) offL[t] = A, offR[t] = B, fBase[t] = newFrag, A += nL[t], B -= nR[t], newFrag += nB[t];
+					ParallelFor( true, slices, [&]( uint32_t t )
+					{
+						Index l = offL[t], r = offR[t], nf = fBase[t], k = kBase[t];
+						for (Index i = SliceStart( count0, t, slices ), end = SliceStart( count0, t + 1, slices ); i < end; i++)
+						{
+							const Index fragIdx = primIdx[first0 + i];
+							const uint8_t c = code[i];
+							if (c == 0 || c == 4) idxTmp[l++] = fragIdx;
+							else if (c == 1 || c == 5) idxTmp[--r] = fragIdx;
+							else fragment[nf] = part2[k], idxTmp[l++] = fragIdx, idxTmp[--r] = nf++;
+							if (c >= 3) k++;
+						}
+					} );
+					AlignedFree( code ), AlignedFree( strad ), AlignedFree( splitAt ), AlignedFree( part2 );
+					// the bounds, refreshed as below: min and max are exact in any order.
+					BVHSliceBounds<Vec3> bl[MT_HQ_MAX_SLICES], br[MT_HQ_MAX_SLICES];
+					const Index nLeft = A - sliceStart, nRight = sliceEnd - B;
+					ParallelFor( true, slices, [&]( uint32_t t )
+					{
+						Vec3 lmin( bvh_far<Float> ), lmax( -bvh_far<Float> ), rmin( bvh_far<Float> ), rmax( -bvh_far<Float> );
+						for (Index i = sliceStart + SliceStart( nLeft, t, slices ), end = sliceStart + SliceStart( nLeft, t + 1, slices ); i < end; i++)
+							lmin = tinybvh_min( lmin, fragment[idxTmp[i]].bmin ), lmax = tinybvh_max( lmax, fragment[idxTmp[i]].bmax );
+						for (Index i = B + SliceStart( nRight, t, slices ), end = B + SliceStart( nRight, t + 1, slices ); i < end; i++)
+							rmin = tinybvh_min( rmin, fragment[idxTmp[i]].bmin ), rmax = tinybvh_max( rmax, fragment[idxTmp[i]].bmax );
+						bl[t].bmin = lmin, bl[t].bmax = lmax, br[t].bmin = rmin, br[t].bmax = rmax;
+					} );
+					bestLMin = bestRMin = Vec3( bvh_far<Float> ), bestLMax = bestRMax = Vec3( -bvh_far<Float> );
+					for (uint32_t t = 0; t < slices; t++)
+						bestLMin = tinybvh_min( bestLMin, bl[t].bmin ), bestLMax = tinybvh_max( bestLMax, bl[t].bmax ),
+						bestRMin = tinybvh_min( bestRMin, br[t].bmin ), bestRMax = tinybvh_max( bestRMax, br[t].bmax );
+				}
 				else if (spatial)
 				{
 					// spatial partitioning
@@ -4464,6 +4623,40 @@ TEMPLATED void BVH<Float, Index>::BuildHQTask( Index nodeIdx, uint32_t depth, In
 						bestRMin = tinybvh_min( bestRMin, fragment[idxTmp[i]].bmin ),
 						bestRMax = tinybvh_max( bestRMax, fragment[idxTmp[i]].bmax );
 				}
+				else if (partSlices > 1)
+				{
+					// object partition in slices: per-slice counts give each slice its first slot on either side, as the serial loop (don-016)
+					const Float rpd = rpd3[bestAxis], nmin = nmin3[bestAxis];
+					uint8_t* left = (uint8_t*)AlignedAlloc( count0 );
+					Index nL[MT_HQ_MAX_SLICES], offL[MT_HQ_MAX_SLICES], offR[MT_HQ_MAX_SLICES];
+					ParallelFor( true, slices, [&]( uint32_t t )
+					{
+						Index l = 0;
+						for (Index i = SliceStart( count0, t, slices ), end = SliceStart( count0, t + 1, slices ); i < end; i++)
+						{
+							const Index fr = primIdx[first0 + i];
+							int32_t bi = (int32_t)(((fragment[fr].bmin[bestAxis] + fragment[fr].bmax[bestAxis]) * 0.5f - nmin) * rpd);
+							bi = tinybvh_clamp( bi, 0, binCount - 1 );
+							left[i] = bi <= (int32_t)bestPos ? 1 : 0, l += left[i];
+						}
+						nL[t] = l;
+					} );
+					for (uint32_t t = 0; t < slices; t++)
+					{
+						const Index n = SliceStart( count0, t + 1, slices ) - SliceStart( count0, t, slices );
+						offL[t] = A, offR[t] = B, A += nL[t], B -= n - nL[t];
+					}
+					ParallelFor( true, slices, [&]( uint32_t t )
+					{
+						Index l = offL[t], r = offR[t];
+						for (Index i = SliceStart( count0, t, slices ), end = SliceStart( count0, t + 1, slices ); i < end; i++)
+						{
+							const Index fr = primIdx[first0 + i];
+							if (left[i]) idxTmp[l++] = fr; else idxTmp[--r] = fr;
+						}
+					} );
+					AlignedFree( left );
+				}
 				else
 				{
 					// object partitioning
@@ -4494,7 +4687,12 @@ TEMPLATED void BVH<Float, Index>::BuildHQTask( Index nodeIdx, uint32_t depth, In
 					bestRMax = tinybvh_max( bestRMax, fragment[idxTmp[i]].bmax );
 			}
 			// copy back slice data
-			memcpy( primIdx + sliceStart, idxTmp + sliceStart, (sliceEnd - sliceStart) * sizeof( Index ) );
+			if (partSlices > 1) ParallelFor( true, partSlices, [&]( uint32_t t )
+			{
+				const Index n = sliceEnd - sliceStart, from = sliceStart + SliceStart( n, t, partSlices ), to = sliceStart + SliceStart( n, t + 1, partSlices );
+				memcpy( primIdx + from, idxTmp + from, (to - from) * sizeof( Index ) );
+			} );
+			else memcpy( primIdx + sliceStart, idxTmp + sliceStart, (sliceEnd - sliceStart) * sizeof( Index ) );
 			if (leftCount == 0 || rightCount == 0)
 			{
 				// one side is empty (NaN costs in a box without area, or straddlers that could not be split): a leaf at
@@ -4506,7 +4704,7 @@ TEMPLATED void BVH<Float, Index>::BuildHQTask( Index nodeIdx, uint32_t depth, In
 				node.aabbMax = tinybvh_max( bestLMax, bestRMax );
 				break;
 			}
-			const Index leftChildIdx = AllocNodePair();
+			const Index leftChildIdx = AllocPair();
 			const Index rightChildIdx = leftChildIdx + 1;
 			bvhNode[leftChildIdx].aabbMin = bestLMin, bvhNode[leftChildIdx].aabbMax = bestLMax;
 			bvhNode[leftChildIdx].leftFirst = sliceStart, bvhNode[leftChildIdx].triCount = leftCount;
@@ -4517,7 +4715,7 @@ TEMPLATED void BVH<Float, Index>::BuildHQTask( Index nodeIdx, uint32_t depth, In
 			const Index mid = (A + B) >> 1;
 		#ifdef ENABLE_THREADED_BUILDS
 			// Only hand work to the pool if the subtrees are large enough to pay for the task overhead.
-			if (threadedBuild && depth < MT_SPAWN_DEPTH && tinybvh_max( leftCount, rightCount ) > MT_SPAWN_MIN_PRIMS)
+			if (threadedBuild && depth < MT_HQ_SPAWN_DEPTH && tinybvh_max( leftCount, rightCount ) > MT_SPAWN_MIN_PRIMS)
 			{
 				const bool spawnLeft = leftCount > rightCount;
 				BVHBuildHQArgs<Float, Index> a = { this,
