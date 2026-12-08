@@ -46,6 +46,16 @@ using namespace tinybvh;
 #include <cmath>
 #include <filesystem>
 #include <string>
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_ONLY_JPEG
+#ifdef _MSC_VER
+#pragma warning( push )
+#pragma warning( disable: 4100 ) // unreferenced parameter, inside stb_image at /W4
+#endif
+#include "external/stb_image.h" // https://github.com/nothings/stb
+#ifdef _MSC_VER
+#pragma warning( pop )
+#endif
 
 // View pyramid for a pinhole camera
 struct View { bvhvec4 eye, view; };
@@ -84,6 +94,12 @@ static Buffer* hairNodes = 0, * hairPieces = 0, * hairCurves = 0;
 // Bunny body and terrain (triangles in leaf order, 4-wide nodes), skydome, frame buffers
 static std::vector<bvhvec4> meshSoup; // 3 vertices per triangle
 static Buffer* meshNodes = 0, * meshTris = 0, * skyBuf = 0, * irrBuf = 0, * visBuf = 0;
+// The terrain's texture: texels linear, packed as the kernel's body_albedo reads them; UVs, 6 floats per triangle of
+// meshSoup (zeros for the body); texSize: width in the low 16 bits, height in the high 16
+static std::vector<uint32_t> texels;
+static std::vector<float> meshUV;
+static uint32_t texSize = 0;
+static Buffer* texBuf = 0, * uvBuf = 0;
 static int skyW = 0, skyH = 0;
 static int lighting = -1; // 0: sky rays, 1: baked hair visibility (HAIR_LIGHTING in kernels/hairviewer.cl), 2: hybrid; -1: the default
 static int terrain = -1; // 1: the bunny on the Crater City landscape; -1: the default
@@ -124,10 +140,12 @@ void LoadBunnyFur( const char* file, const float scale )
 }
 
 // Terrain from a TBLB blob (tools/gltf2blob, read as LoadBlob in tiny_bvh_viewer.cpp): moved so that 'spot' lands
-// under the bunny's feet at the origin, then scaled. Each vertex gets the texture's albedo around it in its w, which
-// the kernel interpolates over the triangle (linear RGB 10:10:10, bits 30-31 = 01; the body keeps 0: grey).
+// under the bunny's feet at the origin, then scaled. A textured triangle gets bits 30-31 = 10 in its first vertex's w
+// and its UVs in meshUV; the kernel fetches the texture at the hit. 'jpeg' is the full-size texture (4096 x 4096),
+// used instead of the blob's 2048 x 2048 copy when it loads. An untextured triangle keeps its material colour per
+// vertex (linear RGB 10:10:10, bits 30-31 = 01); the body keeps 0: grey.
 // "Crater City - Terrain" by artfromheath, CC-BY-4.0 (testdata/cratercity/license.txt).
-void LoadTerrain( const char* file, const bvhvec3 spot, const float scale )
+void LoadTerrain( const char* file, const char* jpeg, const bvhvec3 spot, const float scale )
 {
 	std::fstream s{ file, s.binary | s.in };
 	uint32_t hdr[6]; // magic "TBLB", version, triCount, materialCount, textureCount, texelCount
@@ -135,41 +153,47 @@ void LoadTerrain( const char* file, const bvhvec3 spot, const float scale )
 	struct Material { uint32_t color; int32_t texture; uint32_t flags; float opacity; };
 	struct Texture { uint32_t width, height, firstTexel, pad; };
 	const size_t first = meshSoup.size(), n = hdr[2];
-	meshSoup.resize( first + n * 3 );
-	std::vector<bvhvec2> uv( n * 3 );
+	meshSoup.resize( first + n * 3 ), meshUV.resize( (first + n * 3) * 2 ); // the body's UVs stay 0
 	std::vector<Material> mats( hdr[3] );
 	std::vector<Texture> texs( hdr[4] );
-	std::vector<uint32_t> texels( hdr[5] );
-	s.read( (char*)(meshSoup.data() + first), n * 48 ), s.read( (char*)uv.data(), n * 24 );
+	std::vector<uint32_t> blobTexels( hdr[5] );
+	s.read( (char*)(meshSoup.data() + first), n * 48 ), s.read( (char*)(meshUV.data() + first * 2), n * 24 );
 	s.read( (char*)mats.data(), mats.size() * sizeof( Material ) ), s.read( (char*)texs.data(), texs.size() * sizeof( Texture ) );
-	s.read( (char*)texels.data(), texels.size() * 4 );
+	s.read( (char*)blobTexels.data(), blobTexels.size() * 4 );
 	if (!s) { printf( "%s: truncated\n", file ); exit( 1 ); }
+	if (texs.size() > 1) { printf( "%s: %zu textures; one is supported\n", file, texs.size() ); exit( 1 ); }
 	float lin[256]; // sRGB byte to linear
 	for (int i = 0; i < 256; i++) lin[i] = powf( i / 255.0f, 2.2f );
 	auto Linear = [&]( const uint32_t c ) { return bvhvec3( lin[(c >> 16) & 255], lin[(c >> 8) & 255], lin[c & 255] ); };
 	auto Bits = [&]( const float c ) { return (uint32_t)(tinybvh_clamp( c, 0.0f, 1.0f ) * 1023 + 0.5f); };
+	auto Pack = [&]( const bvhvec3 c ) { return 0x40000000u | (Bits( c.x ) << 20) | (Bits( c.y ) << 10) | Bits( c.z ); };
+	// the texture: the jpeg if it loads, else the blob's; rows top first in both
+	int w = 0, h = 0, c = 0;
+	uint8_t* p = texs.size() == 1 ? stbi_load( jpeg, &w, &h, &c, 3 ) : nullptr;
+	const bool fromJpeg = p != nullptr;
+	if (p)
+	{
+		texels.resize( (size_t)w * h );
+		for (size_t i = 0; i < texels.size(); i++) texels[i] = Pack( bvhvec3( lin[p[i * 3]], lin[p[i * 3 + 1]], lin[p[i * 3 + 2]] ) );
+		stbi_image_free( p );
+	}
+	else if (texs.size() == 1)
+	{
+		w = (int)texs[0].width, h = (int)texs[0].height, texels.resize( (size_t)w * h );
+		for (size_t i = 0; i < texels.size(); i++) texels[i] = Pack( Linear( blobTexels[texs[0].firstTexel + i] ) );
+	}
+	texSize = (uint32_t)w | (uint32_t)h << 16;
 	for (size_t t = 0; t < n; t++)
 	{
 		const Material& m = mats[tinybvh_as_uint( meshSoup[first + t * 3].w )];
 		for (int k = 0; k < 3; k++)
 		{
-			bvhvec3 albedo = Linear( m.color );
-			if (m.texture >= 0) // the mean of 3 x 3 texels around the vertex; the blob's v is 0 at the bottom (obj)
-			{
-				const Texture& tex = texs[m.texture];
-				const bvhvec2 q = uv[t * 3 + k];
-				const int x = (int)((q.x - floorf( q.x )) * tex.width), y = (int)((1 - (q.y - floorf( q.y ))) * tex.height);
-				bvhvec3 sum( 0 );
-				for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++)
-					sum += Linear( texels[tex.firstTexel + tinybvh_clamp( x + dx, 0, (int)tex.width - 1 ) + tinybvh_clamp( y + dy, 0, (int)tex.height - 1 ) * tex.width] );
-				albedo = albedo * sum * (1 / 9.0f);
-			}
-			const uint32_t packed = 0x40000000u | (Bits( albedo.x ) << 20) | (Bits( albedo.y ) << 10) | Bits( albedo.z );
+			const uint32_t a = m.texture >= 0 ? (k == 0 ? 0x80000000u : 0) : Pack( Linear( m.color ) );
 			bvhvec4& v = meshSoup[first + t * 3 + k];
-			v = bvhvec4( (bvhvec3( v ) - spot) * scale, tinybvh_as_float( packed ) );
+			v = bvhvec4( (bvhvec3( v ) - spot) * scale, tinybvh_as_float( a ) );
 		}
 	}
-	printf( "%s: %zu triangles, albedo from a %u x %u texture\n", file, n, texs.empty() ? 0 : texs[0].width, texs.empty() ? 0 : texs[0].height );
+	printf( "%s: %zu triangles, texture %d x %d%s\n", file, n, w, h, fromJpeg ? " (jpeg)" : "" );
 }
 
 // Skydome from the float cache of the foliage example's SkyDome (testdata/sky_15.hdr.bin): int width, int height,
@@ -349,9 +373,13 @@ static uint32_t NodeRef4( std::vector<Node4>& out, const MBVH<4>& m, const uint3
 }
 void BuildMesh()
 {
+	if (texels.empty()) texels.push_back( 0 ); // no texture: one texel, never read
+	texBuf = new Buffer( (uint32_t)(texels.size() * 4), texels.data() );
+	texBuf->CopyToDevice();
 	if (meshSoup.empty())
 	{
 		meshNodes = new Buffer( sizeof( Node4 ), new Node4[1] ), meshTris = new Buffer( 3 * sizeof( bvhvec4 ), new bvhvec4[3] );
+		uvBuf = new Buffer( 6 * sizeof( float ), new float[6] );
 		return;
 	}
 	const auto t0 = std::chrono::high_resolution_clock::now();
@@ -368,6 +396,10 @@ void BuildMesh()
 	meshNodes = new Buffer( (uint32_t)(out.size() * sizeof( Node4 )), out.data() );
 	meshTris = new Buffer( (uint32_t)(tris.size() * sizeof( bvhvec4 )), tris.data() );
 	meshNodes->CopyToDevice(), meshTris->CopyToDevice();
+	static std::vector<float> uvs( bvh.idxCount * 6 ); // in the same leaf order as tris; zeros without a terrain
+	if (!meshUV.empty()) for (uint32_t i = 0; i < bvh.idxCount; i++) memcpy( &uvs[i * 6], &meshUV[bvh.primIdx[i] * 6], 6 * sizeof( float ) );
+	uvBuf = new Buffer( (uint32_t)(uvs.size() * sizeof( float )), uvs.data() );
+	uvBuf->CopyToDevice();
 }
 
 void BakeVisibility( const char* defines );
@@ -470,7 +502,7 @@ void BakeVisibility( const char* defines )
 float RenderFrame( const int light, const uint32_t f, const bool timed )
 {
 	renderKernel[light]->SetArguments( accum[light], pixels[light], f, hairNodes, hairPieces, hairCurves, meshNodes, meshTris,
-		meshSoup.empty() ? 0 : 1, skyBuf, skyW, skyH, exposure, rd.eye, rd.p0, rd.p1, rd.p2, irrBuf, visBuf );
+		meshSoup.empty() ? 0 : 1, skyBuf, skyW, skyH, exposure, rd.eye, rd.p0, rd.p1, rd.p2, irrBuf, visBuf, texBuf, uvBuf, texSize );
 	cl_event e;
 	renderKernel[light]->Run2D( oclint2( SCRWIDTH, SCRHEIGHT ), 0, 0, timed ? &e : 0 );
 	if (!timed) return 0;
@@ -620,7 +652,7 @@ void Init()
 	if (len > 5 && !strcmp( model + len - 5, ".hair" )) LoadYukselHair( model ), ViewsFromBounds();
 	else if (len > 5 && !strcmp( model + len - 5, ".data" )) LoadStrandFile( model ), ViewsFromBounds();
 	else LoadBunnyFur( model, 100.0f ); // object space is about 0.2 units across
-	if (terrain) LoadTerrain( "./testdata/cratercity/cratercity.blob", terrainSpot, terrainScale );
+	if (terrain) LoadTerrain( "./testdata/cratercity/cratercity.blob", "./testdata/cratercity/textures/Scene_-_Root_baseColor.jpeg", terrainSpot, terrainScale );
 	if (terrain && bunny) memcpy( views, terrainViews, sizeof( views ) );
 	LoadSky( "./testdata/sky_15.hdr.bin" );
 	BuildMesh();
