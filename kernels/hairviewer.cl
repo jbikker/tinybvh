@@ -103,6 +103,22 @@ void hit_tri( const uint i, const float3 O, const float3 D, float4* hit, const g
 // a body vertex's albedo, from its w: linear RGB in bits 20-29, 10-19, 0-9; present when bits 30-31 are 01
 float3 body_albedo( const uint a ) { return (float3)((a >> 20) & 1023, (a >> 10) & 1023, a & 1023) * (1 / 1023.0f); }
 
+// a textured triangle's albedo (bits 30-31 of its first vertex's w are 10): a bilinear fetch at the hit's UV, which the
+// barycentrics u, v interpolate from the triangle's three UVs (uv: 6 floats). Texels are linear, packed as body_albedo
+// reads them. U wraps, v clamps; v = 0 is the bottom row. texSize: width in the low 16 bits, height in the high 16.
+float3 terrain_texture( const global uint* texels, const global float* uv, const uint texSize, const float u, const float v )
+{
+	const uint tw = texSize & 0xffff, th = texSize >> 16;
+	const float w = 1 - u - v, tu = w * uv[0] + u * uv[2] + v * uv[4], tv = w * uv[1] + u * uv[3] + v * uv[5];
+	const float x = (tu - floor( tu )) * tw - 0.5f, y = (1 - (tv - floor( tv ))) * th - 0.5f;
+	const int x0 = (int)floor( x ), y0 = (int)floor( y );
+	const float fx = x - x0, fy = y - y0;
+	const uint xa = (uint)(x0 + (int)tw) % tw, xb = (uint)(x0 + 1 + (int)tw) % tw;
+	const uint ya = (uint)clamp( y0, 0, (int)th - 1 ), yb = (uint)clamp( y0 + 1, 0, (int)th - 1 );
+	return mix( mix( body_albedo( texels[xa + ya * tw] ), body_albedo( texels[xb + ya * tw] ), fx ),
+		mix( body_albedo( texels[xa + yb * tw] ), body_albedo( texels[xb + yb * tw] ), fx ), fy );
+}
+
 // Nearest hit (anyHit false) or any hit closer than tmax, over hair primitives or triangles (tris true).
 // Result: (t, u, -, primitive index (segments, triangles) or curve index (curve pieces)); .w = ~0 on a miss.
 // With HAIR_STATS, .z holds node visits << 16 + primitive tests.
@@ -284,7 +300,7 @@ float3 sky_irradiance_cone( const global float4* irr, const float3 N, const floa
 void kernel Render( global float4* accum, global uint* pixels, const uint frame, const global float4* nodes, const global float4* prims,
 	const global float4* curves, const global float4* meshNodes, const global float4* tris, const int hasMesh, const global float* sky,
 	const int skyW, const int skyH, const float exposure, const float4 eye, const float4 p0, const float4 p1, const float4 p2,
-	const global float4* irr, const global uint* vis )
+	const global float4* irr, const global uint* vis, const global uint* texels, const global float* uvs, const uint texSize )
 {
 	const uint x = get_global_id( 0 ), y = get_global_id( 1 ), pixelIdx = x + y * get_global_size( 0 );
 	uint seed = WangHash( pixelIdx * 17 + frame * 1000003 + 1 );
@@ -330,9 +346,18 @@ void kernel Render( global float4* accum, global uint* pixels, const uint frame,
 			const uint i = as_uint( body.w );
 			N = normalize( cross( tris[3 * i + 1].xyz - tris[3 * i].xyz, tris[3 * i + 2].xyz - tris[3 * i].xyz ) );
 			if (dot( N, D ) > 0) N = -N;
-			// albedo per vertex in w (body_albedo), interpolated with the hit's barycentrics; grey 0.5 without one
+			// albedo per vertex in w (body_albedo), interpolated with the hit's barycentrics; or from the texture (texels,
+			// uvs: 6 floats per triangle) for a triangle whose first w has bits 30-31 = 10; grey 0.5 without either
 			const uint a0 = as_uint( tris[3 * i].w );
-			if ((a0 >> 30) != 1) T *= 0.5f;
+			if ((a0 >> 30) == 2)
+			{
+			#ifdef HAIR_STATS
+				T *= terrain_texture( texels, uvs + 6 * i, texSize, 0, 0 ); // .z holds the counters: the first vertex's UV
+			#else
+				T *= terrain_texture( texels, uvs + 6 * i, texSize, body.y, body.z );
+			#endif
+			}
+			else if ((a0 >> 30) != 1) T *= 0.5f;
 			else
 			{
 			#ifdef HAIR_STATS
