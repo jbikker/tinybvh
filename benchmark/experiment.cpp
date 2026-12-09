@@ -116,6 +116,7 @@ Experiment::Experiment( BVHLayout layout, const char* baked, Scene prims, RaySet
 static bool lastWasTrav = false, firstExperiment = true;
 static constexpr uint32_t batchAmplifier = 1;
 static constexpr int ocl_runs = 50;
+static std::vector<double> runSeconds; // tom-018: the seconds of each timed run of the current measurement (stats.h)
 float gpuWarmup = 0.5f; // seconds of GPU time before each timed burst, OpenCL and VULKAN_RT
 void (*gpuTimingHook)( int event, uint64_t value ) = 0; // tom-003 measurement mode: 0 warm-up, 1 burst (rays), 2 dispatch (ns), 3 burst done
 
@@ -180,7 +181,7 @@ void Experiment::RunTraceExperiment()
 	// Traversal experiment.
 	// - Build once - time is irrelevant;
 	// - Trace on a single core;
-	// - Trace one million rays several times for average trace time.
+	// - Trace one million rays several times: p50 and IQR of the runs (tom-018, stats.h).
 	if (bakedBVH)
 	{
 		bvh->LoadBVH( bakedBVH );
@@ -191,11 +192,12 @@ void Experiment::RunTraceExperiment()
 		bvh->Build( cachedPrimSet[primSet] );
 		bvh->PostBuild();
 	}
+	if (bvh->layout == VULKAN_RT) bvh->GetVulkan()->ReportBuilds();
 	// emit header
 	if (firstExperiment || !lastWasTrav)
 	{
 		if (csv) fprintf( csv, "ray traversal measurements\n" );
-		if (csv) fprintf( csv, "device,scene,tris,bvh,flags,ray set,nearest,runs,any hit,runs,unit\n" );
+		if (csv) fprintf( csv, "device,scene,tris,bvh,flags,ray set,nearest p50,nearest p25,nearest p75,nearest runs,any hit p50,any hit p25,any hit p75,any hit runs,unit\n" );
 	}
 	lastWasTrav = true;
 	firstExperiment = false;
@@ -304,65 +306,50 @@ void Experiment::RunTraceExperiment()
 		}
 	}
 	// trace extension rays
-	float traceTime, raysPerSecond;
 	Timer t;
-	int runs = 0;
+	runSeconds.clear();
 	std::vector<float> gpuNearest; // GPU layouts: nearest hits and occlusion words for HitCheck
 	std::vector<uint32_t> occlWords;
 	const bool gpuLayout = bvh->layout == VULKAN_RT || ((flags & USE_GPU) && (bvh->layout == GPU_BVH || bvh->layout == GPU_BVH4 ||
 		bvh->layout == GPU_CWBVH4 || bvh->layout == CWBVH || bvh->layout == AMD_HWRT || bvh->layout == AMD_HWRT8));
 	if (bvh->layout == VULKAN_RT)
 	{
-		// fastest of ocl_runs dispatches after a warm-up, as for the OpenCL kernels
+		// ocl_runs dispatches after a warm-up, as for the OpenCL kernels; each one timed
 		std::vector<float> hits( (size_t)N * 4 );
-		traceTime = bvh->GetVulkan()->Trace( extensionRays, N, false, ocl_runs, hits.data() );
+		bvh->GetVulkan()->Trace( extensionRays, N, false, ocl_runs, hits.data(), &runSeconds );
 		gpuNearest = hits;
-		raysPerSecond = (float)N / traceTime;
-		runs = ocl_runs;
 		if (tgaFile) WriteImage( 0, (const char*)hits.data() );
 	}
 	else
 #ifdef ENABLE_OPENCL
 	if (flags & USE_GPU && bvh->layout == GPU_BVH)
 	{
-		traceTime = RunGPU_BVH2( extensionRays, N, false );
-		raysPerSecond = (float)(N * batchAmplifier) / traceTime;
-		runs = ocl_runs;
+		RunGPU_BVH2( extensionRays, N, false );
 		if (tgaFile) WriteImage( 0, (char*)gpuHitData->GetHostPtr() );
 	}
 	else if (flags & USE_GPU && bvh->layout == GPU_BVH4)
 	{
-		traceTime = RunGPU_BVH4( extensionRays, N, false );
-		raysPerSecond = (float)(N * batchAmplifier) / traceTime;
-		runs = ocl_runs;
+		RunGPU_BVH4( extensionRays, N, false );
 		if (tgaFile) WriteImage( 0, (char*)gpuHitData->GetHostPtr() );
 	}
 	else if (flags & USE_GPU && bvh->layout == GPU_CWBVH4)
 	{
-		traceTime = RunGPU_CWBVH4( extensionRays, N, false );
-		raysPerSecond = (float)(N * batchAmplifier) / traceTime;
-		runs = ocl_runs;
+		RunGPU_CWBVH4( extensionRays, N, false );
 		if (tgaFile) WriteImage( 0, (char*)gpuHitData->GetHostPtr() );
 	}
 	else if (flags & USE_GPU && bvh->layout == CWBVH)
 	{
-		traceTime = RunGPU_CWBVH( extensionRays, N, false );
-		raysPerSecond = (float)(N * batchAmplifier) / traceTime;
-		runs = ocl_runs;
+		RunGPU_CWBVH( extensionRays, N, false );
 		if (tgaFile) WriteImage( 0, (char*)gpuHitData->GetHostPtr() );
 	}
 	else if (flags & USE_GPU && bvh->layout == AMD_HWRT)
 	{
-		traceTime = RunGPU_AMD4( extensionRays, N, false );
-		raysPerSecond = (float)(N * batchAmplifier) / traceTime;
-		runs = ocl_runs;
+		RunGPU_AMD4( extensionRays, N, false );
 		if (tgaFile) WriteImage( 0, (char*)gpuHitData->GetHostPtr() );
 	}
 	else if (flags & USE_GPU && bvh->layout == AMD_HWRT8)
 	{
-		traceTime = RunGPU_AMD8( extensionRays, N, false );
-		raysPerSecond = (float)(N * batchAmplifier) / traceTime;
-		runs = ocl_runs;
+		RunGPU_AMD8( extensionRays, N, false );
 		if (tgaFile) WriteImage( 0, (char*)gpuHitData->GetHostPtr() );
 	}
 	else
@@ -386,17 +373,16 @@ void Experiment::RunTraceExperiment()
 				embreeRay[i].hit.instID[0] = RTC_INVALID_GEOMETRY_ID;
 			}
 			t.reset();
-			while (runs < 5 || t.elapsed() < 1.5f /* at least 5, or whatever fits in a 1.5 seconds. */)
+			while (runSeconds.size() < 5 || t.elapsed() < 1.5f /* at least 5 runs, or whatever fits in 1.5 seconds */)
 			{
+				const Timer run;
 				for (int i = 0; i < N; i++)
 				{
 					embreeRay[i].ray.tfar = rayLength[i]; // reset
 					rtcIntersect1( embreeScene, &embreeRay[i] );
 				}
-				runs++;
+				runSeconds.push_back( run.elapsed() );
 			}
-			traceTime = t.elapsed() * (1.0f / runs); // average of runs.
-			raysPerSecond = (float)N / traceTime;
 			free64( embreeRay );
 			free64( rayLength );
 		}
@@ -407,8 +393,9 @@ void Experiment::RunTraceExperiment()
 			// trace 'first hit' rays on CPU
 			bvh->IntersectBatch( extensionRays, N ); // warm caches, precompute data
 			t.reset();
-			while (runs < 5 || t.elapsed() < 1.5f /* at least 5, or whatever fits in a 1.5 seconds. */)
+			while (runSeconds.size() < 5 || t.elapsed() < 1.5f /* at least 5 runs, or whatever fits in 1.5 seconds */)
 			{
+				const Timer run;
 				if (flags & MULTICORE)
 				{
 					if (flags & PACKETS) bvh->IntersectBatchMTPackets( extensionRays, N );
@@ -419,10 +406,8 @@ void Experiment::RunTraceExperiment()
 					if (flags & PACKETS) bvh->IntersectBatchPackets( extensionRays, N );
 					else bvh->IntersectBatch( extensionRays, N );
 				}
-				runs++;
+				runSeconds.push_back( run.elapsed() );
 			}
-			traceTime = t.elapsed() * (1.0f / runs); // average of runs.
-			raysPerSecond = (float)N / traceTime;
 		}
 	}
 #ifdef ENABLE_OPENCL
@@ -432,23 +417,33 @@ void Experiment::RunTraceExperiment()
 		gpuNearest.assign( h, h + (size_t)N * 4 );
 	}
 #endif
-	float mraysPerSecond = raysPerSecond / RAY_UNIT;
-	printf( "%s\nfind nearest: %.2fM, ", title, mraysPerSecond );
-	int mag = 6; // use the same scale for shadows rays.
+	// tom-018: rays per second as p50 and IQR over the runs, with the run count (stats.h)
+	const double work = (gpuLayout && bvh->layout != VULKAN_RT) ? (double)N * batchAmplifier : (double)N;
+	const Spread nearest = Rates( runSeconds, work );
+	// tom-018: BENCH_OLD also prints the statistic used before, from the same runs: the fastest dispatch on the GPU, the
+	// mean time on the CPU (rays per second in the result line's unit)
+	auto OldRate = [&]() {
+		if (runSeconds.empty()) return 0.0;
+		double sum = 0;
+		for (const double x : runSeconds) sum += x;
+		const double t = gpuLayout ? *std::min_element( runSeconds.begin(), runSeconds.end() ) : sum / runSeconds.size();
+		return work / t / RAY_UNIT;
+	};
+	const double oldNearest = OldRate();
+	double oldAny = -1;
+	printf( "%s\nfind nearest: %s, ", title, SpreadText( nearest, RAY_UNIT, "M" ) );
+	const double scale = nearest.p50 < 99000 ? 1e3 : 1e6; // K or M rays/s; the same scale for the any hit rays
 	if (csv)
 	{
-		if (raysPerSecond < 99000) { mag = 3; fprintf( csv, "%.2f,", raysPerSecond / 1000 ); } // report in KRays/s
-		else /* if (raysPerSecond < 99000000) */ fprintf( csv, "%.2f,", raysPerSecond / 1000000 ); // report in MRays/s
-		// else { mag = 9; fprintf( csv, "%.2f,", raysPerSecond / 1000000000 ); } // report in BRays/s
-		fprintf( csv, "%i,", runs );
+		fprintf( csv, "%.2f,%.2f,%.2f,%i,", nearest.p50 / scale, nearest.p25 / scale, nearest.p75 / scale, nearest.n );
 		fflush( csv );
 	}
 	// trace 'any hit' rays
-	runs = 0;
+	runSeconds.clear();
 	if (bvh->layout == MADMANN91)
 	{
 		printf( "any hit: n/a\n" );
-		if (csv) fprintf( csv, "n/a\n" );
+		if (csv) fprintf( csv, "n/a,n/a,n/a,0,%s\n", scale == 1e3 ? "K" : "M" );
 		if (csv) fflush( csv );
 	}
 	else
@@ -456,49 +451,35 @@ void Experiment::RunTraceExperiment()
 		if (bvh->layout == VULKAN_RT)
 		{
 			std::vector<float> occl( (size_t)N * 4 ); // t < 1e30 when occluded
-			traceTime = bvh->GetVulkan()->Trace( shadowRays, N, true, ocl_runs, occl.data() );
+			bvh->GetVulkan()->Trace( shadowRays, N, true, ocl_runs, occl.data(), &runSeconds );
 			occlWords.resize( N );
 			for (int i = 0; i < N; i++) occlWords[i] = occl[(size_t)i * 4] < 1e29f ? 1 : 0;
-			raysPerSecond = (float)N / traceTime;
-			runs = ocl_runs;
 		}
 		else
 	#ifdef ENABLE_OPENCL
 		if (flags & USE_GPU && bvh->layout == GPU_BVH)
 		{
-			traceTime = RunGPU_BVH2( extensionRays, N, true );
-			raysPerSecond = (float)(N * batchAmplifier) / traceTime;
-			runs = 40;
+			RunGPU_BVH2( extensionRays, N, true );
 		}
 		else if (flags & USE_GPU && bvh->layout == GPU_BVH4)
 		{
-			traceTime = RunGPU_BVH4( extensionRays, N, true );
-			raysPerSecond = (float)(N * batchAmplifier) / traceTime;
-			runs = 40;
+			RunGPU_BVH4( extensionRays, N, true );
 		}
 		else if (flags & USE_GPU && bvh->layout == GPU_CWBVH4)
 		{
-			traceTime = RunGPU_CWBVH4( extensionRays, N, true );
-			raysPerSecond = (float)(N * batchAmplifier) / traceTime;
-			runs = 40;
+			RunGPU_CWBVH4( extensionRays, N, true );
 		}
 		else if (flags & USE_GPU && bvh->layout == CWBVH)
 		{
-			traceTime = RunGPU_CWBVH( extensionRays, N, true );
-			raysPerSecond = (float)(N * batchAmplifier) / traceTime;
-			runs = 40;
+			RunGPU_CWBVH( extensionRays, N, true );
 		}
 		else if (flags & USE_GPU && bvh->layout == AMD_HWRT)
 		{
-			traceTime = RunGPU_AMD4( extensionRays, N, true );
-			raysPerSecond = (float)(N * batchAmplifier) / traceTime;
-			runs = 40;
+			RunGPU_AMD4( extensionRays, N, true );
 		}
 		else if (flags & USE_GPU && bvh->layout == AMD_HWRT8)
 		{
-			traceTime = RunGPU_AMD8( extensionRays, N, true );
-			raysPerSecond = (float)(N * batchAmplifier) / traceTime;
-			runs = 40;
+			RunGPU_AMD8( extensionRays, N, true );
 		}
 		else
 		#endif
@@ -518,17 +499,16 @@ void Experiment::RunTraceExperiment()
 					embreeRay[i].mask = ~0u, embreeRay[i].flags = RTC_RAY_QUERY_FLAG_COHERENT;
 				}
 				t.reset();
-				while (runs < 5 || t.elapsed() < 1.5f /* at least 5, or whatever fits in a 1.5 seconds. */)
+				while (runSeconds.size() < 5 || t.elapsed() < 1.5f /* at least 5 runs, or whatever fits in 1.5 seconds */)
 				{
+					const Timer run;
 					for (int i = 0; i < N; i++)
 					{
 						embreeRay[i].tfar = rayLength[i]; // reset
 						rtcOccluded1( embreeScene, &embreeRay[i] );
 					}
-					runs++;
+					runSeconds.push_back( run.elapsed() );
 				}
-				traceTime = t.elapsed() * (1.0f / runs); // average of runs.
-				raysPerSecond = (float)N / traceTime;
 				free64( embreeRay );
 				free64( rayLength );
 			}
@@ -537,8 +517,9 @@ void Experiment::RunTraceExperiment()
 				// trace 'any hit' rays on CPU
 				bvh->OcclusionBatch( shadowRays, N ); // warm caches
 				t.reset();
-				while (runs < 5 || t.elapsed() < 1.5f /* at least 5, or whatever fits in a 1.5 seconds. */)
+				while (runSeconds.size() < 5 || t.elapsed() < 1.5f /* at least 5 runs, or whatever fits in 1.5 seconds */)
 				{
+					const Timer run;
 					if (flags & MULTICORE)
 					{
 						if (flags & PACKETS) bvh->OcclusionBatchMTPackets( shadowRays, N );
@@ -549,13 +530,12 @@ void Experiment::RunTraceExperiment()
 						if (flags & PACKETS) bvh->OcclusionBatchPackets( shadowRays, N );
 						else bvh->OcclusionBatch( shadowRays, N );
 					}
-					runs++;
+					runSeconds.push_back( run.elapsed() );
 				}
-				traceTime = t.elapsed() * (1.0f / runs); // average of runs.
-				raysPerSecond = (float)N / traceTime;
 			}
-		mraysPerSecond = raysPerSecond / RAY_UNIT;
-		printf( "any hit: %.2fM\n", mraysPerSecond );
+		const Spread any = Rates( runSeconds, work );
+		oldAny = OldRate();
+		printf( "any hit: %s\n", SpreadText( any, RAY_UNIT, "M" ) );
 #ifdef ENABLE_OPENCL
 		if (gpuLayout && bvh->layout != VULKAN_RT)
 		{
@@ -567,11 +547,14 @@ void Experiment::RunTraceExperiment()
 			occlWords.size() == (size_t)N ? occlWords.data() : 0, 1 );
 		if (csv)
 		{
-			if (mag == 3) fprintf( csv, "%.2f,%i,K\n", raysPerSecond / 1000, runs );
-			else /* if (mag == 6) */ fprintf( csv, "%.2f,%i,M\n", raysPerSecond / 1000000, runs );
-			// else if (mag == 9) fprintf( csv, "%.2f,%i,B\n", raysPerSecond / 1000000000, runs );
+			fprintf( csv, "%.2f,%.2f,%.2f,%i,%s\n", any.p50 / scale, any.p25 / scale, any.p75 / scale, any.n, scale == 1e3 ? "K" : "M" );
 			fflush( csv );
 		}
+	}
+	if (getenv( "BENCH_OLD" ))
+	{
+		if (oldAny < 0) printf( "old statistic (%s): nearest %.2fM, any hit n/a\n", gpuLayout ? "fastest dispatch" : "mean time", oldNearest );
+		else printf( "old statistic (%s): nearest %.2fM, any hit %.2fM\n", gpuLayout ? "fastest dispatch" : "mean time", oldNearest, oldAny );
 	}
 	// cleanup
 	free64( extensionRays );
@@ -581,7 +564,7 @@ void Experiment::RunTraceExperiment()
 void Experiment::RunBuildExperiment()
 {
 	// Accstruc build experiment.
-	// - Build several times for average build time;
+	// - Build several times: p50 and IQR of the build times (tom-018);
 	// - Assess SAH and EPO.
 	if (bakedBVH)
 	{
@@ -597,7 +580,7 @@ void Experiment::RunBuildExperiment()
 	if (firstExperiment || lastWasTrav)
 	{
 		if (csv) fprintf( csv, "bvh build measurements\n" );
-		if (csv) fprintf( csv, "device,scene,tris,bvh,flags,time (ms),sah,epo,runs\n" );
+		if (csv) fprintf( csv, "device,scene,tris,bvh,flags,time p50 (ms),time p25 (ms),time p75 (ms),sah,epo,runs\n" );
 	}
 	lastWasTrav = false;
 	firstExperiment = false;
@@ -610,29 +593,40 @@ void Experiment::RunBuildExperiment()
 		if (csv) fflush( csv );
 	}
 	bvh->PrepareBuild();
+	if (bvh->layout == VULKAN_RT) bvh->GetVulkan()->ReportBuilds( false ); // not the warm-up build
 	Timer t;
-	int minruns = 5;
-	int runs = 0;
-	while (runs < minruns || t.elapsed() < 1.5f /* at least 'minruns', or whatever fits in a 1.5 seconds. */)
+	const size_t minruns = 5;
+	runSeconds.clear();
+	while (runSeconds.size() < minruns || t.elapsed() < 1.5f /* at least 'minruns', or whatever fits in 1.5 seconds */)
 	{
+		const Timer run;
 		bvh->Build( cachedPrimSet[primSet] );
-		runs++;
+		runSeconds.push_back( run.elapsed() );
 		if (t.elapsed() > 5.0f) break; // let's stop if builds take very long.
 	}
-	buildTime = t.elapsed() * (1.0f / runs); // average of runs.
+	const Spread build = Summarize( runSeconds ); // tom-018: p50 and IQR of the builds (stats.h)
+	buildTime = (float)build.p50;
 	bvh->PostBuild();
 	// report
-	printf( "%s\nbuild time: %.2fms ", title, buildTime * 1000.0f );
+	if (bvh->layout == VULKAN_RT) bvh->GetVulkan()->ReportBuilds(); // GPU time of the same builds, before the result line
+	printf( "%s\nbuild time: %s ", title, SpreadText( build, 1e-3, "ms" ) );
 	float sahCost = bvh->SAHCost();
 	float epoCost = bvh->EPOCost();
 	if (bvh->layout == EMBREE || bvh->layout == VULKAN_RT) printf( "SAH: n/a, EPO: n/a\n" );
 	else if (bvh->layout == MADMANN91) printf( "SAH: %.3f, EPO: n/a\n", sahCost );
 	else printf( "SAH: %.3f, EPO: %.2f\n", sahCost, epoCost );
+	if (getenv( "BENCH_OLD" )) // tom-018: the statistic used before, from the same builds
+	{
+		double sum = 0;
+		for (const double x : runSeconds) sum += x;
+		printf( "old statistic (mean time): build time %.3fms\n", runSeconds.empty() ? 0.0 : sum / runSeconds.size() * 1e3 );
+	}
 	if (csv)
 	{
-		if (bvh->layout == EMBREE || bvh->layout == VULKAN_RT) fprintf( csv, "%.2f,n/a,n/a,%i\n", buildTime * 1000.0f, runs );
-		else if (bvh->layout == MADMANN91) fprintf( csv, "%.2f,%.3f,n/a,%i\n", buildTime * 1000.0f, sahCost, runs );
-		else fprintf( csv, "%.2f,%.3f,%.3f,%i\n", buildTime * 1000.0f, sahCost, epoCost, runs );
+		fprintf( csv, "%.2f,%.2f,%.2f,", build.p50 * 1e3, build.p25 * 1e3, build.p75 * 1e3 );
+		if (bvh->layout == EMBREE || bvh->layout == VULKAN_RT) fprintf( csv, "n/a,n/a,%i\n", build.n );
+		else if (bvh->layout == MADMANN91) fprintf( csv, "%.3f,n/a,%i\n", sahCost, build.n );
+		else fprintf( csv, "%.3f,%.3f,%i\n", sahCost, epoCost, build.n );
 		fflush( csv );
 	}
 }
@@ -725,6 +719,7 @@ void PrepareRayData( char* raySet, const int N )
 }
 
 // the _packed kernels leave their input untouched, so passes need no reset in between
+// tom-018: every timed dispatch goes to runSeconds; traceTime is the fastest one, which is no longer reported
 int ExperimentCore( tinyocl::Kernel* kernel, const int N, uint64_t& traceTime )
 {
 	// tom-009: with BENCH_MIGRATE set, ask the driver to move this run's buffers (nodes, triangles, rays, hits) to the device
@@ -761,6 +756,7 @@ int ExperimentCore( tinyocl::Kernel* kernel, const int N, uint64_t& traceTime )
 		clGetEventProfilingInfo( events[pass], CL_PROFILING_COMMAND_END, sizeof( cl_ulong ), &endTime, 0 );
 		uint64_t elapsed = endTime - startTime;
 		if (elapsed < traceTime) traceTime = elapsed;
+		runSeconds.push_back( elapsed * 1e-9 ); // tom-018: every dispatch, for the p50 and IQR
 		if (gpuTimingHook) gpuTimingHook( 2, elapsed );
 		clReleaseEvent( events[pass] );
 	}
@@ -777,7 +773,7 @@ int ExperimentCore( tinyocl::Kernel* kernel, const int N, uint64_t& traceTime )
 		{
 			memcpy( host, full.data() + (size_t)first * 8, (size_t)count * 32 );
 			gpuRayData->CopyToDevice();
-			double best = 1e30;
+			std::vector<double> ms; // tom-018: p50 of 5 dispatches
 			for (int pass = 0; pass < 5; pass++)
 			{
 				cl_event e;
@@ -786,12 +782,12 @@ int ExperimentCore( tinyocl::Kernel* kernel, const int N, uint64_t& traceTime )
 				clGetEventProfilingInfo( e, CL_PROFILING_COMMAND_START, sizeof( cl_ulong ), &startTime, 0 );
 				clGetEventProfilingInfo( e, CL_PROFILING_COMMAND_END, sizeof( cl_ulong ), &endTime, 0 );
 				clReleaseEvent( e );
-				best = tinybvh_min( best, (endTime - startTime) * 1e-6 );
+				ms.push_back( (endTime - startTime) * 1e-6 );
 			}
-			return best;
+			return Summarize( ms ).p50;
 		};
 		int lo = 0, n = N;
-		printf( "bisect: all %d rays %.3f ms", N, timeRange( 0, N ) );
+		printf( "bisect (p50 of 5 dispatches each): all %d rays %.3f ms", N, timeRange( 0, N ) );
 		while (n > 64)
 		{
 			const int h = n / 2;

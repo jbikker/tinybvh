@@ -325,8 +325,10 @@ struct VulkanRT::Impl
 	std::vector<bvhvec4> hostVerts; // albert-006: the undeformed vertices, for the update study
 	int lastQuality = 2;
 	bool studyDone = false;
-	double lastP25 = 0; // p25 of the last Trace's dispatch times, in seconds
+	double lastP50 = 0; // p50 of the last Trace's dispatch times, in seconds
 	double lastBuildMs = 0; // GPU time of the last BLAS build
+	std::vector<double> buildMs, copyMs; // tom-018: GPU times of the BLAS builds since the last ReportBuilds
+	VkDeviceSize lastCompact = 0, lastFull = 0;
 	void BuildTlas( VkAccelerationStructureKHR blasAS, Buf& mem, VkAccelerationStructureKHR& as );
 	void FreeAS()
 	{
@@ -365,6 +367,20 @@ VulkanRT::~VulkanRT()
 }
 
 uint64_t VulkanRT::BlasBytes() const { return impl->blasBytes; }
+
+// tom-018: one line for the BLAS builds since the last call: GPU times as p50 and IQR (stats.h), sizes of the last
+void VulkanRT::ReportBuilds( const bool print )
+{
+	Impl& m = *impl;
+	if (!print) m.buildMs.clear(), m.copyMs.clear();
+	if (m.buildMs.empty()) return;
+	static const char* qualityName[3] = { "PREFER_FAST_BUILD", "none", "PREFER_FAST_TRACE" };
+	const int q = m.lastQuality < 0 ? 0 : m.lastQuality > 2 ? 2 : m.lastQuality;
+	printf( "vk blas: %s, gpu build %s, compact copy %s, %llu bytes compacted, %llu uncompacted\n", qualityName[q],
+		SpreadText( Summarize( m.buildMs ), 1, " ms" ), SpreadText( Summarize( m.copyMs ), 1, " ms" ),
+		(unsigned long long)m.lastCompact, (unsigned long long)m.lastFull );
+	m.buildMs.clear(), m.copyMs.clear();
+}
 
 void VulkanRT::SetGeometry( const bvhvec4* verts, const uint32_t* indices, const uint32_t primCount, const float* objectToWorld )
 {
@@ -444,10 +460,8 @@ void VulkanRT::Build( const int quality )
 	const double buildMs = (double)((bts[1] - bts[0]) & timestampMask) * timestampPeriod * 1e-6;
 	const double copyMs = (double)((bts[3] - bts[2]) & timestampMask) * timestampPeriod * 1e-6;
 	m.lastBuildMs = buildMs;
-	static const char* qualityName[3] = { "PREFER_FAST_BUILD", "none", "PREFER_FAST_TRACE" };
-	printf( "vk blas: %s, gpu build %.3f ms, compact copy %.3f ms, %llu bytes compacted, %llu uncompacted\n",
-		qualityName[quality < 0 ? 0 : quality > 2 ? 2 : quality], buildMs, copyMs, (unsigned long long)compact,
-		(unsigned long long)sz.accelerationStructureSize );
+	m.buildMs.push_back( buildMs ), m.copyMs.push_back( copyMs ); // printed by ReportBuilds as p50 and IQR
+	m.lastCompact = compact, m.lastFull = sz.accelerationStructureSize;
 	vkDestroyAccelerationStructureKHR( device, fullAS, 0 );
 	FreeBuf( full );
 	m.BuildTlas( m.blas, m.tlasMem, m.tlas );
@@ -484,7 +498,7 @@ void VulkanRT::Impl::BuildTlas( VkAccelerationStructureKHR blasAS, Buf& mem, VkA
 	Submit( cb );
 }
 
-float VulkanRT::Trace( const char* rayData, const int rayCount, const bool anyHit, const int runs, float* hits )
+float VulkanRT::Trace( const char* rayData, const int rayCount, const bool anyHit, const int runs, float* hits, std::vector<double>* seconds )
 {
 	if (!available || !impl->tlas) return 0;
 	Impl& m = *impl;
@@ -548,12 +562,11 @@ float VulkanRT::Trace( const char* rayData, const int rayCount, const bool anyHi
 	}
 	Submit( cb );
 	VK_TRY( vkGetQueryPoolResults( device, queryPool, 0, R * 2, sizeof( ts ), ts, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT ) );
-	uint64_t fastest = ~0ull;
-	for (int i = 0; i < R; i++) fastest = tinybvh_min( fastest, (ts[i * 2 + 1] - ts[i * 2]) & timestampMask );
-	std::vector<uint64_t> sorted( R );
-	for (int i = 0; i < R; i++) sorted[i] = (ts[i * 2 + 1] - ts[i * 2]) & timestampMask;
-	std::sort( sorted.begin(), sorted.end() );
-	m.lastP25 = (double)sorted[R / 4] * timestampPeriod * 1e-9;
+	// tom-018: every dispatch's time, summarized as p50 and IQR by the caller (stats.h)
+	std::vector<double> runSeconds( R );
+	for (int i = 0; i < R; i++) runSeconds[i] = (double)((ts[i * 2 + 1] - ts[i * 2]) & timestampMask) * timestampPeriod * 1e-9;
+	m.lastP50 = Summarize( runSeconds ).p50;
+	if (seconds) seconds->insert( seconds->end(), runSeconds.begin(), runSeconds.end() );
 	if (gpuTimingHook)
 	{
 		for (int i = 0; i < R; i++) gpuTimingHook( 2, (uint64_t)((double)((ts[i * 2 + 1] - ts[i * 2]) & timestampMask) * timestampPeriod) );
@@ -570,7 +583,7 @@ float VulkanRT::Trace( const char* rayData, const int rayCount, const bool anyHi
 		memcpy( hits, s.map, (size_t)rayCount * 16 );
 		FreeBuf( s );
 	}
-	return (float)((double)fastest * timestampPeriod * 1e-9);
+	return (float)m.lastP50;
 }
 
 // albert-006: BLAS update vs rebuild under a smooth synthetic deformation (VKRT_UPDATE=<trace rounds per level>)
@@ -585,7 +598,6 @@ void VulkanRT::UpdateStudy( const char* rayData, const int rayCount, const bool 
 	const float freq = 6.2831853f * 3 / diag; // three waves across the scene
 	const float amp[5] = { 0, 0.001f, 0.003f, 0.01f, 0.03f }; // fraction of the scene diagonal
 	auto Ms = [&]( uint64_t a, uint64_t b ) { return (double)((b - a) & timestampMask) * timestampPeriod * 1e-6; };
-	auto Median = []( std::vector<double> v ) { std::sort( v.begin(), v.end() ); return v[v.size() / 2]; };
 	// updatable BLAS over the current vertex buffer: FAST_TRACE + ALLOW_UPDATE, kept uncompacted (updated in place)
 	VkAccelerationStructureGeometryKHR g = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR };
 	g.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR, g.flags = VK_GEOMETRY_OPAQUE_BIT_KHR;
@@ -631,8 +643,8 @@ void VulkanRT::UpdateStudy( const char* rayData, const int rayCount, const bool 
 	VkDeviceSize ucompact = 0;
 	VK_TRY( vkGetQueryPoolResults( device, sizePool, 0, 1, sizeof( ucompact ), &ucompact, sizeof( ucompact ), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT ) );
 	vkDestroyQueryPool( device, sizePool, 0 );
-	printf( "vk update: ALLOW_UPDATE build gpu %.3f ms (median of %i), %llu bytes uncompacted, %llu compacted; FAST_TRACE compacted %llu bytes\n",
-		Median( ub ), reps, (unsigned long long)sz.accelerationStructureSize, (unsigned long long)ucompact, (unsigned long long)m.blasBytes );
+	printf( "vk update: ALLOW_UPDATE build gpu %s, %llu bytes uncompacted, %llu compacted; FAST_TRACE compacted %llu bytes\n",
+		SpreadText( Summarize( ub ), 1, " ms" ), (unsigned long long)sz.accelerationStructureSize, (unsigned long long)ucompact, (unsigned long long)m.blasBytes );
 	std::vector<bvhvec4> moved( m.hostVerts.size() );
 	for (int L = 0; L < 5; L++)
 	{
@@ -657,7 +669,7 @@ void VulkanRT::UpdateStudy( const char* rayData, const int rayCount, const bool 
 				const bool upd = (k == 0) == (r % 2 == 0); // alternate which goes first
 				if (upd) std::swap( m.tlas, utlas );
 				Trace( rayData, rayCount, anyHit, runs, r == 0 ? (upd ? hu.data() : hf.data()) : 0 );
-				if (upd) std::swap( m.tlas, utlas ), tu = m.lastP25; else tf = m.lastP25;
+				if (upd) std::swap( m.tlas, utlas ), tu = m.lastP50; else tf = m.lastP50;
 			}
 			ratio.push_back( tf / tu ), fresh.push_back( (double)rayCount / tf * 1e-6 );
 		}
@@ -668,15 +680,17 @@ void VulkanRT::UpdateStudy( const char* rayData, const int rayCount, const bool 
 			if ((tu8 < 1e29f) != (tf8 < 1e29f)) hitMiss++;
 			else if (tu8 < 1e29f && fabsf( tu8 - tf8 ) > 1e-4f * tinybvh_max( 1.0f, fabsf( tf8 ) )) tDiff++;
 		}
-		printf( "vk update: level %i (%.3f of diagonal), update gpu %.3f ms, rebuild gpu %.3f ms (medians of %i), trace updated/rebuilt %.3f (median of %i rounds:",
-			L, amp[L], Median( um ), Median( rm ), reps, Median( ratio ), rounds );
+		printf( "vk update: level %i (%.3f of diagonal), update gpu %s, rebuild gpu %s, trace updated/rebuilt %s (rounds:",
+			L, amp[L], SpreadText( Summarize( um ), 1, " ms" ), SpreadText( Summarize( rm ), 1, " ms" ), SpreadText( Summarize( ratio ), 1 ) );
 		for (double x : ratio) printf( " %.3f", x );
-		printf( "), rebuilt %.0f Mrays/s (p25); hits updated vs rebuilt: %i hit/miss, %i t differ\n", Median( fresh ), hitMiss, tDiff );
+		printf( "), rebuilt %s (p50 dispatch per round); hits updated vs rebuilt: %i hit/miss, %i t differ\n",
+			SpreadText( Summarize( fresh ), 1, " Mrays/s" ), hitMiss, tDiff );
 	}
 	vkDestroyAccelerationStructureKHR( device, uas, 0 ), FreeBuf( umem );
 	if (utlas) vkDestroyAccelerationStructureKHR( device, utlas, 0 ), FreeBuf( utlasMem );
 	Upload( m.verts, m.hostVerts.data(), (VkDeviceSize)m.hostVerts.size() * 16 ); // the experiment goes on with the original
 	Build( quality );
+	m.buildMs.clear(), m.copyMs.clear(); // the study's own builds are reported above
 	fflush( stdout );
 }
 
@@ -692,8 +706,9 @@ VulkanRT::VulkanRT() {}
 VulkanRT::~VulkanRT() {}
 void VulkanRT::SetGeometry( const bvhvec4*, const uint32_t*, const uint32_t, const float* ) {}
 void VulkanRT::Build( const int ) {}
-float VulkanRT::Trace( const char*, const int, const bool, const int, float* ) { return 0; }
+float VulkanRT::Trace( const char*, const int, const bool, const int, float*, std::vector<double>* ) { return 0; }
 uint64_t VulkanRT::BlasBytes() const { return 0; }
+void VulkanRT::ReportBuilds( const bool ) {}
 void VulkanRT::UpdateStudy( const char*, const int, const bool, const int ) {}
 } // namespace tinybvh
 

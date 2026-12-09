@@ -49,6 +49,7 @@ using PrecomputedTri = bvh::v2::PrecomputedTri<float>;
 // Benchmark components
 #include "primitive_set.h"
 #include "ray_distribution.h"
+#include "stats.h"
 #include "vulkan_rt.h"
 #include "acc_struc.h"
 #include "experiment.h"
