@@ -28,10 +28,10 @@ using bvhuint4 = glm::uvec4;
 using bvhvec2 = glm::vec2;
 using bvhvec3 = glm::vec3;
 using bvhvec4 = glm::vec4;
+using bvhdbl3 = glm::dvec3; // for BVH_Double
 using bvhmat4 = Mat4;
 }
 #define TINYBVH_USE_CUSTOM_VECTOR_TYPES // Before the include: use the types above.
-#define NO_DOUBLE_PRECISION_SUPPORT // Leaves out BVH_Double; it would need bvhdbl3 with double * float math.
 #define TINYBVH_IMPLEMENTATION // Add this line to one source file in your project.
 #include "tiny_bvh.h"
 
