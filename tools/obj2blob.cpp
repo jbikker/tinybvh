@@ -6,13 +6,16 @@
 //
 // Build: g++ -O2 -std=c++17 obj2blob.cpp -o obj2blob
 //        cl /O2 /std:c++17 /EHsc obj2blob.cpp
-// Usage: obj2blob input.obj output.blob
+// Usage: obj2blob [-normals] input.obj output.blob
+//   -normals: also store smooth vertex normals (version 2). Without it the blob is version 1, as before.
 //
 // Blob layout (little endian, all fields 32-bit):
-//   BlobHeader
+//   BlobHeader                    version 1, or 2 when the blob has normals
 //   bvhvec4 verts[triCount * 3]   x, y, z, w = material index (uint32 bit pattern);
 //                                 directly usable as tinybvh triangle input.
 //   float   uvs[triCount * 3 * 2]
+//   float   normals[triCount * 3 * 3]   version 2 only: per triangle vertex, unit length; the average of the
+//                                 face normals (weighted by area) of all triangles at the same position.
 //   BlobMaterial materials[materialCount]
 //   BlobTexture  textures[textureCount]
 //   uint32  texels[texelCount]    0xAARRGGBB, row 0 is the top row of the image.
@@ -20,6 +23,8 @@
 #define _CRT_SECURE_NO_WARNINGS
 #define STB_IMAGE_IMPLEMENTATION
 #include "../external/stb_image.h" // ships with TinyBVH
+#include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -31,7 +36,7 @@
 #include <vector>
 
 static const uint32_t BLOB_MAGIC = 0x424c4254; // "TBLB"
-static const uint32_t BLOB_VERSION = 1;
+static const uint32_t BLOB_VERSION = 1, BLOB_VERSION_NORMALS = 2;
 enum { MAT_ALPHA_MASK = 1, MAT_ALPHA_BLEND = 2 };
 
 struct BlobHeader { uint32_t magic, version, triCount, materialCount, textureCount, texelCount; };
@@ -125,7 +130,9 @@ static uint32_t PackColor( float r, float g, float b, float a )
 
 int main( int argc, char** argv )
 {
-	if (argc != 3) { printf( "usage: obj2blob input.obj output.blob\n" ); return 1; }
+	const bool normals = argc == 4 && !strcmp( argv[1], "-normals" );
+	if (argc != 3 && !normals) { printf( "usage: obj2blob [-normals] input.obj output.blob\n" ); return 1; }
+	if (normals) argv++; // input and output are in argv[1] and argv[2] again
 	const std::string objFile = argv[1], objDir = DirOf( objFile );
 	std::ifstream in( objFile );
 	if (!in) { printf( "error: cannot open %s\n", objFile.c_str() ); return 1; }
@@ -205,6 +212,32 @@ int main( int argc, char** argv )
 	}
 	const uint32_t triCount = (uint32_t)(outVerts.size() / 12);
 
+	// optional smooth normals: per position, the sum of the (area-weighted) face normals of the triangles there
+	std::vector<float> outNormals;
+	if (normals)
+	{
+		std::map<std::array<float, 3>, std::array<float, 3>> sum;
+		// the key is the exact position, so a vertex that the .obj lists twice still gets one normal
+		auto key = [&]( size_t v ) { const float* p = &outVerts[v * 4]; return std::array<float, 3>{ p[0], p[1], p[2] }; };
+		for (size_t t = 0; t < triCount; t++)
+		{
+			const float* a = &outVerts[t * 12], * b = a + 4, * c = a + 8;
+			const float e1[3] = { b[0] - a[0], b[1] - a[1], b[2] - a[2] }, e2[3] = { c[0] - a[0], c[1] - a[1], c[2] - a[2] };
+			const float n[3] = { e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0] };
+			for (int j = 0; j < 3; j++)
+			{
+				std::array<float, 3>& s = sum[key( t * 3 + j )];
+				s[0] += n[0], s[1] += n[1], s[2] += n[2];
+			}
+		}
+		for (size_t v = 0; v < (size_t)triCount * 3; v++)
+		{
+			const std::array<float, 3>& s = sum[key( v )];
+			const float len = sqrtf( s[0] * s[0] + s[1] * s[1] + s[2] * s[2] ), r = len > 0 ? 1 / len : 0;
+			outNormals.insert( outNormals.end(), { s[0] * r, s[1] * r, s[2] * r } );
+		}
+	}
+
 	// textures: deduplicate on (color map, alpha map) file pair
 	std::vector<BlobMaterial> outMats;
 	std::vector<BlobTexture> outTex;
@@ -258,17 +291,20 @@ int main( int argc, char** argv )
 	}
 
 	// write
-	BlobHeader hdr = { BLOB_MAGIC, BLOB_VERSION, triCount, (uint32_t)outMats.size(), (uint32_t)outTex.size(), (uint32_t)texels.size() };
+	BlobHeader hdr = { BLOB_MAGIC, normals ? BLOB_VERSION_NORMALS : BLOB_VERSION, triCount,
+		(uint32_t)outMats.size(), (uint32_t)outTex.size(), (uint32_t)texels.size() };
 	std::ofstream out( argv[2], std::ios::binary );
 	if (!out) { printf( "error: cannot write %s\n", argv[2] ); return 1; }
 	out.write( (const char*)&hdr, sizeof( hdr ) );
 	out.write( (const char*)outVerts.data(), outVerts.size() * 4 );
 	out.write( (const char*)outUVs.data(), outUVs.size() * 4 );
+	if (normals) out.write( (const char*)outNormals.data(), outNormals.size() * 4 );
 	out.write( (const char*)outMats.data(), outMats.size() * sizeof( BlobMaterial ) );
 	out.write( (const char*)outTex.data(), outTex.size() * sizeof( BlobTexture ) );
 	out.write( (const char*)texels.data(), texels.size() * 4 );
 	if (!out) { printf( "error: write failed\n" ); return 1; }
 	printf( "%u triangles, %u materials, %u textures, %u texels", triCount, hdr.materialCount, hdr.textureCount, hdr.texelCount );
+	if (normals) printf( ", normals" );
 	if (skipped) printf( ", %zu degenerate faces skipped", skipped );
 	printf( "\n" );
 	return 0;
