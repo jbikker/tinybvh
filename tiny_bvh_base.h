@@ -493,9 +493,6 @@ template <> inline constexpr double bvh_far<double> = BVH_DBL_FAR;
 //
 // ============================================================================
 
-// The templated types live in tinybvh::impl; tinybvh provides aliases for the
-// single precision (BVH, Ray, ..) and double precision (BVH_Double, RayEx, ..)
-// instantiations.
 namespace impl {
 
 // With INST_IDX_BITS below 32, 32-bit indices store the instance index in the top bits of
@@ -671,10 +668,10 @@ template <typename F> inline void tinybvh_parallel_for( const BVHContext& ctx, u
 // Bonsai's top tree builders, for BVHBuildSettings::bonsaiTopTree.
 enum BonsaiTopTree : uint32_t
 {
-	BONSAI_TOP_BINNED = 0,	// the binned SIMD builder: fast, and the default
-	BONSAI_TOP_FULLSWEEP,	// a full sweep: in tests usually the better top tree
-	BONSAI_TOP_HPLOC,		// H-PLOC: sometimes the better one, and then by a margin
-	BONSAI_TOP_CHEAPEST		// all three, keeping the lowest SAH: better trees, slower builds
+	BONSAI_TOP_BINNED = 0,			// the binned SIMD builder: fast, and the default
+	BONSAI_TOP_FULLSWEEP,			// a full sweep: in tests usually the better top tree
+	BONSAI_TOP_HPLOC,				// H-PLOC: sometimes the better one, and then by a margin
+	BONSAI_TOP_CHEAPEST				// all three, keeping the lowest SAH: better trees, slower builds
 };
 
 struct BVHBuildSettings
@@ -733,7 +730,7 @@ enum BVHType : uint32_t
 	LAYOUT_BVH_MOTION,
 	LAYOUT_BVH6_INTEL_HW,
 	LAYOUT_BVH12_NVIDIA_HW,
-	LAYOUT_HAIR // BVH_Hair (ENABLE_HAIR_SUPPORT); listed in every configuration, so layout numbers stay fixed
+	LAYOUT_HAIR
 };
 
 namespace impl {
@@ -800,11 +797,11 @@ public:
 protected:
 	bool refittable = true;			// refits are safe only if the tree has no spatial splits.
 	bool rebuildable = true;		// false after ConvertFrom an external tree, for layouts that refit or optimize it in place.
-	bool hasHoles = false;	// threaded builds and MergeLeafs produce BVHs with unused nodes.
+	bool hasHoles = false;			// threaded builds and MergeLeafs produce BVHs with unused nodes.
 	bool orderedNodes = true;		// depth-first: children follow their parents, subtree prims are contiguous. Not after Bonsai.
-	bool bvhOverAabbs = false;	// a BVH over AABBs is useful for e.g. TLAS traversal.
+	bool bvhOverAabbs = false;		// a BVH over AABBs is useful for e.g. TLAS traversal.
 	bool bvhOverIndices = false;	// a BVH over indices cannot translate primitive index to vertex index.
-	Index leafsSplit = 0;		// leaves are known to hold at most this many primitives; 0 means unknown.
+	Index leafsSplit = 0;			// leaves are known to hold at most this many primitives; 0 means unknown.
 public:
 	// read-only queries on the flags.
 	bool isRefittable() const { return refittable; }
@@ -843,7 +840,7 @@ public:
 	// set order, possibly more than once per triangle, and concurrently under the batch calls. The
 	// ray is in the tree's space; ray.hit.auxData is free for per-ray data. A layout converted from
 	// another does not take its hook.
-	bool (*filter)( const Ray& ray, const Index prim, const Float t, const Float u, const Float v, void* userData ) = 0;
+	bool (*filter)(const Ray& ray, const Index prim, const Float t, const Float u, const Float v, void* userData) = 0;
 	void* filterData = 0;			// passed to the hook as userData
 	// Hook or ray flags: the traversal takes the kernel variant that handles them.
 	bool UsesFilter( const Ray& ray ) const { return filter != 0 || (ray.mask & ~(uint32_t)RAY_MASK_INTERSECT_ALL) != 0; }
@@ -989,10 +986,9 @@ public:
 	struct SubdivTask { Index node, sliceStart, sliceEnd; uint32_t depth; };
 	struct BVHNode
 	{
-		// 'Traditional' 32-byte BVH node layout, as proposed by Ingo Wald.
+		// Traditional 32-byte BVH node layout, as proposed by Ingo Wald.
 		// When aligned to a cache line boundary, two of these fit together.
-		// The double precision version has 64-bit indices and is 64 bytes.
-		Vec3 aabbMin; Index leftFirst; // 16 bytes
+		Vec3 aabbMin; Index leftFirst; // 16 bytes (only if Float is 32bit)
 		Vec3 aabbMax; Index triCount;  // 16 bytes
 		bool isLeaf() const { return triCount > 0; /* empty BVH leaves do not exist */ }
 		bool Intersect( const Vec3& bmin, const Vec3& bmax ) const;
@@ -1056,14 +1052,11 @@ public:
 	Index OverlapSphere( const Vec3& pos, const Float r, Index* prims, const Index capacity ) const;
 	Index OverlapAABB( const Vec3& bmin, const Vec3& bmax, Index* prims, const Index capacity ) const;
 	Index OverlapCapsule( const Vec3& p0, const Vec3& p1, const Float r, Index* prims, const Index capacity ) const;
-	// The point on any primitive nearest to p, within maxDist (inclusive): hit.t the distance, hit.u and hit.v its
-	// barycentrics (the point is v0 + u (v1 - v0) + v (v2 - v0), as for a ray hit), hit.prim. False and hit untouched
-	// when nothing is that near. World space for an oriented tree; triangle BLASes; a maxDist above 1e15 (double: 1e150) counts as that.
+	// The point on any primitive nearest to p, <= maxDist: hit.t the distance, hit.u and hit.v its
+	// barycentrics, hit.prim the primitive.
 	bool ClosestPoint( const Vec3& p, Intersection& hit, const Float maxDist = bvh_far<Float> ) const;
-	// First contact of a sphere of radius r moving from ray.O along ray.D, before ray.hit.t: written to ray.hit as
-	// Intersect writes a hit (t in units of |D|, which need not be 1; u and v the barycentrics of the contact point;
-	// the instance from ray.instIdx). A sphere that touches a triangle at the start gives t = 0. The contact normal
-	// points from the contact point to the sphere's center at t. False and ray.hit untouched without a contact.
+	// First contact of a sphere of radius r moving from ray.O along ray.D, before ray.hit.t: written
+	// to ray.hit as Intersect writes a hit.
 	bool SweepSphere( Ray& ray, const Float r ) const;
 	bool IntersectSphere( const Vec3& pos, const Float r ) const { return OverlapSphere( pos, r ); } // old name
 	bool IntersectCapsule( const Vec3& p0, const Vec3& p1, const Float r ) const { return OverlapCapsule( p0, p1, r ); } // old name
@@ -1074,12 +1067,8 @@ public:
 	Float EPOCost( const Index nodeIdx = 0, uint32_t depth = 0 ) const;
 	Index CollectNodes( const Index root, Index* list, const Index cap ) const;
 	void Refit( const Index nodeIdx = 0 );
-	// Box BVHs (BuildAABB, or Build with an AABB callback): new boxes for the same primitives, laid out as
-	// BuildAABB takes them (bmin, bmax per primitive). The tree keeps its topology; the boxes are kept for OverlapPairs.
 	void RefitAABB( const Vertex* aabbs );
-	// Touching boxes of box BVHs (touching counts): within this tree, pairs (a, b) with a < b; or between this tree
-	// and 'other', a in this tree and b in 'other'. Two indices per pair; returns the total and writes the first
-	// 'capacity' pairs, in unspecified order. Runs on the pool when settings.enableThreading allows.
+	// Touching boxes of box BVHs (touching counts).
 	uint64_t OverlapPairs( Index* pairs, const uint64_t capacity ) const;
 	uint64_t OverlapPairs( const BVH& other, Index* pairs, const uint64_t capacity ) const;
 	void Compact();
@@ -1253,13 +1242,13 @@ public:
 	int32_t IsOccludedBundle( Ray* rays, bool* occluded ) const;
 	// Basic BVH data
 	Slice verts = {};				// pointer to input primitive array: 3 vertices per tri.
-	Index* vertIdx = 0;			// vertex indices, only used in case the BVH is built over indexed prims.
-	bool ownsGeometry = false;	// set by Load when the geometry came out of the file rather than the caller.
+	Index* vertIdx = 0;				// vertex indices, only used in case the BVH is built over indexed prims.
+	bool ownsGeometry = false;		// set by Load when the geometry came out of the file rather than the caller.
 	// settings.autoOrient: the tree, and verts, are in orientation * world space, a rotation about x, y or z.
 	// The identity otherwise. Intersect, IsOccluded and the sphere and capsule queries take world space.
 	Mat4 orientation;
 	bool isOriented() const { return oriented; }
-	bool hasMotion = false;		// TLAS: an instance or a BLAS moves; set by the TLAS build.
+	bool hasMotion = false;			// TLAS: an instance or a BLAS moves; set by the TLAS build.
 	Index* primIdx = 0;				// primitive index array; capacity >= allocatedNodes / 2, see below.
 	BLASInstance* instList = 0;		// instance array, for top-level acceleration structure.
 	BVHBase<Float, Index>** blasList = 0; // blas array, for TLAS traversal.
@@ -1309,7 +1298,7 @@ private:
 		newNodePtr += 2;
 		return n;
 	}
-	Index* scratchPad = 0; // scratch index buffer; parallel partition in threaded BuildSIMD.
+	Index* scratchPad = 0;				// scratch index buffer; parallel partition in threaded BuildSIMD.
 	// data for full sweep builder
 	struct SweepBounds { Vec3 bmin, bmax; }; // 24 bytes: fragment bounds, in sorted order.
 	uint8_t* flag = 0;
@@ -1355,9 +1344,8 @@ protected:
 public:
 	struct BVHNode
 	{
-		// This node layout has some extra data per node: It stores left and right
+		// The Verbose node layout has some extra data per node: It stores left and right
 		// child node indices explicitly, and stores the index of the parent node.
-		// This format exists primarily for the BVH optimizer.
 		Vec3 aabbMin; Index left;
 		Vec3 aabbMax; Index right;
 		Index triCount, firstTri, parent;
@@ -1497,7 +1485,7 @@ private:
 	// ConvertFrom and its decode passes: node flags, and the marker for output nodes without a source node.
 	static constexpr uint8_t USED = 1, CONTIG = 2, ASLEAF = 4;
 	static constexpr Index NOTANODE = (Index)-1;
-	bool acceptOriented = false; // set by layouts that carry the BVH's orientation themselves (BVH4_CPU, BVH12_NVIDIA_HW, ..)
+	bool acceptOriented = false;	// set by layouts that carry the BVH's orientation themselves (BVH4_CPU, BVH12_NVIDIA_HW, ..)
 	MBVH& operator=( const MBVH& ) = default;
 };
 
@@ -2102,8 +2090,8 @@ public:
 	Mat4 TransformAt( const float time ) const;
 	Mat4 InvTransformAt( const float time ) const;
 private:
-	static void Invert( const Mat4& T, Mat4& iT );
-	static SRT SRTAt( const SRT* keys, const Float t );
+	static void Invert( const Mat4 & T, Mat4 & iT );
+	static SRT SRTAt( const SRT * keys, const Float t );
 };
 
 } // namespace impl
@@ -3279,7 +3267,8 @@ TEMPLATED void BVH<Float, Index>::RotateVertices( const Slice& src )
 TEMPLATED bool BVH<Float, Index>::BestOrientation( const Slice& vertices, const Index* indices, const Index prims, uint32_t& axis, Float& angle ) const
 {
 	// half area of the box of triangle p[0..2] after rotating axes a0, a1 by c = cos, s = sin
-	auto rotArea = []( const Vec3* p, const uint32_t a0, const uint32_t a1, const Float c, const Float s ) {
+	auto rotArea = []( const Vec3* p, const uint32_t a0, const uint32_t a1, const Float c, const Float s )
+	{
 		const uint32_t a2 = 3 - a0 - a1;
 		Float lo0 = bvh_far<Float>, hi0 = -bvh_far<Float>, lo1 = lo0, hi1 = hi0, lo2 = lo0, hi2 = hi0;
 		for (uint32_t k = 0; k < 3; k++)
@@ -3291,7 +3280,8 @@ TEMPLATED bool BVH<Float, Index>::BestOrientation( const Slice& vertices, const 
 		const Float e0 = hi0 - lo0, e1 = hi1 - lo1, e2 = hi2 - lo2;
 		return (double)(e0 * e1 + (e0 + e1) * e2);
 	};
-	auto getTri = [&]( const Index t, Vec3* p ) {
+	auto getTri = [&]( const Index t, Vec3* p )
+	{
 		for (uint32_t k = 0; k < 3; k++)
 		{
 			const Vertex v = vertices[indices ? indices[t * 3 + k] : t * 3 + k];
@@ -3322,7 +3312,8 @@ TEMPLATED bool BVH<Float, Index>::BestOrientation( const Slice& vertices, const 
 		}
 	}
 	// summed half areas of the sampled triangle boxes, after rotating axes a0, a1 by -deg; 0 and 90 are the identity
-	auto boxArea = [&]( const uint32_t a0, const uint32_t a1, const int32_t deg ) {
+	auto boxArea = [&]( const uint32_t a0, const uint32_t a1, const int32_t deg )
+	{
 		if (deg % 90 == 0) return identity;
 		const Float c = cos( Float( deg ) * Float( 0.0174532925199433 ) ), s = sin( Float( deg ) * Float( 0.0174532925199433 ) );
 		double sum = 0;
@@ -3602,8 +3593,8 @@ TEMPLATED void BVH<Float, Index>::Build( Index nodeIdx, uint32_t depth )
 				}
 			}
 			else binRange( bins[0], node.leftFirst, node.leftFirst + node.triCount );
-			const Vec3 (&binMin)[3][BVHBINS] = bins[0].bmin, (&binMax)[3][BVHBINS] = bins[0].bmax;
-			const Index (&count)[3][BVHBINS] = bins[0].count;
+			const Vec3( &binMin )[3][BVHBINS] = bins[0].bmin, (&binMax)[3][BVHBINS] = bins[0].bmax;
+			const Index( &count )[3][BVHBINS] = bins[0].count;
 			// calculate per-split totals
 			Float splitCost = bvh_far<Float>;
 			uint32_t bestAxis = 0, bestPos = 0;
@@ -5086,8 +5077,8 @@ TEMPLATED void BVH<Float, Index>::FitLeafBounds( BVHNode& node ) const
 					const uint32_t a = plane >> 1;
 					const double sign = (plane & 1) ? -1.0 : 1.0;
 					const double pos = (double)((plane & 1) ? node.aabbMax[a] : node.aabbMin[a]) - sign * (err + 4 * rel * amag[a]);
-					const double (*in)[3] = poly[cur];
-					double (*out)[3] = poly[cur ^ 1];
+					const double ( *in )[3] = poly[cur];
+					double ( *out )[3] = poly[cur ^ 1];
 					uint32_t m = 0;
 					for (uint32_t k = 0; k < n && ok; k++)
 					{
@@ -5534,7 +5525,7 @@ TEMPLATED uint64_t BVH<Float, Index>::OverlapPairsFrom( const BVH& other, const 
 	ParallelFor( true, tinybvh_min( JOBS, count ), [&]( uint32_t )
 	{
 		PairSink sink( pairs, capacity, &total );
-		for (uint32_t k; (k = nextItem.fetch_add( 1 )) < count;)
+		for (uint32_t k; (k = nextItem.fetch_add( 1 )) < count; )
 			if (self) PairWalk<true>( *this, items[k].a, items[k].b, sink ); else PairWalk<false>( other, items[k].a, items[k].b, sink );
 		sink.Flush();
 	} );
@@ -6310,7 +6301,7 @@ TEMPLATED bool BVH<Float, Index>::IsOccludedRotated( const Ray& ray ) const
 TEMPLATED int32_t BVH<Float, Index>::IntersectFiltered( Ray& ray ) const
 {
 	if (!oriented) OCTANT_DISPATCH_FILTER( IntersectOctant, ray )
-	Ray local = tinybvh_rotated_ray( ray, orientation );
+		Ray local = tinybvh_rotated_ray( ray, orientation );
 	const int32_t cost = [&]() -> int32_t { OCTANT_DISPATCH_FILTER( IntersectOctant, local ) }();
 	ray.hit = local.hit;
 	return cost;
@@ -6319,7 +6310,7 @@ TEMPLATED int32_t BVH<Float, Index>::IntersectFiltered( Ray& ray ) const
 TEMPLATED bool BVH<Float, Index>::IsOccludedFiltered( const Ray& ray ) const
 {
 	if (!oriented) OCTANT_DISPATCH_FILTER( IsOccludedOctant, ray )
-	const Ray local = tinybvh_rotated_ray( ray, orientation );
+		const Ray local = tinybvh_rotated_ray( ray, orientation );
 	OCTANT_DISPATCH_FILTER( IsOccludedOctant, local )
 }
 
@@ -7708,61 +7699,61 @@ TEMPLATED_M void MBVH<M, Float, Index>::ConvertFrom( BVH& original, bool compact
 	// 'terms': per slot count, the subtrees the decode turns this one into, as DecodeWalk finds them.
 	auto collapseNode = [&]( const Index n, const Float* costL, const Float* costR, Float* cost,
 		const uint8_t* termsL, const uint8_t* termsR, uint8_t* terms )
-	{
-		for (int32_t i = 0; i < M; i++) terms[i] = 1;
-		const typename BVH::BVHNode& node = original.bvhNode[n];
-		const size_t base = (size_t)n * M;
-		const Float sa = nodeProb ? nodeProb[n] : tinybvh_max( Float( 0 ), SA( node.aabbMin, node.aabbMax ) );
-		if (node.isLeaf())
 		{
-			// a leaf takes a single slot, no matter how many it is offered.
-			subFirst[n] = node.leftFirst, subCount[n] = node.triCount;
-			flag[n] |= CONTIG | ASLEAF;
-			const Float c = sa * (c_leaf + c_prim * (Float)this->LeafPrims( node.triCount ));
-			for (int32_t i = 0; i < M; i++) cost[i] = c;
-			if (outNodes) for (int32_t i = 0; i < M; i++) outNodes[base + i] = 1; // a leaf takes one slot, as one node
-			return;
-		}
-		const size_t L = (size_t)node.leftFirst * M, R = L + M;
-		const Index li = node.leftFirst, ri = li + 1;
-		subCount[n] = subCount[li] + subCount[ri];
-		subFirst[n] = tinybvh_min( subFirst[li], subFirst[ri] );
-		// a subtree can only become one leaf if it owns a contiguous index range.
-		if ((flag[li] & flag[ri] & CONTIG) && subFirst[n] + subCount[n] ==
-			tinybvh_max( subFirst[li] + subCount[li], subFirst[ri] + subCount[ri] )) flag[n] |= CONTIG;
-		// cost of spreading this subtree over i slots: best split over the children.
-		for (int32_t i = 2; i <= M; i++)
-		{
-			Float best = bvh_far<Float>;
-			uint8_t bestK = 1;
-			for (int32_t k = 1; k < i; k++)
+			for (int32_t i = 0; i < M; i++) terms[i] = 1;
+			const typename BVH::BVHNode& node = original.bvhNode[n];
+			const size_t base = (size_t)n * M;
+			const Float sa = nodeProb ? nodeProb[n] : tinybvh_max( Float( 0 ), SA( node.aabbMin, node.aabbMax ) );
+			if (node.isLeaf())
 			{
-				const Float c = costL[k - 1] + costR[(i - k) - 1];
-				if (c < best) best = c, bestK = (uint8_t)k;
+				// a leaf takes a single slot, no matter how many it is offered.
+				subFirst[n] = node.leftFirst, subCount[n] = node.triCount;
+				flag[n] |= CONTIG | ASLEAF;
+				const Float c = sa * (c_leaf + c_prim * (Float)this->LeafPrims( node.triCount ));
+				for (int32_t i = 0; i < M; i++) cost[i] = c;
+				if (outNodes) for (int32_t i = 0; i < M; i++) outNodes[base + i] = 1; // a leaf takes one slot, as one node
+				return;
 			}
-			cost[i - 1] = best, dist[base + i - 1] = bestK, terms[i - 1] = (uint8_t)(termsL[bestK - 1] + termsR[(i - bestK) - 1]);
-			if (outNodes) outNodes[base + i - 1] = outNodes[L + bestK - 1] + outNodes[R + (i - bestK) - 1];
-		}
-		// cost in a single slot: a new wide node, or the whole subtree as one leaf.
-		const Float cNode = sa * c_trav + cost[M - 1];
-		Float cLeaf = bvh_far<Float>;
-		if ((flag[n] & CONTIG) && subCount[n] <= leafPrimLimit)
-			cLeaf = sa * (c_leaf + c_prim * (Float)this->LeafPrims( subCount[n] ));
-		if (cLeaf < cNode) cost[0] = cLeaf, flag[n] |= ASLEAF; else cost[0] = cNode;
-		// in one slot: a leaf, or a new wide node over its split into M.
-		if (outNodes) outNodes[base] = (flag[n] & ASLEAF) ? 1 : 1 + outNodes[base + M - 1];
-		// a subtree may always use fewer slots than it is offered; dist == 0 then
-		// means 'this subtree occupies a single slot'.
-		for (int32_t i = 2; i <= M; i++) if (cost[0] < cost[i - 1])
-		{
-			cost[i - 1] = cost[0], dist[base + i - 1] = 0, terms[i - 1] = 1;
-			if (outNodes) outNodes[base + i - 1] = outNodes[base];
-		}
-		childTerms[n] = terms[M - 1];
-		// a wide node must split: only a subtree that becomes a leaf may stay in one slot when
-		// offered M. Otherwise it would decode into itself, and the decode would not end.
-		BVH_FATAL_ERROR_IF( !(flag[n] & ASLEAF) && dist[base + M - 1] == 0, "MBVH::ConvertFrom( .. ), a node would decode into itself; are its costs negative?" );
-	};
+			const size_t L = (size_t)node.leftFirst * M, R = L + M;
+			const Index li = node.leftFirst, ri = li + 1;
+			subCount[n] = subCount[li] + subCount[ri];
+			subFirst[n] = tinybvh_min( subFirst[li], subFirst[ri] );
+			// a subtree can only become one leaf if it owns a contiguous index range.
+			if ((flag[li] & flag[ri] & CONTIG) && subFirst[n] + subCount[n] ==
+				tinybvh_max( subFirst[li] + subCount[li], subFirst[ri] + subCount[ri] )) flag[n] |= CONTIG;
+			// cost of spreading this subtree over i slots: best split over the children.
+			for (int32_t i = 2; i <= M; i++)
+			{
+				Float best = bvh_far<Float>;
+				uint8_t bestK = 1;
+				for (int32_t k = 1; k < i; k++)
+				{
+					const Float c = costL[k - 1] + costR[(i - k) - 1];
+					if (c < best) best = c, bestK = (uint8_t)k;
+				}
+				cost[i - 1] = best, dist[base + i - 1] = bestK, terms[i - 1] = (uint8_t)(termsL[bestK - 1] + termsR[(i - bestK) - 1]);
+				if (outNodes) outNodes[base + i - 1] = outNodes[L + bestK - 1] + outNodes[R + (i - bestK) - 1];
+			}
+			// cost in a single slot: a new wide node, or the whole subtree as one leaf.
+			const Float cNode = sa * c_trav + cost[M - 1];
+			Float cLeaf = bvh_far<Float>;
+			if ((flag[n] & CONTIG) && subCount[n] <= leafPrimLimit)
+				cLeaf = sa * (c_leaf + c_prim * (Float)this->LeafPrims( subCount[n] ));
+			if (cLeaf < cNode) cost[0] = cLeaf, flag[n] |= ASLEAF; else cost[0] = cNode;
+			// in one slot: a leaf, or a new wide node over its split into M.
+			if (outNodes) outNodes[base] = (flag[n] & ASLEAF) ? 1 : 1 + outNodes[base + M - 1];
+			// a subtree may always use fewer slots than it is offered; dist == 0 then
+			// means 'this subtree occupies a single slot'.
+			for (int32_t i = 2; i <= M; i++) if (cost[0] < cost[i - 1])
+			{
+				cost[i - 1] = cost[0], dist[base + i - 1] = 0, terms[i - 1] = 1;
+				if (outNodes) outNodes[base + i - 1] = outNodes[base];
+			}
+			childTerms[n] = terms[M - 1];
+			// a wide node must split: only a subtree that becomes a leaf may stay in one slot when
+			// offered M. Otherwise it would decode into itself, and the decode would not end.
+			BVH_FATAL_ERROR_IF( !(flag[n] & ASLEAF) && dist[base + M - 1] == 0, "MBVH::ConvertFrom( .. ), a node would decode into itself; are its costs negative?" );
+		};
 	// the costs of all nodes of the tree, children before parents. With the pool, subtrees are done
 	// in parallel, each by a walk that visits only reachable nodes, then the levels above them; each
 	// node's cost depends on its children only, so the result is the same as the serial sweeps.
@@ -8421,7 +8412,7 @@ TEMPLATED int32_t BVH4_CPU<Float, Index>::Intersect( Ray& ray ) const
 	VALIDATE_RAY( ray );
 	if (UsesFilter( ray )) ISUNLIKELY return IntersectFiltered( ray ); // hook or ray flags
 	if (!oriented) OCTANT_DISPATCH( IntersectOctant, ray )
-	Ray local = tinybvh_rotated_ray( ray, orientation );
+		Ray local = tinybvh_rotated_ray( ray, orientation );
 	const int32_t cost = [&]() -> int32_t { OCTANT_DISPATCH( IntersectOctant, local ) }();
 	ray.hit = local.hit;
 	return cost;
@@ -8432,7 +8423,7 @@ TEMPLATED bool BVH4_CPU<Float, Index>::IsOccluded( const Ray& ray ) const
 	VALIDATE_RAY( ray );
 	if (UsesFilter( ray )) ISUNLIKELY return IsOccludedFiltered( ray );
 	if (!oriented) OCTANT_DISPATCH( IsOccludedOctant, ray )
-	const Ray local = tinybvh_rotated_ray( ray, orientation );
+		const Ray local = tinybvh_rotated_ray( ray, orientation );
 	OCTANT_DISPATCH( IsOccludedOctant, local )
 }
 
@@ -8440,7 +8431,7 @@ TEMPLATED bool BVH4_CPU<Float, Index>::IsOccluded( const Ray& ray ) const
 TEMPLATED int32_t BVH4_CPU<Float, Index>::IntersectFiltered( Ray& ray ) const
 {
 	if (!oriented) OCTANT_DISPATCH( IntersectOctantFiltered, ray )
-	Ray local = tinybvh_rotated_ray( ray, orientation );
+		Ray local = tinybvh_rotated_ray( ray, orientation );
 	const int32_t cost = [&]() -> int32_t { OCTANT_DISPATCH( IntersectOctantFiltered, local ) }();
 	ray.hit = local.hit;
 	return cost;
@@ -8449,7 +8440,7 @@ TEMPLATED int32_t BVH4_CPU<Float, Index>::IntersectFiltered( Ray& ray ) const
 TEMPLATED bool BVH4_CPU<Float, Index>::IsOccludedFiltered( const Ray& ray ) const
 {
 	if (!oriented) OCTANT_DISPATCH( IsOccludedOctantFiltered, ray )
-	const Ray local = tinybvh_rotated_ray( ray, orientation );
+		const Ray local = tinybvh_rotated_ray( ray, orientation );
 	OCTANT_DISPATCH( IsOccludedOctantFiltered, local )
 }
 
@@ -8461,7 +8452,7 @@ TEMPLATED int32_t BVH8_CPU<Float, Index>::Intersect( Ray& ray ) const
 	VALIDATE_RAY( ray );
 	if (UsesFilter( ray )) ISUNLIKELY return IntersectFiltered( ray ); // hook or ray flags
 	if (!oriented) OCTANT_DISPATCH( IntersectOctant, ray )
-	Ray local = tinybvh_rotated_ray( ray, orientation );
+		Ray local = tinybvh_rotated_ray( ray, orientation );
 	const int32_t cost = [&]() -> int32_t { OCTANT_DISPATCH( IntersectOctant, local ) }();
 	ray.hit = local.hit;
 	return cost;
@@ -8472,7 +8463,7 @@ TEMPLATED bool BVH8_CPU<Float, Index>::IsOccluded( const Ray& ray ) const
 	VALIDATE_RAY( ray );
 	if (UsesFilter( ray )) ISUNLIKELY return IsOccludedFiltered( ray );
 	if (!oriented) OCTANT_DISPATCH( IsOccludedOctant, ray )
-	const Ray local = tinybvh_rotated_ray( ray, orientation );
+		const Ray local = tinybvh_rotated_ray( ray, orientation );
 	OCTANT_DISPATCH( IsOccludedOctant, local )
 }
 
@@ -8480,7 +8471,7 @@ TEMPLATED bool BVH8_CPU<Float, Index>::IsOccluded( const Ray& ray ) const
 TEMPLATED int32_t BVH8_CPU<Float, Index>::IntersectFiltered( Ray& ray ) const
 {
 	if (!oriented) OCTANT_DISPATCH( IntersectOctantFiltered, ray )
-	Ray local = tinybvh_rotated_ray( ray, orientation );
+		Ray local = tinybvh_rotated_ray( ray, orientation );
 	const int32_t cost = [&]() -> int32_t { OCTANT_DISPATCH( IntersectOctantFiltered, local ) }();
 	ray.hit = local.hit;
 	return cost;
@@ -8489,7 +8480,7 @@ TEMPLATED int32_t BVH8_CPU<Float, Index>::IntersectFiltered( Ray& ray ) const
 TEMPLATED bool BVH8_CPU<Float, Index>::IsOccludedFiltered( const Ray& ray ) const
 {
 	if (!oriented) OCTANT_DISPATCH( IsOccludedOctantFiltered, ray )
-	const Ray local = tinybvh_rotated_ray( ray, orientation );
+		const Ray local = tinybvh_rotated_ray( ray, orientation );
 	OCTANT_DISPATCH( IsOccludedOctantFiltered, local )
 }
 
@@ -10777,7 +10768,8 @@ TEMPLATED void BLASInstance<Float, Index>::Update( BVHBase<Float, Index>* blas )
 	const bool rotated = orient != 0;
 	Mat4 back;
 	for (int32_t r = 0; r < 4; r++) for (int32_t c = 0; c < 4; c++) back[r * 4 + c] = rotated && r < 3 && c < 3 ? (*orient)[c * 4 + r] : Float( r == c ? 1 : 0 );
-	auto corner = [&]( const int32_t j ) {
+	auto corner = [&]( const int32_t j )
+	{
 		const Vec3 p( j & 1 ? bmax.x : bmin.x, j & 2 ? bmax.y : bmin.y, j & 4 ? bmax.z : bmin.z );
 		return rotated ? tinybvh_transform_vector( p, back ) : p;
 	};
@@ -11692,7 +11684,7 @@ BVH_Hair& BVH_Hair::operator=( BVH_Hair&& other ) noexcept
 #if defined _MSC_VER
 __declspec(noinline)
 #elif defined __GNUC__ || defined __clang__
-__attribute__((noinline))
+__attribute__( (noinline) )
 #endif
 bvhvec4 BVH_Hair::CurvePoint( const bvhvec4* b, const float t )
 {
@@ -11876,7 +11868,7 @@ void BVH_Hair::Build( const bvhvec4* curves, const uint32_t curveCount )
 		for (int k = 0; k < 4; k++) setBox( n, k, bvhvec3( 1e30f ), bvhvec3( 1e30f ) ), n.child[k] = 0;
 		if (src.isLeaf()) { setBox( n, 0, src.aabbMin, src.aabbMax ), n.child[0] = leafRef( src ); continue; } // a leaf root
 		BVH_FATAL_ERROR_IF( sp + children > stackSize, "BVH_Hair::Build( .. ), tree too deep." );
-		for (uint32_t k = children; k-- > 0;)
+		for (uint32_t k = children; k-- > 0; )
 		{
 			const MBVH<4>::MBVHNode& c = m.mbvhNode[src.child[k]];
 			setBox( n, (int)k, c.aabbMin, c.aabbMax );
@@ -12118,7 +12110,7 @@ template <bool ANY> int32_t BVH_Hair::Traverse( Ray& ray ) const
 			}
 		}
 		// interior children: the nearest is visited next, the others wait on the stack, farthest deepest
-		for (uint32_t i = innerCount; i-- > 0;)
+		for (uint32_t i = innerCount; i-- > 0; )
 		{
 			const uint32_t k = inner[i];
 			if (!ANY && !(tn[k] < tmax)) continue;
