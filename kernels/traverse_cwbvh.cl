@@ -57,13 +57,26 @@ inline uint cw_ballot( const uint m, const bool p ) { uint b; asm volatile ( "{ 
 #define CWBVH_LDS 0
 #endif
 #ifndef CWBVH_GSTACK
-#if CWBVH_IFIF == 2
+#if CWBVH_IFIF == 2 || defined( ISINTEL ) // Intel: +2-9% with CWBVH_SG_SIZE 16 on an Arc A770 (tom-022)
 #define CWBVH_GSTACK 1
 #else
 #define CWBVH_GSTACK 0
 #endif
 #endif
 #define CWBVH_WG 64
+// CWBVH_SG_SIZE: required sub-group size of the CWBVH kernels; 16 on Intel, 0 (the compiler's choice) elsewhere.
+#ifndef CWBVH_SG_SIZE
+#ifdef ISINTEL
+#define CWBVH_SG_SIZE 16
+#else
+#define CWBVH_SG_SIZE 0
+#endif
+#endif
+#if CWBVH_SG_SIZE
+#define CWBVH_KERNEL_ATTR __attribute__((intel_reqd_sub_group_size( CWBVH_SG_SIZE )))
+#else
+#define CWBVH_KERNEL_ATTR
+#endif
 #if CWBVH_IFIF == 2 && !(CWBVH_GSTACK && defined( ISNVIDIA ))
 #error CWBVH_IFIF 2 needs CWBVH_GSTACK 1 and NVIDIA
 #endif
@@ -742,7 +755,7 @@ bool isoccluded_cwbvh( global const float4* cwbvhNodes, global const float4* cwb
 	return false; // no occlusion found.
 }
 
-void kernel batch_cwbvh( global const float4* cwbvhNodes, global const float4* cwbvhTris, global struct Ray* rayData TINYBVH_FILTER_KERNEL_PARAMS )
+void CWBVH_KERNEL_ATTR kernel batch_cwbvh( global const float4* cwbvhNodes, global const float4* cwbvhTris, global struct Ray* rayData TINYBVH_FILTER_KERNEL_PARAMS )
 {
 	CWBVH_LSTACK_DECL
 	// initialize ray
@@ -763,7 +776,7 @@ void kernel batch_cwbvh( global const float4* cwbvhNodes, global const float4* c
 	rayData[threadId].hit = hit;
 }
 
-void kernel batch_cwbvh_any( global const float4* cwbvhNodes, global const float4* cwbvhTris, global struct Ray* rayData TINYBVH_FILTER_KERNEL_PARAMS )
+void CWBVH_KERNEL_ATTR kernel batch_cwbvh_any( global const float4* cwbvhNodes, global const float4* cwbvhTris, global struct Ray* rayData TINYBVH_FILTER_KERNEL_PARAMS )
 {
 	CWBVH_LSTACK_DECL
 	// initialize ray
@@ -787,7 +800,7 @@ void kernel batch_cwbvh_any( global const float4* cwbvhNodes, global const float
 	rayData[threadId].hit = hit;
 }
 
-void kernel batch_cwbvh_packed( global const float4* cwbvhNodes, global const float4* cwbvhTris, const global float4* rays, global float4* hits TINYBVH_FILTER_KERNEL_PARAMS )
+void CWBVH_KERNEL_ATTR kernel batch_cwbvh_packed( global const float4* cwbvhNodes, global const float4* cwbvhTris, const global float4* rays, global float4* hits TINYBVH_FILTER_KERNEL_PARAMS )
 {
 	CWBVH_LSTACK_DECL
 	const unsigned threadId = get_global_id( 0 );
@@ -803,7 +816,7 @@ void kernel batch_cwbvh_packed( global const float4* cwbvhNodes, global const fl
 #ifndef OCCLUDED_T
 #define OCCLUDED_T uint // the packed any-hit output; tiny_bvh_ocl.h compiles these kernels with uchar
 #endif
-void kernel batch_cwbvh_any_packed( global const float4* cwbvhNodes, global const float4* cwbvhTris, const global float4* rays, global OCCLUDED_T* occluded TINYBVH_FILTER_KERNEL_PARAMS )
+void CWBVH_KERNEL_ATTR kernel batch_cwbvh_any_packed( global const float4* cwbvhNodes, global const float4* cwbvhTris, const global float4* rays, global OCCLUDED_T* occluded TINYBVH_FILTER_KERNEL_PARAMS )
 {
 	CWBVH_LSTACK_DECL
 	const unsigned threadId = get_global_id( 0 );
@@ -817,7 +830,7 @@ void kernel batch_cwbvh_any_packed( global const float4* cwbvhNodes, global cons
 }
 
 // BVH8_CWBVH built with settings.autoOrient: r0..r2 are the top three rows of BVH8_CWBVH::orientation.
-void kernel batch_cwbvh_rotated_packed( global const float4* cwbvhNodes, global const float4* cwbvhTris, const global float4* rays, global float4* hits, const float4 r0, const float4 r1, const float4 r2 TINYBVH_FILTER_KERNEL_PARAMS )
+void CWBVH_KERNEL_ATTR kernel batch_cwbvh_rotated_packed( global const float4* cwbvhNodes, global const float4* cwbvhTris, const global float4* rays, global float4* hits, const float4 r0, const float4 r1, const float4 r2 TINYBVH_FILTER_KERNEL_PARAMS )
 {
 	CWBVH_LSTACK_DECL
 	const unsigned threadId = get_global_id( 0 );
@@ -832,7 +845,7 @@ void kernel batch_cwbvh_rotated_packed( global const float4* cwbvhNodes, global 
 #endif
 }
 
-void kernel batch_cwbvh_any_rotated_packed( global const float4* cwbvhNodes, global const float4* cwbvhTris, const global float4* rays, global OCCLUDED_T* occluded, const float4 r0, const float4 r1, const float4 r2 TINYBVH_FILTER_KERNEL_PARAMS )
+void CWBVH_KERNEL_ATTR kernel batch_cwbvh_any_rotated_packed( global const float4* cwbvhNodes, global const float4* cwbvhTris, const global float4* rays, global OCCLUDED_T* occluded, const float4 r0, const float4 r1, const float4 r2 TINYBVH_FILTER_KERNEL_PARAMS )
 {
 	CWBVH_LSTACK_DECL
 	const unsigned threadId = get_global_id( 0 );
