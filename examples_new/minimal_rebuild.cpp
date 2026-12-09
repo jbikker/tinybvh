@@ -36,6 +36,7 @@ static std::vector<bvhvec4> Load( const char* file )
 {
 	std::ifstream s( file, std::ios::binary );
 	if (!s) s.open( std::string( "../" ) + file, std::ios::binary );
+	if (!s) s.open( std::string( "../../" ) + file, std::ios::binary );
 	uint32_t n = 0;
 	s.read( (char*)&n, 4 );
 	std::vector<bvhvec4> v( n * 3 );

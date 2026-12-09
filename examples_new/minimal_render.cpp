@@ -40,6 +40,7 @@ static bool LoadBlob( const char* file )
 {
 	std::ifstream s( file, std::ios::binary );
 	if (!s) s.open( std::string( "../" ) + file, std::ios::binary );
+	if (!s) s.open( std::string( "../../" ) + file, std::ios::binary );
 	uint32_t hdr[6]; // magic "TBLB", version, triangle count, material count, texture count, texel count
 	if (!s.read( (char*)hdr, sizeof( hdr ) ) || hdr[0] != 0x424c4254 || hdr[1] != 2) return false;
 	verts.resize( hdr[2] * 3 ), uvs.resize( hdr[2] * 3 ), normals.resize( hdr[2] * 3 );
