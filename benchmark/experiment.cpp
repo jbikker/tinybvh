@@ -432,7 +432,7 @@ void Experiment::RunTraceExperiment()
 		gpuNearest.assign( h, h + (size_t)N * 4 );
 	}
 #endif
-	float mraysPerSecond = raysPerSecond / RAY_BATCH_SIZE;
+	float mraysPerSecond = raysPerSecond / RAY_UNIT;
 	printf( "%s\nfind nearest: %.2fM, ", title, mraysPerSecond );
 	int mag = 6; // use the same scale for shadows rays.
 	if (csv)
@@ -554,7 +554,7 @@ void Experiment::RunTraceExperiment()
 				traceTime = t.elapsed() * (1.0f / runs); // average of runs.
 				raysPerSecond = (float)N / traceTime;
 			}
-		mraysPerSecond = raysPerSecond / RAY_BATCH_SIZE;
+		mraysPerSecond = raysPerSecond / RAY_UNIT;
 		printf( "any hit: %.2fM\n", mraysPerSecond );
 #ifdef ENABLE_OPENCL
 		if (gpuLayout && bvh->layout != VULKAN_RT)

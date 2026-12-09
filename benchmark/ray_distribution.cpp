@@ -8,6 +8,10 @@ static uint32_t seed = 0x12345678;
 static uint32_t RandomUInt() { seed ^= seed << 13, seed ^= seed >> 17, seed ^= seed << 5; return seed; }
 static float RandomFloat() { return RandomUInt() * 2.3283064365387e-10f; }
 
+// ruben-022: BENCH_TILE=<k> generates RAY_BATCH_SIZE / k rays and repeats them k times, so a 4M launch can
+// carry the 1M ray set (card fill without the denser, more coherent 4M set)
+static uint32_t RayTileCount() { const int k = getenv( "BENCH_TILE" ) ? atoi( getenv( "BENCH_TILE" ) ) : 1; return k > 1 ? (uint32_t)k : 1; }
+
 // uniform diffuse bounce
 bvhvec3 DiffuseReflection( const bvhvec3 N )
 {
@@ -27,7 +31,8 @@ RayDistribution::RayDistribution( RaySet r, PrimitiveSet* p )
 	tmin = new float[RAY_BATCH_SIZE];
 	tmax = new float[RAY_BATCH_SIZE];
 	// common calculations
-	const int scrWidth = (int)sqrtf( RAY_BATCH_SIZE );
+	const int genCount = (int)(RAY_BATCH_SIZE / RayTileCount());
+	const int scrWidth = (int)sqrtf( (float)genCount );
 	const int tilesPerRow = scrWidth / 4;
 	const float uvScale = 1.0f / scrWidth;
 	// create ray distribution
@@ -79,7 +84,7 @@ RayDistribution::RayDistribution( RaySet r, PrimitiveSet* p )
 			if (tinybvh_dot( ray.D, N ) > 0) N *= -1.0f;
 			const bvhvec3 R = DiffuseReflection( N );
 			O[i] = I + epsilon * N, D[i] = R, tmin[i] = 0, tmax[i] = BVH_FAR;
-			if (++i == RAY_BATCH_SIZE) goto diffuse_batch_full;
+			if (++i == genCount) goto diffuse_batch_full;
 		}
 	diffuse_batch_full:
 		// all done.
@@ -115,7 +120,7 @@ RayDistribution::RayDistribution( RaySet r, PrimitiveSet* p )
 			{
 				const bvhvec3 R = DiffuseReflection( N );
 				O[i] = I + epsilon * N, D[i] = R, tmin[i] = 0, tmax[i] = sceneSize * 0.05f;
-				if (++i == RAY_BATCH_SIZE) goto ao_batch_full;
+				if (++i == genCount) goto ao_batch_full;
 			}
 		}
 	ao_batch_full:
@@ -126,6 +131,9 @@ RayDistribution::RayDistribution( RaySet r, PrimitiveSet* p )
 	{
 		exit( 0 ); // distribution does not exist (yet).
 	}
+	// repeat the generated set to fill the batch (BENCH_TILE)
+	for (int i = genCount; i < (int)RAY_BATCH_SIZE; i++)
+		O[i] = O[i % genCount], D[i] = D[i % genCount], tmin[i] = tmin[i % genCount], tmax[i] = tmax[i % genCount];
 	// construct description
 	switch (raySet)
 	{

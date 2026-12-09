@@ -3,7 +3,10 @@
 namespace tinybvh
 {
 
-#define RAY_BATCH_SIZE	(1024*1024)
+// ruben-021: rays per launch; BENCH_RAYS=<n> (a square number of whole 4x4 tiles, e.g. 4194304) overrides the default 1M
+inline uint32_t RayBatchSize() { static const uint32_t n = getenv( "BENCH_RAYS" ) ? (uint32_t)atoi( getenv( "BENCH_RAYS" ) ) : 1024 * 1024; return n; }
+#define RAY_BATCH_SIZE	((int)tinybvh::RayBatchSize()) // int, as the old (1024*1024): loops compare it with int
+#define RAY_UNIT	(1024*1024) // the 'M' of the Mrays/s the benchmark prints (2^20 rays), whatever RAY_BATCH_SIZE is
 
 enum RaySet : int { 
 	UNSPECIFIED = -1,
