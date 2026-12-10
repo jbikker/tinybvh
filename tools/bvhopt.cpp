@@ -3212,6 +3212,12 @@ static CostFit CalibrateCostModel( const uint32_t targetId, const TargetInfo& in
 // else that can be set on these builders was measured to change the final tree by nothing at
 // all, or by less than the two ray sets disagree. The first CAND_DEFAULT entries are the set
 // built without -sweep, so they must stay first.
+//
+// The third builder is the full sweep over presplit triangles, followed by the library's own
+// Optimize: in don-021's builder ranking the lowest-EPO tree in three of four scenes and the
+// cheapest rays on Bistro. It has no knob sampled here. Its presplit budget is the library's
+// default, 0.3, which is what that ranking measured; the cost model calibration's 0.15 and 0.60
+// (g_calConfig) are spread on purpose to separate the two test counts, not tuned for quality.
 struct CandidateInfo
 {
 	const char* name;
@@ -3219,15 +3225,18 @@ struct CandidateInfo
 	uint32_t bins;			// SBVH: hqbvhbins. Ignored by Bonsai HQ.
 	float prune;			// Bonsai HQ: bonsaiPruneFactor. Ignored by the SBVH.
 	bool oddEven;			// SBVH: hqbvhoddeven, one extra bin on odd levels.
+	bool sweep = false;		// the full sweep over presplit triangles, then Optimize; the four above are ignored.
 };
-// The first two are what fast and hq use, so a higher profile's set contains a lower one's and
-// the ladder's guarantee survives the widening. Everything after them is the extreme profile's
-// sweep: every bin count from 8 to 32 with and without the odd/even extra bin, plus the two
-// Bonsai variants. Which bin count wins is scene-dependent and cheap to settle by trying them
-// all, once each candidate is a thread rather than a turn in a queue.
+// The first is what fast uses and the first three are what hq uses, so a higher profile's set
+// contains a lower one's and the ladder's guarantee survives the widening. Everything after
+// them is the extreme profile's sweep: every bin count from 8 to 32 with and without the
+// odd/even extra bin, plus the two Bonsai variants. Which bin count wins is scene-dependent and
+// cheap to settle by trying them all, once each candidate is a thread rather than a turn in a
+// queue.
 static const CandidateInfo g_candidate[] = {
-	{ "sbvh b8",    true,   8, 0.1f, false },	// the two defaults
+	{ "sbvh b8",    true,   8, 0.1f, false },	// the three defaults
 	{ "bonsai-hq",  false,  8, 0.1f, false },
+	{ "sweep-pre",  false,  0, 0.0f, false, true },
 	{ "sbvh b4",    true,   4, 0.1f, false },	// -sweep adds these
 	{ "sbvh b16",   true,  16, 0.1f, false },
 	{ "sbvh b32",   true,  32, 0.1f, false },
@@ -3283,8 +3292,8 @@ static const CandidateInfo g_candidate[] = {
 	{ "sbvh b31oe", true,  31, 0.1f, true  },
 	{ "sbvh b32oe", true,  32, 0.1f, true  },
 };
-#define CAND_DEFAULT	2
-#define CAND_SWEEP		6
+#define CAND_DEFAULT	3
+#define CAND_SWEEP		7
 #define CAND_MAX		(uint32_t)(sizeof( g_candidate ) / sizeof( CandidateInfo ))
 
 static const char* CandidateName( const uint32_t c ) { return g_candidate[c].name; }
@@ -3759,7 +3768,7 @@ static void ReportGeometry( const GeometryIssues& issue, const uint32_t n, const
 
 struct WideResult
 {
-	uint32_t candidate;		// 0 = SBVH, 1 = Bonsai HQ
+	uint32_t candidate;		// index into g_candidate
 	bool weighted;			// collapse steered by the measured visit field
 	double boxTests, primTests, ns;
 	double cost;			// node tests at c_trav plus primitive tests at c_int; see below
@@ -3814,6 +3823,12 @@ static void PrepareCandidate( tinybvh::BVH& bvh, const std::vector<bvhvec4>& tri
 	bvh.settings.binnedBVH = cand.binned;		// SBVH with, Bonsai HQ without
 	bvh.hqbvhbins = cand.bins, bvh.hqbvhoddeven = cand.oddEven;
 	bvh.settings.bonsaiPruneFactor = cand.prune;
+	// The full sweep comes first in the library's dispatch, so the settings above do not reach it.
+	// Presplitting clips references as spatial splits do, so -nosplits turns it off as well; the
+	// presplit budget stays at the library's default (see g_candidate). Optimize runs inside Build.
+	bvh.settings.useFullSweep = cand.sweep;
+	bvh.settings.usePresplitting = cand.sweep && !noSplits;
+	bvh.settings.postOptimize = cand.sweep;
 	// for a Bonsai candidate: the best of three top trees, which the library leaves off by default for
 	// its build time. Under -metric raycost the gate picks it, below; otherwise the library does, by
 	// SAH. The baseline below stays a stock build, as every improvement is quoted against it.
@@ -3846,7 +3861,7 @@ static void PrepareCandidate( tinybvh::BVH& bvh, const std::vector<bvhvec4>& tri
 		// Before anything else touches the tree: see RebuildSubtrees.
 		if (pre.on) RebuildSubtrees( bvh, pre );
 	};
-	if (!cand.binned && metric == METRIC_RAYCOST && gate)
+	if (!cand.binned && !cand.sweep && metric == METRIC_RAYCOST && gate)
 	{
 		// A Bonsai's top tree, by ray cost: the tree from each top builder, as built, is scored by the
 		// gate, and the cheapest is the one the optimizer starts from. SAH, the library's own pick,
@@ -4405,7 +4420,8 @@ static int RunWideTargets( const std::string& meshPath, const Optimizer::Setting
 		// and the slowest candidate rather than the sum of them sets the wall clock.
 		const uint32_t cores = w.threads ? w.threads :
 			tinybvh::tinybvh_max( 1u, (uint32_t)std::thread::hardware_concurrency() );
-		const uint32_t workers = w.candidates > 2 ? tinybvh::tinybvh_min( w.candidates, cores ) : 1;
+		// The default set (hq) still runs in turn, each with a threaded build, as it did with two.
+		const uint32_t workers = w.candidates > CAND_DEFAULT ? tinybvh::tinybvh_min( w.candidates, cores ) : 1;
 		if (workers > 1) printf( "  %u candidates over %u threads, each pipeline single-threaded:\n",
 			w.candidates, workers );
 		std::atomic<uint32_t> nextCandidate( 0 ), finished( 0 );
@@ -4500,10 +4516,11 @@ static void Usage( const bool advanced )
 		"  default. EPO is defined over the triangles, so a file without them is of no use here.\n"
 		"\n"
 		"  With --target the input is a mesh instead (uint32 triangle count, then three float4\n"
-		"  per triangle) and the output is a finished wide BVH. Both an SBVH and a Bonsai with\n"
-		"  spatial splits are built, optimized and collapsed, each with and without the measured\n"
-		"  visit weighting, and the variant with the fewest box tests is written out. Targets\n"
-		"  that want the same leaf size share their binary trees; the others get their own.\n"
+		"  per triangle) and the output is a finished wide BVH. An SBVH and a Bonsai with spatial\n"
+		"  splits, and outside -profile fast a full sweep over presplit triangles, are built,\n"
+		"  optimized and collapsed, each with and without the measured visit weighting, and the\n"
+		"  variant with the fewest box tests is written out. Targets that want the same leaf\n"
+		"  size share their binary trees; the others get their own.\n"
 		"  Every layout with a cache format of its own gets the collapsed tree, which its Load\n"
 		"  reads back directly; the rest get the binary tree their Load converts.\n"
 		"\n"
@@ -4544,8 +4561,8 @@ static void Usage( const bool advanced )
 		"  -noweight          skip the visit-weighted collapse\n"
 		"  -noplain           skip the surface-area collapse\n"
 		"  -sweep             try four SBVH bin counts and both Bonsai prune settings, not just\n"
-		"                     the defaults: six binary trees per leaf budget instead of two.\n"
-		"                     Costs three times the build time and about 40%% more memory\n"
+		"                     the defaults: seven binary trees per leaf budget instead of three,\n"
+		"                     one per thread, each with its own build time and memory\n"
 		"  -out STEM          output name stem (default: the mesh name without its extension)\n"
 		"\n"
 		"  -rounds N          outer rounds (default 16; stops early on convergence)\n"
@@ -4585,7 +4602,7 @@ static void Usage( const bool advanced )
 		"                     a BonsaiS one\n"
 		"  -threads N         candidates to explore at once, each on its own thread with its own\n"
 		"                     pipeline kept serial. Default is one per core. Only engages with more\n"
-		"                     than two candidates, which in practice means -profile extreme\n"
+		"                     than the default three candidates: -profile extreme, or -sweep\n"
 		"  -hotorder          lay each tree out with the more visited sibling first, so the nodes\n"
 		"                     rays reach sit next to their parent. A relabeling of the tree, not a\n"
 		"                     change to it: the same queries return the same answers\n"
@@ -4661,7 +4678,7 @@ int main( int argc, char** argv )
 			else if (v == "extreme") wide.profile = PROF_EXTREME;
 			else { printf( "error: -profile wants fast, hq or extreme.\n" ); return 1; }
 			// Effort that is not per-candidate: how many starting trees, and whether to spend the
-			// prepass. Candidates 0 and 1 are the ones the lower profiles use, so a higher
+			// prepass. Candidate 0 is fast's and candidates 0 to 2 are hq's, so a higher
 			// profile's set contains a lower one's and the ladder's guarantee survives it.
 			wide.candidates = wide.profile == PROF_FAST ? 1u : wide.profile == PROF_HQ ? CAND_DEFAULT : CAND_MAX;
 			wide.pre.on = wide.profile != PROF_FAST;
