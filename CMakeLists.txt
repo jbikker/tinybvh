@@ -46,7 +46,7 @@ endif()
 enable_testing()
 
 # CPU tests; the GPU and hardware-layout tests are not built here
-set(cpu_tests double_test tlas_state_test axis_ray_test simd_reference_test capsule_test motion_test orient_test dobb_layout_test hair_test batch_test pairs_test overlap_test closest_test sweep_test filter_test sbvh_test vecmath_glm_test vecmath_eigen_test)
+set(cpu_tests double_test tlas_state_test axis_ray_test simd_reference_test capsule_test motion_test orient_test dobb_layout_test hair_test displaced_test batch_test pairs_test overlap_test closest_test sweep_test filter_test sbvh_test vecmath_glm_test vecmath_eigen_test)
 foreach (t ${cpu_tests}) # a test whose source is not in this checkout is skipped
 	if (NOT EXISTS ${CMAKE_CURRENT_LIST_DIR}/tests/tiny_bvh_${t}.cpp)
 		list(REMOVE_ITEM cpu_tests ${t})
