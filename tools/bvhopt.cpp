@@ -229,6 +229,9 @@ public:
 	// Null by default, in which case rounds are judged by SAH, or by the EPO-weighted metric
 	// when -epogate asks for it. Set it and both are replaced by the gate's own score.
 	void SetGate( const RoundGate* g ) { gate = g; }
+	// The EPO-weighted metric that judges rounds under -epogate, of the tree held now. It is
+	// defined as BVH::EPOCost is, and -epocheck prints both on the same tree to show they agree.
+	float EPO( const uint32_t* vertIdx ) const { float sah = 0; return OptExCombined( vertIdx, sah ); }
 
 private:
 	struct State
@@ -279,9 +282,8 @@ private:
 	void OptExCompactRefs();
 	void OptExCollapse( const uint32_t maxLeafPrims, State& st );
 	void OptExExactBottom( const Settings& s, State& st );
-	float OptExEPOArea( const uint32_t subtreeRoot, const uint32_t nodeIdx, const uint32_t* vertIdx ) const;
 	float OptExPrimAreaSum( const uint32_t* vertIdx ) const;
-	float OptExCombined( const uint32_t* vertIdx, const float primArea, float& sahOut ) const;
+	float OptExCombined( const uint32_t* vertIdx, float& sahOut ) const;
 	double GateScore( State& st, Node* scratchNode, uint32_t* scratchPrim );
 
 	void Progress( const uint32_t round, const Clock::time_point& t0, const char* stage );
@@ -289,7 +291,6 @@ private:
 	tinybvh::BVH_Verbose& b;
 	Settings s;
 	const uint32_t* epoVertIdx = 0;
-	float epoPrimArea = 1;
 	bool holes = false;		// nodes made unreachable by a stage; cleared by the next Compact()
 	Ref* refs = 0;			// the live reference boxes; OptExCompactRefs keeps them in step
 	uint32_t lastAnnealed = 0;	// uphill reinsertions accepted by the last OptimizeSerial call
@@ -1418,38 +1419,9 @@ double Optimizer::GateScore( State& st, Node* scratchNode, uint32_t* scratchPrim
 	return score;
 }
 
-// OptExEPOArea: area of the primitives *not* below 'subtreeRoot' that falls inside its box.
-// Mirrors BVH::EPOArea for the verbose layout.
-float Optimizer::OptExEPOArea( const uint32_t subtreeRoot, const uint32_t nodeIdx,
-	const uint32_t* vertIdx ) const
-{
-	if (nodeIdx == subtreeRoot) return 0; // everything below the subtree is its own, not foreign
-	const Node& n = b.bvhNode[nodeIdx];
-	const Node& subtree = b.bvhNode[subtreeRoot];
-	float area = 0;
-	if (n.isLeaf())
-	{
-		const bvhvec3 bmin = subtree.aabbMin, bmax = subtree.aabbMax;
-		for (uint32_t i = 0; i < n.triCount; i++)
-		{
-			const uint32_t vidx = b.primIdx[n.firstTri + i] * 3;
-			tinybvh::bvhvec4 v0, v1, v2;
-			if (vertIdx) v0 = b.verts[vertIdx[vidx]], v1 = b.verts[vertIdx[vidx + 1]], v2 = b.verts[vertIdx[vidx + 2]];
-			else v0 = b.verts[vidx], v1 = b.verts[vidx + 1], v2 = b.verts[vidx + 2];
-			if (tinybvh::impl::tinybvh_tri_inside_box( v0, v1, v2, bmin, bmax ))
-				area += float( 0.5 ) * tinybvh::tinybvh_length( tinybvh::tinybvh_cross( bvhvec3( v1 - v0 ), bvhvec3( v2 - v0 ) ) );
-			else area += tinybvh::impl::tinybvh_clipped_tri_area<float>( bvhvec3( v0 ), bvhvec3( v1 ), bvhvec3( v2 ), bmin, bmax );
-		}
-		return area;
-	}
-	if (tinybvh::impl::tinybvh_aabbs_overlap( b.bvhNode[n.left], subtree )) area += OptExEPOArea( subtreeRoot, n.left, vertIdx );
-	if (tinybvh::impl::tinybvh_aabbs_overlap( b.bvhNode[n.right], subtree )) area += OptExEPOArea( subtreeRoot, n.right, vertIdx );
-	return area;
-}
-
-// OptExPrimAreaSum: total primitive area, the normalizer of the EPO term. Computed over the
-// distinct primitives rather than over b.primIdx slots, so that it stays constant while the
-// optimizer reorders and duplicates references.
+// OptExPrimAreaSum: total primitive area, which puts the EPO guide's foreign-area estimate into
+// surface-area units. Computed over the distinct primitives rather than over b.primIdx slots, so
+// that it stays constant while the optimizer reorders and duplicates references.
 float Optimizer::OptExPrimAreaSum( const uint32_t* vertIdx ) const
 {
 	double sum = 0;
@@ -1464,33 +1436,111 @@ float Optimizer::OptExPrimAreaSum( const uint32_t* vertIdx ) const
 	return (float)sum;
 }
 
-// OptExCombined: the full EPO-weighted quality metric, same definition as BVH::EPOCost. One
-// call walks every node and clips geometry against each of their boxes: on Sponza that is
-// three orders of magnitude slower than SAHCost, which is why the optimizer only ever calls
-// this at round granularity.
-float Optimizer::OptExCombined( const uint32_t* vertIdx, const float primArea, float& sahOut ) const
+// OptExCombined: the full EPO-weighted quality metric, BVH::EPOCost on the verbose layout. A
+// triangle counts once per node, with its area inside the node's box, however many references
+// it has: spatial splits, presplitting and the optimizer's own duplicates give it several. It is
+// foreign to a node when none of its references lie in the node's subtree. The normalizer is the
+// area of the triangles the tree references, each once. Each triangle walks the nodes whose boxes
+// overlap its bounds and is clipped against the foreign ones: far slower than SAHCost, which is
+// why the optimizer only ever calls this at round granularity.
+float Optimizer::OptExCombined( const uint32_t* vertIdx, float& sahOut ) const
 {
-	double epoSum = 0, sahSum = 0;
+	// the tree in pre-order, with the SAH term on the way: the subtree of list[i] is the range
+	// [i, end[i]), and at[] is the inverse of list[].
+	std::vector<uint32_t> list, at( b.allocatedNodes ), end;
+	list.reserve( b.usedNodes );
+	double sahSum = 0;
 	uint32_t stack[STACK_SIZE], stackPtr = 0, nodeIdx = 0;
 	while (1)
 	{
 		const Node& n = b.bvhNode[nodeIdx];
+		at[nodeIdx] = (uint32_t)list.size(), list.push_back( nodeIdx );
 		const double w = n.isLeaf() ? ((double)b.c_int * (double)n.triCount) : (double)b.c_trav;
 		sahSum += w * (double)SurfaceArea( n.aabbMin, n.aabbMax );
-		epoSum += w * (double)OptExEPOArea( nodeIdx, 0, vertIdx );
 		if (!n.isLeaf())
 		{
-			if (stackPtr == STACK_SIZE) break;
+			BVH_FATAL_ERROR_IF( stackPtr == STACK_SIZE, "Optimizer::OptExCombined, tree too deep." );
 			stack[stackPtr++] = n.right, nodeIdx = n.left;
 			continue;
 		}
 		if (stackPtr == 0) break;
 		nodeIdx = stack[--stackPtr];
 	}
+	const uint32_t count = (uint32_t)list.size();
+	end.resize( count );
+	for (uint32_t i = count; i-- > 0; ) end[i] = b.bvhNode[list[i]].isLeaf() ? i + 1 : end[at[b.bvhNode[list[i]].right]];
+	// per triangle, the list positions of the leaves that reference it.
+	const uint32_t triCount = (uint32_t)b.triCount;
+	std::vector<uint32_t> refStart( (size_t)triCount + 1, 0 );
+	for (uint32_t i = 0; i < count; i++)
+	{
+		const Node& n = b.bvhNode[list[i]];
+		if (n.isLeaf()) for (uint32_t j = 0; j < n.triCount; j++)
+		{
+			BVH_FATAL_ERROR_IF( b.primIdx[n.firstTri + j] >= triCount, "Optimizer::OptExCombined, primitive index past triCount." );
+			refStart[b.primIdx[n.firstTri + j] + 1]++;
+		}
+	}
+	for (uint32_t t = 0; t < triCount; t++) refStart[t + 1] += refStart[t];
+	std::vector<uint32_t> refAt( (size_t)refStart[triCount] + 1 );
+	for (uint32_t i = 0; i < count; i++)
+	{
+		const Node& n = b.bvhNode[list[i]];
+		if (n.isLeaf()) for (uint32_t j = 0; j < n.triCount; j++) refAt[refStart[b.primIdx[n.firstTri + j]]++] = i;
+	}
+	for (uint32_t t = triCount; t > 0; t--) refStart[t] = refStart[t - 1];
+	refStart[0] = 0;
+	// the EPO term: each triangle walks the nodes whose boxes overlap its bounds.
+	double epoSum = 0, areaSum = 0;
+	bool stackForeign[STACK_SIZE];
+	for (uint32_t t = 0; t < triCount; t++)
+	{
+		const uint32_t r0 = refStart[t], r1 = refStart[t + 1];
+		if (r0 == r1) continue; // not referenced: not part of this tree's geometry
+		const uint32_t vidx = t * 3;
+		tinybvh::bvhvec4 v0, v1, v2;
+		if (vertIdx) v0 = b.verts[vertIdx[vidx]], v1 = b.verts[vertIdx[vidx + 1]], v2 = b.verts[vertIdx[vidx + 2]];
+		else v0 = b.verts[vidx], v1 = b.verts[vidx + 1], v2 = b.verts[vidx + 2];
+		const float full = float( 0.5 ) * tinybvh::tinybvh_length( tinybvh::tinybvh_cross( bvhvec3( v1 - v0 ), bvhvec3( v2 - v0 ) ) );
+		areaSum += (double)full;
+		if (!(full > 0)) continue; // no area to overlap anything with
+		const bvhvec3 tmin = tinybvh::tinybvh_min( tinybvh::tinybvh_min( bvhvec3( v0 ), bvhvec3( v1 ) ), bvhvec3( v2 ) );
+		const bvhvec3 tmax = tinybvh::tinybvh_max( tinybvh::tinybvh_max( bvhvec3( v0 ), bvhvec3( v1 ) ), bvhvec3( v2 ) );
+		bool foreign = false; // true: no reference of the triangle in this subtree, so in none below it either
+		nodeIdx = 0, stackPtr = 0;
+		while (1)
+		{
+			const Node& n = b.bvhNode[nodeIdx];
+			const bool down = n.aabbMin.x <= tmax.x && n.aabbMax.x >= tmin.x && n.aabbMin.y <= tmax.y &&
+				n.aabbMax.y >= tmin.y && n.aabbMin.z <= tmax.z && n.aabbMax.z >= tmin.z;
+			if (down && !foreign)
+			{
+				const uint32_t first = at[nodeIdx], past = end[first];
+				foreign = true;
+				for (uint32_t r = r0; r < r1 && foreign; r++) foreign = refAt[r] < first || refAt[r] >= past;
+			}
+			if (down && foreign)
+			{
+				// no early out on a zero area: for a triangle in a box face, clipping in floats can find
+				// area in a child box and none in its parent.
+				const float inside = tinybvh::impl::tinybvh_tri_inside_box( v0, v1, v2, n.aabbMin, n.aabbMax ) ? full :
+					tinybvh::impl::tinybvh_clipped_tri_area<float>( bvhvec3( v0 ), bvhvec3( v1 ), bvhvec3( v2 ), n.aabbMin, n.aabbMax );
+				epoSum += (n.isLeaf() ? ((double)b.c_int * (double)n.triCount) : (double)b.c_trav) * (double)inside;
+			}
+			if (down && !n.isLeaf())
+			{
+				BVH_FATAL_ERROR_IF( stackPtr == STACK_SIZE, "Optimizer::OptExCombined, tree too deep." );
+				stackForeign[stackPtr] = foreign, stack[stackPtr++] = n.right, nodeIdx = n.left;
+				continue;
+			}
+			if (stackPtr == 0) break;
+			stackPtr--, nodeIdx = stack[stackPtr], foreign = stackForeign[stackPtr];
+		}
+	}
 	const float rootArea = SurfaceArea( b.bvhNode[0].aabbMin, b.bvhNode[0].aabbMax );
 	sahOut = rootArea > 0 ? (float)(sahSum / (double)rootArea) : float( 0 );
-	if (!(primArea > 0)) return sahOut;
-	return (float( 1 ) - float( wEPO )) * sahOut + float( wEPO ) * (float)(epoSum / (double)primArea);
+	if (!(areaSum > 0)) return sahOut; // degenerate geometry: no EPO term
+	return (float( 1 ) - float( wEPO )) * sahOut + float( wEPO ) * (float)(epoSum / areaSum);
 }
 
 // OptExExactBottom: replace every maximal subtree holding at most 'exactBottomSize' references
@@ -1693,13 +1743,10 @@ void Optimizer::Run( Ref* refBox, const uint32_t* vertIdx )
 	st.tOwn = (float*)tinybvh::malloc64( (1u << MAX_TREELET) * sizeof( float ) );
 	st.lambda = 0;
 	epoVertIdx = vertIdx;
-	const bool epoExact = s.epoGate;
-	st.primArea = epoExact ? OptExPrimAreaSum( vertIdx ) : float( 1 );
-	epoPrimArea = st.primArea;
+	st.primArea = s.epoGuide > 0 ? OptExPrimAreaSum( vertIdx ) : float( 1 );
 	st.rootArea = SurfaceArea( b.bvhNode[0].aabbMin, b.bvhNode[0].aabbMax );
 	if (s.epoGuide > 0)
 	{
-		if (st.primArea <= 1) st.primArea = OptExPrimAreaSum( vertIdx );
 		field.Build( b.verts, vertIdx, (uint32_t)b.triCount, b.bvhNode[0].aabbMin, b.bvhNode[0].aabbMax, s.epoGuideRes );
 		// one scalar puts foreign area into surface-area units: the whole objective is then the
 		// EPO-weighted metric up to a constant factor, and nothing else has to change.
@@ -1731,7 +1778,7 @@ void Optimizer::Run( Ref* refBox, const uint32_t* vertIdx )
 	float cost = b.SAHCost(), sahPart = 0;
 	double gateCost = 0;
 	if (gate) cost = (float)(gateCost = GateScore( st, scratchNode, scratchPrim ));
-	else if (s.epoGate) cost = OptExCombined( vertIdx, st.primArea, sahPart );
+	else if (s.epoGate) cost = OptExCombined( vertIdx, sahPart );
 	if (s.verbose)
 	{
 		if (s.explodeLeaves) printf( "  per-round SAH is measured on the exploded tree, one reference per leaf;\n"
@@ -1781,7 +1828,7 @@ void Optimizer::Run( Ref* refBox, const uint32_t* vertIdx )
 			if (s.verbose) printf( "  %-5u %10.4f %10.4f %7.1f  gate\n", round, b.SAHCost(), gateCost,
 				MilliSec( g0, Clock::now() ) / 1000.0 ), fflush( stdout );
 		}
-		else cost = s.epoGate ? OptExCombined( vertIdx, st.primArea, sahPart ) : b.SAHCost();
+		else cost = s.epoGate ? OptExCombined( vertIdx, sahPart ) : b.SAHCost();
 		if (gated)
 		{
 			if (cost < best) { best = cost, stale = 0; }
@@ -1965,7 +2012,7 @@ void Optimizer::Progress( const uint32_t round, const Clock::time_point& t0, con
 	else if (s.epoGate)
 	{
 		float sahPart = 0;
-		lastEPO = OptExCombined( epoVertIdx, epoPrimArea, sahPart );
+		lastEPO = OptExCombined( epoVertIdx, sahPart );
 		printf( "  %-5u %10.4f %10.4f %7.1f  %s\n", round, sah, lastEPO, MilliSec( t0, Clock::now() ) / 1000.0, stage );
 	}
 	else printf( "  %-5u %10.4f %10s %7.1f  %s\n", round, sah, "-", MilliSec( t0, Clock::now() ) / 1000.0, stage );
@@ -2041,6 +2088,9 @@ struct SampleRNG
 // A fixed viewpoint makes the ray distribution strongly non-uniform, which is the only case in
 // which weighting the cost model by it can say anything SAH does not already assume.
 static bool g_cameraMode = false;
+// -epocheck: print the optimizer's own EPO next to BVH::EPOCost on the same tree, before and after
+// every rung. They are one definition in two layouts, so a difference beyond rounding is a bug.
+static bool g_epoCheck = false;
 
 template <typename F> static void ForEachSampleRay( const tinybvh::BVH& bvh, uint32_t count, uint32_t seed, F&& fn )
 {
@@ -3945,6 +3995,7 @@ static void PrepareCandidate( tinybvh::BVH& bvh, const std::vector<bvhvec4>& tri
 		ApplyProfileRung( rung, r, user );
 		RecoverRefBoxes();
 		float score = BVH_FAR;
+		const float epoIn = g_epoCheck ? bvh.EPOCost() : 0.0f;
 		{
 			tinybvh::BVH_Verbose verbose;
 			// ConvertFrom copies flags, not settings or costs. Without the settings a candidate
@@ -3955,12 +4006,15 @@ static void PrepareCandidate( tinybvh::BVH& bvh, const std::vector<bvhvec4>& tri
 			verbose.ConvertFrom( bvh );
 			verbose.c_trav = bvh.c_trav, verbose.c_int = bvh.c_int, verbose.lQuads = bvh.lQuads;
 			Optimizer opt( verbose, rung );
+			const float optIn = g_epoCheck ? opt.EPO( bvh.vertIdx ) : 0.0f;
 			opt.SetGate( gate );
 			opt.Run( refBox.data(), bvh.vertIdx );
 			// ray cost is the gate's to answer and it wants the verbose tree, so it is asked here;
 			// the other two read the binary tree and are asked once it is back.
 			if (metric == METRIC_RAYCOST && gate) score = (float)gate->Score( verbose );
 			bvh.ConvertFrom( verbose );
+			if (g_epoCheck) printf( "  %-10s rung %s: epocheck built %.6f %.6f, optimized %.6f %.6f (optimizer, EPOCost)\n",
+				CandidateName( candidate ), g_profileName[r], optIn, epoIn, opt.EPO( bvh.vertIdx ), bvh.EPOCost() );
 		}
 		if (metric == METRIC_SAH) score = bvh.SAHCost();
 		else if (metric == METRIC_EPO) score = bvh.EPOCost();
@@ -4582,6 +4636,8 @@ static void Usage( const bool advanced )
 		"  -epoguide W        steer decisions by estimated EPO, weight W (default 0.5, 0 = off)\n"
 		"  -epores N          density field resolution per axis (default 128)\n"
 		"  -epogate           evaluate EPO every round and undo a round that did not pay\n"
+		"  -epocheck          print the optimizer's EPO next to BVH::EPOCost on the same tree, before\n"
+		"                     and after every rung. The two must agree; costs four evaluations a rung\n"
 		"  -camera            measure traversal from one viewpoint instead of all around the scene\n"
 		"\n"
 		"  -fitcost           measure c_trav and c_int rather than assuming 1 and 2: a spread of\n"
@@ -4651,6 +4707,7 @@ int main( int argc, char** argv )
 		else if (a == "-epoguide") set.epoGuide = i + 1 < argc ? (float)atof( argv[++i] ) : 1.0f;
 		else if (a == "-epores") set.epoGuideRes = num( 128 );
 		else if (a == "-camera") g_cameraMode = true;
+		else if (a == "-epocheck") g_epoCheck = true;
 		else if (a == "-nounsplit") set.unsplitRefs = false;
 		else if (a == "-noexplode") set.explodeLeaves = false;
 		else if (a == "-fast") set.fast = true;
@@ -4819,8 +4876,9 @@ int main( int argc, char** argv )
 		printf( "         round gate: %s, measured on %u rays\n", gate->Unit(), (uint32_t)gateRays.Count() );
 	}
 	printf( "optimizing:\n" );
-	t0 = Clock::now();
 	Optimizer opt( verbose, set );
+	const float optIn = g_epoCheck ? opt.EPO( bvh.vertIdx ) : 0.0f; // before the clock starts
+	t0 = Clock::now();
 	opt.SetGate( gate );
 	opt.Run( refBox.data(), bvh.vertIdx );
 	const double optMs = MilliSec( t0, Clock::now() );
@@ -4828,6 +4886,8 @@ int main( int argc, char** argv )
 	bvh.ConvertFrom( verbose );
 
 	const float sah1 = bvh.SAHCost(), epo1 = bvh.EPOCost();
+	if (g_epoCheck) printf( "epocheck: input %.6f %.6f, result %.6f %.6f (optimizer, EPOCost)\n",
+		optIn, epo0, opt.EPO( bvh.vertIdx ), epo1 );
 	const uint32_t depth1 = TreeDepth( bvh );
 	BVH_FATAL_ERROR_IF( depth1 > set.maxDepth, "bvhopt: optimized tree is deeper than -maxdepth allows." );
 	printf( "result : %u references, %u nodes, depth %u, %.1f s\n", bvh.idxCount, bvh.usedNodes, depth1, optMs / 1000.0 );
