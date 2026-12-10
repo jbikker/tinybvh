@@ -62,6 +62,13 @@ THE SOFTWARE.
 //
 //	 #define TINYBVH_USE_CUSTOM_VECTOR_TYPES
 //   #include <tiny_bvh.h>
+// The types must provide:
+// - members x, y, z (and w in bvhvec4) and operator[]; trivially copyable, as TinyBVH copies them with memcpy;
+// - constructors from one scalar (every element) and from each element;
+// - the operators of the default types (the TINYBVH_USE_CUSTOM_VECTOR_TYPES blocks in tiny_bvh_base.h): + - * /
+//   on vectors and scalars (float - bvhvec3 included), += and *=, unary minus; for bvhdbl3 the same with double;
+// - bvhmat4: 16 floats, row by row, for column vectors (translation in elements 3, 7, 11), identity by default.
+// TinyBVH converts between bvhvec3 and bvhvec4 itself (tinybvh_xyz, tinybvh_xyzw): no conversions are needed.
 
 // TinyBVH can be further configured using #defines, to be specified before the #include:
 // #define BVHBINS 8        - the number of bins to use in regular BVH construction. Default is 8.
