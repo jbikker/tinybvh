@@ -119,7 +119,7 @@ static void RenderLines( uint32_t* buf, int first, int step )
 
 void Tick( float deltaTime, fenster&, uint32_t* buf ) // deltaTime: seconds since the previous frame
 {
-	// The twist intensity follows a sine: from 0 to 1 and back to 0 every 12 seconds.
+	// The twist intensity follows a cosine: from 0 to 1 and back to 0 every 12 seconds.
 	static float time = 0;
 	time += deltaTime;
 	const float intensity = 3.0f * cosf( time * 6.2831853f / 12 + 1.5707965 );
