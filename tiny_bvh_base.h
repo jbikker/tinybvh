@@ -331,6 +331,16 @@ TINYBVH_FORCEINLINE bvhvec3 tinybvh_normalize( const bvhvec3& a )
 	float l = tinybvh_length( a ), rl = l == 0 ? 0 : (1.0f / l);
 	return a * rl;
 }
+// Between bvhvec3 and bvhvec4: the xyz part of a vertex, and a vertex from xyz and w. TinyBVH converts with these,
+// so custom types need no constructors between the two.
+#ifndef TINYBVH_USE_CUSTOM_VECTOR_TYPES
+TINYBVH_FORCEINLINE bvhvec3 tinybvh_xyz( const bvhvec4& a ) { return bvhvec3( a ); } // the default types' own conversions:
+TINYBVH_FORCEINLINE bvhvec4 tinybvh_xyzw( const bvhvec3& a, const float w ) { return bvhvec4( a, w ); } // unchanged code
+#else
+TINYBVH_FORCEINLINE bvhvec3 tinybvh_xyz( const bvhvec4& a ) { return bvhvec3( a.x, a.y, a.z ); }
+TINYBVH_FORCEINLINE bvhvec4 tinybvh_xyzw( const bvhvec3& a, const float w ) { return bvhvec4( a.x, a.y, a.z, w ); }
+#endif
+TINYBVH_FORCEINLINE bvhvec3 tinybvh_xyz( const bvhvec3& a ) { return a; }
 inline bvhvec3 tinybvh_transform_point( const bvhvec3& v, const bvhmat4& T )
 {
 	const float* Tcell = (const float*)&T;
@@ -406,6 +416,7 @@ TINYBVH_FORCEINLINE bvhdbl3 tinybvh_normalize( const bvhdbl3& a )
 }
 TINYBVH_FORCEINLINE bvhdbl3 tinybvh_safercp( const bvhdbl3 a ) { return bvhdbl3( tinybvh_safercp( a.x ), tinybvh_safercp( a.y ), tinybvh_safercp( a.z ) ); }
 TINYBVH_FORCEINLINE bvhdbl3 tinybvh_rcp( const bvhdbl3 a ) { return tinybvh_safercp( a ); }
+TINYBVH_FORCEINLINE bvhdbl3 tinybvh_xyz( const bvhdbl3& a ) { return a; }
 inline bvhdbl3 tinybvh_transform_point( const bvhdbl3& v, const double* T )
 {
 	const bvhdbl3 res(
@@ -2888,7 +2899,7 @@ TEMPLATED void BVH<Float, Index>::BuildAABB( const Vertex* aabbs, const Index aa
 	// BVH builder for a list of AABBs.
 	BVH_FATAL_ERROR_IF( aabbCount == 0, "BVH::BuildAABB( .. ), aabbCount == 0." );
 	SetInput( Slice( nullptr, 0, 0 ), 0, 0 );
-	BuildFromBounds( aabbCount, [&]( const Index i, Vec3& bmin, Vec3& bmax ) { bmin = Vec3( aabbs[i * 2] ), bmax = Vec3( aabbs[i * 2 + 1] ); } );
+	BuildFromBounds( aabbCount, [&]( const Index i, Vec3& bmin, Vec3& bmax ) { bmin = tinybvh_xyz( aabbs[i * 2] ), bmax = tinybvh_xyz( aabbs[i * 2 + 1] ); } );
 }
 
 TEMPLATED void BVH<Float, Index>::Build( void (*customGetAABB)(const Index, Vec3&, Vec3&, void*), const Index primCount )
@@ -3393,8 +3404,8 @@ TEMPLATED void BVH<Float, Index>::BuildQuick( const Slice& vertices )
 	root.leftFirst = 0, root.triCount = triCount, root.aabbMin = Vec3( bvh_far<Float> ), root.aabbMax = Vec3( -bvh_far<Float> );
 	// initialize fragments and initialize root node bounds
 	for (Index i = 0; i < triCount; i++)
-		fragment[i].bmin = tinybvh_min( tinybvh_min( verts[i * 3], verts[i * 3 + 1] ), verts[i * 3 + 2] ),
-		fragment[i].bmax = tinybvh_max( tinybvh_max( verts[i * 3], verts[i * 3 + 1] ), verts[i * 3 + 2] ),
+		fragment[i].bmin = tinybvh_xyz( tinybvh_min( tinybvh_min( verts[i * 3], verts[i * 3 + 1] ), verts[i * 3 + 2] ) ),
+		fragment[i].bmax = tinybvh_xyz( tinybvh_max( tinybvh_max( verts[i * 3], verts[i * 3 + 1] ), verts[i * 3 + 2] ) ),
 		fragment[i].primIdx = i, fragment[i].clipped = 0,
 		root.aabbMin = tinybvh_min( root.aabbMin, fragment[i].bmin ),
 		root.aabbMax = tinybvh_max( root.aabbMax, fragment[i].bmax ), primIdx[i] = i;
@@ -3456,7 +3467,7 @@ TEMPLATED void BVH<Float, Index>::InitFragments( const Index first, const Index 
 	auto init = [&]( const Index i, const Vertex& v0, const Vertex& v1, const Vertex& v2 )
 	{
 		Fragment& f = fragment[i];
-		f.bmin = tinybvh_min( v0, tinybvh_min( v1, v2 ) ), f.bmax = tinybvh_max( v0, tinybvh_max( v1, v2 ) );
+		f.bmin = tinybvh_xyz( tinybvh_min( v0, tinybvh_min( v1, v2 ) ) ), f.bmax = tinybvh_xyz( tinybvh_max( v0, tinybvh_max( v1, v2 ) ) );
 		f.primIdx = i, f.clipped = 0, primIdx[i] = i;
 		bmin = tinybvh_min( bmin, f.bmin ), bmax = tinybvh_max( bmax, f.bmax );
 	};
@@ -3534,8 +3545,8 @@ TEMPLATED void BVH<Float, Index>::Build( Index nodeIdx, uint32_t depth )
 	// subdivide root node recursively
 	Index task[TINYBVH_STACK_SIZE], taskCount = 0;
 	BVHNode& root = bvhNode[0];
-	Vec3 minDim = (root.aabbMax - root.aabbMin) * 1e-20f;
-	Vec3 bestLMin( 0 ), bestLMax( 0 ), bestRMin( 0 ), bestRMax( 0 );
+	Vec3 minDim = (root.aabbMax - root.aabbMin) * Float( 1e-20f );
+	Vec3 bestLMin( Float( 0 ) ), bestLMax( Float( 0 ) ), bestRMin( Float( 0 ) ), bestRMax( Float( 0 ) );
 	struct Bins { Vec3 bmin[3][BVHBINS], bmax[3][BVHBINS]; Index count[3][BVHBINS]; };
 	Bins bins[MT_PREP_MAX_TASKS]; // slot 0 holds the merged bins
 	while (1)
@@ -3563,7 +3574,7 @@ TEMPLATED void BVH<Float, Index>::Build( Index nodeIdx, uint32_t depth )
 				{
 					const Fragment& frag = fragment[primIdx[i]];
 					const Vec3 fbmin = frag.bmin, fbmax = frag.bmax;
-					const Vec3 fbi = ((fbmin + fbmax) * 0.5f - nmin3) * rpd3;
+					const Vec3 fbi = ((fbmin + fbmax) * Float( 0.5f ) - nmin3) * rpd3;
 					bvhint3 bi( (int32_t)fbi.x, (int32_t)fbi.y, (int32_t)fbi.z );
 					bi.x = tinybvh_clamp( bi.x, 0, BVHBINS - 1 );
 					bi.y = tinybvh_clamp( bi.y, 0, BVHBINS - 1 );
@@ -3820,7 +3831,7 @@ TEMPLATED void BVH<Float, Index>::BuildFullSweep( Index nodeIdx, uint32_t depth 
 	}
 	// subdivide root node recursively
 	Index task[TINYBVH_STACK_SIZE], taskCount = 0;
-	Vec3 minDim = (bvhNode->aabbMax - bvhNode->aabbMin) * 1e-20f;
+	Vec3 minDim = (bvhNode->aabbMax - bvhNode->aabbMin) * Float( 1e-20f );
 	const Float cratio = c_int > 0 ? (c_trav / c_int) : 0;
 	while (1)
 	{
@@ -4073,8 +4084,8 @@ TEMPLATED void BVH<Float, Index>::ClipFragToBins( const Fragment& orig, const in
 	Vec3 poly[4], left[5], right[4];
 	uint32_t n = 3;
 	const Index vidx = orig.primIdx * 3;
-	if (!vertIdx) poly[0] = verts[vidx], poly[1] = verts[vidx + 1], poly[2] = verts[vidx + 2];
-	else poly[0] = verts[vertIdx[vidx]], poly[1] = verts[vertIdx[vidx + 1]], poly[2] = verts[vertIdx[vidx + 2]];
+	if (!vertIdx) poly[0] = tinybvh_xyz( verts[vidx] ), poly[1] = tinybvh_xyz( verts[vidx + 1] ), poly[2] = tinybvh_xyz( verts[vidx + 2] );
+	else poly[0] = tinybvh_xyz( verts[vertIdx[vidx]] ), poly[1] = tinybvh_xyz( verts[vertIdx[vidx + 1]] ), poly[2] = tinybvh_xyz( verts[vertIdx[vidx + 2]] );
 	for (int32_t j = bin1 - 1; j <= bin2 && n > 0; j++)
 	{
 		// split poly[0..n) at 'pos' into left[0..nl) and right[0..nr).
@@ -4182,7 +4193,7 @@ TEMPLATED void BVH<Float, Index>::BinObjects( const Index from, const Index to, 
 	for (Index i = from; i < to; i++) // process all tris for x, y and z at once
 	{
 		const Fragment& f = fragment[primIdx[i]];
-		const Vec3 fbi = ((f.bmin + f.bmax) * 0.5f - nmin3) * rpd3;
+		const Vec3 fbi = ((f.bmin + f.bmax) * Float( 0.5f ) - nmin3) * rpd3;
 		const uint32_t b0 = (uint32_t)tinybvh_clamp( (int32_t)fbi.x, 0, binCount - 1 );
 		const uint32_t b1 = stride + (uint32_t)tinybvh_clamp( (int32_t)fbi.y, 0, binCount - 1 );
 		const uint32_t b2 = 2 * stride + (uint32_t)tinybvh_clamp( (int32_t)fbi.z, 0, binCount - 1 );
@@ -4240,10 +4251,10 @@ TEMPLATED void BVH<Float, Index>::BuildHQTask( Index nodeIdx, uint32_t depth, In
 	// prepare subdivision
 	ALIGNED( 64 ) SubdivTask localTask[TINYBVH_STACK_SIZE];
 	uint32_t localTasks = 0;
-	Vec3 bestLMin( 0 ), bestLMax( 0 ), bestRMin( 0 ), bestRMax( 0 );
+	Vec3 bestLMin( Float( 0 ) ), bestLMax( Float( 0 ) ), bestRMin( Float( 0 ) ), bestRMax( Float( 0 ) );
 	BVHNode& root = bvhNode[0];
 	const Float rootArea = tinybvh_halfarea( root.aabbMax - root.aabbMin );
-	const Vec3 minDim = (root.aabbMax - root.aabbMin) * 1e-7f /* don't touch, carefully picked */;
+	const Vec3 minDim = (root.aabbMax - root.aabbMin) * Float( 1e-7f ) /* don't touch, carefully picked */;
 	const bool rootTask = (depth == 0);
 	// node pairs from a block of this task's own: the shared counter is touched once per block (don-016).
 #ifdef ENABLE_THREADED_BUILDS
@@ -4755,8 +4766,8 @@ TEMPLATED Float BVH<Float, Index>::TriArea( const Index triIdx ) const
 {
 	const Index vidx = triIdx * 3;
 	Vec3 v0, v1, v2;
-	if (vertIdx) v0 = verts[vertIdx[vidx]], v1 = verts[vertIdx[vidx + 1]], v2 = verts[vertIdx[vidx + 2]];
-	else v0 = verts[vidx], v1 = verts[vidx + 1], v2 = verts[vidx + 2];
+	if (vertIdx) v0 = tinybvh_xyz( verts[vertIdx[vidx]] ), v1 = tinybvh_xyz( verts[vertIdx[vidx + 1]] ), v2 = tinybvh_xyz( verts[vertIdx[vidx + 2]] );
+	else v0 = tinybvh_xyz( verts[vidx] ), v1 = tinybvh_xyz( verts[vidx + 1] ), v2 = tinybvh_xyz( verts[vidx + 2] );
 	return 0.5f * tinybvh_length( tinybvh_cross( v1 - v0, v2 - v0 ) );
 }
 
@@ -4939,7 +4950,7 @@ TEMPLATED void BVH<Float, Index>::FitLeafBounds( BVHNode& node ) const
 		else
 		{
 			Vec3 v[3];
-			for (uint32_t k = 0; k < 3; k++) v[k] = verts[vertIdx ? vertIdx[prim * 3 + k] : prim * 3 + k];
+			for (uint32_t k = 0; k < 3; k++) v[k] = tinybvh_xyz( verts[vertIdx ? vertIdx[prim * 3 + k] : prim * 3 + k] );
 			pmin = tinybvh_min( v[0], tinybvh_min( v[1], v[2] ) ), pmax = tinybvh_max( v[0], tinybvh_max( v[1], v[2] ) );
 			const bool inside = pmin.x >= node.aabbMin.x && pmin.y >= node.aabbMin.y && pmin.z >= node.aabbMin.z &&
 				pmax.x <= node.aabbMax.x && pmax.y <= node.aabbMax.y && pmax.z <= node.aabbMax.z;
@@ -5187,7 +5198,7 @@ TEMPLATED void BVH<Float, Index>::Refit( const Index /* unused */ )
 				const Vertex t3 = tinybvh_min( v1, v2 ), t4 = tinybvh_max( v1, v2 );
 				bmin = tinybvh_min( t1, t3 ), bmax = tinybvh_max( t2, t4 );
 			}
-			node.aabbMin = bmin, node.aabbMax = bmax;
+			node.aabbMin = tinybvh_xyz( bmin ), node.aabbMax = tinybvh_xyz( bmax );
 			continue;
 		}
 		// interior node: adjust to child bounds
@@ -5219,7 +5230,7 @@ TEMPLATED void BVH<Float, Index>::RefitAABB( const Vertex* aabbs )
 	ParallelFor( threads, slices, [&]( uint32_t s )
 	{
 		for (Index i = SliceStart( triCount, s, slices ), e = SliceStart( triCount, s + 1, slices ); i < e; i++)
-			fragment[i].bmin = Vec3( aabbs[i * 2] ), fragment[i].bmax = Vec3( aabbs[i * 2 + 1] );
+			fragment[i].bmin = tinybvh_xyz( aabbs[i * 2] ), fragment[i].bmax = tinybvh_xyz( aabbs[i * 2 + 1] );
 	} );
 	auto fit = [&]( BVHNode& node )
 	{
@@ -5733,7 +5744,7 @@ TEMPLATED template <bool ANY> Index BVH<Float, Index>::OverlapSphereWalk( const 
 	{
 		if (n.aabbMin.x > bmax.x || n.aabbMax.x < bmin.x || n.aabbMin.y > bmax.y || n.aabbMax.y < bmin.y ||
 			n.aabbMin.z > bmax.z || n.aabbMax.z < bmin.z) return Float( -1 );
-		const Vec3 d = tinybvh_max( tinybvh_max( n.aabbMin - pos, pos - n.aabbMax ), Vec3( 0 ) );
+		const Vec3 d = tinybvh_max( tinybvh_max( n.aabbMin - pos, pos - n.aabbMax ), Vec3( Float( 0 ) ) );
 		const Float d2 = tinybvh_dot( d, d );
 		return d2 <= r2 ? d2 : Float( -1 );
 	};
@@ -5899,8 +5910,8 @@ TEMPLATED template <bool ANY, typename N, typename C, typename T> Index BVH<Floa
 				if (!all)
 				{
 					Vec3 a, b, c;
-					if (!vertIdx) a = verts[prim * 3], b = verts[prim * 3 + 1], c = verts[prim * 3 + 2]; else
-						a = verts[vertIdx[prim * 3]], b = verts[vertIdx[prim * 3 + 1]], c = verts[vertIdx[prim * 3 + 2]];
+					if (!vertIdx) a = tinybvh_xyz( verts[prim * 3] ), b = tinybvh_xyz( verts[prim * 3 + 1] ), c = tinybvh_xyz( verts[prim * 3 + 2] ); else
+						a = tinybvh_xyz( verts[vertIdx[prim * 3]] ), b = tinybvh_xyz( verts[vertIdx[prim * 3 + 1]] ), c = tinybvh_xyz( verts[vertIdx[prim * 3 + 2]] );
 					if (!triTest( a, b, c )) continue;
 				}
 				if constexpr (ANY) return 1; else
@@ -5962,7 +5973,7 @@ TEMPLATED bool BVH<Float, Index>::ClosestPoint( const Vec3& worldPos, Intersecti
 	bool found = false;
 	auto boxDist2 = [&]( const BVHNode& n )
 	{
-		const Vec3 d = tinybvh_max( tinybvh_max( n.aabbMin - pos, pos - n.aabbMax ), Vec3( 0 ) );
+		const Vec3 d = tinybvh_max( tinybvh_max( n.aabbMin - pos, pos - n.aabbMax ), Vec3( Float( 0 ) ) );
 		return tinybvh_dot( d, d );
 	};
 	struct Entry { const BVHNode* node; Float d2; } stack[TINYBVH_STACK_SIZE];
@@ -5977,8 +5988,8 @@ TEMPLATED bool BVH<Float, Index>::ClosestPoint( const Vec3& worldPos, Intersecti
 			{
 				const Index prim = primIdx[node->leftFirst + i];
 				Vec3 a, b, c;
-				if (!vertIdx) a = verts[prim * 3], b = verts[prim * 3 + 1], c = verts[prim * 3 + 2]; else
-					a = verts[vertIdx[prim * 3]], b = verts[vertIdx[prim * 3 + 1]], c = verts[vertIdx[prim * 3 + 2]];
+				if (!vertIdx) a = tinybvh_xyz( verts[prim * 3] ), b = tinybvh_xyz( verts[prim * 3 + 1] ), c = tinybvh_xyz( verts[prim * 3 + 2] ); else
+					a = tinybvh_xyz( verts[vertIdx[prim * 3]] ), b = tinybvh_xyz( verts[vertIdx[prim * 3 + 1]] ), c = tinybvh_xyz( verts[vertIdx[prim * 3 + 2]] );
 				const Vec3 N = tinybvh_cross( b - a, c - a );
 				const Float s = tinybvh_dot( N, pos - a );
 				if (s * s > best2 * tinybvh_dot( N, N )) continue; // the plane is farther than the best so far
@@ -6030,8 +6041,8 @@ TEMPLATED bool BVH<Float, Index>::SweepSphere( Ray& ray, const Float r ) const
 	bool found = false;
 	auto tri = [&]( const Index prim, Vec3& a, Vec3& b, Vec3& c )
 	{
-		if (!vertIdx) a = verts[prim * 3], b = verts[prim * 3 + 1], c = verts[prim * 3 + 2]; else
-			a = verts[vertIdx[prim * 3]], b = verts[vertIdx[prim * 3 + 1]], c = verts[vertIdx[prim * 3 + 2]];
+		if (!vertIdx) a = tinybvh_xyz( verts[prim * 3] ), b = tinybvh_xyz( verts[prim * 3 + 1] ), c = tinybvh_xyz( verts[prim * 3 + 2] ); else
+			a = tinybvh_xyz( verts[vertIdx[prim * 3]] ), b = tinybvh_xyz( verts[vertIdx[prim * 3 + 1]] ), c = tinybvh_xyz( verts[vertIdx[prim * 3 + 2]] );
 	};
 	if (!(ray.hit.t > 0)) return false;
 	{
@@ -6781,9 +6792,9 @@ TEMPLATED void BVH_Verbose<Float, Index>::Refit( const Index nodeIdx, bool skipL
 		for (Index first = node.firstTri, j = 0; j < node.triCount; j++)
 		{
 			const Index vertIdx = primIdx[first + j] * 3;
-			const Vec3 v0 = verts[vertIdx];
-			const Vec3 v1 = verts[vertIdx + 1];
-			const Vec3 v2 = verts[vertIdx + 2];
+			const Vec3 v0 = tinybvh_xyz( verts[vertIdx] );
+			const Vec3 v1 = tinybvh_xyz( verts[vertIdx + 1] );
+			const Vec3 v2 = tinybvh_xyz( verts[vertIdx + 2] );
 			bmin = tinybvh_min( bmin, v0 ), bmax = tinybvh_max( bmax, v0 );
 			bmin = tinybvh_min( bmin, v1 ), bmax = tinybvh_max( bmax, v1 );
 			bmin = tinybvh_min( bmin, v2 ), bmax = tinybvh_max( bmax, v2 );
@@ -6810,9 +6821,9 @@ TEMPLATED void BVH_Verbose<Float, Index>::CheckFit( const Index nodeIdx, bool sk
 		for (Index first = node.firstTri, j = 0; j < node.triCount; j++)
 		{
 			const Index vertIdx = primIdx[first + j] * 3;
-			const Vec3 v0 = verts[vertIdx];
-			const Vec3 v1 = verts[vertIdx + 1];
-			const Vec3 v2 = verts[vertIdx + 2];
+			const Vec3 v0 = tinybvh_xyz( verts[vertIdx] );
+			const Vec3 v1 = tinybvh_xyz( verts[vertIdx + 1] );
+			const Vec3 v2 = tinybvh_xyz( verts[vertIdx + 2] );
 			bmin = tinybvh_min( bmin, v0 ), bmax = tinybvh_max( bmax, v0 );
 			bmin = tinybvh_min( bmin, v1 ), bmax = tinybvh_max( bmax, v1 );
 			bmin = tinybvh_min( bmin, v2 ), bmax = tinybvh_max( bmax, v2 );
@@ -7390,14 +7401,14 @@ TEMPLATED_M void MBVH<M, Float, Index>::Refit( const Index /* unused */ )
 			{
 				const Index vidx = bvh.primIdx[first + j] * 3;
 				const Index i0 = bvh.vertIdx[vidx], i1 = bvh.vertIdx[vidx + 1], i2 = bvh.vertIdx[vidx + 2];
-				const Vec3 v0 = bvh.verts[i0], v1 = bvh.verts[i1], v2 = bvh.verts[i2];
+				const Vec3 v0 = tinybvh_xyz( bvh.verts[i0] ), v1 = tinybvh_xyz( bvh.verts[i1] ), v2 = tinybvh_xyz( bvh.verts[i2] );
 				bmin = tinybvh_min( bmin, tinybvh_min( tinybvh_min( v0, v1 ), v2 ) );
 				bmax = tinybvh_max( bmax, tinybvh_max( tinybvh_max( v0, v1 ), v2 ) );
 			}
 			else for (Index first = node.firstTri, j = 0; j < node.triCount; j++)
 			{
 				const Index vidx = bvh.primIdx[first + j] * 3;
-				const Vec3 v0 = bvh.verts[vidx], v1 = bvh.verts[vidx + 1], v2 = bvh.verts[vidx + 2];
+				const Vec3 v0 = tinybvh_xyz( bvh.verts[vidx] ), v1 = tinybvh_xyz( bvh.verts[vidx + 1] ), v2 = tinybvh_xyz( bvh.verts[vidx + 2] );
 				bmin = tinybvh_min( bmin, tinybvh_min( tinybvh_min( v0, v1 ), v2 ) );
 				bmax = tinybvh_max( bmax, tinybvh_max( tinybvh_max( v0, v1 ), v2 ) );
 			}
@@ -7891,7 +7902,7 @@ template <class Node, int M, typename Float, typename Index> int32_t tinybvh_emi
 				Index i0, i1, i2;
 				GET_PRIM_INDICES_I0_I1_I2( src.bvh, primIdx );
 				const auto v0 = src.bvh.verts[i0], e1 = src.bvh.verts[i1] - v0, e2 = src.bvh.verts[i2] - v0;
-				leaf->SetData( v0, e1, e2, primIdx, l );
+				leaf->SetData( tinybvh_xyz( v0 ), tinybvh_xyz( e1 ), tinybvh_xyz( e2 ), primIdx, l );
 			}
 		}
 		else newNode->child[cidx] = base[orig.child[i]]; // address is already known
@@ -8695,7 +8706,7 @@ TEMPLATED void BVH_DOBB<Float, Index>::Quadify()
 		const Index firstTri = currNode.leftFirst;
 		Index i0, i1, i2;
 		GET_PRIM_INDICES_I0_I1_I2( bvh2, bvh2.primIdx[firstTri] );
-		const bvhvec3 vert0 = bvh2.verts[i0], vert1 = bvh2.verts[i1], vert2 = bvh2.verts[i2];
+		const bvhvec3 vert0 = tinybvh_xyz( bvh2.verts[i0] ), vert1 = tinybvh_xyz( bvh2.verts[i1] ), vert2 = tinybvh_xyz( bvh2.verts[i2] );
 		const bvhvec3 firstTriMin = tinybvh_min( vert0, tinybvh_min( vert1, vert2 ) );
 		const bvhvec3 firstTriMax = tinybvh_max( vert0, tinybvh_max( vert1, vert2 ) );
 		// find the best partner
@@ -8704,7 +8715,7 @@ TEMPLATED void BVH_DOBB<Float, Index>::Quadify()
 		for (Index candidateIdx = firstTri + 1; candidateIdx < firstTri + currNode.triCount; candidateIdx++)
 		{
 			GET_PRIM_INDICES_I0_I1_I2( bvh2, bvh2.primIdx[candidateIdx] );
-			const bvhvec3 candidateVert0 = bvh2.verts[i0], candidateVert1 = bvh2.verts[i1], candidateVert2 = bvh2.verts[i2];
+			const bvhvec3 candidateVert0 = tinybvh_xyz( bvh2.verts[i0] ), candidateVert1 = tinybvh_xyz( bvh2.verts[i1] ), candidateVert2 = tinybvh_xyz( bvh2.verts[i2] );
 			const bvhvec3 extent =
 				tinybvh_max( firstTriMax, tinybvh_max( candidateVert0, tinybvh_max( candidateVert1, candidateVert2 ) ) ) -
 				tinybvh_min( firstTriMin, tinybvh_min( candidateVert0, tinybvh_min( candidateVert1, candidateVert2 ) ) );
@@ -8837,17 +8848,17 @@ TEMPLATED void BVH_DOBB<Float, Index>::ConvertFrom( const MBVH8& original )
 			{
 				const Index prim = bvh8.bvh.primIdx[currNode.firstTri];
 				GET_PRIM_INDICES_I0_I1_I2( bvh8.bvh, prim );
-				leafVerts[0] = bvh8.bvh.verts[i0], leafVerts[1] = bvh8.bvh.verts[i1], leafVerts[2] = bvh8.bvh.verts[i2];
+				leafVerts[0] = tinybvh_xyz( bvh8.bvh.verts[i0] ), leafVerts[1] = tinybvh_xyz( bvh8.bvh.verts[i1] ), leafVerts[2] = tinybvh_xyz( bvh8.bvh.verts[i2] );
 				CalcBasisVectorsFromTri( leafVerts, a0, a1, a2 );
 			}
 			else // leaf has 2 triangles (or 3, from an external MBVH: the frame is that of the first two)
 			{
 				const Index prim0 = bvh8.bvh.primIdx[currNode.firstTri];
 				GET_PRIM_INDICES_I0_I1_I2( bvh8.bvh, prim0 );
-				leafVerts[0] = bvh8.bvh.verts[i0], leafVerts[1] = bvh8.bvh.verts[i1], leafVerts[2] = bvh8.bvh.verts[i2];
+				leafVerts[0] = tinybvh_xyz( bvh8.bvh.verts[i0] ), leafVerts[1] = tinybvh_xyz( bvh8.bvh.verts[i1] ), leafVerts[2] = tinybvh_xyz( bvh8.bvh.verts[i2] );
 				const Index prim1 = bvh8.bvh.primIdx[currNode.firstTri + 1];
 				GET_PRIM_INDICES_I0_I1_I2( bvh8.bvh, prim1 );
-				leafVerts[3] = bvh8.bvh.verts[i0], leafVerts[4] = bvh8.bvh.verts[i1], leafVerts[5] = bvh8.bvh.verts[i2];
+				leafVerts[3] = tinybvh_xyz( bvh8.bvh.verts[i0] ), leafVerts[4] = tinybvh_xyz( bvh8.bvh.verts[i1] ), leafVerts[5] = tinybvh_xyz( bvh8.bvh.verts[i2] );
 				// find shared vertices; 6 = none
 				uint32_t sharedVert1[2] = { 6, 6 }, sharedVert2[2] = { 6, 6 };
 				for (uint32_t tri1VertIdx = 0; tri1VertIdx < 3; tri1VertIdx++)
@@ -8998,7 +9009,7 @@ TEMPLATED void BVH_DOBB<Float, Index>::CalcKDop( const Index nodeIdx, DOBBSideba
 	{
 		Index i0, i1, i2; // for GET_PRIM_INDICES_I0_I1_I2
 		GET_PRIM_INDICES_I0_I1_I2( bvh8.bvh, bvh8.bvh.primIdx[node.firstTri + triIdx] );
-		const bvhvec3 triVerts[3] = { bvh8.bvh.verts[i0], bvh8.bvh.verts[i1], bvh8.bvh.verts[i2] };
+		const bvhvec3 triVerts[3] = { tinybvh_xyz( bvh8.bvh.verts[i0] ), tinybvh_xyz( bvh8.bvh.verts[i1] ), tinybvh_xyz( bvh8.bvh.verts[i2] ) };
 		for (uint32_t vertIdx = 0; vertIdx < 3; vertIdx++) for (uint32_t axisIdx = 0; axisIdx < DOBB_AXIS_COUNT; axisIdx++)
 		{
 			const float projection = tinybvh_dot( DOBB_LUT::proxyKDopAxes[axisIdx], triVerts[vertIdx] );
@@ -9230,7 +9241,7 @@ TEMPLATED void BVH_DOBB<Float, Index>::IntersectDOBBTri( Ray& ray, const uint32_
 {
 	const bvhvec4* const triBlocks = dobbTris + (size_t)dobbTriIdx * 3;
 	// e2, e1, v0 are the names MOLLER_TRUMBORE_TEST uses.
-	const bvhvec3 e2 = bvhvec3( triBlocks[0] ), e1 = bvhvec3( triBlocks[1] ), v0 = bvhvec3( triBlocks[2] );
+	const bvhvec3 e2 = tinybvh_xyz( triBlocks[0] ), e1 = tinybvh_xyz( triBlocks[1] ), v0 = tinybvh_xyz( triBlocks[2] );
 	MOLLER_TRUMBORE_TEST( ray.hit.t, return );
 	const Index primIdx = (Index)tinybvh_as_uint( triBlocks[2].w );
 	if (opmap && !tinybvh_opmap_opaque( opmap, opmapN, primIdx, tinybvh_opmap_index( u, v, opmapN ) )) return;
@@ -9303,7 +9314,7 @@ TEMPLATED bool BVH_DOBB<Float, Index>::IsOccludedDOBBTri( const Ray& ray, const 
 {
 	const bvhvec4* const triBlocks = dobbTris + (size_t)dobbTriIdx * 3;
 	// e2, e1, v0 are the names MOLLER_TRUMBORE_TEST uses.
-	const bvhvec3 e2 = bvhvec3( triBlocks[0] ), e1 = bvhvec3( triBlocks[1] ), v0 = bvhvec3( triBlocks[2] );
+	const bvhvec3 e2 = tinybvh_xyz( triBlocks[0] ), e1 = tinybvh_xyz( triBlocks[1] ), v0 = tinybvh_xyz( triBlocks[2] );
 	MOLLER_TRUMBORE_TEST( ray.hit.t, return false );
 	if (!opmap) return true;
 	const Index primIdx = (Index)tinybvh_as_uint( triBlocks[2].w );
@@ -9380,7 +9391,7 @@ TEMPLATED void BVH<Float, Index>::BuildBonsai()
 	if (G == 1) { BuildSIMDSubtree( 0, 0 ); return; } // small input: a regular build.
 	Vec3 scale; // maps a doubled centroid to grid coordinates
 	for (int a = 0; a < 3; a++) scale[a] = ext[a] > 0 ? (Float)dim[a] / (2 * ext[a]) : 0;
-	const Vec3 gridMin2 = root.aabbMin * 2.0f;
+	const Vec3 gridMin2 = root.aabbMin * Float( 2.0f );
 	auto cellOf = [&]( const Fragment& f ) -> Index
 	{
 		const Vec3 c = (f.bmin + f.bmax - gridMin2) * scale;
@@ -10245,8 +10256,8 @@ TEMPLATED void BVH_Motion<Float, Index>::Build( const Slice& vertices0, const Sl
 		{
 			Index i0, i1, i2;
 			TriIndices( i, i0, i1, i2 );
-			const Vec3 a0 = verts0[i0], b0 = verts0[i1], c0 = verts0[i2];
-			const Vec3 a1 = verts1[i0], b1 = verts1[i1], c1 = verts1[i2];
+			const Vec3 a0 = tinybvh_xyz( verts0[i0] ), b0 = tinybvh_xyz( verts0[i1] ), c0 = tinybvh_xyz( verts0[i2] );
+			const Vec3 a1 = tinybvh_xyz( verts1[i0] ), b1 = tinybvh_xyz( verts1[i1] ), c1 = tinybvh_xyz( verts1[i2] );
 			MotionBox& box = buildPrims[i];
 			box.b0.negMin = -tinybvh_min( a0, tinybvh_min( b0, c0 ) ), box.b0.bmax = tinybvh_max( a0, tinybvh_max( b0, c0 ) );
 			box.b1.negMin = -tinybvh_min( a1, tinybvh_min( b1, c1 ) ), box.b1.bmax = tinybvh_max( a1, tinybvh_max( b1, c1 ) );
@@ -10433,8 +10444,8 @@ TEMPLATED void BVH_Motion<Float, Index>::Refit()
 		{
 			Index i0, i1, i2;
 			TriIndices( primIdx[node.leftFirst + j], i0, i1, i2 );
-			const Vec3 a0 = verts0[i0], b0 = verts0[i1], c0 = verts0[i2];
-			const Vec3 a1 = verts1[i0], b1 = verts1[i1], c1 = verts1[i2];
+			const Vec3 a0 = tinybvh_xyz( verts0[i0] ), b0 = tinybvh_xyz( verts0[i1] ), c0 = tinybvh_xyz( verts0[i2] );
+			const Vec3 a1 = tinybvh_xyz( verts1[i0] ), b1 = tinybvh_xyz( verts1[i1] ), c1 = tinybvh_xyz( verts1[i2] );
 			bmin0 = tinybvh_min( bmin0, tinybvh_min( a0, tinybvh_min( b0, c0 ) ) );
 			bmax0 = tinybvh_max( bmax0, tinybvh_max( a0, tinybvh_max( b0, c0 ) ) );
 			bmin1 = tinybvh_min( bmin1, tinybvh_min( a1, tinybvh_min( b1, c1 ) ) );
@@ -10516,9 +10527,9 @@ TEMPLATED void BVH_Motion<Float, Index>::TriVerts( const Index prim, const Float
 {
 	Index i0, i1, i2;
 	TriIndices( prim, i0, i1, i2 );
-	v0 = tinybvh_motion_lerp( Vec3( verts0[i0] ), Vec3( verts1[i0] ), t0, t1 );
-	v1 = tinybvh_motion_lerp( Vec3( verts0[i1] ), Vec3( verts1[i1] ), t0, t1 );
-	v2 = tinybvh_motion_lerp( Vec3( verts0[i2] ), Vec3( verts1[i2] ), t0, t1 );
+	v0 = tinybvh_motion_lerp( tinybvh_xyz( verts0[i0] ), tinybvh_xyz( verts1[i0] ), t0, t1 );
+	v1 = tinybvh_motion_lerp( tinybvh_xyz( verts0[i1] ), tinybvh_xyz( verts1[i1] ), t0, t1 );
+	v2 = tinybvh_motion_lerp( tinybvh_xyz( verts0[i2] ), tinybvh_xyz( verts1[i2] ), t0, t1 );
 }
 
 TEMPLATED int32_t BVH_Motion<Float, Index>::Intersect( Ray& ray ) const
@@ -10832,9 +10843,9 @@ TEMPLATED template <typename V> bool BVHBase<Float, Index>::TriHit( const Ray& r
 	if (ray.D[kz] < 0) tinybvh_swap( kx, ky );
 	const Float Sz = ray.rD[kz], Sx = ray.D[kx] * Sz, Sy = ray.D[ky] * Sz;
 	// PART 2 - Intersection
-	const Vec3 C = Vec3( p0 ) - ray.O;
-	const Vec3 A = Vec3( p1 ) - ray.O;
-	const Vec3 B = Vec3( p2 ) - ray.O;
+	const Vec3 C = tinybvh_xyz( p0 ) - ray.O;
+	const Vec3 A = tinybvh_xyz( p1 ) - ray.O;
+	const Vec3 B = tinybvh_xyz( p2 ) - ray.O;
 	const Float Ax = A[kx] - Sx * A[kz], Ay = A[ky] - Sy * A[kz];
 	const Float Bx = B[kx] - Sx * B[kz], By = B[ky] - Sy * B[kz];
 	const Float Cx = C[kx] - Sx * C[kz], Cy = C[ky] - Sy * C[kz];
@@ -10849,7 +10860,7 @@ TEMPLATED template <typename V> bool BVHBase<Float, Index>::TriHit( const Ray& r
 	tHit = t, uHit = U * invDet, vHit = V * invDet;
 #else
 	// Moeller-Trumbore ray/triangle intersection algorithm.
-	const Vec3 v0 = p0, e1 = p1 - p0, e2 = p2 - p0;
+	const Vec3 v0 = tinybvh_xyz( p0 ), e1 = tinybvh_xyz( p1 - p0 ), e2 = tinybvh_xyz( p2 - p0 );
 	MOLLER_TRUMBORE_TEST( ray.hit.t, return false );
 	tHit = t, uHit = u, vHit = v;
 #endif
@@ -10893,7 +10904,7 @@ TEMPLATED template <typename V> bool BVHBase<Float, Index>::TriAccepted( const R
 	if (flags & (RAY_FLAG_CULL_BACK | RAY_FLAG_CULL_FRONT))
 	{
 		// the facing as the Moeller-Trumbore test sees it, also under WATERTIGHT_TRITEST
-		const Vec3 p0 = v0, e1 = Vec3( v1 ) - p0, e2 = Vec3( v2 ) - p0;
+		const Vec3 p0 = tinybvh_xyz( v0 ), e1 = tinybvh_xyz( v1 ) - p0, e2 = tinybvh_xyz( v2 ) - p0;
 		if (tinybvh_culled( flags, tinybvh_dot( e1, tinybvh_cross( ray.D, e2 ) ) )) return false;
 	}
 	if (opmap && !tinybvh_opmap_opaque( opmap, opmapN, triIdx, tinybvh_opmap_index( u, v, opmapN ) )) return false;
@@ -10914,7 +10925,7 @@ TEMPLATED template <typename V> bool BVHBase<Float, Index>::IntersectTriFiltered
 TEMPLATED void BVHBase<Float, Index>::PrecomputeTriangle( const Slice& vert, const Index i0, const Index i1, const Index i2, void* dst )
 {
 	Float T[12];
-	Vec3 v0 = vert[i0], v1 = vert[i1], v2 = vert[i2];
+	Vec3 v0 = tinybvh_xyz( vert[i0] ), v1 = tinybvh_xyz( vert[i1] ), v2 = tinybvh_xyz( vert[i2] );
 	Vec3 e1 = v1 - v0, e2 = v2 - v0, N = tinybvh_cross( e1, e2 );
 	Float x1, x2, n = tinybvh_dot( v0, N ), rN;
 	if (fabs( N[0] ) > fabs( N[1] ) && fabs( N[0] ) > fabs( N[2] ))
@@ -10977,8 +10988,8 @@ TEMPLATED uint32_t BVH<Float, Index>::SplitFrag( const Fragment& orig, Fragment&
 	};
 	Vec3 v0, v1, v2;
 	const Index vidx = orig.primIdx * 3;
-	if (!vertIdx) v0 = verts[vidx], v1 = verts[vidx + 1], v2 = verts[vidx + 2];
-	else v0 = verts[vertIdx[vidx]], v1 = verts[vertIdx[vidx + 1]], v2 = verts[vertIdx[vidx + 2]];
+	if (!vertIdx) v0 = tinybvh_xyz( verts[vidx] ), v1 = tinybvh_xyz( verts[vidx + 1] ), v2 = tinybvh_xyz( verts[vidx + 2] );
+	else v0 = tinybvh_xyz( verts[vertIdx[vidx]] ), v1 = tinybvh_xyz( verts[vertIdx[vidx + 1]] ), v2 = tinybvh_xyz( verts[vertIdx[vidx + 2]] );
 	const bool l0 = v0[axis] <= pos, l1 = v1[axis] <= pos, l2 = v2[axis] <= pos;
 	if (l0) left.Extend( v0 ); else right.Extend( v0 );
 	if (l1) left.Extend( v1 ); else right.Extend( v1 );
@@ -11144,7 +11155,7 @@ VoxelSet::VoxelSet()
 	memset( topGrid, 0, topGridBytes );
 	freeBrickPtr = 1; // first available brick; we'll skip 0
 	layout = LAYOUT_VOXELSET;
-	aabbMin = bvhvec3( 0 ), aabbMax = bvhvec3( 1 ); // a voxel object is always (1,1,1) in object space.
+	aabbMin = bvhvec3( 0.0f ), aabbMax = bvhvec3( 1 ); // a voxel object is always (1,1,1) in object space.
 }
 
 VoxelSet::~VoxelSet()
@@ -11580,13 +11591,13 @@ bvhvec4 BVH_Hair::CurvePoint( const bvhvec4* b, const float t )
 float BVH_Hair::ChordError( const bvhvec4* b, const float ta, const float tb )
 {
 	const bvhvec4 A = CurvePoint( b, ta ), B = CurvePoint( b, tb );
-	const bvhvec3 d = bvhvec3( B ) - bvhvec3( A );
+	const bvhvec3 d = tinybvh_xyz( B ) - tinybvh_xyz( A );
 	const float L2 = tinybvh_dot( d, d );
 	float worst = 0;
 	for (int s = 1; s < 16; s++)
 	{
 		const bvhvec4 P = CurvePoint( b, ta + (tb - ta) * s / 16.0f );
-		const bvhvec3 v = bvhvec3( P ) - bvhvec3( A );
+		const bvhvec3 v = tinybvh_xyz( P ) - tinybvh_xyz( A );
 		const float u = L2 > 0 ? tinybvh_min( 1.0f, tinybvh_max( 0.0f, tinybvh_dot( v, d ) / L2 ) ) : 0;
 		worst = tinybvh_max( worst, tinybvh_length( v - u * d ) / P.w );
 	}
@@ -11686,7 +11697,7 @@ void BVH_Hair::Build( const bvhvec4* curves, const uint32_t curveCount )
 		hairNode = (Node*)AlignedAlloc( sizeof( Node ) );
 		for (int k = 0; k < 4; k++)
 			hairNode->xmin[k] = hairNode->ymin[k] = hairNode->zmin[k] = hairNode->xmax[k] = hairNode->ymax[k] = hairNode->zmax[k] = 1e30f, hairNode->child[k] = 0;
-		usedNodes = allocatedNodes = 1, aabbMin = aabbMax = bvhvec3( 0 );
+		usedNodes = allocatedNodes = 1, aabbMin = aabbMax = bvhvec3( 0.0f );
 		return;
 	}
 	// 3. piece boxes (the union of the end spheres), from capsules in curve order; BVH over the boxes,
@@ -11707,8 +11718,8 @@ void BVH_Hair::Build( const bvhvec4* curves, const uint32_t curveCount )
 	bvh.Build( []( const uint32_t i, bvhvec3& bmin, bvhvec3& bmax, void* userdata )
 	{
 		const Capsule& c = ((const Capsule*)userdata)[i];
-		bmin = tinybvh_min( bvhvec3( c.p0 ) - bvhvec3( c.p0.w ), bvhvec3( c.p1 ) - bvhvec3( c.p1.w ) );
-		bmax = tinybvh_max( bvhvec3( c.p0 ) + bvhvec3( c.p0.w ), bvhvec3( c.p1 ) + bvhvec3( c.p1.w ) );
+		bmin = tinybvh_min( tinybvh_xyz( c.p0 ) - bvhvec3( c.p0.w ), tinybvh_xyz( c.p1 ) - bvhvec3( c.p1.w ) );
+		bmax = tinybvh_max( tinybvh_xyz( c.p0 ) + bvhvec3( c.p0.w ), tinybvh_xyz( c.p1 ) + bvhvec3( c.p1.w ) );
 	}, pieceCount );
 	AlignedFree( cap );
 	aabbMin = bvh.aabbMin, aabbMax = bvh.aabbMax;
@@ -11833,7 +11844,7 @@ bool BVH_Hair::PieceHit( const HairRay& r, const uint32_t piece, const float dma
 {
 	bvhvec4 a4, b4;
 	PieceEnds( piece, a4, b4 );
-	const bvhvec3 pa( a4 ), pb( b4 ), rd = r.dir;
+	const bvhvec3 pa = tinybvh_xyz( a4 ), pb = tinybvh_xyz( b4 ), rd = r.dir;
 	const float ra = a4.w, rb = b4.w;
 	const bvhvec3 ba = pb - pa, w0 = r.O - pa;
 #if BVH_HAIR_EARLY_OUT
@@ -12032,7 +12043,7 @@ bvhvec3 BVH_Hair::GetNormal( const Ray& ray ) const
 	const uint32_t piece = ray.hit.prim & PRIM_IDX_MASK;
 	bvhvec4 a4, b4;
 	PieceEnds( piece, a4, b4 );
-	const bvhvec3 pa( a4 ), pb( b4 ), P = ray.O + ray.hit.t * ray.D, ba = pb - pa, w = P - pa;
+	const bvhvec3 pa = tinybvh_xyz( a4 ), pb = tinybvh_xyz( b4 ), P = ray.O + ray.hit.t * ray.D, ba = pb - pa, w = P - pa;
 	const float ra = a4.w, rb = b4.w, rr = ra - rb, m0 = tinybvh_dot( ba, ba ), d2 = m0 - rr * rr;
 	const float y = tinybvh_dot( w, ba ) - ra * rr; // the leaf test's region measure: <= 0 sphere a, >= d2 sphere b
 	bvhvec3 N;

@@ -1388,7 +1388,7 @@ template <> void impl::BVH<float, uint32_t>::PrepareSIMDBuild( const bvhvec4slic
 	for (uint32_t i = 1; i < slices; i++)
 		rootMin = _mm_min_ps( rootMin, tinybvh_load4( &slice[i].bmin ) ), rootMax = _mm_max_ps( rootMax, tinybvh_load4( &slice[i].bmax ) );
 	BVHNode& root = bvhNode[0];
-	root.aabbMin = tinybvh_bitcast<bvhvec4>( rootMin ), root.aabbMax = tinybvh_bitcast<bvhvec4>( rootMax );
+	root.aabbMin = tinybvh_xyz( tinybvh_bitcast<bvhvec4>( rootMin ) ), root.aabbMax = tinybvh_xyz( tinybvh_bitcast<bvhvec4>( rootMax ) );
 	// presplitting
 	uint32_t fragCount = primCount;
 	if (SIMDPresplit()) fragCount = Presplit();

@@ -775,7 +775,7 @@ TEMPLATED int32_t BVH_GPU<Float, Index>::Traverse( Ray& ray ) const
 			{
 				const uint32_t pi = (firstTri + i) * 3;
 				const bvhvec4 v0_ = orderedVerts[pi];
-				const Vec3 v0 = v0_, e1 = orderedVerts[pi + 1], e2 = orderedVerts[pi + 2];
+				const Vec3 v0 = tinybvh_xyz( v0_ ), e1 = tinybvh_xyz( orderedVerts[pi + 1] ), e2 = tinybvh_xyz( orderedVerts[pi + 2] );
 				MOLLER_TRUMBORE_TEST( ray.hit.t, continue );
 				// register a hit: ray is shortened to t.
 				ray.hit.t = t, ray.hit.u = u, ray.hit.v = v;
@@ -914,8 +914,8 @@ TEMPLATED void BVH4_GPU<Float, Index>::ConvertFrom( const MBVH<4, Float, Index>&
 		bvhvec4* nodeBase = bvh4Data + newAlt4Ptr;
 		uint32_t baseAlt4Ptr = newAlt4Ptr;
 		newAlt4Ptr += 4;
-		nodeBase[0] = bvhvec4( orig.aabbMin, 0 );
-		nodeBase[1] = bvhvec4( (orig.aabbMax - orig.aabbMin) * (1.0f / 255.0f), 0 );
+		nodeBase[0] = tinybvh_xyzw( orig.aabbMin, 0 );
+		nodeBase[1] = tinybvh_xyzw( (orig.aabbMax - orig.aabbMin) * (1.0f / 255.0f), 0 );
 		typename MBVH<4, Float, Index>::MBVHNode* childNode[4] = {
 			&bvh4.mbvhNode[orig.child[0]], &bvh4.mbvhNode[orig.child[1]],
 			&bvh4.mbvhNode[orig.child[2]], &bvh4.mbvhNode[orig.child[3]]
@@ -1034,7 +1034,7 @@ TEMPLATED int32_t BVH4_GPU<Float, Index>::Traverse( Ray& ray ) const
 		const bvhvec4 data0 = bvh4Data[offset + 0], data1 = bvh4Data[offset + 1];
 		const bvhvec4 data2 = bvh4Data[offset + 2], data3 = bvh4Data[offset + 3];
 		// extract aabb
-		const Vec3 bmin = data0, extent = data1; // pre-scaled by 1/255
+		const Vec3 bmin = tinybvh_xyz( data0 ), extent = tinybvh_xyz( data1 ); // pre-scaled by 1/255
 		// reconstruct conservative child aabbs
 		const uchar4 d0 = as_uchar4( data0.w ), d1 = as_uchar4( data1.w ), d2 = as_uchar4( data2.x );
 		const uchar4 d3 = as_uchar4( data2.y ), d4 = as_uchar4( data2.z ), d5 = as_uchar4( data2.w );
@@ -1096,9 +1096,9 @@ TEMPLATED int32_t BVH4_GPU<Float, Index>::Traverse( Ray& ray ) const
 			for (uint32_t j = 0; j < N; j++, triStart += 3)
 			{
 				cost += c_int;
-				const Vec3 e2 = Vec3( bvh4Data[triStart + 2] );
-				const Vec3 e1 = Vec3( bvh4Data[triStart + 1] );
-				const Vec3 v0 = bvh4Data[triStart + 0];
+				const Vec3 e2 = tinybvh_xyz( bvh4Data[triStart + 2] );
+				const Vec3 e1 = tinybvh_xyz( bvh4Data[triStart + 1] );
+				const Vec3 v0 = tinybvh_xyz( bvh4Data[triStart + 0] );
 				MOLLER_TRUMBORE_TEST( ray.hit.t, continue );
 				ray.hit.t = t, ray.hit.u = u, ray.hit.v = v;
 				ray.hit.prim = as_uint( bvh4Data[triStart + 0].w );
@@ -1221,7 +1221,7 @@ TEMPLATED uint32_t BVH4_AMD_HW<Float, Index>::EncodeLeaf( const uint32_t nodeIdx
 	if (leaf.triCount == 2) tri[1] = (uint32_t)src.primIdx[leaf.firstTri + 1];
 	Vec3 v[2][3];
 	for (uint32_t t = 0; t < leaf.triCount; t++) for (uint32_t k = 0; k < 3; k++)
-		v[t][k] = src.verts[src.vertIdx ? src.vertIdx[tri[t] * 3 + k] : tri[t] * 3 + k];
+		v[t][k] = tinybvh_xyz( src.verts[src.vertIdx ? src.vertIdx[tri[t] * 3 + k] : tri[t] * 3 + k] );
 	auto same = []( const Vec3& p, const Vec3& q )
 	{
 		return tinybvh_as_uint( p.x ) == tinybvh_as_uint( q.x ) && tinybvh_as_uint( p.y ) == tinybvh_as_uint( q.y ) && tinybvh_as_uint( p.z ) == tinybvh_as_uint( q.z );
@@ -1581,10 +1581,10 @@ TEMPLATED uint32_t BVH6_INTEL_HW<Float, Index>::EmitFatLeaf( const uint32_t srcN
 	for (uint32_t i = 0; i < Q; i++)
 	{
 		bvhvec3 bmin( BVH_FAR ), bmax( -BVH_FAR );
-		for (uint32_t k = 0; k < 3; k++) bmin = tinybvh_min( bmin, bvhvec3( src.verts[vi[quad[i].a][k]] ) ), bmax = tinybvh_max( bmax, bvhvec3( src.verts[vi[quad[i].a][k]] ) );
+		for (uint32_t k = 0; k < 3; k++) bmin = tinybvh_min( bmin, tinybvh_xyz( src.verts[vi[quad[i].a][k]] ) ), bmax = tinybvh_max( bmax, tinybvh_xyz( src.verts[vi[quad[i].a][k]] ) );
 		if (quad[i].b != quad[i].a)
 		{
-			const bvhvec3 v3 = src.verts[vi[quad[i].b][quad[i].fresh]];
+			const bvhvec3 v3 = tinybvh_xyz( src.verts[vi[quad[i].b][quad[i].fresh]] );
 			bmin = tinybvh_min( bmin, v3 ), bmax = tinybvh_max( bmax, v3 );
 		}
 		const bvhvec3 cmin = tinybvh_max( bmin, lmin ), cmax = tinybvh_min( bmax, lmax );
@@ -1679,7 +1679,7 @@ TEMPLATED void BVH6_INTEL_HW<Float, Index>::ConvertFrom( const MBVH<6, Float, In
 	header.numTimeSegments = 1;
 	if (bvh6.usedNodes == 0 || bvh6.triCount == 0)
 	{
-		InitNode( *(IntelNode6*)(rtasData + 8), bvhvec3( 0 ), bvhvec3( 0 ), NODE_INTERNAL );
+		InitNode( *(IntelNode6*)(rtasData + 8), bvhvec3( 0.0f ), bvhvec3( 0.0f ), NODE_INTERNAL );
 		usedBlocks = 3;
 		return;
 	}
@@ -1934,11 +1934,11 @@ TEMPLATED void CWBVH8_AMD_HW<Float, Index>::EncodePrimNode( const uint32_t* leav
 		else
 			ti0 = triIdx * 3, ti1 = triIdx * 3 + 1, ti2 = triIdx * 3 + 2;
 		int v = i * 3;
-		bvhvec3 currentVert = bvh8.bvh.verts[ti0];
+		bvhvec3 currentVert = tinybvh_xyz( bvh8.bvh.verts[ti0] );
 		vertSoup[v] = bvhuint3( tinybvh_as_uint( currentVert.x ), tinybvh_as_uint( currentVert.y ), tinybvh_as_uint( currentVert.z ) );
-		currentVert = bvh8.bvh.verts[ti1];
+		currentVert = tinybvh_xyz( bvh8.bvh.verts[ti1] );
 		vertSoup[v + 1] = bvhuint3( tinybvh_as_uint( currentVert.x ), tinybvh_as_uint( currentVert.y ), tinybvh_as_uint( currentVert.z ) );
-		currentVert = bvh8.bvh.verts[ti2];
+		currentVert = tinybvh_xyz( bvh8.bvh.verts[ti2] );
 		vertSoup[v + 2] = bvhuint3( tinybvh_as_uint( currentVert.x ), tinybvh_as_uint( currentVert.y ), tinybvh_as_uint( currentVert.z ) );
 	}
 	// Dedup
@@ -2063,7 +2063,7 @@ TEMPLATED bool CWBVH8_AMD_HW<Float, Index>::getVertsInfo( encodingInfo& info, co
 		{
 			uint32_t ti;
 			if (bvh8.bvh.vertIdx) ti = bvh8.bvh.vertIdx[triIdx * 3 + i]; else ti = triIdx * 3 + i;
-			const bvhvec3 vF = bvh8.bvh.verts[ti];
+			const bvhvec3 vF = tinybvh_xyz( bvh8.bvh.verts[ti] );
 			const bvhuint3 currentVert( tinybvh_as_uint( vF.x ), tinybvh_as_uint( vF.y ), tinybvh_as_uint( vF.z ) );
 			bool found = false;
 			for (uint32_t j = 0; j < info.uniqueVertCount && !found; j++)
@@ -2314,7 +2314,7 @@ TEMPLATED void CWBVH8_AMD_HW<Float, Index>::ConvertFrom( const MBVH<8, Float, In
 					const uint32_t triIdx = (uint32_t)bvh8.bvh.primIdx[child.firstTri + t];
 					for (uint32_t k = 0; k < 3; k++)
 					{
-						const bvhvec3 v = bvh8.bvh.verts[bvh8.bvh.vertIdx ? bvh8.bvh.vertIdx[triIdx * 3 + k] : triIdx * 3 + k];
+						const bvhvec3 v = tinybvh_xyz( bvh8.bvh.verts[bvh8.bvh.vertIdx ? bvh8.bvh.vertIdx[triIdx * 3 + k] : triIdx * 3 + k] );
 						pairMin = tinybvh_min( pairMin, v ), pairMax = tinybvh_max( pairMax, v );
 					}
 				}
@@ -2700,7 +2700,7 @@ TEMPLATED void BVH8_CWBVH<Float, Index>::ConvertFrom( const MBVH<8, Float, Index
 		}
 		nodeBlocks++;
 		const uint8_t exyzAndimask[4] = { (uint8_t)(ex + 127), (uint8_t)(ey + 127), (uint8_t)(ez + 127), imask };
-		bvh8Data[currentNodeAddr + 0] = bvhvec4( nodeLo, tinybvh_bitcast<float>( exyzAndimask ) );
+		bvh8Data[currentNodeAddr + 0] = tinybvh_xyzw( nodeLo, tinybvh_bitcast<float>( exyzAndimask ) );
 		bvh8Data[currentNodeAddr + 1].x = tinybvh_as_float( childBaseIndex );
 		bvh8Data[currentNodeAddr + 1].y = tinybvh_as_float( triangleBaseIndex );
 	}
@@ -2788,7 +2788,7 @@ TEMPLATED int32_t BVH8_CWBVH<Float, Index>::Traverse( Ray& ray ) const
 	const bvhvec4* blasNodes = bvh8Data, * blasTris = bvh8Tris;
 	float tmin = 0, tmax = ray.hit.t;
 	const uint32_t octinv = (7 - ((ray.D.x < 0 ? 4 : 0) | (ray.D.y < 0 ? 2 : 0) | (ray.D.z < 0 ? 1 : 0))) * 0x1010101;
-	bvhuint2 ngroup = bvhuint2( 0, 0b10000000000000000000000000000000 ), tgroup = bvhuint2( 0 );
+	bvhuint2 ngroup = bvhuint2( 0, 0b10000000000000000000000000000000 ), tgroup = bvhuint2( 0u );
 	do
 	{
 		if (ngroup.y > 0x00FFFFFF)
@@ -2866,7 +2866,7 @@ TEMPLATED int32_t BVH8_CWBVH<Float, Index>::Traverse( Ray& ray ) const
 				ngroup.y = (hitmask & 0xFF000000) | (as_uint( n0.w ) >> 24), tgroup.y = hitmask & 0x00FFFFFF;
 			}
 		}
-		else tgroup = ngroup, ngroup = bvhuint2( 0 );
+		else tgroup = ngroup, ngroup = bvhuint2( 0u );
 		while (tgroup.y != 0)
 		{
 		#ifdef CWBVH_COMPRESSED_TRIS
@@ -2892,8 +2892,8 @@ TEMPLATED int32_t BVH8_CWBVH<Float, Index>::Traverse( Ray& ray ) const
 			uint32_t triangleIndex = tinybvh_bfind( tgroup.y );
 			tgroup.y -= 1 << triangleIndex;
 			int32_t triAddr = tgroup.x + triangleIndex * 3;
-			const Vec3 e2 = Vec3( blasTris[triAddr + 0] ), e1 = Vec3( blasTris[triAddr + 1] );
-			const Vec3 v0 = blasTris[triAddr + 2];
+			const Vec3 e2 = tinybvh_xyz( blasTris[triAddr + 0] ), e1 = tinybvh_xyz( blasTris[triAddr + 1] );
+			const Vec3 v0 = tinybvh_xyz( blasTris[triAddr + 2] );
 			MOLLER_TRUMBORE_TEST( tmax, continue );
 			triangleuv = bvhvec2( u, v ), tmax = t;
 			hitAddr = as_uint( blasTris[triAddr + 2].w );
