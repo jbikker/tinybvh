@@ -1098,6 +1098,8 @@ private:
 	// Compact's depth-first walk, and the subtrees that spread work over the pool.
 	template <bool COPY, bool STOP, typename F> void CompactWalk( BVHNode* dst, Index* idx, Index node, Index& nodePtr, Index& idxPtr, const uint32_t stopDepth, F&& atStop ) const;
 	uint32_t CollectSubtreeRoots( const uint32_t target, Index* roots, uint32_t& depth ) const;
+	template <typename F> bool FitBottomUp( const F& fit );
+	void RefitNode( BVHNode& node );
 	// OverlapPairs: its output, straight into the caller's array, or on the pool through a local buffer
 	// and an atomic slot counter; and its walk over node pairs.
 	struct PairSink
@@ -5207,6 +5209,37 @@ TEMPLATED void BVH<Float, Index>::MergeLeafs( const Index maxLeafPrims )
 }
 
 // Refitting -For animated meshes, where the topology remains unchanged.
+// Refit on the pool, one node: a leaf from its triangles, an interior node from its children.
+TEMPLATED TINYBVH_FORCEINLINE void BVH<Float, Index>::RefitNode( BVHNode& node )
+{
+	if (node.isLeaf()) // leaf: adjust to current triangle vertex positions
+	{
+		Vertex bmin( bvh_far<Float> ), bmax( -bvh_far<Float> );
+		if (vertIdx) for (Index first = node.leftFirst, j = 0; j < node.triCount; j++)
+		{
+			const Index vidx = primIdx[first + j] * 3;
+			const Index i0 = vertIdx[vidx], i1 = vertIdx[vidx + 1], i2 = vertIdx[vidx + 2];
+			const Vertex v0 = verts[i0], v1 = verts[i1], v2 = verts[i2];
+			const Vertex t1 = tinybvh_min( v0, bmin ), t2 = tinybvh_max( v0, bmax );
+			const Vertex t3 = tinybvh_min( v1, v2 ), t4 = tinybvh_max( v1, v2 );
+			bmin = tinybvh_min( t1, t3 ), bmax = tinybvh_max( t2, t4 );
+		}
+		else for (Index first = node.leftFirst, j = 0; j < node.triCount; j++)
+		{
+			const Index vidx = primIdx[first + j] * 3;
+			const Vertex v0 = verts[vidx], v1 = verts[vidx + 1], v2 = verts[vidx + 2];
+			const Vertex t1 = tinybvh_min( v0, bmin ), t2 = tinybvh_max( v0, bmax );
+			const Vertex t3 = tinybvh_min( v1, v2 ), t4 = tinybvh_max( v1, v2 );
+			bmin = tinybvh_min( t1, t3 ), bmax = tinybvh_max( t2, t4 );
+		}
+		node.aabbMin = tinybvh_xyz( bmin ), node.aabbMax = tinybvh_xyz( bmax );
+		return;
+	}
+	// interior node: adjust to child bounds
+	const BVHNode& left = bvhNode[node.leftFirst], & right = bvhNode[node.leftFirst + 1];
+	node.aabbMin = tinybvh_min( left.aabbMin, right.aabbMin );
+	node.aabbMax = tinybvh_max( left.aabbMax, right.aabbMax );
+}
 TEMPLATED void BVH<Float, Index>::Refit( const Index /* unused */ )
 {
 	BVH_FATAL_ERROR_IF( !refittable, "BVH::Refit( .. ), refitting an SBVH or pre-splitted BVH." );
@@ -5216,6 +5249,12 @@ TEMPLATED void BVH<Float, Index>::Refit( const Index /* unused */ )
 	BVH_FATAL_ERROR_IF( !verts, "BVH::Refit( .. ), bvh has no vertex data." );
 	if (oriented && sourceVerts) RotateVertices( sourceVerts ); // the caller's vertices moved: rotate them again
 	if (!orderedNodes) Compact(); // the backward sweep below requires children to follow their parents
+	if (FitBottomUp( [&]( BVHNode& node ) { RefitNode( node ); } ))
+	{
+		aabbMin = bvhNode[0].aabbMin, aabbMax = bvhNode[0].aabbMax;
+		return;
+	}
+	// serial: the same work as RefitNode, written out; gcc 15 runs this loop 10-15% slower through RefitNode
 	for (int64_t i = (int64_t)usedNodes - 1; i >= 0; i--) if (i != 1)
 	{
 		BVHNode& node = bvhNode[i];
@@ -5257,8 +5296,7 @@ template <typename Vec3> inline bool tinybvh_boxes_touch( const Vec3& amin, cons
 	return amin.x <= bmax.x && bmin.x <= amax.x && amin.y <= bmax.y && bmin.y <= amax.y && amin.z <= bmax.z && bmin.z <= amax.z;
 }
 
-// RefitAABB: leaves take the union of their boxes, interior nodes that of their children. Serial: a backward
-// sweep, as Refit. On the pool: subtrees in parallel, each in post-order, then the nodes above them.
+// RefitAABB: leaves take the union of their boxes, interior nodes that of their children (FitBottomUp).
 TEMPLATED void BVH<Float, Index>::RefitAABB( const Vertex* aabbs )
 {
 	BVH_FATAL_ERROR_IF( bvhNode == 0 || fragment == 0, "BVH::RefitAABB( .. ), no box BVH; build it with BuildAABB first." );
@@ -5289,6 +5327,16 @@ TEMPLATED void BVH<Float, Index>::RefitAABB( const Vertex* aabbs )
 		const BVHNode& left = bvhNode[node.leftFirst], & right = bvhNode[node.leftFirst + 1];
 		node.aabbMin = tinybvh_min( left.aabbMin, right.aabbMin ), node.aabbMax = tinybvh_max( left.aabbMax, right.aabbMax );
 	};
+	if (!FitBottomUp( fit )) for (int64_t i = (int64_t)usedNodes - 1; i >= 0; i--) if (i != 1) fit( bvhNode[i] );
+	aabbMin = bvhNode[0].aabbMin, aabbMax = bvhNode[0].aabbMax;
+}
+
+// Refit and RefitAABB on the pool: fit( node ) on every node, children first: subtrees in parallel, each in
+// post-order, then the nodes above them. Any order gives the same boxes. False: no pool, or a small tree; the
+// caller then sweeps backward.
+TEMPLATED template <typename F> bool BVH<Float, Index>::FitBottomUp( const F& fit )
+{
+	const bool threads = PoolAvailable() && usedNodes >= (Index)MT_CONVERT_MIN_NODES;
 	// post-order from 'root'; an interior node at 'stopDepth' (a subtree fitted on its own) is neither entered nor fitted
 	auto fitTree = [&]( const Index root, const uint32_t stopDepth )
 	{
@@ -5303,7 +5351,7 @@ TEMPLATED void BVH<Float, Index>::RefitAABB( const Vertex* aabbs )
 			BVHNode& node = bvhNode[e.node];
 			if (!node.isLeaf() && e.depth == stopDepth) { sp--; continue; }
 			if (node.isLeaf() || e.entered) { fit( node ), sp--; continue; }
-			BVH_FATAL_ERROR_IF( sp + 2 > STACK, "BVH::RefitAABB( .. ), stack overflow; the tree is too deep." );
+			BVH_FATAL_ERROR_IF( sp + 2 > STACK, "BVH::Refit( .. ), stack overflow; the tree is too deep." );
 			e.entered = true;
 			const uint32_t d = e.depth + 1;
 			stack[sp++] = { node.leftFirst + 1, d, false }, stack[sp++] = { node.leftFirst, d, false };
@@ -5317,14 +5365,13 @@ TEMPLATED void BVH<Float, Index>::RefitAABB( const Vertex* aabbs )
 		sub = (Index*)AlignedAlloc( 2 * (size_t)target * sizeof( Index ) );
 		count = CollectSubtreeRoots( target, sub, depth );
 	}
-	if (count < 2) { for (int64_t i = (int64_t)usedNodes - 1; i >= 0; i--) if (i != 1) fit( bvhNode[i] ); }
-	else
+	if (count >= 2)
 	{
 		ParallelFor( true, count, [&]( uint32_t k ) { fitTree( sub[k], ~0u ); } );
 		fitTree( 0, depth );
 	}
 	if (sub) AlignedFree( sub );
-	aabbMin = bvhNode[0].aabbMin, aabbMax = bvhNode[0].aabbMax;
+	return count >= 2;
 }
 
 // OverlapPairs' walk from the node pair (a, b), whose boxes touch. With SELF, 'other' is this tree, a == b
