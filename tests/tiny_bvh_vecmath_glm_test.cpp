@@ -32,14 +32,7 @@ using bvhmat4 = Mat4;
 #define TINYBVH_USE_CUSTOM_VECTOR_TYPES
 #define NO_DOUBLE_PRECISION_SUPPORT // bvhdbl3: see above
 #define TINYBVH_IMPLEMENTATION
-#if defined __GNUC__ && !defined __clang__ // gcc -O3: false "maybe uninitialized" in CWBVH8_AMD_HW::ConvertFrom with GLM's types
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
-#endif
 #include "tiny_bvh.h"
-#if defined __GNUC__ && !defined __clang__
-#pragma GCC diagnostic pop
-#endif
 
 // the reference: TinyBVH again, with its own types, in namespace tinybvh_ref
 #undef TINYBVH_USE_CUSTOM_VECTOR_TYPES
