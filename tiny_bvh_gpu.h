@@ -1910,7 +1910,7 @@ TEMPLATED void CWBVH8_AMD_HW<Float, Index>::EncodePrimNode( const uint32_t* leav
 	const uint32_t leafNodeAddr = nodeDataPtr;
 	// Primitive IDs per slot. A single triangle's missing tri1 repeats tri0's ID, as Mesa does (always
 	// 2 * pairCount - 1 payloads); its vertices then deduplicate onto tri0's.
-	uint32_t recIds[16];
+	uint32_t recIds[16] = {}; // = {}: no gcc -Wmaybe-uninitialized
 	bool hasTri1[8];
 	for (uint32_t i = 0; i < pairCount; i++)
 	{
@@ -1942,7 +1942,7 @@ TEMPLATED void CWBVH8_AMD_HW<Float, Index>::EncodePrimNode( const uint32_t* leav
 		vertSoup[v + 2] = bvhuint3( tinybvh_as_uint( currentVert.x ), tinybvh_as_uint( currentVert.y ), tinybvh_as_uint( currentVert.z ) );
 	}
 	// Dedup
-	bvhuint3 uniqueVerts[16 * 3];
+	bvhuint3 uniqueVerts[16 * 3] = {};
 	uint32_t uniqueVertCount = 0;
 	bool found = false;
 	for (uint32_t i = 0; i < recTris * 3; i++)
