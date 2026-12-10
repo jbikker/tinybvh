@@ -1,0 +1,173 @@
+// Displacement mapping with TinyBVH: BVH_Displaced takes a textured mesh and a height map, and rays hit the displaced
+// surface exactly, without storing its millions of micro-triangles. Here: a sphere of 588 triangles, made from a cube,
+// with a sci-fi panel (a colour texture and a height map) on each of the six faces. The camera circles the sphere; a
+// primary ray and a shadow ray per pixel, on all CPU cores. Build using:
+// Windows: cl /O2 /EHsc /std:c++17 /I. /I.. minimal_displaced.cpp user32.lib gdi32.lib
+// Linux:   g++ -O2 -std=c++17 -pthread -I. -I.. minimal_displaced.cpp -o minimal_displaced -lX11
+// Apple:   clang++ -O2 -std=c++17 -I. -I.. minimal_displaced.cpp -o minimal_displaced -framework Cocoa
+
+#define FENSTER_APP_IMPLEMENTATION // fenster opens the window and calls Init, Tick and Shutdown.
+#define SCRWIDTH 800
+#define SCRHEIGHT 600
+#include "external/fenster.h" // Header-only, cross-platform graphics.
+#define TINYBVH_IMPLEMENTATION // Add this line to one source file in your project.
+#include "tiny_bvh.h"
+#define STB_IMAGE_IMPLEMENTATION // stb_image loads the PNG images.
+#include "external/stb_image.h"
+#include <cmath> // sinf, cosf, floorf
+#include <cstdio> // printf
+#include <cstdlib> // exit
+#include <string> // string, to try ../ when a file is not in ./
+#include <thread> // thread, to use all CPU cores
+#include <vector> // vector, for the mesh, the images and the threads
+
+using namespace tinybvh; // Or prepend tinybvh:: to every TinyBVH object.
+
+// The input of BVH_Displaced: an indexed mesh with normals and texture coordinates, and a height map. Plus a colour
+// texture, for shading.
+static std::vector<bvhvec4> positions;
+static std::vector<bvhvec3> normals;
+static std::vector<bvhvec2> uvs;
+static std::vector<uint32_t> indices, texels; // three indices per triangle; texels: 0xRRGGBB, top row first
+static std::vector<float> heights; // 0..1, bottom row first
+static int textureWidth, textureHeight, mapWidth, mapHeight;
+static BVH_Displaced bvh;
+static bvhvec3 eye, right, up, view, topLeft, topRight, bottomLeft;
+
+// A sphere of radius 1, made from a cube: 6 faces of GRID x GRID quads, 2 triangles each, 588 triangles in all.
+// Each face shows the whole texture, so u and v run 0..1 across each face, and the vertices on the cube's edges are
+// stored once per face. A cube point (x, y, z) in -1..1 moves onto the sphere with x' = x sqrt( 1 - y^2 / 2 - z^2 / 2
+// + y^2 z^2 / 3 ) (and likewise y', z'), which spreads the triangles more evenly than normalizing. The grid
+// coordinates (2 i - GRID) / GRID are exact negatives of each other, so the faces compute identical shared corners.
+static const int GRID = 7; // quads along each edge of a cube face
+static void MakeSphere()
+{
+	// Per face: the outward axis, and the axes along which u and v grow; u x v = outward, for counter-clockwise
+	// triangles seen from outside. v grows upwards on the four side faces, so the texture stands upright there.
+	const bvhvec3 faces[6][3] = {
+		{ { 1, 0, 0 }, { 0, 0, -1 }, { 0, 1, 0 } }, { { -1, 0, 0 }, { 0, 0, 1 }, { 0, 1, 0 } },
+		{ { 0, 0, 1 }, { 1, 0, 0 }, { 0, 1, 0 } }, { { 0, 0, -1 }, { -1, 0, 0 }, { 0, 1, 0 } },
+		{ { 0, 1, 0 }, { 1, 0, 0 }, { 0, 0, -1 } }, { { 0, -1, 0 }, { 1, 0, 0 }, { 0, 0, 1 } } };
+	for (int f = 0; f < 6; f++)
+	{
+		const uint32_t first = (uint32_t)positions.size();
+		for (int j = 0; j <= GRID; j++) for (int i = 0; i <= GRID; i++)
+		{
+			const float a = (float)(2 * i - GRID) / GRID, b = (float)(2 * j - GRID) / GRID;
+			const bvhvec3 c = faces[f][0] + a * faces[f][1] + b * faces[f][2]; // the point on the cube
+			const float x2 = c.x * c.x, y2 = c.y * c.y, z2 = c.z * c.z;
+			const bvhvec3 p( c.x * sqrtf( 1 - y2 / 2 - z2 / 2 + y2 * z2 / 3 ),
+				c.y * sqrtf( 1 - z2 / 2 - x2 / 2 + z2 * x2 / 3 ), c.z * sqrtf( 1 - x2 / 2 - y2 / 2 + x2 * y2 / 3 ) );
+			positions.push_back( bvhvec4( p.x, p.y, p.z, 0 ) ), normals.push_back( tinybvh_normalize( p ) );
+			uvs.push_back( bvhvec2( (float)i / GRID, (float)j / GRID ) );
+		}
+		for (int j = 0; j < GRID; j++) for (int i = 0; i < GRID; i++)
+		{
+			const uint32_t v00 = first + j * (GRID + 1) + i, v10 = v00 + 1, v01 = v00 + GRID + 1, v11 = v01 + 1;
+			indices.insert( indices.end(), { v00, v10, v11, v00, v11, v01 } );
+		}
+	}
+}
+
+// Load the mesh and the images. To use other data, replace this function: fill positions, normals, uvs, indices, the
+// colour texture and the height map.
+static bool LoadData( const char* colorFile, const char* heightFile )
+{
+	MakeSphere();
+	int n;
+	std::string prefix;
+	unsigned char* color = 0, * height = 0;
+	for (const char* p : { "", "../", "../../" }) if (!color) // try ./, ../ and ../../
+		prefix = p, color = stbi_load( (prefix + colorFile).c_str(), &textureWidth, &textureHeight, &n, 3 );
+	if (color) height = stbi_load( (prefix + heightFile).c_str(), &mapWidth, &mapHeight, &n, 1 ); // grey: 1 channel
+	if (!color || !height) return false;
+	for (int i = 0; i < textureWidth * textureHeight; i++)
+		texels.push_back( (color[i * 3] << 16) + (color[i * 3 + 1] << 8) + color[i * 3 + 2] );
+	// BVH_Displaced wants row 0 of the height map at v = 0, the bottom of the image.
+	for (int y = mapHeight - 1; y >= 0; y--) for (int x = 0; x < mapWidth; x++)
+		heights.push_back( height[x + y * mapWidth] / 255.0f );
+	stbi_image_free( color ), stbi_image_free( height );
+	return true;
+}
+
+void Init()
+{
+	if (!LoadData( "testdata/displacement/panel_color.png", "testdata/displacement/panel_height.png" ))
+	{
+		printf( "testdata/displacement/panel_color.png or panel_height.png: not found\n" );
+		exit( 1 );
+	}
+	// Each base triangle is split into 4^8 = 65536 micro-triangles, under 1 texel each; heights move the surface
+	// along the vertex normals.
+	bvh.displacementSettings.level = 8;
+	bvh.displacementSettings.heightScale = 0.03f; // the sphere has radius 1
+	bvh.Build( positions.data(), normals.data(), uvs.data(), (uint32_t)positions.size(), indices.data(),
+		(uint32_t)indices.size() / 3, heights.data(), mapWidth, mapHeight );
+	printf( "%u triangles, %u degenerate, level %u, %.1f MB\n", bvh.triCount, bvh.DegenerateCount(), bvh.Level(),
+		bvh.Bytes() / 1e6 );
+}
+
+// The colour texture at the hit: interpolate the texture coordinates of the base triangle that was hit.
+// hit.prim is the base triangle; hit.u and hit.v are the barycentric coordinates of the hit on it.
+static bvhvec3 Albedo( const Ray& ray )
+{
+	const uint32_t* tri = &indices[ray.hit.prim * 3];
+	const float u = ray.hit.u, v = ray.hit.v;
+	bvhvec2 uv = (1 - u - v) * uvs[tri[0]] + u * uvs[tri[1]] + v * uvs[tri[2]];
+	uv = bvhvec2( uv.x - floorf( uv.x ), uv.y - floorf( uv.y ) );
+	const int x = tinybvh_min( (int)(uv.x * textureWidth), textureWidth - 1 );
+	const int y = tinybvh_min( (int)((1 - uv.y) * textureHeight), textureHeight - 1 ); // row 0: the top
+	const uint32_t c = texels[x + y * textureWidth];
+	return bvhvec3( (float)((c >> 16) & 255), (float)((c >> 8) & 255), (float)(c & 255) ) * (1 / 255.0f);
+}
+
+// Render every step-th line of the screen, starting at line first. Each thread renders its own lines.
+static void RenderLines( uint32_t* buf, const bvhvec3 toLight, int first, int step )
+{
+	for (int y = first; y < SCRHEIGHT; y += step) for (int x = 0; x < SCRWIDTH; x++)
+	{
+		const float u = (x + 0.5f) / SCRWIDTH, v = (y + 0.5f) / SCRHEIGHT; // the center of the pixel
+		const bvhvec3 pixel = topLeft + u * (topRight - topLeft) + v * (bottomLeft - topLeft);
+		Ray ray( eye, tinybvh_normalize( pixel - eye ) );
+		bvh.Intersect( ray ); // Intersect and IsOccluded only read the BVH, so many threads can use it at once.
+		if (ray.hit.t == BVH_FAR) { buf[x + y * SCRWIDTH] = 0; continue; } // the black background
+		// Light: the normal of the micro-triangle that was hit, and a shadow ray from the hit towards the light.
+		const bvhvec3 N = bvh.GetNormal( ray ), hit = ray.O + ray.hit.t * ray.D;
+		// The displaced surface follows the flat base triangles, which shows them on a coarse mesh. For smooth light,
+		// tilt the normal by the difference between the interpolated vertex normal and the base triangle's normal.
+		const uint32_t* tri = &indices[ray.hit.prim * 3];
+		const bvhvec3 A = tinybvh_xyz( positions[tri[0]] ), B = tinybvh_xyz( positions[tri[1]] );
+		const bvhvec3 C = tinybvh_xyz( positions[tri[2]] );
+		const bvhvec3 smooth = tinybvh_normalize( (1 - ray.hit.u - ray.hit.v) * normals[tri[0]]
+			+ ray.hit.u * normals[tri[1]] + ray.hit.v * normals[tri[2]] );
+		const bvhvec3 Ns = tinybvh_normalize( N + smooth - tinybvh_normalize( tinybvh_cross( B - A, C - A ) ) );
+		float light = tinybvh_max( 0.0f, tinybvh_dot( Ns, toLight ) );
+		if (light > 0 && bvh.IsOccluded( Ray( hit + 0.001f * N, toLight ) )) light = 0;
+		const bvhvec3 c = Albedo( ray ) * (0.3f + light) * 255;
+		buf[x + y * SCRWIDTH] = ((int)tinybvh_min( c.x, 255.0f ) << 16) + ((int)tinybvh_min( c.y, 255.0f ) << 8)
+			+ (int)tinybvh_min( c.z, 255.0f );
+	}
+}
+
+void Tick( float deltaTime, fenster&, uint32_t* buf ) // deltaTime: seconds since the previous frame
+{
+	// The camera circles the sphere in 30 seconds, a little above the equator; the light comes from its upper left.
+	static float time = 0;
+	time += deltaTime;
+	const float angle = time * 6.2831853f / 30;
+	eye = bvhvec3( 2.2f * sinf( angle ), 0.6f, 2.2f * cosf( angle ) );
+	view = tinybvh_normalize( bvhvec3( 0, 0, 0 ) - eye );
+	right = tinybvh_normalize( tinybvh_cross( view, bvhvec3( 0, 1, 0 ) ) ); // right-handed: right = view x up
+	up = tinybvh_cross( right, view );
+	const bvhvec3 center = eye + view, screenUp = ((float)SCRHEIGHT / SCRWIDTH) * up; // the screen is 4:3
+	topLeft = center - right + screenUp, topRight = center + right + screenUp, bottomLeft = center - right - screenUp;
+	const bvhvec3 toLight = tinybvh_normalize( up - right - view );
+	// One thread per CPU core; each renders every n-th line. Wait for all of them before the frame is shown.
+	const unsigned cores = std::thread::hardware_concurrency();
+	const int threadCount = cores > 0 ? (int)cores : 1;
+	std::vector<std::thread> threads;
+	for (int i = 0; i < threadCount; i++) threads.emplace_back( RenderLines, buf, toLight, i, threadCount );
+	for (std::thread& thread : threads) thread.join();
+}
+
+void Shutdown() {}
