@@ -1,0 +1,267 @@
+// BVH_Displaced: hit for hit against the tessellated surface (a BVH over MicroTriangle, and brute force where they
+// differ), on a grid, a sphere with smooth normals and a cube with bent corner normals (degenerate prisms); rays
+// at random and aimed exactly at micro-vertices and micro-edges; Intersect against IsOccluded on shadow rays;
+// skipping on and off; GetNormal; move; a TLAS with two instances. Synthetic meshes and height maps only.
+
+#define TINYBVH_IMPLEMENTATION
+#include "tiny_bvh.h"
+#include <cstdio>
+#include <cstdint>
+#include <cmath>
+#include <vector>
+#include <utility>
+
+using namespace tinybvh;
+
+#ifndef ENABLE_DISPLACEMENT_SUPPORT
+int main() { printf( "BVH_Displaced not in this build - skipped\nall tests passed\n" ); return 0; }
+#else
+
+static int failures = 0;
+static uint32_t seed = 0x13579bd;
+static float Rand() { seed ^= seed << 13, seed ^= seed >> 17, seed ^= seed << 5; return (seed >> 8) * (1.0f / 16777216.0f); }
+static void Check( const bool ok, const char* what ) { printf( "%-60s %s\n", what, ok ? "ok" : "FAIL" ); if (!ok) failures++; }
+
+struct Mesh { std::vector<bvhvec4> P; std::vector<bvhvec3> N; std::vector<bvhvec2> UV; std::vector<uint32_t> idx; };
+
+// (a) k x k quads in the xz plane, normals up, uv over [0, 1]
+static Mesh Grid( const uint32_t k )
+{
+	Mesh m;
+	for (uint32_t z = 0; z <= k; z++) for (uint32_t x = 0; x <= k; x++)
+		m.P.push_back( bvhvec4( (float)x / k * 2 - 1, 0, (float)z / k * 2 - 1, 0 ) ), m.N.push_back( bvhvec3( 0, 1, 0 ) ), m.UV.push_back( bvhvec2( (float)x / k, (float)z / k ) );
+	for (uint32_t z = 0; z < k; z++) for (uint32_t x = 0; x < k; x++)
+	{
+		const uint32_t a = z * (k + 1) + x, b = a + 1, c = a + k + 1, d = c + 1;
+		m.idx.insert( m.idx.end(), { a, c, b, b, c, d } );
+	}
+	return m;
+}
+
+// (b) a lat-long sphere with smooth normals; the seam column is duplicated (uv 0 and 1), the poles are single vertices
+static Mesh Sphere( const uint32_t segs, const uint32_t rings )
+{
+	Mesh m;
+	const float pi = 3.14159265f;
+	m.P.push_back( bvhvec4( 0, 1, 0, 0 ) ), m.N.push_back( bvhvec3( 0, 1, 0 ) ), m.UV.push_back( bvhvec2( 0.5f, 1 ) );
+	for (uint32_t r = 1; r < rings; r++) for (uint32_t s = 0; s <= segs; s++)
+	{
+		const float th = pi * r / rings, ph = 2 * pi * s / segs;
+		const bvhvec3 n( sinf( th ) * cosf( ph ), cosf( th ), sinf( th ) * sinf( ph ) );
+		m.P.push_back( bvhvec4( n, 0 ) ), m.N.push_back( n ), m.UV.push_back( bvhvec2( (float)s / segs, 1 - (float)r / rings ) );
+	}
+	m.P.push_back( bvhvec4( 0, -1, 0, 0 ) ), m.N.push_back( bvhvec3( 0, -1, 0 ) ), m.UV.push_back( bvhvec2( 0.5f, 0 ) );
+	const uint32_t south = (uint32_t)m.P.size() - 1;
+	auto at = [&]( uint32_t r, uint32_t s ) { return 1 + (r - 1) * (segs + 1) + s; };
+	for (uint32_t s = 0; s < segs; s++)
+	{
+		m.idx.insert( m.idx.end(), { 0, at( 1, s + 1 ), at( 1, s ) } );
+		for (uint32_t r = 1; r + 1 < rings; r++) m.idx.insert( m.idx.end(), { at( r, s ), at( r, s + 1 ), at( r + 1, s ), at( r, s + 1 ), at( r + 1, s + 1 ), at( r + 1, s ) } );
+		m.idx.insert( m.idx.end(), { at( rings - 1, s ), at( rings - 1, s + 1 ), south } );
+	}
+	return m;
+}
+
+// (c) a cube with one averaged normal per corner (strongly bent against the faces), uv per face
+static Mesh Cube()
+{
+	Mesh m;
+	const int f[6][4][3] = { { {-1,-1,1},{1,-1,1},{1,1,1},{-1,1,1} }, { {1,-1,-1},{-1,-1,-1},{-1,1,-1},{1,1,-1} }, { {1,-1,1},{1,-1,-1},{1,1,-1},{1,1,1} },
+		{ {-1,-1,-1},{-1,-1,1},{-1,1,1},{-1,1,-1} }, { {-1,1,1},{1,1,1},{1,1,-1},{-1,1,-1} }, { {-1,-1,-1},{1,-1,-1},{1,-1,1},{-1,-1,1} } };
+	const bvhvec2 uv[4] = { bvhvec2( 0, 0 ), bvhvec2( 1, 0 ), bvhvec2( 1, 1 ), bvhvec2( 0, 1 ) };
+	for (int q = 0; q < 6; q++)
+	{
+		const uint32_t base = (uint32_t)m.P.size();
+		for (int k = 0; k < 4; k++)
+		{
+			const bvhvec3 p( (float)f[q][k][0], (float)f[q][k][1], (float)f[q][k][2] );
+			m.P.push_back( bvhvec4( p * 0.5f, 0 ) ), m.N.push_back( tinybvh_normalize( p ) ), m.UV.push_back( uv[k] );
+		}
+		m.idx.insert( m.idx.end(), { base, base + 1, base + 2, base, base + 2, base + 3 } );
+	}
+	return m;
+}
+
+// tileable value noise, a few octaves, in [0, 1]
+static std::vector<float> Noise( const uint32_t w, const uint32_t octaves )
+{
+	std::vector<float> lattice( 64 * 64 ), map( w * w, 0 );
+	for (float& v : lattice) v = Rand();
+	float amp = 0.5f, total = 0;
+	for (uint32_t o = 0; o < octaves; o++, amp *= 0.5f)
+	{
+		const uint32_t period = 4u << o;
+		for (uint32_t y = 0; y < w; y++) for (uint32_t x = 0; x < w; x++)
+		{
+			const float fx = (float)x / w * period, fy = (float)y / w * period;
+			const uint32_t ix = (uint32_t)fx, iy = (uint32_t)fy;
+			const float ax = fx - ix, ay = fy - iy;
+			auto L = [&]( uint32_t a, uint32_t b ) { return lattice[((a % period) + (b % period) * 64 + o * 7) % (64 * 64)]; };
+			const float top = L( ix, iy ) + (L( ix + 1, iy ) - L( ix, iy )) * ax, bottom = L( ix, iy + 1 ) + (L( ix + 1, iy + 1 ) - L( ix, iy + 1 )) * ax;
+			map[x + y * w] += amp * (top + (bottom - top) * ay);
+		}
+		total += amp;
+	}
+	for (float& v : map) v /= total;
+	return map;
+}
+
+// The tessellated reference: every micro-triangle, its base triangle and local id
+struct Reference
+{
+	std::vector<bvhvec4> tris;
+	std::vector<uint32_t> face, local;
+	BVH bvh;
+	explicit Reference( const BVH_Displaced& d )
+	{
+		for (uint32_t f = 0; f < d.triCount; f++) for (uint32_t l = 0; l < d.MicroSlots(); l++) if (d.MicroValid( l ))
+		{
+			bvhvec4 a, b, c;
+			d.MicroTriangle( f, l, a, b, c );
+			tris.insert( tris.end(), { a, b, c } ), face.push_back( f ), local.push_back( l );
+		}
+		bvh.Build( tris.data(), (uint32_t)face.size() );
+	}
+	float Brute( const Ray& ray ) const // nearest t over every micro-triangle, with the BVH's own triangle test
+	{
+		struct Tester : BVH { using BVH::TriHit; } tester;
+		Ray r = ray;
+		for (size_t i = 0; i < face.size(); i++)
+		{
+			float t, u, v;
+			if (tester.TriHit( r, tris[i * 3], tris[i * 3 + 1], tris[i * 3 + 2], t, u, v )) r.hit.t = t;
+		}
+		return r.hit.t;
+	}
+};
+
+// rays from outside towards the mesh, and rays aimed exactly at micro-vertices and micro-edge midpoints
+static std::vector<Ray> MakeRays( const BVH_Displaced& d, const Reference& ref, const uint32_t count )
+{
+	std::vector<Ray> rays;
+	const bvhvec3 lo = d.aabbMin, hi = d.aabbMax, c = (lo + hi) * 0.5f;
+	const float r = tinybvh_length( hi - lo );
+	for (uint32_t i = 0; i < count; i++)
+	{
+		const bvhvec3 dir = tinybvh_normalize( bvhvec3( Rand() - 0.5f, Rand() - 0.5f, Rand() - 0.5f ) + bvhvec3( 1e-4f ) );
+		bvhvec3 target;
+		if (i & 1)
+		{
+			// a micro-vertex or the midpoint of a micro-edge
+			const size_t t = (size_t)(Rand() * (ref.face.size() - 1));
+			const bvhvec3 a = tinybvh_xyz( ref.tris[t * 3] ), b = tinybvh_xyz( ref.tris[t * 3 + 1] );
+			target = (i & 2) ? a : (a + b) * 0.5f;
+		}
+		else target = c + bvhvec3( Rand() - 0.5f, Rand() - 0.5f, Rand() - 0.5f ) * (hi - lo);
+		rays.push_back( Ray( target - dir * r, dir ) );
+	}
+	return rays;
+}
+
+static void TestScene( const char* name, const Mesh& m, const std::vector<float>& map, const uint32_t w, const float scale, const uint32_t level, const bool expectDegenerate )
+{
+	printf( "%s\n", name );
+	BVH_Displaced d;
+	d.displacementSettings.level = level, d.displacementSettings.heightScale = scale;
+	d.Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), (uint32_t)(m.idx.size() / 3), map.data(), w, w );
+	const Reference ref( d );
+	printf( "  %u base triangles, level %u, %zu micro-triangles, %u degenerate\n", d.triCount, d.Level(), ref.face.size(), d.DegenerateCount() );
+	Check( expectDegenerate == (d.DegenerateCount() > 0), "degenerate prisms where expected" );
+	const std::vector<Ray> rays = MakeRays( d, ref, 4000 );
+	for (int skipping = 1; skipping >= 0; skipping--)
+	{
+		d.displacementSettings.skipping = skipping != 0;
+		uint32_t hits = 0, same = 0, ties = 0, refMissed = 0, wrong = 0, occWrong = 0, normalBad = 0;
+		for (const Ray& r0 : rays)
+		{
+			Ray a = r0, b = r0;
+			d.Intersect( a ), ref.bvh.Intersect( b );
+			if (a.hit.t < 1e30f) hits++;
+			if (a.hit.t == b.hit.t)
+			{
+				if (a.hit.t >= 1e30f || (a.hit.prim == ref.face[b.hit.prim])) same++; else ties++;
+			}
+			else if (a.hit.t == ref.Brute( r0 )) refMissed++; // the reference BVH missed a hit at a vertex or edge
+			else wrong++;
+			// IsOccluded on the segment to just past the hit, and to just before it
+			if (a.hit.t < 1e30f)
+			{
+				Ray s1( r0.O, r0.D, a.hit.t * 1.0001f ), s2( r0.O, r0.D, a.hit.t * 0.9999f );
+				occWrong += !d.IsOccluded( s1 );
+				if (d.IsOccluded( s2 )) { Ray s3 = s2; d.Intersect( s3 ); occWrong += s3.hit.t >= s2.hit.t; }
+				const bvhvec3 nn = d.GetNormal( a );
+				normalBad += !(fabsf( tinybvh_length( nn ) - 1 ) < 1e-3f && tinybvh_dot( nn, r0.D ) <= 0);
+			}
+		}
+		printf( "  skipping %d: %u hits; same %u, ties %u, reference BVH missed %u, wrong %u; occlusion wrong %u\n", skipping, hits, same, ties, refMissed, wrong, occWrong );
+		Check( wrong == 0 && hits > 1000, skipping ? "Intersect = tessellated surface (skipping)" : "Intersect = tessellated surface (march only)" );
+		Check( occWrong == 0, "IsOccluded agrees with Intersect" );
+		Check( normalBad == 0, "GetNormal: unit length, facing the ray" );
+	}
+	d.displacementSettings.skipping = true;
+	// move: the callbacks follow the object
+	{
+		BVH_Displaced moved( std::move( d ) );
+		uint32_t diff = 0;
+		for (size_t i = 0; i < 500; i++) { Ray a = rays[i], b = rays[i]; moved.Intersect( a ), ref.bvh.Intersect( b ); diff += a.hit.t != b.hit.t && a.hit.t != ref.Brute( rays[i] ); }
+		Check( diff == 0 && d.triCount == 0, "move construction" );
+		d = std::move( moved );
+	}
+	// a TLAS with the mesh twice, once scaled by 1.5 and moved; against tracing each instance with the inverse transform
+	{
+		BLASInstance inst[2] = { BLASInstance( 0 ), BLASInstance( 0 ) };
+		inst[1].transform[0] = inst[1].transform[5] = inst[1].transform[10] = 1.5f;
+		inst[1].transform[3] = 6, inst[1].transform[7] = 1;
+		BVHBase* blas[1] = { &d };
+		BVH tlas;
+		tlas.Build( inst, 2, blas, 1 );
+		const bvhvec3 offs( 6, 1, 0 );
+		uint32_t tlasHits = 0, differ = 0, occDiffer = 0;
+		for (size_t i = 0; i < 1000; i++)
+		{
+			// the random rays only: a ray aimed exactly at a micro-edge may pass on either side after the TLAS's own transform
+			Ray r = rays[i * 2];
+			if (i & 1) r = Ray( rays[i * 2].O * 1.5f + offs, rays[i * 2].D * 1.5f );
+			const Ray start = r;
+			Ray best = r;
+			tlas.Intersect( r );
+			for (uint32_t k = 0; k < 2; k++)
+			{
+				Ray l = best;
+				const float s = k ? 1 / 1.5f : 1.0f;
+				l.O = (best.O - (k ? offs : bvhvec3( 0 ))) * s, l.D = best.D * s, l.rD = tinybvh_rcp( l.D );
+				l.instIdx = k << impl::bvh_inst_shift<uint32_t>;
+				d.Intersect( l );
+				best.hit = l.hit;
+			}
+			// the TLAS transforms the ray with its own float inverse: t may differ in the last bits (a tie can then
+			// pick the other triangle at a shared edge), the instance may not
+			bool same = (r.hit.t >= 1e30f) == (best.hit.t >= 1e30f);
+			if (same && r.hit.t < 1e30f) same = fabsf( r.hit.t - best.hit.t ) <= 1e-5f * r.hit.t && (r.hit.prim & ~PRIM_IDX_MASK) == (best.hit.prim & ~PRIM_IDX_MASK);
+			if constexpr (!impl::bvh_packed_inst<uint32_t>) same &= r.hit.t >= 1e30f || r.hit.inst == best.hit.inst;
+			differ += !same, occDiffer += tlas.IsOccluded( start ) != (r.hit.t < 1e30f);
+			tlasHits += r.hit.t < 1e30f;
+		}
+		printf( "  tlas: %u hits, %u differ from the instances traced one by one, %u occlusion differs\n", tlasHits, differ, occDiffer );
+		Check( differ == 0 && occDiffer == 0 && tlasHits > 300, "TLAS with two instances: same hits as per instance" );
+	}
+}
+
+int main()
+{
+	const std::vector<float> map64 = Noise( 64, 4 ), map128 = Noise( 128, 5 );
+	TestScene( "grid 2 x 2, 128 x 128 map, level 5", Grid( 2 ), map128, 128, 0.2f, 5, false );
+	TestScene( "sphere 16 x 8, 64 x 64 map, level 3", Sphere( 16, 8 ), map64, 64, 0.1f, 3, false );
+	TestScene( "cube with bent normals, 64 x 64 map, level 3", Cube(), map64, 64, 1.5f, 3, true );
+	// automatic level: about one texel per micro-triangle
+	{
+		BVH_Displaced d;
+		const Mesh g = Grid( 2 );
+		d.Build( g.P.data(), g.N.data(), g.UV.data(), (uint32_t)g.P.size(), g.idx.data(), (uint32_t)(g.idx.size() / 3), map64.data(), 64, 64 );
+		Check( d.Level() == 5, "automatic level: 64 x 64 texels over 8 triangles gives r = 5" );
+	}
+	if (failures) printf( "%i tests FAILED\n", failures ); else printf( "all tests passed\n" );
+	return failures ? 1 : 0;
+}
+
+#endif
