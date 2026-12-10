@@ -52,6 +52,12 @@ foreach (t ${cpu_tests}) # a test whose source is not in this checkout is skippe
 		list(REMOVE_ITEM cpu_tests ${t})
 	endif()
 endforeach()
+if (NOT EXISTS ${CMAKE_CURRENT_LIST_DIR}/external/glm/glm.hpp) # vector-library tests need their headers under external/
+	list(REMOVE_ITEM cpu_tests vecmath_glm_test)
+endif()
+if (NOT EXISTS ${CMAKE_CURRENT_LIST_DIR}/external/eigen/Eigen/Core)
+	list(REMOVE_ITEM cpu_tests vecmath_eigen_test)
+endif()
 set(cpu_targets tiny_bvh_minimal tiny_bvh_renderer)
 add_executable(tiny_bvh_minimal examples/tiny_bvh_minimal.cpp)
 add_executable(tiny_bvh_renderer examples/tiny_bvh_renderer.cpp)
