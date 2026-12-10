@@ -6,7 +6,7 @@
 // Linux:   g++ -O2 -std=c++17 -pthread -I. -I.. minimal_eigen.cpp -o minimal_eigen
 // Apple:   clang++ -O2 -std=c++17 -I. -I.. minimal_eigen.cpp -o minimal_eigen
 
-#include "external/eigen/Eigen/Core" // Eigen, header-only; ships with TinyBVH in external/.
+#include "Eigen/Core" // Eigen, header-only; ships with TinyBVH in external/.
 #define TINYBVH_IMPLEMENTATION // Add this line to one source file in your project.
 #include "tiny_bvh.h"
 #include <cstdio> // printf
