@@ -325,7 +325,9 @@ __FILE__ "(" EMIT_COMPILER_WARNING_STRINGIFY1(__LINE__) "): " type ": "
 #ifndef TINYBVH_NO_SIMD
 #if defined __x86_64__ || defined _M_X64 || defined __wasm_simd128__ || defined __wasm_relaxed_simd__
 // Each level implies the ones below it: BVH_USEAVX2 > BVH_USEAVX > BVH_USESSE.
-#if defined __AVX2__ && (defined __FMA__ || defined _MSC_VER)
+// MSVC accepts any intrinsic and never defines __SSE4_2__ or __FMA__. clang on Windows also defines
+// _MSC_VER, but it rejects intrinsics the target flags don't enable, so it must pass the flag tests.
+#if defined __AVX2__ && (defined __FMA__ || (defined _MSC_VER && !defined __clang__))
 #define BVH_USEAVX2		// required for BVH8_CPU
 #else
 WARNING( "AVX2 and FMA not enabled in compilation." )
@@ -335,7 +337,7 @@ WARNING( "AVX2 and FMA not enabled in compilation." )
 #else
 WARNING( "AVX not enabled in compilation." )
 #endif
-#if defined __SSE4_2__ || defined _MSC_VER || defined BVH_USEAVX
+#if defined __SSE4_2__ || (defined _MSC_VER && !defined __clang__) || defined BVH_USEAVX
 #define BVH_USESSE
 #else
 WARNING( "SSE4.2 not enabled in compilation." )
