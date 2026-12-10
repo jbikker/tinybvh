@@ -1238,7 +1238,6 @@ private:
 	void PresplitPostPass();
 	inline Float SplitCostSAH( const Float rAparent, const Float Aleft, const Index Nleft, const Float Aright, const Index Nright ) const;
 	inline Float NoSplitCostSAH( const Index Nparent ) const;
-	Float EPOArea( const Index subtreeRoot, const Index nodeIdx = 0 ) const;
 	Float TriArea( const Index triIdx ) const;
 	Float PrimArea( const Index slot ) const;
 protected:
@@ -2888,6 +2887,8 @@ TEMPLATED void BVH<Float, Index>::Build( const Slice& vertices, const Index* ind
 	else if (simd) BuildSIMD( vertices, indices, prims );
 	// fall-back / reference builder.
 	else PrepareBuild( vertices, indices, prims ), Build();
+	// presplit builds work on fragments and leave their number in triCount; it counts input primitives.
+	triCount = prims > 0 ? prims : (Index)(vertices.count / 3);
 	// keepSplitting leaves nothing for SplitLeafs to do; record the size the build guarantees. SBVH,
 	// the SIMD builders and the reference builder stop at hqLeafPrims; the others split further: a bound.
 	leafsSplit = settings.keepSplitting ? tinybvh_max( (Index)1, (Index)hqLeafPrims ) : 0;
@@ -3779,7 +3780,7 @@ TEMPLATED void BVH<Float, Index>::BuildFullSweep( Index nodeIdx, uint32_t depth 
 				root.aabbMax = tinybvh_max( root.aabbMax, fragment[primIdx[i]].bmax );
 			root.leftFirst = 0, root.triCount = triCount;
 			aabbMin = root.aabbMin, aabbMax = root.aabbMax, usedNodes = newNodePtr;
-			refittable = true, hasHoles = false, orderedNodes = true, bvhOverAabbs = (verts == 0);
+			refittable = !settings.usePresplitting, hasHoles = false, orderedNodes = true, bvhOverAabbs = (verts == 0);
 			if (settings.usePresplitting)
 			{
 				for (Index i = 0; i < triCount; i++) primIdx[i] = fragment[primIdx[i]].primIdx;
@@ -3955,7 +3956,7 @@ TEMPLATED void BVH<Float, Index>::BuildFullSweep( Index nodeIdx, uint32_t depth 
 		AlignedFree( SARs ), SARs = 0;
 		AlignedFree( flag ), flag = 0;
 		aabbMin = bvhNode[0].aabbMin, aabbMax = bvhNode[0].aabbMax;
-		refittable = true; // not using spatial splits: can refit this BVH
+		refittable = !settings.usePresplitting; // presplit fragments are clipped boxes: no refit, as in Build
 		hasHoles = false, orderedNodes = true; // this builder produces a continuous list of nodes
 		bvhOverAabbs = (verts == 0); // bvh over aabbs is suitable as TLAS
 		usedNodes = newNodePtr;
@@ -4829,72 +4830,112 @@ template <typename Float, typename Vec3> Float tinybvh_clipped_tri_area( const V
 	return area;
 }
 
-// Area of the primitives in the leaves below nodeIdx that lies inside the subtree's box.
-// tiny_bvh_x86_float.h overloads the two box tests with SSE versions for float.
-TEMPLATED Float BVH<Float, Index>::EPOArea( const Index subtreeRoot, const Index nodeIdx ) const
-{
-	// abort if we reached the subtree
-	if (nodeIdx == subtreeRoot) return 0;
-	const BVHNode& n = bvhNode[nodeIdx];
-	const BVHNode& subtree = bvhNode[subtreeRoot];
-	// handle case where n is a leaf node
-	Float area = 0;
-	if (n.isLeaf())
-	{
-		const Vec3 bmin = subtree.aabbMin, bmax = subtree.aabbMax;
-		for (Index i = 0; i < n.triCount; i++)
-		{
-			const Index vidx = primIdx[n.leftFirst + i] * 3;
-			Vertex v0, v1, v2;
-			if (vertIdx) v0 = verts[vertIdx[vidx]], v1 = verts[vertIdx[vidx + 1]], v2 = verts[vertIdx[vidx + 2]];
-			else v0 = verts[vidx], v1 = verts[vidx + 1], v2 = verts[vidx + 2];
-			// Early out: triangle fully inside the subtree AABB?
-			if (tinybvh_tri_inside_box( v0, v1, v2, bmin, bmax )) area += Float( 0.5 ) * tinybvh_length( tinybvh_cross( Vec3( v1 - v0 ), Vec3( v2 - v0 ) ) );
-			else area += tinybvh_clipped_tri_area<Float>( Vec3( v0 ), Vec3( v1 ), Vec3( v2 ), bmin, bmax );
-		}
-		return area;
-	}
-	// recurse if n is an inner node
-	const BVHNode& left = bvhNode[n.leftFirst], & right = bvhNode[n.leftFirst + 1];
-	if (tinybvh_aabbs_overlap( left, subtree )) area += EPOArea( subtreeRoot, n.leftFirst );
-	if (tinybvh_aabbs_overlap( right, subtree )) area += EPOArea( subtreeRoot, n.leftFirst + 1 );
-	return area;
-}
-
+// EPO ("On Quality Metrics of Bounding Volume Hierarchies", Aila et al., 2013): the SAH, blended with the
+// cost of triangle area that lies inside a node's box while it belongs to another subtree. A triangle
+// counts once per node, with its area inside that node's box, however many references it has: spatial
+// splits and presplitting give it several. It is foreign to a node when none of its references lie in
+// the node's subtree. The normalizer is the area of the triangles the tree references, each once.
+// tiny_bvh_x86_float.h overloads tinybvh_tri_inside_box with an SSE version for float.
 TEMPLATED Float BVH<Float, Index>::EPOCost( const Index nodeIdx, uint32_t ) const
 {
 	BVH_FATAL_ERROR_IF( bvhNode == 0, "BVH::EPOCost( .. ), bvhNode == 0." );
 	BVH_FATAL_ERROR_IF( verts == 0, "BVH::EPOCost( .. ), bvh has no vertex data." );
-	Index* list = (Index*)AlignedAlloc( (size_t)usedNodes * sizeof( Index ) );
-	const Index count = CollectNodes( nodeIdx, list, usedNodes );
+	// the whole tree in pre-order: the subtree of list[i] is the range [i, end[i]); at[] is the inverse.
+	Index* list = (Index*)AlignedAlloc( (size_t)usedNodes * 3 * sizeof( Index ) ), * at = list + usedNodes, * end = at + usedNodes;
+	const Index count = CollectNodes( 0, list, usedNodes );
+	for (Index i = 0; i < count; i++) at[list[i]] = i;
+	for (Index i = count; i-- > 0; ) end[i] = bvhNode[list[i]].isLeaf() ? i + 1 : end[at[bvhNode[list[i]].leftFirst + 1]];
+	// per triangle, the list positions of the leaves that reference it.
+	Index* refStart = (Index*)AlignedAlloc( ((size_t)triCount + 1) * sizeof( Index ) );
+	memset( refStart, 0, ((size_t)triCount + 1) * sizeof( Index ) );
+	for (Index i = 0; i < count; i++) if (bvhNode[list[i]].isLeaf())
+	{
+		const BVHNode& n = bvhNode[list[i]];
+		for (Index j = 0; j < n.triCount; j++)
+		{
+			BVH_FATAL_ERROR_IF( primIdx[n.leftFirst + j] >= triCount, "BVH::EPOCost( .. ), primitive index past triCount." );
+			refStart[primIdx[n.leftFirst + j] + 1]++;
+		}
+	}
+	for (Index t = 0; t < triCount; t++) refStart[t + 1] += refStart[t];
+	Index* refAt = (Index*)AlignedAlloc( ((size_t)refStart[triCount] + 1) * sizeof( Index ) );
+	for (Index i = 0; i < count; i++) if (bvhNode[list[i]].isLeaf())
+	{
+		const BVHNode& n = bvhNode[list[i]];
+		for (Index j = 0; j < n.triCount; j++) refAt[refStart[primIdx[n.leftFirst + j]]++] = i;
+	}
+	for (Index t = triCount; t > 0; t--) refStart[t] = refStart[t - 1];
+	refStart[0] = 0;
+	// the SAH term, over slices of the node list; only a whole tree has one.
 	const uint32_t tasks = (uint32_t)tinybvh_min( (Index)BVH_METRIC_TASKS, count );
 	ALIGNED( 64 ) double epo[BVH_METRIC_TASKS] = {}, sah[BVH_METRIC_TASKS] = {}, area[BVH_METRIC_TASKS] = {};
-	const auto scoreSlice = [&]( uint32_t task )
+	if (nodeIdx == 0) ParallelFor( PoolAvailable(), tasks, [&]( uint32_t task )
 	{
-		// score a contiguous slice of the node list
-		double e = 0, s = 0;
-		const Index first = SliceStart( count, task, tasks ), last = SliceStart( count, task + 1, tasks );
-		for (Index i = first; i < last; i++)
+		double s = 0;
+		for (Index i = SliceStart( count, task, tasks ), last = SliceStart( count, task + 1, tasks ); i < last; i++)
 		{
-			const Index idx = list[i];
-			const BVHNode& n = bvhNode[idx];
-			const double w = n.isLeaf() ? ((double)c_int * n.triCount) : (double)c_trav;
-			s += w * (double)n.SurfaceArea();
-			e += w * (double)EPOArea( idx );
+			const BVHNode& n = bvhNode[list[i]];
+			s += (n.isLeaf() ? ((double)c_int * n.triCount) : (double)c_trav) * (double)n.SurfaceArea();
 		}
-		epo[task] = e, sah[task] = s;
-		// the SAH term and the total primitive area are sums over the same index
-		// ranges, so they ride along in the same pass instead of costing a second one.
-		double ar = 0;
-		const Index prim0 = SliceStart( triCount, task, tasks ), prim1 = SliceStart( triCount, task + 1, tasks );
-		for (Index i = prim0; i < prim1; i++) ar += (double)PrimArea( i );
-		area[task] = ar;
-	};
-	ParallelFor( PoolAvailable(), tasks, scoreSlice );
+		sah[task] = s;
+	} );
+	// the EPO term, over slices of the triangles: each walks the nodes below nodeIdx whose boxes overlap its bounds.
+	const uint32_t triTasks = (uint32_t)tinybvh_min( (Index)BVH_METRIC_TASKS, tinybvh_max( triCount, (Index)1 ) );
+	ParallelFor( PoolAvailable(), triTasks, [&]( uint32_t task )
+	{
+		Index stack[TINYBVH_STACK_SIZE];
+		bool stackForeign[TINYBVH_STACK_SIZE];
+		double e = 0, ar = 0;
+		for (Index t = SliceStart( triCount, task, triTasks ), last = SliceStart( triCount, task + 1, triTasks ); t < last; t++)
+		{
+			const Index r0 = refStart[t], r1 = refStart[t + 1];
+			if (r0 == r1) continue; // not referenced: not part of this tree's geometry
+			const Index vidx = t * 3;
+			Vertex v0, v1, v2;
+			if (vertIdx) v0 = verts[vertIdx[vidx]], v1 = verts[vertIdx[vidx + 1]], v2 = verts[vertIdx[vidx + 2]];
+			else v0 = verts[vidx], v1 = verts[vidx + 1], v2 = verts[vidx + 2];
+			const Float full = Float( 0.5 ) * tinybvh_length( tinybvh_cross( tinybvh_xyz( v1 - v0 ), tinybvh_xyz( v2 - v0 ) ) );
+			ar += (double)full;
+			if (!(full > 0)) continue; // no area to overlap anything with
+			const Vec3 tmin = tinybvh_xyz( tinybvh_min( tinybvh_min( v0, v1 ), v2 ) );
+			const Vec3 tmax = tinybvh_xyz( tinybvh_max( tinybvh_max( v0, v1 ), v2 ) );
+			Index node = nodeIdx, stackPtr = 0;
+			bool foreign = false; // true: no reference of the triangle in this subtree, so in none below it either
+			while (1)
+			{
+				const BVHNode& n = bvhNode[node];
+				const bool down = n.aabbMin.x <= tmax.x && n.aabbMax.x >= tmin.x && n.aabbMin.y <= tmax.y &&
+					n.aabbMax.y >= tmin.y && n.aabbMin.z <= tmax.z && n.aabbMax.z >= tmin.z;
+				if (down && !foreign)
+				{
+					const Index first = at[node], past = end[first];
+					foreign = true;
+					for (Index r = r0; r < r1 && foreign; r++) foreign = refAt[r] < first || refAt[r] >= past;
+				}
+				if (down && foreign)
+				{
+					// no early out on a zero area: for a triangle in a box face, clipping in floats can find
+					// area in a child box and none in its parent.
+					const Float inside = tinybvh_tri_inside_box( v0, v1, v2, n.aabbMin, n.aabbMax ) ? full :
+						tinybvh_clipped_tri_area<Float>( tinybvh_xyz( v0 ), tinybvh_xyz( v1 ), tinybvh_xyz( v2 ), n.aabbMin, n.aabbMax );
+					e += (n.isLeaf() ? ((double)c_int * n.triCount) : (double)c_trav) * (double)inside;
+				}
+				if (down && !n.isLeaf())
+				{
+					BVH_FATAL_ERROR_IF( stackPtr == TINYBVH_STACK_SIZE, "BVH::EPOCost( .. ), tree too deep." );
+					stackForeign[stackPtr] = foreign, stack[stackPtr++] = n.leftFirst + 1, node = n.leftFirst;
+					continue;
+				}
+				if (stackPtr == 0) break;
+				stackPtr--, node = stack[stackPtr], foreign = stackForeign[stackPtr];
+			}
+		}
+		epo[task] = e, area[task] = ar;
+	} );
 	double epoSum = 0, sahSum = 0, areaSum = 0;
-	for (uint32_t i = 0; i < tasks; i++)
-		epoSum += epo[i], sahSum += sah[i], areaSum += area[i];
-	AlignedFree( list );
+	for (uint32_t i = 0; i < triTasks; i++) epoSum += epo[i], areaSum += area[i];
+	for (uint32_t i = 0; i < tasks; i++) sahSum += sah[i];
+	AlignedFree( refAt ), AlignedFree( refStart ), AlignedFree( list );
 	// EPO is only defined for a whole tree - for a subtree we return the raw sum.
 	if (nodeIdx != 0) return (Float)epoSum;
 	const Float rootArea = bvhNode[0].SurfaceArea();
@@ -6715,8 +6756,8 @@ TEMPLATED BVH_Verbose<Float, Index>::~BVH_Verbose()
 
 TEMPLATED void BVH_Verbose<Float, Index>::ConvertFrom( const BVH& original, bool /* unused here */ )
 {
-	// allocate space
-	Index spaceNeeded = original.triCount * (original.isRefittable() ? 2 : 3);
+	// allocate space: at least two nodes per reference; a split tree has more references than triangles.
+	Index spaceNeeded = tinybvh_max( original.triCount * (original.isRefittable() ? 2 : 3), 2 * original.idxCount );
 	CopyBasePropertiesFrom( original );
 	if (allocatedNodes < spaceNeeded)
 	{
@@ -9338,6 +9379,7 @@ TEMPLATED void BVH<Float, Index>::BuildSIMD( const Slice& v, const Index* i, con
 		if (!settings.binnedBVH) BuildBonsai(); else BuildSIMDSubtree( 0u, 0u );
 		BuildSIMDFinalize();
 		orderedNodes = settings.binnedBVH; // the Bonsai top tree refers back to cell roots with lower indices
+		triCount = p > 0 ? p : (Index)(v.count / 3); // presplitting left the fragment count, as in Build
 	}
 }
 

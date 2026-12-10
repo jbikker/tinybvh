@@ -618,7 +618,7 @@ template <> uint32_t impl::BVH<float, uint32_t>::SplitFrag( const Fragment& orig
 	return SplitFragMask( left, right );
 }
 
-// SSE box tests for BVH::EPOArea.
+// SSE box tests for BVH::EPOCost and BVH::OverlapPairs.
 namespace impl {
 inline bool tinybvh_aabbs_overlap( const BVH<float, uint32_t>::BVHNode& node1, const BVH<float, uint32_t>::BVHNode& node2 )
 {
