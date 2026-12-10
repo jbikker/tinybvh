@@ -46,7 +46,7 @@ endif()
 enable_testing()
 
 # CPU tests; the GPU and hardware-layout tests are not built here
-set(cpu_tests double_test tlas_state_test axis_ray_test simd_reference_test capsule_test motion_test orient_test dobb_layout_test hair_test batch_test pairs_test overlap_test closest_test sweep_test filter_test sbvh_test)
+set(cpu_tests double_test tlas_state_test axis_ray_test simd_reference_test capsule_test motion_test orient_test dobb_layout_test hair_test batch_test pairs_test overlap_test closest_test sweep_test filter_test sbvh_test vecmath_glm_test vecmath_eigen_test)
 foreach (t ${cpu_tests}) # a test whose source is not in this checkout is skipped
 	if (NOT EXISTS ${CMAKE_CURRENT_LIST_DIR}/tests/tiny_bvh_${t}.cpp)
 		list(REMOVE_ITEM cpu_tests ${t})
@@ -62,6 +62,9 @@ foreach (t ${cpu_tests})
 	list(APPEND cpu_targets tiny_bvh_${t})
 	list(APPEND own_targets tiny_bvh_${t})
 endforeach()
+if (TARGET tiny_bvh_vecmath_eigen_test) # Eigen as a system header: its own warnings are not ours
+	target_include_directories(tiny_bvh_vecmath_eigen_test SYSTEM PRIVATE ${CMAKE_CURRENT_LIST_DIR}/external/eigen)
+endif()
 
 if (MSVC)
 	set(common_cxx_flags /arch:AVX2)
