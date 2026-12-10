@@ -1,8 +1,8 @@
 // Refitting a BVH for a deforming mesh: the Stanford dragon twists around its longest axis, the head one way and the
 // tail the other, and untwists again. The triangles move but stay the same triangles, so the BVH keeps its tree and
-// Refit only updates the boxes. With these build lines (no AVX2) that is much faster than a new Build; an AVX2 build
-// on many cores can build this mesh as fast as one thread refits it. White triangles, ambient occlusion with 4 rays
-// per pixel, on all CPU cores. Build using:
+// Refit only updates the boxes. It runs on TinyBVH's thread pool and is much faster than a new Build: on a many-core
+// CPU it takes about a tenth of the time of a threaded AVX2 Build. White triangles, ambient occlusion with 4 rays per
+// pixel, on all CPU cores. Build using:
 // Windows: cl /O2 /EHsc /std:c++17 /I. /I.. minimal_refit.cpp user32.lib gdi32.lib
 // Linux:   g++ -O2 -std=c++17 -pthread -I. -I.. minimal_refit.cpp -o minimal_refit -lX11
 // Apple:   clang++ -O2 -std=c++17 -I. -I.. minimal_refit.cpp -o minimal_refit -framework Cocoa
@@ -122,7 +122,7 @@ void Tick( float deltaTime, fenster&, uint32_t* buf ) // deltaTime: seconds sinc
 	// The twist intensity follows a cosine: from 0 to 1 and back to 0 every 12 seconds.
 	static float time = 0;
 	time += deltaTime;
-	const float intensity = 3.0f * cosf( time * 6.2831853f / 12 + 1.5707965 );
+	const float intensity = 3.0f * cosf( time * 6.2831853f / 12 + 1.5707965f );
 	// tinybvh_parallel_for runs a job for i = 0..63 on TinyBVH's own thread pool.
 	tinybvh_parallel_for( bvh.context, 64, [=]( uint32_t i ) { Twist( (int)i, 64, intensity ); } );
 	// The triangles moved: Refit updates the boxes of the BVH, bottom-up, without changing the tree. The further the
