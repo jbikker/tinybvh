@@ -48,6 +48,12 @@ public:
 		tinyocl::Buffer* filterData = nullptr;	// the hook's userData; may be nullptr
 		uint32_t nearestFlags = 0;		// RAY_FLAG_* for every ray of the nearest-hit kernel; 0: today's kernel
 		uint32_t anyHitFlags = 0;		// the same for the any-hit kernel
+		// Experimental: Intel ray tracing hardware for both queries. Init converts the BVH to BVH6_INTEL_HW (leaves
+		// of up to 18 triangles), allocates the ray tracing memory and traces with kernels/traverse_intel_hw.cl.
+		// Used only with layout LAYOUT_UNDEFINED, without filter hook or ray flags, on Intel GPUs whose OpenCL
+		// compiler supports ray queries, and only when a small batch traced at Init matches the CPU; otherwise Init
+		// picks a layout as without it. Tested on one GPU and driver: Arc A770, 32.0.101.9175 (Windows).
+		bool intelHW = false;
 	};
 	GPUTracer() = default;
 	~GPUTracer();
@@ -91,6 +97,8 @@ private:
 	#endif
 	};
 	bool Upload( const BVH& bvh, const BVHType layout, Query& q, const bool anyHit, const char* defines );
+	bool UploadIntelHW( const BVH& bvh );
+	bool SelfCheck( const BVH& bvh );
 	void Launch( const uint32_t slot, const uint32_t count, const bool anyHit, const uint32_t firstRay );
 	void Batch( const Ray* in, Ray* out, const uint32_t count, bool* occluded );
 	void Release();
@@ -100,6 +108,8 @@ private:
 	uint32_t slotCount = 0, rayCapacity = 0;	// rayCapacity: the capacity rounded up to whole work groups
 	bool filtered = false;				// the kernels take the hook's two arguments
 	cl_command_queue upload = nullptr, readBack = nullptr;	// copies; the kernels run on tiny_ocl's queue
+	cl_program intelProgram = nullptr;			// Settings::intelHW: the program and the ray tracing memory
+	cl_mem rtGlobals = nullptr, rtStacks = nullptr;
 };
 
 } // namespace tinybvh
@@ -154,6 +164,10 @@ void GPUTracer::Release()
 	delete query[0].kernel;
 	delete query[1].kernel;
 	query[0] = query[1] = Query();
+	if (intelProgram) clReleaseProgram( intelProgram );
+	if (rtGlobals) clReleaseMemObject( rtGlobals );
+	if (rtStacks) clReleaseMemObject( rtStacks );
+	intelProgram = nullptr, rtGlobals = rtStacks = nullptr;
 }
 
 static tinyocl::Buffer* TinyBVHDeviceBuffer( const size_t bytes, const void* data )
@@ -234,6 +248,122 @@ bool GPUTracer::Upload( const BVH& bvh, const BVHType layout, Query& q, const bo
 	return true;
 }
 
+#ifndef CL_DEVICE_NUM_SLICES_INTEL // cl_intel_device_attribute_query
+#define CL_DEVICE_NUM_SLICES_INTEL 0x4252
+#define CL_DEVICE_NUM_SUB_SLICES_PER_SLICE_INTEL 0x4253
+#endif
+
+// Settings::intelHW: the program, the ray tracing memory and the structure for both queries. The program is compiled
+// here rather than by tiny_ocl, so that a compiler without ray queries makes Init fall back instead of stopping.
+// Ray tracing memory (the Xe dispatch-globals layout, IGC's RayDispatchGlobalData.h): a 64 KB globals block, and
+// 2048 ray stacks per sub-slice of 64 + 96 * 8 bytes each (two hits, and a ray and traversal state for each of 8
+// levels), growing down from the globals' base pointer.
+bool GPUTracer::UploadIntelHW( const BVH& bvh )
+{
+	cl_context context = tinyocl::Kernel::GetContext();
+	cl_device_id device = tinyocl::Kernel::GetDeviceID();
+	cl_command_queue queue = tinyocl::Kernel::GetQueue();
+	std::ifstream file( std::string( settings.kernelPath ) + "traverse_intel_hw.cl", std::ios::binary );
+	const std::string body( (std::istreambuf_iterator<char>( file )), std::istreambuf_iterator<char>() );
+	if (body.empty()) return false;
+	const std::string source = "#define OCCLUDED_T uchar\n" + body;
+	const char* text = source.c_str();
+	const size_t length = source.size();
+	cl_int error = 0;
+	intelProgram = clCreateProgramWithSource( context, 1, &text, &length, &error );
+	if (error != CL_SUCCESS) { intelProgram = nullptr; return false; }
+	if (clBuildProgram( intelProgram, 1, &device, "-cl-std=CL2.0", 0, 0 ) != CL_SUCCESS) return false;
+	cl_uint slices = 0, subSlices = 0;
+	if (clGetDeviceInfo( device, CL_DEVICE_NUM_SLICES_INTEL, sizeof( slices ), &slices, 0 ) != CL_SUCCESS ||
+		clGetDeviceInfo( device, CL_DEVICE_NUM_SUB_SLICES_PER_SLICE_INTEL, sizeof( subSlices ), &subSlices, 0 ) != CL_SUCCESS ||
+		slices == 0 || subSlices == 0) return false;
+	const size_t stacksPerSubSlice = 2048, stackBytes = 64 + 96 * 8, globalsBytes = 65536;
+	const size_t stackArea = (size_t)slices * subSlices * stacksPerSubSlice * stackBytes;
+	rtStacks = clCreateBuffer( context, CL_MEM_READ_WRITE, stackArea, 0, &error );
+	if (error != CL_SUCCESS) { rtStacks = nullptr; return false; }
+	rtGlobals = clCreateBuffer( context, CL_MEM_READ_WRITE, globalsBytes, 0, &error );
+	if (error != CL_SUCCESS) { rtGlobals = nullptr; return false; }
+	// the probe: ray-query support, and the device addresses of the stacks and the globals
+	cl_kernel probe = clCreateKernel( intelProgram, "intelHW_probe", &error );
+	if (error != CL_SUCCESS) return false;
+	cl_mem out = clCreateBuffer( context, CL_MEM_READ_WRITE, 3 * sizeof( cl_ulong ), 0, &error );
+	cl_ulong info[3] = {};
+	if (error == CL_SUCCESS)
+	{
+		const size_t one = 1;
+		clSetKernelArg( probe, 0, sizeof( cl_mem ), &out );
+		clSetKernelArg( probe, 1, sizeof( cl_mem ), &rtStacks );
+		clSetKernelArg( probe, 2, sizeof( cl_mem ), &rtGlobals );
+		error = clEnqueueNDRangeKernel( queue, probe, 1, 0, &one, &one, 0, 0, 0 );
+		if (error == CL_SUCCESS) error = clEnqueueReadBuffer( queue, out, CL_TRUE, 0, sizeof( info ), info, 0, 0, 0 );
+		clReleaseMemObject( out );
+	}
+	clReleaseKernel( probe );
+	if (error != CL_SUCCESS || (info[0] & 1) == 0 || info[1] == 0) return false;
+	// the globals: the top of the stack area as the base pointer (bytes 0 and 144), the stacks per sub-slice (bytes
+	// 20 and 108); the per-ray stack size and the level count stay 0 (0 levels: 8)
+	uint8_t globals[200] = {};
+	const uint64_t top = (uint64_t)info[1] + stackArea;
+	const uint32_t stacks = (uint32_t)stacksPerSubSlice;
+	memcpy( globals, &top, 8 ), memcpy( globals + 144, &top, 8 );
+	memcpy( globals + 20, &stacks, 4 ), memcpy( globals + 108, &stacks, 4 );
+	const cl_uchar zero = 0;
+	error = clEnqueueFillBuffer( queue, rtGlobals, &zero, 1, 0, globalsBytes, 0, 0, 0 );
+	if (error == CL_SUCCESS) error = clEnqueueWriteBuffer( queue, rtGlobals, CL_TRUE, 0, sizeof( globals ), globals, 0, 0, 0 );
+	if (error != CL_SUCCESS) return false;
+	// the structure: the caller's tree, its leaves split to at most 18 triangles, collapsed to 6-wide nodes that may
+	// merge up to 18 triangles into one leaf node
+	BVH6_INTEL_HW hw;
+	{
+		BVH_Verbose verbose; // a private copy of the tree, so that its leaves can be split
+		verbose.ConvertFrom( bvh );
+		hw.bvh6.bvh.ConvertFrom( verbose, false );
+	}
+	hw.bvh6.bvh.vertIdx = bvh.vertIdx;
+	hw.bvh6.bvh.SplitLeafs( 18 );
+	hw.bvh6.leafPrimLimit = 18, hw.bvh6.leafCostScale = 0.02f;
+	hw.bvh6.ConvertFrom( hw.bvh6.bvh );
+	hw.ConvertFrom( hw.bvh6 );
+	query[0].layout = LAYOUT_BVH6_INTEL_HW;
+	query[0].nodes = TinyBVHDeviceBuffer( (size_t)hw.usedBlocks * 64, hw.rtasData );
+	query[0].kernel = new tinyocl::Kernel( intelProgram, (char*)"batch_intelHW_packed" );
+	query[1] = query[0];
+	query[1].kernel = new tinyocl::Kernel( intelProgram, (char*)"batch_intelHW_any_packed" );
+	return true;
+}
+
+// Settings::intelHW: 1024 rays from points in the root box in fixed pseudo-random directions, nearest and any hit,
+// against the CPU. A few may differ at triangle edges.
+bool GPUTracer::SelfCheck( const BVH& bvh )
+{
+	const uint32_t n = tinybvh_min( 1024u, settings.capacity );
+	Ray* cpu = new Ray[n], * gpu = new Ray[n];
+	bool* occluded = new bool[n];
+	const bvhvec3 lo = bvh.bvhNode[0].aabbMin, hi = bvh.bvhNode[0].aabbMax;
+	uint32_t seed = 0x2545f491;
+	auto rnd = [&]() { seed ^= seed << 13, seed ^= seed >> 17, seed ^= seed << 5; return (seed >> 8) * (1.0f / 16777216.0f); };
+	for (uint32_t i = 0; i < n; i++)
+	{
+		const bvhvec3 O = lo + (hi - lo) * bvhvec3( rnd(), rnd(), rnd() );
+		const bvhvec3 D = tinybvh_normalize( bvhvec3( rnd() - 0.5f, rnd() - 0.5f, rnd() - 0.5f ) + bvhvec3( 1e-4f ) );
+		cpu[i] = gpu[i] = Ray( O, D );
+	}
+	IntersectBatch( gpu, n );
+	IsOccludedBatch( cpu, n, occluded );
+	uint32_t diffs = 0;
+	for (uint32_t i = 0; i < n; i++)
+	{
+		diffs += occluded[i] != bvh.IsOccluded( cpu[i] ) ? 1 : 0;
+		bvh.Intersect( cpu[i] );
+		const float a = cpu[i].hit.t, b = gpu[i].hit.t;
+		if ((a < BVH_FAR) != (b < BVH_FAR) || fabsf( a - b ) > a * 1e-4f + 1e-5f) diffs++;
+	}
+	delete[] cpu;
+	delete[] gpu;
+	delete[] occluded;
+	return diffs <= n / 128;
+}
+
 // The program text in front of a query's kernel source: any hit writes one byte per ray; ray flags and the filter
 // hook as Settings asks. Without flags and hook the nearest-hit program is the one the benchmark uses (no defines).
 static std::string TinyBVHKernelDefines( const bool anyHit, const uint32_t flags, const std::string& filter )
@@ -285,6 +415,12 @@ bool GPUTracer::Init( const BVH& bvh, const Settings& s )
 	else if (tinyocl::Kernel::isNVidia) pick[1] = LAYOUT_CWBVH; // NVIDIA: 2-wide nodes for nearest hits, CWBVH for any hit
 	const std::string defines[2] = { TinyBVHKernelDefines( false, s.nearestFlags, filter ), TinyBVHKernelDefines( true, s.anyHitFlags, filter ) };
 	filtered = !filter.empty();
+	// Settings::intelHW, where it applies; anything unsupported leaves the pick above
+	const bool intelHW = s.intelHW && s.layout == LAYOUT_UNDEFINED && !special && tinyocl::Kernel::isIntel;
+	const bool onIntelHW = intelHW && UploadIntelHW( bvh );
+	if (intelHW && !onIntelHW) Release();
+	if (!onIntelHW)
+	{
 	if (!Upload( bvh, pick[0], query[0], false, defines[0].c_str() )) return false;
 	if (pick[1] == pick[0])
 	{
@@ -297,6 +433,7 @@ bool GPUTracer::Init( const BVH& bvh, const Settings& s )
 		for (int i = 0; i < 5; i++) if (type[i] == pick[0]) query[1].kernel = new tinyocl::Kernel( path.c_str(), entry[i], defines[1].c_str() );
 	}
 	else if (!Upload( bvh, pick[1], query[1], true, defines[1].c_str() )) return false;
+	}
 	// copies go through two queues of their own, so that an upload, a kernel and a read-back can overlap
 	cl_int error = 0;
 	cl_context context = tinyocl::Kernel::GetContext();
@@ -334,6 +471,12 @@ bool GPUTracer::Init( const BVH& bvh, const Settings& s )
 		if (error == CL_SUCCESS) mapped = clEnqueueMapBuffer( queue, sl.pinned[k], CL_TRUE, CL_MAP_READ | CL_MAP_WRITE, 0, bytes[k], 0, 0, 0, &error );
 		if (error != CL_SUCCESS) { Release(); return false; }
 		if (k == 0) sl.rays = (GPURay*)mapped; else if (k == 1) sl.hits = (GPUHit*)mapped; else sl.occluded = (bool*)mapped;
+	}
+	if (onIntelHW && !SelfCheck( bvh ))
+	{
+		Settings fallback = s;
+		fallback.intelHW = false;
+		return Init( bvh, fallback );
 	}
 	return true;
 }
@@ -377,7 +520,8 @@ void GPUTracer::Launch( const uint32_t s, const uint32_t count, const bool anyHi
 	cl_mem* out = &sl.device[anyHit ? 2 : 1];
 	cl_event uploaded = nullptr, traced = nullptr;
 	clEnqueueWriteBuffer( upload, sl.device[0], CL_FALSE, 0, (size_t)n * sizeof( GPURay ), sl.rays, 0, 0, &uploaded );
-	if (filtered) q.kernel->SetArguments( q.nodes, q.tris, &sl.device[0], out, settings.filterData, firstRay );
+	if (q.layout == LAYOUT_BVH6_INTEL_HW) q.kernel->SetArguments( q.nodes, &sl.device[0], out, &rtGlobals, &rtStacks );
+	else if (filtered) q.kernel->SetArguments( q.nodes, q.tris, &sl.device[0], out, settings.filterData, firstRay );
 	else if (q.tris) q.kernel->SetArguments( q.nodes, q.tris, &sl.device[0], out ); else q.kernel->SetArguments( q.nodes, &sl.device[0], out );
 	q.kernel->Run( n, TINYBVH_OCL_GROUP, &uploaded, &traced );
 	const size_t bytes = anyHit ? (size_t)count : (size_t)count * sizeof( GPUHit );
