@@ -30,6 +30,14 @@ reference
 path.txt
 microbvh.h
 _stash
+tiny_bvh_custom.h
+tiny_bvh_gpu_nv.h
+testdata/dock
+testdata/head
+testdata/dock.blob
+tests/tiny_bvh_nvidia_hw_test.cpp
+pcg
+cache/hair*
 
 # User-specific files (MonoDevelop/Xamarin Studio)
 *.userprefs
