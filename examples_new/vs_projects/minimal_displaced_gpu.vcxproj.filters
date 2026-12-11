@@ -4,6 +4,9 @@
     <Filter Include="tinybvh">
       <UniqueIdentifier>{37330400-281e-4844-83b1-a407bc253308}</UniqueIdentifier>
     </Filter>
+    <Filter Include="kernels">
+      <UniqueIdentifier>{c3ef6787-8502-488f-ba5f-5e16c3392e82}</UniqueIdentifier>
+    </Filter>
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="..\minimal_displaced_gpu.cpp" />
@@ -30,5 +33,13 @@
     <ClInclude Include="..\..\tiny_bvh_x86_float.h">
       <Filter>tinybvh</Filter>
     </ClInclude>
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="..\..\kernels\traverse_displaced.cl">
+      <Filter>kernels</Filter>
+    </None>
+    <None Include="..\minimal_displaced_gpu.cl">
+      <Filter>kernels</Filter>
+    </None>
   </ItemGroup>
 </Project>

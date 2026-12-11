@@ -30,6 +30,10 @@
     <ClInclude Include="..\..\tiny_bvh_x86_double.h" />
     <ClInclude Include="..\..\tiny_bvh_x86_float.h" />
   </ItemGroup>
+  <ItemGroup>
+    <None Include="..\..\kernels\traverse_displaced.cl" />
+    <None Include="..\minimal_displaced_gpu.cl" />
+  </ItemGroup>
   <PropertyGroup Label="Globals">
     <VCProjectVersion>17.0</VCProjectVersion>
     <Keyword>Win32Proj</Keyword>
