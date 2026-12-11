@@ -1,6 +1,7 @@
 // BVH_Displaced traversal (tinybvh::BVH_Displaced), in float: a BVH over one prism per base triangle; per prism the
 // hull clip, the ray's path through it in the prism's coordinates, the min-max walk over the height map, and the march
-// over the micro-triangles near the path. A port of the class's CPU code, with the path in float instead of double.
+// over the micro-triangles near the path (a DDA on the path's chord, since albert-033). A port of the class's CPU
+// code, with the path in float instead of double.
 // Buffers, from the read-only accessors of BVH_Displaced:
 // - nodes: GetPrismBVH().bvhNode, 32 bytes per node (BVH::BVHNode: aabbMin, leftFirst; aabbMax, triCount).
 // - primIdx: GetPrismBVH().primIdx (base triangle indices).
@@ -17,9 +18,10 @@
 // at tmax and the triangle at ~0. disp_normal gives the micro-triangle's normal at a hit (BVH_Displaced::GetNormal).
 // Precision: the micro-triangle test uses the CPU's floats in the CPU's order. Built without -cl-fast-relaxed-math
 // and with -cl-fp32-correctly-rounded-divide-sqrt, a hit is the CPU's hit whenever the float path stays within the
-// march's margin (the face's eps) of the exact one; the march and the walk only decide which micro-triangles are
-// tested. The march finds each next grid line from the cell at the current point and the direction of travel,
-// so that float rounding near a corner of the grid cannot leave it on a wrong cell (albert-030).
+// march's margin of the exact one; the march and the walk only decide which micro-triangles are tested. The
+// march's margin has an empirical float slack (DISP_SLACK), checked against the tessellated surface (albert-033).
+// Options: -DDISP_POW2_MAPS when the height map's width and height are powers of two: masks instead of modulo in the
+// texel addressing (1.14-1.17x on r9700, same hits; a runtime test of the sizes cost more than it saved, albert-033).
 
 #pragma OPENCL FP_CONTRACT OFF
 
@@ -78,8 +80,12 @@ bool disp_degenerate( const DispMesh* m, const uint f ) { return as_uint( m->fac
 
 float disp_texel( const DispMesh* m, int x, int y )
 {
+#ifdef DISP_POW2_MAPS
+	x &= (int)m->mapW - 1, y &= (int)m->mapH - 1;
+#else
 	x %= (int)m->mapW; if (x < 0) x += (int)m->mapW;
 	y %= (int)m->mapH; if (y < 0) y += (int)m->mapH;
+#endif
 	return m->map[(uint)x + (uint)y * m->mapW];
 }
 float disp_height( const DispMesh* m, const float2 uv ) // bilinear, wrapping
@@ -108,7 +114,11 @@ void disp_range_rect( const DispMesh* m, const int x0, const int x1, const int y
 void disp_wrap_axis( const int a0, const int a1, const int size, int* s, int* e, int* count )
 {
 	if (a1 - a0 + 1 >= size) { s[0] = 0, e[0] = size - 1, * count = 1; return; }
+#ifdef DISP_POW2_MAPS
+	const int b0 = a0 & (size - 1);
+#else
 	int b0 = a0 % size; if (b0 < 0) b0 += size;
+#endif
 	const int b1 = b0 + (a1 - a0);
 	if (b1 < size) { s[0] = b0, e[0] = b1, * count = 1; return; }
 	s[0] = b0, e[0] = size - 1, s[1] = 0, e[1] = b1 - size, * count = 2;
@@ -157,7 +167,7 @@ float3 disp_micro_vertex( const DispMesh* m, const uint f, const uint i, const u
 // (i + 1, j), (i + 1, j + 1), (i, j + 1)
 void disp_micro_grid( const DispMesh* m, const uint id, uint* g )
 {
-	const uint i = (id >> 1) / m->n, j = (id >> 1) % m->n;
+	const uint i = (id >> 1) >> (31 - clz( m->n )), j = (id >> 1) & (m->n - 1); // n is a power of two
 	if (!(id & 1)) g[0] = i, g[1] = j, g[2] = i + 1, g[3] = j, g[4] = i, g[5] = j + 1;
 	else g[0] = i + 1, g[1] = j, g[2] = i + 1, g[3] = j + 1, g[4] = i, g[5] = j + 1;
 }
@@ -368,8 +378,46 @@ bool disp_clip( const DispMesh* m, const uint f, const float3 O, const float3 D,
 	return true;
 }
 
-// ---- the march: cut the path where it crosses a grid line b_k = i / n, and test every micro-triangle whose cell lies
-// within eps of each piece; done once a piece passes the nearest hit -------------------------------------------------------
+// ---- the chord march (BVH_Displaced::March, ruben-028, in float): over [ta, tb], b_k(tau) stays within
+// M_k h^2 / 8 of its chord, with M_k a bound on |b_k''| (disp_curve) and h the length of the stretch. The march
+// steps along the chord from grid line to grid line (a DDA, no root solves) and tests every micro-triangle whose
+// cell lies within that margin, plus the face's eps and a float slack, of each piece; done once a piece passes the
+// nearest hit. The slack is empirical (DISP_SLACK float ulps of the terms of b_k = B_k / A), checked against the
+// tessellated surface, not proven.
+#ifndef DISP_SLACK
+#define DISP_SLACK 16.0f
+#endif
+void disp_qrange( const DispQuad a, const float p, const float q, float* lo, float* hi ) // a quadratic's range over [p, q]
+{
+	const float ap = disp_q( a, p ), aq = disp_q( a, q );
+	*lo = disp_min( ap, aq ), * hi = disp_max( ap, aq );
+	if (a.c2 != 0)
+	{
+		const float s = -a.c1 / (2 * a.c2);
+		if (s > p && s < q) { const float as = disp_q( a, s ); *lo = disp_min( *lo, as ), * hi = disp_max( *hi, as ); }
+	}
+}
+// Bounds on |b_k''| over [p, q], from (B / A)'' = B'' / A - (2 B' A' + B A'') / A^2 + 2 B A'^2 / A^3 in interval
+// arithmetic (BVH_Displaced::Path::Bounds); DISP_BIG where A may vanish.
+void disp_curve( const DispPath* path, const float p, const float q, float* cb )
+{
+	const DispQuad A = path->A;
+	float alo, ahi;
+	disp_qrange( A, p, q, &alo, &ahi );
+	const float amin = alo > 0 ? alo : (ahi < 0 ? -ahi : 0);
+	if (!(amin > 0)) { cb[0] = cb[1] = cb[2] = DISP_BIG; return; }
+	const float ia = 1 / amin, A2 = 2 * fabs( A.c2 ), A1 = disp_max( fabs( A.c1 + 2 * A.c2 * p ), fabs( A.c1 + 2 * A.c2 * q ) );
+	for (int k = 0; k < 3; k++)
+	{
+		const DispQuad B = path->B[k];
+		float plo, phi;
+		disp_qrange( B, p, q, &plo, &phi );
+		const float Pm = disp_max( fabs( plo ), fabs( phi ) ), P2 = 2 * fabs( B.c2 );
+		const float P1 = disp_max( fabs( B.c1 + 2 * B.c2 * p ), fabs( B.c1 + 2 * B.c2 * q ) );
+		cb[k] = disp_min( ia * (P2 + ia * (2 * P1 * A1 + Pm * A2 + 2 * Pm * A1 * A1 * ia)) * (1 + 1e-5f) + 1e-30f, DISP_BIG );
+	}
+}
+float disp_qabs( const DispQuad q, const float t ) { return fabs( q.c0 ) + fabs( t ) * (fabs( q.c1 ) + fabs( t ) * fabs( q.c2 )); }
 bool disp_march( const DispMesh* m, const uint f, const float3 O, const float3 D, const DispPath* path, const float ta, const float tb, const bool anyHit, float4* hit )
 {
 	const uint n = m->n;
@@ -384,17 +432,49 @@ bool disp_march( const DispMesh* m, const uint f, const float3 O, const float3 D
 		}
 		return found;
 	}
-	const float eps = m->faces[f * DISP_FACE_FLOATS + 2], dn = (float)n, h = 1.0f / dn;
-	float tau = ta - path->t0, tauEnd = tb - path->t0;
-	const float step = DISP_STEP * (fabs( tau ) + fabs( tauEnd )) + DISP_TINY;
-	uint recent[8], recentCount = 0, recentHead = 0; // the last tested micro-triangles: pieces overlap
-	const int maxSteps = 16 * (int)n + 64; // a safety net; past it, one last piece covers the rest
-	for (int s = 0; ; s++)
+	const float eps = m->faces[f * DISP_FACE_FLOATS + 2], dn = (float)n, in = 1.0f / dn;
+	const float tau0 = ta - path->t0, tau1 = tb - path->t0, h = tau1 - tau0;
+	float tauEnd = tau1;
+	// per family k: the chord's value at tau0 and its slope per unit tau, the margin, the strip mk (b_k in
+	// [mk / n, (mk + 1) / n)) the chord is in, and where the chord leaves the strip (carried: recomputing it per
+	// step saved no registers on gfx1201, albert-033)
+	float ba[3], sl[3], mar[3];
+	int mk[3];
+	float next[3], isl[3];
 	{
-		float tNext = tauEnd;
-		if (s < maxSteps) for (int k = 0; k < 3; k++) tNext = disp_next_line( path, path->B[k], h, tau, tau + step, tNext );
+		float cb[3];
+		disp_curve( path, tau0, tau1, cb );
+		const float A0 = disp_q( path->A, tau0 ), A1 = disp_q( path->A, tau1 ), ih = h > 0 ? 1 / h : 0;
+		const float a0 = disp_qabs( path->A, tau0 ), a1 = disp_qabs( path->A, tau1 );
+		for (int k = 0; k < 3; k++)
+		{
+			const float b0 = disp_q( path->B[k], tau0 ) / A0, b1 = disp_q( path->B[k], tau1 ) / A1, db = b1 - b0;
+			// float error of b = B / A: a few ulps of B's terms and of A's terms times |b|, over |A|
+			const float slack = DISP_SLACK * FLT_EPSILON * disp_max( (disp_qabs( path->B[k], tau0 ) + a0 * fabs( b0 )) / fabs( A0 ),
+				(disp_qabs( path->B[k], tau1 ) + a1 * fabs( b1 )) / fabs( A1 ) );
+			ba[k] = b0, sl[k] = db * ih;
+			mar[k] = disp_min( cb[k] * h * h * 0.125f, DISP_BIG ) + eps + slack + 1e-12f;
+			mk[k] = (int)floor( disp_min( disp_max( b0, -2.0f ), 3.0f ) * dn );
+			isl[k] = db != 0 ? h / db : 0;
+			next[k] = sl[k] != 0 ? tau0 + ((float)(mk[k] + (sl[k] > 0 ? 1 : 0)) * in - b0) * isl[k] : DISP_BIG;
+		}
+	}
+	float tau = tau0;
+	uint recent[8], recentCount = 0, recentHead = 0; // the last tested micro-triangles: pieces overlap
+	const int maxSteps = 6 * (int)n + 64; // a safety net; past it, one last piece covers the rest
+	for (int step = 0; ; step++)
+	{
+		int kx = next[0] <= next[1] ? 0 : 1;
+		if (next[2] < next[kx]) kx = 2;
+		const bool last = step >= maxSteps || next[kx] >= tauEnd;
+		const float tNext = last ? tauEnd : disp_max( tau, next[kx] );
+		// every cell within the margin of the chord over [tau, tNext]
 		float lo[3], hi[3];
-		for (int k = 0; k < 3; k++) disp_range_of( path, path->B[k], tau, tNext, &lo[k], &hi[k] ), lo[k] -= eps, hi[k] += eps;
+		for (int k = 0; k < 3; k++)
+		{
+			const float ca = ba[k] + sl[k] * (tau - tau0), cc = ba[k] + sl[k] * (tNext - tau0);
+			lo[k] = disp_max( disp_min( ca, cc ) - mar[k], -2.0f ), hi[k] = disp_min( disp_max( ca, cc ) + mar[k], 3.0f );
+		}
 		const int i0 = max( 0, (int)floor( lo[1] * dn ) ), i1 = min( (int)n - 1, (int)floor( hi[1] * dn ) );
 		const int j0 = max( 0, (int)floor( lo[2] * dn ) ), j1 = min( (int)n - 1, (int)floor( hi[2] * dn ) );
 		const float l0 = lo[0] * dn, h0 = hi[0] * dn;
@@ -409,9 +489,11 @@ bool disp_march( const DispMesh* m, const uint f, const float3 O, const float3 D
 			recent[recentHead++ & 7] = id, recentCount = min( recentCount + 1, 8u );
 			if (disp_test_micro( m, f, id, O, D, hit )) { found = true; if (anyHit) return true; }
 		}
+		// done once the piece passes the nearest hit: every triangle that could be hit earlier is tested
 		if (found) tauEnd = disp_min( tauEnd, hit->x - path->t0 );
-		if (tNext >= tauEnd) break;
-		tau = tNext;
+		if (last || tNext >= tauEnd) break;
+		mk[kx] += sl[kx] > 0 ? 1 : -1, tau = tNext;
+		next[kx] = tau0 + ((float)(mk[kx] + (sl[kx] > 0 ? 1 : 0)) * in - ba[kx]) * isl[kx];
 	}
 	return found;
 }
