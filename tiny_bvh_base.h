@@ -2364,8 +2364,37 @@ public:
 	// Unit geometric normal of the micro-triangle at the hit (after Intersect), turned to face the ray.
 	bvhvec3 GetNormal( const Ray& ray ) const;
 	uint64_t Bytes() const; // memory held: base mesh copy, per-face data, height map and mipmap, prism BVH
+	// Per base triangle data, 88 bytes. A prism (degenerate == 0): the surface lies where the scaled normals
+	// S_k = N_g + (N_k - (N_k . N_g) N_g) / max( N_k . N_g, creaseCos ) put it at offsets d in [dlo, dhi] from the
+	// base triangle; lo[k] and hi[k] are corner k at dlo and at dhi, after pushing the corners P_k and the S_k
+	// away from their means by 3 e (P_k - mean), e = 1.5 eps + 1e-6 (the clip shape). eps bounds, in barycentric
+	// coordinates, how far the computed path through the prism may be from the exact one; the march tests every
+	// micro-cell within eps of it. Degenerate (1): dlo, dhi are the height range (after heightScale and
+	// heightOffset), eps = 0, lo[0] and lo[1] the min and max of a box that holds the surface, the rest zero;
+	// traversal tests all micro-triangles of such a face.
+	struct Face { float dlo, dhi, eps; uint32_t degenerate; bvhvec3 lo[3], hi[3]; };
+	// Read-only access for GPU traversal; the layout may change between versions. Corner arrays hold 3 entries per
+	// base triangle in index order (corner c = 3 f + k): position, unit normal N_k, texture coordinates, and the
+	// scale 1 / c_k, so the micro-vertex direction is N_k * scale. The prism BVH is a plain BVH over one box per
+	// base triangle; its primitive indices are base triangles. The height map holds MapFloats() floats: level 0 is
+	// the MapWidth() x MapHeight() texels as given to Build (row 0 at v = 0, before heightScale and heightOffset);
+	// level L in 1 .. MipLevels() - 1 starts at MipOffset( L ) and holds MipWidth( L ) x MipHeight( L ) (lo, hi)
+	// pairs, each over 2^L x 2^L texels (sizes round up, the last level is 1 x 1).
+	const BVH& GetPrismBVH() const { return prisms; }
+	const Face* GetFaces() const { return faceData; }
+	const bvhvec3* GetCornerPositions() const { return cornerP; }
+	const bvhvec3* GetCornerNormals() const { return cornerN; }
+	const bvhvec2* GetCornerUVs() const { return cornerUV; }
+	const float* GetCornerScales() const { return cornerScale; }
+	const float* GetHeightMap() const { return mapData; }
+	uint32_t MapWidth() const { return mapW; }
+	uint32_t MapHeight() const { return mapH; }
+	uint32_t MapFloats() const { return mipLevels > 1 ? mipOffset[mipLevels - 1] + 2 * mipW[mipLevels - 1] * mipH[mipLevels - 1] : mapW * mapH; }
+	uint32_t MipLevels() const { return mipLevels; }
+	uint32_t MipOffset( const uint32_t L ) const { return mipOffset[L]; } // L < MipLevels(), in floats
+	uint32_t MipWidth( const uint32_t L ) const { return mipW[L]; }
+	uint32_t MipHeight( const uint32_t L ) const { return mipH[L]; }
 private:
-	struct Face { float dlo, dhi, eps; uint32_t degenerate; bvhvec3 lo[3], hi[3]; }; // degenerate: box in lo[0], lo[1]
 	struct Path; // the ray's path through a prism, in double precision
 	float Texel( int32_t x, int32_t y ) const;
 	float Height( const bvhvec2& uv ) const;
