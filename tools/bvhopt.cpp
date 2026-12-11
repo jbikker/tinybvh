@@ -275,7 +275,7 @@ private:
 	uint32_t KeepDepth( State& st, const char* after );
 	void OptExExplode( const Ref* refBox, State& st );
 	bool OptExTreelet( const uint32_t nodeIdx, const uint32_t maxL, State& st, float T );
-	bool OptExTreeletAgglom( const uint32_t nodeIdx, const uint32_t maxL, State& st, float T );
+	bool OptExTreeletAgglom( const uint32_t nodeIdx, const uint32_t maxL, State& st );
 	void OptExTreeletSweep( const Settings& s, State& st, float T0 );
 	void OptExRebuildSubtrees( const Settings& s, State& st, float T0 );
 	void OptExUnsplit( State& st );
@@ -733,7 +733,14 @@ bool Optimizer::OptExTreelet( const uint32_t nodeIdx, const uint32_t maxL, State
 // clusters whose union has the smallest effective area, until one is left. The merge list is
 // built first and written back only if it beats the topology that is already there, so a
 // treelet the clustering cannot improve is left exactly as it was.
-bool Optimizer::OptExTreeletAgglom( const uint32_t nodeIdx, const uint32_t maxL, State& st, float T )
+//
+// That holds at every temperature: the sweep anneals, the clustering does not. It used to take
+// the sweep's temperature, and annealed, it replaced a treelet the DP had just optimized with
+// a greedy one that was worse nearly every time it replaced one at all (on the bunny, 80 of 84
+// in a round's first sweep; on Dragon, 86% over a run). The temperature is a fraction of the
+// root's area, so on a large mesh the whole cost of a treelet sits far below it and every
+// clustering passed: that is why Dragon's hq rungs lost to their fast rungs (don-027).
+bool Optimizer::OptExTreeletAgglom( const uint32_t nodeIdx, const uint32_t maxL, State& st )
 {
 	Node& root = b.bvhNode[nodeIdx];
 	if (root.isLeaf()) return false;
@@ -798,7 +805,7 @@ bool Optimizer::OptExTreeletAgglom( const uint32_t nodeIdx, const uint32_t maxL,
 	const uint32_t newHeight = mg[merges - 1].height;
 	if (st.depth[nodeIdx] + newHeight > s.maxDepth && newHeight > st.height[nodeIdx]) return false;
 	uint32_t aseed = st.seed + nodeIdx * 2654435761u + 13u;
-	if (!AnnealAccept( mg[merges - 1].cost, st.subCost[nodeIdx], T, aseed )) return false;
+	if (!AnnealAccept( mg[merges - 1].cost, st.subCost[nodeIdx], 0.0f, aseed )) return false; // cold: see above
 	// Write back. Merge m takes slot interior[L-2-m], so the last merge lands in nodeIdx and a
 	// merge's children, being earlier merges, always sit at higher interior indices than it does.
 	const uint32_t rootParent = b.bvhNode[nodeIdx].parent;
@@ -1121,7 +1128,7 @@ void Optimizer::OptExTreeletSweep( const Settings& s, State& st, float T0 )
 		if (agglom > large && st.refCount[n] >= agglom * 4 && !b.bvhNode[n].isLeaf())
 		{
 			tried++;
-			if (OptExTreeletAgglom( n, agglom, st, T )) won++;
+			if (OptExTreeletAgglom( n, agglom, st )) won++; // always cold: see OptExTreeletAgglom
 		}
 	}
 	if (s.verbose && tried) printf( "  agglomerative treelets: %u of %u nodes restructured\n", won, tried ), fflush( stdout );
