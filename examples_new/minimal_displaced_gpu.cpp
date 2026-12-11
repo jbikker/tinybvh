@@ -113,7 +113,10 @@ static void InitGPU()
 	const std::string text = source.str();
 	const char* src = text.c_str();
 	cl_program program = clCreateProgramWithSource( tinyocl::Kernel::GetContext(), 1, &src, 0, 0 );
-	if (clBuildProgram( program, 0, 0, "-cl-fp32-correctly-rounded-divide-sqrt", 0, 0 ) != CL_SUCCESS) // on an error, print the log and stop
+	// A height map whose sizes are powers of two can use masks instead of modulo (DISP_POW2_MAPS, faster).
+	const bool pow2 = (mapWidth & (mapWidth - 1)) == 0 && (mapHeight & (mapHeight - 1)) == 0;
+	const char* options = pow2 ? "-cl-fp32-correctly-rounded-divide-sqrt -DDISP_POW2_MAPS" : "-cl-fp32-correctly-rounded-divide-sqrt";
+	if (clBuildProgram( program, 0, 0, options, 0, 0 ) != CL_SUCCESS) // on an error, print the log and stop
 	{
 		static char log[16384];
 		clGetProgramBuildInfo( program, tinyocl::Kernel::GetDevice(), CL_PROGRAM_BUILD_LOG, sizeof( log ), log, 0 );
