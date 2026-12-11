@@ -96,7 +96,7 @@ void UpdateCamera( float delta_time_s, fenster& f )
 	if (f.keys[17]) view = tinybvh_normalize( view + up * -0.1f * spd );
 	if (f.keys[18]) view = tinybvh_normalize( view + up * 0.1f * spd );
 	// recalculate right, up
-	right = tinybvh_normalize( tinybvh_cross( bvhvec3( 0, 1, 0 ), view ) ), up = 0.8f * tinybvh_cross( view, right );
+	right = tinybvh_normalize( tinybvh_cross( view, bvhvec3( 0, 1, 0 ) ) ), up = 0.8f * tinybvh_cross( right, view );
 	bvhvec3 center = eye + 1.2f * view;
 	p1 = center - right + up, p2 = center + right + up, p3 = center - right - up;
 }

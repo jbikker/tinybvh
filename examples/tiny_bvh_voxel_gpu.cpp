@@ -324,8 +324,8 @@ static const bvhvec3 view = tinybvh_normalize( bvhvec3( 1, -0.25f, 0.02f ) );
 
 static void PrimaryRays( std::vector<PackedRay>& rays )
 {
-	const bvhvec3 right = tinybvh_normalize( tinybvh_cross( bvhvec3( 0, 1, 0 ), view ) );
-	const bvhvec3 up = (float)SCRHEIGHT / SCRWIDTH * tinybvh_cross( view, right );
+	const bvhvec3 right = tinybvh_normalize( tinybvh_cross( view, bvhvec3( 0, 1, 0 ) ) );
+	const bvhvec3 up = (float)SCRHEIGHT / SCRWIDTH * tinybvh_cross( right, view );
 	const bvhvec3 C = eye + 1.0f * view, p1 = C - right + up, p2 = C + right + up, p3 = C - right - up;
 	rays.resize( SCRWIDTH * SCRHEIGHT );
 	for (int y = 0; y < SCRHEIGHT; y++) for (int x = 0; x < SCRWIDTH; x++)

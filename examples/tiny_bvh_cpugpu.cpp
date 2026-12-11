@@ -152,7 +152,7 @@ static std::vector<uint32_t> gpuPixels( PIXELS );
 static bvhvec3 eye( -14, 8, 40 ), view = tinybvh_normalize( bvhvec3( 14, -2.5f, -40 ) ), p0, p1, p2;
 static void SetView()
 {
-	const bvhvec3 right = tinybvh_normalize( tinybvh_cross( bvhvec3( 0, 1, 0 ), view ) ), up = (float)H / W * tinybvh_cross( view, right );
+	const bvhvec3 right = tinybvh_normalize( tinybvh_cross( view, bvhvec3( 0, 1, 0 ) ) ), up = (float)H / W * tinybvh_cross( right, view );
 	const bvhvec3 C = eye + 1.2f * view;
 	p0 = C - right + up, p1 = C + right + up, p2 = C - right - up;
 }
@@ -717,7 +717,7 @@ void Init()
 // Keyboard handling
 static bool UpdateCamera( const float dt, fenster& f )
 {
-	const bvhvec3 right = tinybvh_normalize( tinybvh_cross( bvhvec3( 0, 1, 0 ), view ) ), up = 0.8f * tinybvh_cross( view, right );
+	const bvhvec3 right = tinybvh_normalize( tinybvh_cross( view, bvhvec3( 0, 1, 0 ) ) ), up = 0.8f * tinybvh_cross( right, view );
 	const float spd = 10.0f * dt;
 	bool moved = false;
 	if (f.keys['A'] || f.keys['D']) eye += right * (f.keys['D'] ? spd : -spd), moved = true;

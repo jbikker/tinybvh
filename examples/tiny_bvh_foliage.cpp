@@ -41,7 +41,7 @@ void UpdateCamera( float delta_time_s, fenster& f )
 {
 	bvhvec3 right, up;
 #if 1
-	right = tinybvh_normalize( tinybvh_cross( bvhvec3( 0, 1, 0 ), view ) ), up = 0.8f * tinybvh_cross( view, right );
+	right = tinybvh_normalize( tinybvh_cross( view, bvhvec3( 0, 1, 0 ) ) ), up = 0.8f * tinybvh_cross( right, view );
 	float moved = 0, spd = 10.0f * delta_time_s;
 	if (f.keys['A'] || f.keys['D']) eye += right * (f.keys['D'] ? spd : -spd), moved = 1;
 	if (f.keys['W'] || f.keys['S']) eye += view * (f.keys['W'] ? spd : -spd), moved = 1;
@@ -58,7 +58,7 @@ void UpdateCamera( float delta_time_s, fenster& f )
 	bvhvec3 P( 3, 4, 0 );
 	view = tinybvh_normalize( bvhvec3( P - eye ) );
 #endif
-	right = tinybvh_normalize( tinybvh_cross( bvhvec3( 0, 1, 0 ), view ) ), up = 0.8f * tinybvh_cross( view, right );
+	right = tinybvh_normalize( tinybvh_cross( view, bvhvec3( 0, 1, 0 ) ) ), up = 0.8f * tinybvh_cross( right, view );
 	bvhvec3 C = eye + 1.2f * view;
 	p1 = C - right + up, p2 = C + right + up, p3 = C - right - up;
 }

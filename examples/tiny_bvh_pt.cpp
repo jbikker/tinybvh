@@ -107,7 +107,7 @@ void Init()
 // Keyboard handling
 bool UpdateCamera( float delta_time_s, fenster& f )
 {
-	bvhvec3 right = tinybvh_normalize( tinybvh_cross( bvhvec3( 0, 1, 0 ), view ) ), up = 0.8f * tinybvh_cross( view, right );
+	bvhvec3 right = tinybvh_normalize( tinybvh_cross( view, bvhvec3( 0, 1, 0 ) ) ), up = 0.8f * tinybvh_cross( right, view );
 	// get camera controls.
 	bool moved = false;
 	if (f.keys['A']) eye += right * -1.0f * delta_time_s * 10, moved = true;
@@ -121,7 +121,7 @@ bool UpdateCamera( float delta_time_s, fenster& f )
 	if (f.keys[17]) view = tinybvh_normalize( view + up * -1.0f * delta_time_s ), moved = true;
 	if (f.keys[18]) view = tinybvh_normalize( view + up * delta_time_s ), moved = true;
 	// recalculate right, up
-	right = tinybvh_normalize( tinybvh_cross( bvhvec3( 0, 1, 0 ), view ) ), up = 0.8f * tinybvh_cross( view, right );
+	right = tinybvh_normalize( tinybvh_cross( view, bvhvec3( 0, 1, 0 ) ) ), up = 0.8f * tinybvh_cross( right, view );
 	bvhvec3 C = eye + 1.2f * view;
 	p1 = C - right + up, p2 = C + right + up, p3 = C - right - up;
 	return moved;

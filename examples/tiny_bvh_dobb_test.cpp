@@ -99,8 +99,8 @@ struct camera {
 		eye = _eye; view = tinybvh_normalize(_view);
 
 		// Update camera vector once
-		bvhvec3 right = tinybvh_normalize(tinybvh_cross(bvhvec3(0, 1, 0), view));
-		bvhvec3 up = 0.8f * tinybvh_cross(view, right);
+		bvhvec3 right = tinybvh_normalize(tinybvh_cross(view, bvhvec3(0, 1, 0)));
+		bvhvec3 up = 0.8f * tinybvh_cross(right, view);
 		bvhvec3 C = eye + 1.2f * view;
 		p1 = C - right + up;   // top-left
 		p2 = C + right + up;   // top-right

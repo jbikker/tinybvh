@@ -50,8 +50,8 @@ int main()
 
 	// trace 120x50 primary rays
 	bvhvec3 eye( -3.5f, -1.5f, -6 ), view = tinybvh_normalize( bvhvec3( 3, 1.5f, 5 ) );
-	bvhvec3 right = tinybvh_normalize( tinybvh_cross( bvhvec3( 0, 1, 0 ), view ) );
-	bvhvec3 up = 0.8f * tinybvh_cross( view, right ), C = eye + 2 * view;
+	bvhvec3 right = tinybvh_normalize( tinybvh_cross( view, bvhvec3( 0, 1, 0 ) ) );
+	bvhvec3 up = 0.8f * tinybvh_cross( right, view ), C = eye + 2 * view;
 	bvhvec3 p1 = C - right + up, p2 = C + right + up, p3 = C - right - up;
 	char line[122];
 	float sum;

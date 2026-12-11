@@ -31,7 +31,7 @@ int main( int argc, char** argv )
 	// primary rays for a pinhole camera
 	const int W = 800, H = 480;
 	const bvhvec3 eye( -15.24f, 21.5f, 2.54f ), view = tinybvh_normalize( bvhvec3( 0.826f, -0.438f, -0.356f ) );
-	const bvhvec3 right = tinybvh_normalize( tinybvh_cross( bvhvec3( 0, 1, 0 ), view ) ), up = 0.6f * tinybvh_cross( view, right );
+	const bvhvec3 right = tinybvh_normalize( tinybvh_cross( view, bvhvec3( 0, 1, 0 ) ) ), up = 0.6f * tinybvh_cross( right, view );
 	std::vector<Ray> rays( W * H );
 	for (int y = 0; y < H; y++) for (int x = 0; x < W; x++)
 		rays[x + y * W] = Ray( eye, tinybvh_normalize( view + right * (2.0f * x / W - 1) - up * (2.0f * y / H - 1) ) );

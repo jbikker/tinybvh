@@ -417,8 +417,8 @@ int main()
 		tinybvh_normalize( bvhvec3( 0.9427, 0.0292, -0.3324 ) ),
 		tinybvh_normalize( bvhvec3( -0.9886, 0.0507, -0.1419 ) )
 	}, fwd = views[0];
-	bvhvec3 right = tinybvh_normalize( tinybvh_cross( bvhvec3( 0, 1, 0 ), fwd ) );
-	bvhvec3 up = 0.8f * tinybvh_cross( fwd, right ), C = eye + 2 * fwd;
+	bvhvec3 right = tinybvh_normalize( tinybvh_cross( fwd, bvhvec3( 0, 1, 0 ) ) );
+	bvhvec3 up = 0.8f * tinybvh_cross( right, fwd ), C = eye + 2 * fwd;
 	bvhvec3 p1 = C - right + up, p2 = C + right + up, p3 = C - right - up;
 
 	// generate primary rays in a cacheline-aligned buffer - and, for data locality:
