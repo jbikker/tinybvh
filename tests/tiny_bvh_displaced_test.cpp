@@ -407,6 +407,49 @@ static void TestAccessors( const char* name, const Mesh& m, const std::vector<fl
 		for (uint32_t i = 0; i < triCount; i++) bvhOk &= seen[i] == 1;
 	}
 	Check( bvhOk, "prism BVH: each base triangle once" );
+	// the 4-wide tree: 112-byte nodes, 8-byte patches in leaf order; every leaf reference in range, every patch in
+	// exactly one leaf, every base triangle in exactly one patch (whole face: i0 = j0 = 0, sizeLog2 = Level()),
+	// every leaf box holding its faces' boxes (the faces' corner boxes from GetFaces)
+	static_assert( sizeof( BVH_Displaced::Node ) == 112 && sizeof( BVH_Displaced::Patch ) == 8, "Node and Patch layout" );
+	bool wideOk = d.GetNodes() && d.GetPatches() && d.NodeCount() >= 1 && d.PatchCount() == triCount;
+	if (wideOk)
+	{
+		std::vector<uint32_t> inLeaf( d.PatchCount(), 0 ), faceSeen( triCount, 0 ), nodeSeen( d.NodeCount(), 0 );
+		std::vector<uint32_t> todo = { 0 };
+		nodeSeen[0] = 1;
+		while (!todo.empty() && wideOk)
+		{
+			const BVH_Displaced::Node& n = d.GetNodes()[todo.back()];
+			todo.pop_back();
+			for (int k = 0; k < 4; k++)
+			{
+				const uint32_t c = n.child[k];
+				if (c == 0) { wideOk &= n.xmin[k] == 1e30f; continue; }
+				if (!(c >> 31)) { wideOk &= c < d.NodeCount() && nodeSeen[c]++ == 0; if (wideOk) todo.push_back( c ); continue; }
+				const uint32_t first = c & ((1u << 27) - 1), count = ((c >> 27) & 15) + 1;
+				wideOk &= first + count <= d.PatchCount();
+				for (uint32_t p = first; wideOk && p < first + count; p++)
+				{
+					const BVH_Displaced::Patch& pt = d.GetPatches()[p];
+					inLeaf[p]++;
+					wideOk &= pt.face < triCount && pt.ij == (d.Level() << 24);
+					if (!wideOk) break;
+					faceSeen[pt.face]++;
+					const BVH_Displaced::Face& fd = d.GetFaces()[pt.face];
+					const int np = fd.degenerate ? 2 : 3; // the clip corners, or for a degenerate face its box min and max
+					for (int q = 0; q < np; q++)
+					{
+						const bvhvec3 a = fd.lo[q], b = fd.degenerate ? fd.lo[q] : fd.hi[q];
+						wideOk &= a.x >= n.xmin[k] && a.y >= n.ymin[k] && a.z >= n.zmin[k] && a.x <= n.xmax[k] && a.y <= n.ymax[k] && a.z <= n.zmax[k];
+						wideOk &= b.x >= n.xmin[k] && b.y >= n.ymin[k] && b.z >= n.zmin[k] && b.x <= n.xmax[k] && b.y <= n.ymax[k] && b.z <= n.zmax[k];
+					}
+				}
+			}
+		}
+		for (uint32_t p = 0; wideOk && p < d.PatchCount(); p++) wideOk = inLeaf[p] == 1;
+		for (uint32_t f = 0; wideOk && f < triCount; f++) wideOk = faceSeen[f] == 1;
+	}
+	Check( wideOk, "4-wide tree: nodes, leaf references, one patch per face, boxes" );
 	// height map: level 0 is the input; levels 1.. halve, round up, end at 1 x 1; (lo, hi) bound the texels below
 	bool mapOk = d.GetHeightMap() && d.MapWidth() == w && d.MapHeight() == h && d.MipLevels() >= 1 && d.MipOffset( 0 ) == 0;
 	for (uint32_t i = 0; mapOk && i < w * h; i++) mapOk = d.GetHeightMap()[i] == map[i];
@@ -431,6 +474,7 @@ static void TestAccessors( const char* name, const Mesh& m, const std::vector<fl
 	const float* heights = d.GetHeightMap();
 	BVH_Displaced moved( std::move( d ) );
 	Check( moved.GetHeightMap() == heights && d.GetHeightMap() == 0 && d.GetFaces() == 0 && d.GetHulls() == 0 && moved.GetHulls() != 0 && moved.GetPrismBVH().triCount == triCount, "accessors after a move" );
+	Check( d.GetNodes() == 0 && d.GetPatches() == 0 && moved.GetNodes() != 0 && moved.PatchCount() == triCount, "4-wide tree after a move" );
 }
 
 int main()
