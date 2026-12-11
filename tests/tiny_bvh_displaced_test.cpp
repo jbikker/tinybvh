@@ -7,9 +7,11 @@
 #include "tiny_bvh.h"
 #include <cstdio>
 #include <cstdint>
+#include <cstddef>
 #include <cmath>
 #include <vector>
 #include <utility>
+#include <algorithm>
 
 using namespace tinybvh;
 
@@ -122,18 +124,90 @@ struct Reference
 		}
 		bvh.Build( tris.data(), (uint32_t)face.size() );
 	}
-	float Brute( const Ray& ray ) const // nearest t over every micro-triangle, with the BVH's own triangle test
+	Ray BruteHit( const Ray& ray ) const // nearest hit over every micro-triangle, with the BVH's own triangle test
 	{
 		struct Tester : BVH { using BVH::TriHit; } tester;
 		Ray r = ray;
 		for (size_t i = 0; i < face.size(); i++)
 		{
 			float t, u, v;
-			if (tester.TriHit( r, tris[i * 3], tris[i * 3 + 1], tris[i * 3 + 2], t, u, v )) r.hit.t = t;
+			if (tester.TriHit( r, tris[i * 3], tris[i * 3 + 1], tris[i * 3 + 2], t, u, v )) r.hit.t = t, r.hit.u = u, r.hit.v = v, r.hit.prim = (uint32_t)i;
 		}
-		return r.hit.t;
+		return r;
+	}
+	float Brute( const Ray& ray ) const { return BruteHit( ray ).hit.t; }
+	bvhvec3 Normal( const uint32_t i ) const
+	{
+		const bvhvec3 a = tinybvh_xyz( tris[i * 3] ), b = tinybvh_xyz( tris[i * 3 + 1] ), c = tinybvh_xyz( tris[i * 3 + 2] );
+		return tinybvh_normalize( tinybvh_cross( b - a, c - a ) );
 	}
 };
+
+// The error budget (board/plans/displacement-cpu.md and displacement-gpu.md), against the tessellated surface: the
+// reference hit is the reference BVH's, or brute force over every micro-triangle where the two disagree (the BVH
+// misses some hits exactly on an edge). A flip is a ray where one side hits and the other misses, or where both hit
+// but different surfaces (|dt| / t > 1e-4): a real miss (the reference hit is not found) or a false hit. Each flip
+// is placed at an edge (within 1e-3 micro-cell of a micro-edge, in barycentric units of the micro-triangle), at a
+// silhouette (|cos| < 0.05 between the ray and the micro-triangle) or inside. Limits: flips and occlusion flips at
+// most 1 per 10,000 random rays (rays aimed exactly at micro-edges and vertices flip at edges by design, since the
+// triangle test is not watertight: they only must not flip inside); no real miss inside; |dt| / t at most 1e-5 at
+// p99.9 where both hit the same surface.
+struct Budget
+{
+	uint32_t rays = 0, exact = 0, misses = 0, falseHits = 0, atEdge = 0, atSilhouette = 0, inside = 0, insideMisses = 0;
+	uint32_t randomRays = 0, randomFlips = 0, occRays = 0, occFlips = 0;
+	std::vector<float> dt;
+	void Flip( const bool realMiss, const float edge, const float cosine, const bool aimed )
+	{
+		(realMiss ? misses : falseHits)++, randomFlips += !aimed;
+		if (edge < 1e-3f) atEdge++; else if (fabsf( cosine ) < 0.05f) atSilhouette++; else inside++, insideMisses += realMiss;
+	}
+	float Quantile( const double q ) { if (dt.empty()) return 0; std::sort( dt.begin(), dt.end() ); return dt[(size_t)(q * (dt.size() - 1))]; }
+	bool Pass() { return randomFlips * 10000ull <= randomRays && occFlips * 10000ull <= occRays && inside == 0 && insideMisses == 0 && Quantile( 0.999 ) <= 1e-5f; }
+	void Print( const char* label )
+	{
+		printf( "  budget %s: %u rays, %u exact; flips %u (%u of %u random rays; %u real misses, %u false hits; %u at an edge, %u at a silhouette, %u inside); "
+			"t error p99.9 %.2e, max %.2e; occlusion flips %u of %u random rays\n", label, rays, exact, misses + falseHits, randomFlips, randomRays, misses,
+			falseHits, atEdge, atSilhouette, inside, Quantile( 0.999 ), Quantile( 1.0 ), occFlips, occRays );
+	}
+};
+
+// true when this build fuses a product and a sum in separate statements into one multiply-add (one rounding)
+static bool ContractsAcrossStatements()
+{
+	volatile float va = 1.0f + 0x1p-23f, vc = 1.0f + 0x1p-22f;
+	const float a = va, c = vc;
+	const float p = a * a;
+	const float r = p - c;
+	return r != 0;
+}
+
+// distance of a base-barycentric point to the nearest micro-edge, in micro-cells (edges: i, j and i + j integer)
+static float EdgeDistance( const float b1, const float b2, const uint32_t n )
+{
+	const float x = b1 * n, y = b2 * n, s = x + y;
+	const float fx = x - floorf( x ), fy = y - floorf( y ), fs = s - floorf( s );
+	return tinybvh_min( tinybvh_min( tinybvh_min( fx, 1 - fx ), tinybvh_min( fy, 1 - fy ) ), tinybvh_min( fs, 1 - fs ) );
+}
+
+// Classify one ray of the displaced object against the reference; shadow segments of a random length on the same ray.
+static void Classify( Budget& bg, const BVH_Displaced& d, const Reference& ref, const Ray& r0, const float segment, const bool aimed )
+{
+	Ray a = r0, b = r0;
+	d.Intersect( a ), ref.bvh.Intersect( b );
+	if (a.hit.t != b.hit.t) b = ref.BruteHit( r0 );
+	bg.rays++, bg.randomRays += !aimed;
+	const bool ah = a.hit.t < 1e30f, bh = b.hit.t < 1e30f;
+	const float rel = ah && bh ? fabsf( a.hit.t - b.hit.t ) / b.hit.t : 0;
+	if (a.hit.t == b.hit.t) bg.exact++;
+	if (ah && bh && rel <= 1e-4f) bg.dt.push_back( rel );
+	else if (bh && (!ah || a.hit.t > b.hit.t)) // the reference hit is not found
+		bg.Flip( true, tinybvh_min( tinybvh_min( b.hit.u, b.hit.v ), 1 - b.hit.u - b.hit.v ), tinybvh_dot( ref.Normal( b.hit.prim ), r0.D ), aimed );
+	else if (ah) bg.Flip( false, EdgeDistance( a.hit.u, a.hit.v, 1u << d.Level() ), tinybvh_dot( d.GetNormal( a ), r0.D ), aimed );
+	if (aimed) return;
+	Ray s( r0.O, r0.D, segment );
+	bg.occRays++, bg.occFlips += d.IsOccluded( s ) != (b.hit.t < segment);
+}
 
 // rays from outside towards the mesh, and rays aimed exactly at micro-vertices and micro-edge midpoints
 static std::vector<Ray> MakeRays( const BVH_Displaced& d, const Reference& ref, const uint32_t count )
@@ -194,7 +268,14 @@ static void TestScene( const char* name, const Mesh& m, const std::vector<float>
 			}
 		}
 		printf( "  skipping %d: %u hits; same %u, ties %u, reference BVH missed %u, wrong %u; occlusion wrong %u\n", skipping, hits, same, ties, refMissed, wrong, occWrong );
-		Check( wrong == 0 && hits > 1000, skipping ? "Intersect = tessellated surface (skipping)" : "Intersect = tessellated surface (march only)" );
+		Budget bg;
+		const float span = tinybvh_length( d.aabbMax - d.aabbMin );
+		for (size_t i = 0; i < rays.size(); i++) Classify( bg, d, ref, rays[i], span * (0.5f + 1.5f * (float)fmod( i * 0.6180339887, 1.0 )), (i & 1) != 0 );
+		bg.Print( skipping ? "(skipping)" : "(march only)" );
+		Check( bg.Pass(), "error budget against the tessellated surface" );
+		// bit for bit unless the compiler fuses multiply-adds across statements (-ffp-contract=fast, -Ofast): then the
+		// class's and the reference's copies of the triangle test round differently, and only the budget below applies
+		Check( (wrong == 0 || ContractsAcrossStatements()) && hits > 1000, skipping ? "Intersect = tessellated surface (skipping)" : "Intersect = tessellated surface (march only)" );
 		Check( occWrong == 0, "IsOccluded agrees with Intersect" );
 		Check( normalBad == 0, "GetNormal: unit length, facing the ray" );
 	}
@@ -279,6 +360,43 @@ static void TestAccessors( const char* name, const Mesh& m, const std::vector<fl
 		else faces &= fd.eps >= 0 && fd.eps < 0.5f;
 	}
 	Check( faces && degenerate == d.DegenerateCount(), "faces: one per base triangle, degenerate flags" );
+	// hulls: 80 bytes, one per face; all zero for a degenerate face; otherwise unit normals, side planes parallel to
+	// n, and every micro-vertex of the face inside, with the ray-time widening (the point as the origin)
+	static_assert( sizeof( BVH_Displaced::Hull ) == 80 && offsetof( BVH_Displaced::Hull, dhi ) == 16 && offsetof( BVH_Displaced::Hull, m ) == 32, "Hull layout" );
+	bool hulls = d.GetHulls() != 0;
+	for (uint32_t f = 0; hulls && f < triCount; f++)
+	{
+		const BVH_Displaced::Hull& hl = d.GetHulls()[f];
+		if (d.GetFaces()[f].degenerate)
+		{
+			const unsigned char* b = (const unsigned char*)&hl;
+			for (size_t i = 0; i < sizeof( hl ); i++) hulls &= b[i] == 0;
+			continue;
+		}
+		hulls = fabsf( tinybvh_length( hl.n ) - 1 ) < 1e-5f && hl.dlo <= hl.dhi;
+		for (int k = 0; k < 3; k++)
+		{
+			const bvhvec3 mk( hl.m[k].x, hl.m[k].y, hl.m[k].z );
+			hulls &= fabsf( tinybvh_length( mk ) - 1 ) < 1e-5f && fabsf( tinybvh_dot( mk, hl.n ) ) < 1e-5f;
+		}
+		for (uint32_t l = 0; l < d.MicroSlots(); l++) if (d.MicroValid( l ))
+		{
+			bvhvec4 v[3];
+			d.MicroTriangle( f, l, v[0], v[1], v[2] );
+			for (int i = 0; i < 3; i++)
+			{
+				const bvhvec3 x = tinybvh_xyz( v[i] );
+				const float xn = tinybvh_dot( hl.n, x ), tol = 1e-5f * (fabsf( xn ) + fabsf( hl.dlo ) + fabsf( hl.dhi ));
+				hulls &= xn >= hl.dlo - tol && xn <= hl.dhi + tol;
+				for (int k = 0; k < 3; k++)
+				{
+					const float xm = tinybvh_dot( bvhvec3( hl.m[k].x, hl.m[k].y, hl.m[k].z ), x );
+					hulls &= xm <= hl.m[k].w + 1e-5f * (fabsf( xm ) + fabsf( hl.m[k].w ));
+				}
+			}
+		}
+	}
+	Check( hulls, "hulls: one per face, zero if degenerate, micro-vertices inside" );
 	// the prism BVH: one primitive per base triangle, each once
 	const BVH& prisms = d.GetPrismBVH();
 	bool bvhOk = prisms.triCount == triCount && prisms.idxCount == triCount && prisms.usedNodes == d.usedNodes && prisms.bvhNode && prisms.primIdx;
@@ -312,12 +430,13 @@ static void TestAccessors( const char* name, const Mesh& m, const std::vector<fl
 	// moving the object moves what the accessors see
 	const float* heights = d.GetHeightMap();
 	BVH_Displaced moved( std::move( d ) );
-	Check( moved.GetHeightMap() == heights && d.GetHeightMap() == 0 && d.GetFaces() == 0 && moved.GetPrismBVH().triCount == triCount, "accessors after a move" );
+	Check( moved.GetHeightMap() == heights && d.GetHeightMap() == 0 && d.GetFaces() == 0 && d.GetHulls() == 0 && moved.GetHulls() != 0 && moved.GetPrismBVH().triCount == triCount, "accessors after a move" );
 }
 
 int main()
 {
 	const std::vector<float> map64 = Noise( 64, 4 ), map128 = Noise( 128, 5 );
+	printf( "multiply-adds fused across statements: %s\n", ContractsAcrossStatements() ? "yes (exact checks become the error budget)" : "no" );
 	TestAccessors( "sphere 16 x 8, 64 x 64 map", Sphere( 16, 8 ), map64, 64, 64, 0.1f );
 	{
 		// a 50 x 24 map: odd mip sizes, a last level that is not square before 1 x 1
