@@ -1,0 +1,312 @@
+// BVH_Displaced on the GPU (kernels/traverse_displaced.cl, batch_displaced and batch_displaced_any) against
+// BVH_Displaced::Intersect / IsOccluded on the CPU: primary rays and shadow rays on three scenes, a 16 x 16 grid with
+// a 4096 x 4096 height map, a two-triangle grid (a prism BVH whose root is a leaf) and a sphere. The GPU traces in
+// float where the CPU follows the path in double, so a few rays may differ; the limits are the error budget of
+// board/plans/displacement-gpu.md: at most 1 in 10,000 rays a hit on one side only (or occluded on one side only),
+// and the relative error of t at most 1e-5 at the 99.9th percentile (the shadow rays: 5-95% occluded, so both answers
+// are tested). One ray of the grid is a fixed case: a hit the earlier prism clip of the kernel rejected. Skipped when
+// no OpenCL device is found.
+
+#define TINYBVH_IMPLEMENTATION
+#include "tiny_bvh.h"
+#define SKIP_MESSAGEBOXA
+#define TINY_OCL_IMPLEMENTATION
+#include "tiny_ocl.h"
+#include <cstdio>
+#include <cstdint>
+#include <cstring>
+#include <cmath>
+#include <vector>
+#include <string>
+#include <fstream>
+#include <sstream>
+#include <algorithm>
+
+using namespace tinybvh;
+
+#ifndef ENABLE_DISPLACEMENT_SUPPORT
+int main() { printf( "BVH_Displaced not in this build - skipped\nall tests passed\n" ); return 0; }
+#else
+
+static int failures = 0;
+static void Check( const bool ok, const char* what ) { printf( "%-64s %s\n", what, ok ? "ok" : "FAIL" ); if (!ok) failures++; }
+static uint32_t AsUint( const float f ) { uint32_t u; memcpy( &u, &f, 4 ); return u; }
+
+// ---- scenes: unindexed triangles with normals and texture coordinates, and a height map in [0, 1] -----------------
+struct Mesh { std::vector<bvhvec4> P; std::vector<bvhvec3> N; std::vector<bvhvec2> UV; std::vector<float> hm; uint32_t F = 0; int size = 0; };
+static void AddTri( Mesh& m, bvhvec3 p0, bvhvec3 p1, bvhvec3 p2, bvhvec3 n0, bvhvec3 n1, bvhvec3 n2, bvhvec2 t0, bvhvec2 t1, bvhvec2 t2 )
+{
+	m.P.push_back( bvhvec4( p0, 0 ) ), m.P.push_back( bvhvec4( p1, 0 ) ), m.P.push_back( bvhvec4( p2, 0 ) );
+	m.N.push_back( n0 ), m.N.push_back( n1 ), m.N.push_back( n2 );
+	m.UV.push_back( t0 ), m.UV.push_back( t1 ), m.UV.push_back( t2 );
+	m.F++;
+}
+static void Grid( Mesh& m, const int k ) // k x k quads in the unit square, y up
+{
+	const bvhvec3 up( 0, 1, 0 );
+	for (int y = 0; y < k; y++) for (int x = 0; x < k; x++)
+	{
+		const float u0 = (float)x / k, u1 = (float)(x + 1) / k, v0 = (float)y / k, v1 = (float)(y + 1) / k;
+		const bvhvec3 a( u0, 0, v0 ), b( u1, 0, v0 ), c( u1, 0, v1 ), d( u0, 0, v1 );
+		AddTri( m, a, d, c, up, up, up, bvhvec2( u0, v0 ), bvhvec2( u0, v1 ), bvhvec2( u1, v1 ) );
+		AddTri( m, a, c, b, up, up, up, bvhvec2( u0, v0 ), bvhvec2( u1, v1 ), bvhvec2( u1, v0 ) );
+	}
+}
+static void Sphere( Mesh& m, const int segs, const int rings ) // unit sphere, normals = positions
+{
+	auto pos = [&]( int s, int r ) -> bvhvec3 {
+		if (r == 0) return bvhvec3( 0, 1, 0 );
+		if (r == rings) return bvhvec3( 0, -1, 0 );
+		const float th = 3.14159265f * r / rings, ph = 6.2831853f * (s % segs) / segs;
+		return bvhvec3( sinf( th ) * cosf( ph ), cosf( th ), sinf( th ) * sinf( ph ) );
+	};
+	auto tex = [&]( int s, int r ) -> bvhvec2 {
+		if (r == 0) return bvhvec2( 0.5f, 0 );
+		if (r == rings) return bvhvec2( 0.5f, 1 );
+		return bvhvec2( (float)s / segs, (float)r / rings );
+	};
+	for (int r = 0; r < rings; r++) for (int s = 0; s < segs; s++)
+	{
+		const bvhvec3 a = pos( s, r ), b = pos( s + 1, r ), c = pos( s + 1, r + 1 ), d = pos( s, r + 1 );
+		const bvhvec2 ta = tex( s, r ), tb = tex( s + 1, r ), tc = tex( s + 1, r + 1 ), td = tex( s, r + 1 );
+		if (r > 0) AddTri( m, a, b, d, a, b, d, ta, tb, td );
+		if (r < rings - 1) AddTri( m, b, c, d, b, c, d, tb, tc, td );
+	}
+}
+// a tileable fractal height map: value noise, ridged above the second octave
+static uint32_t Hash( uint32_t x ) { x ^= x >> 16; x *= 0x7feb352d; x ^= x >> 15; x *= 0x846ca68b; x ^= x >> 16; return x; }
+static float Lattice( int x, int y, int period, uint32_t seed )
+{
+	x %= period; if (x < 0) x += period;
+	y %= period; if (y < 0) y += period;
+	return (Hash( (uint32_t)x * 1973u + (uint32_t)y * 9277u + seed * 26699u ) & 0xffffff) / 16777215.0f;
+}
+static void Fbm( Mesh& m, const int size, const uint32_t seed )
+{
+	m.size = size, m.hm.assign( (size_t)size * size, 0 );
+	float lo = 1e30f, hi = -1e30f;
+	for (int y = 0; y < size; y++) for (int x = 0; x < size; x++)
+	{
+		float sum = 0, amp = 1;
+		for (int period = 4, o = 0; period <= size / 2 && o < 10; period *= 2, o++, amp *= 0.55f)
+		{
+			const float fx = (float)x * period / size, fy = (float)y * period / size;
+			const int ix = (int)floorf( fx ), iy = (int)floorf( fy );
+			float ax = fx - ix, ay = fy - iy;
+			ax = ax * ax * (3 - 2 * ax), ay = ay * ay * (3 - 2 * ay);
+			const float a = Lattice( ix, iy, period, seed + o ), b = Lattice( ix + 1, iy, period, seed + o );
+			const float c = Lattice( ix, iy + 1, period, seed + o ), d = Lattice( ix + 1, iy + 1, period, seed + o );
+			float v = a + (b - a) * ax + (c - a) * ay + (a - b - c + d) * ax * ay;
+			if (o >= 2) v = 1 - fabsf( 2 * v - 1 );
+			sum += amp * v;
+		}
+		m.hm[x + y * size] = sum, lo = std::min( lo, sum ), hi = std::max( hi, sum );
+	}
+	for (float& v : m.hm) v = (v - lo) / (hi - lo);
+}
+
+// ---- rays: a pinhole camera that sees the whole mesh, res x res; shadow rays from the CPU's hits to a point light ----
+struct Rays { std::vector<Ray> r; std::vector<bvhvec4> packed; };
+static void Pack( Rays& rs )
+{
+	for (const Ray& r : rs.r) rs.packed.push_back( bvhvec4( r.O, r.hit.t ) ), rs.packed.push_back( bvhvec4( r.D, 0 ) );
+}
+static Rays Primary( const Mesh& m, const int res, const bvhvec3 eyeDir )
+{
+	bvhvec3 lo( 1e30f ), hi( -1e30f );
+	for (const bvhvec4& p : m.P) lo = tinybvh_min( lo, bvhvec3( p ) ), hi = tinybvh_max( hi, bvhvec3( p ) );
+	const bvhvec3 c = (lo + hi) * 0.5f;
+	const float rad = tinybvh_length( hi - lo ) * 0.5f;
+	const bvhvec3 view = tinybvh_normalize( eyeDir * -1.0f );
+	const bvhvec3 eye = c - view * (rad * 2.2f);
+	const bvhvec3 right = tinybvh_normalize( tinybvh_cross( fabsf( view.y ) > 0.99f ? bvhvec3( 1, 0, 0 ) : bvhvec3( 0, 1, 0 ), view ) );
+	const bvhvec3 up = tinybvh_cross( view, right );
+	Rays rs;
+	for (int y = 0; y < res; y++) for (int x = 0; x < res; x++)
+	{
+		const float u = ((x + 0.5f) / res * 2 - 1) * 0.55f, v = ((y + 0.5f) / res * 2 - 1) * 0.55f;
+		rs.r.push_back( Ray( eye, tinybvh_normalize( view + right * u + up * v ) ) );
+	}
+	return rs;
+}
+static Rays Shadow( const Mesh& m, const BVH_Displaced& bvh, const Rays& from, const bvhvec3 light )
+{
+	bvhvec3 lo( 1e30f ), hi( -1e30f );
+	for (const bvhvec4& p : m.P) lo = tinybvh_min( lo, bvhvec3( p ) ), hi = tinybvh_max( hi, bvhvec3( p ) );
+	const float off = tinybvh_length( hi - lo ) * 1e-5f;
+	Rays rs;
+	for (const Ray& r : from.r) if (r.hit.t < BVH_FAR)
+	{
+		const bvhvec3 p = r.O + r.D * r.hit.t + bvh.GetNormal( r ) * off, L = light - p;
+		const float dist = tinybvh_length( L );
+		rs.r.push_back( Ray( p, L * (1 / dist), dist ) );
+	}
+	return rs;
+}
+
+// ---- the GPU side: the class's data as kernels/traverse_displaced.cl reads it -----------------------------------------
+static cl_program program = 0;
+static bool BuildProgram()
+{
+	std::stringstream src;
+	src << std::ifstream( "kernels/traverse_displaced.cl" ).rdbuf();
+	const std::string text = src.str();
+	if (text.empty()) { printf( "kernels/traverse_displaced.cl: not found\n" ); return false; }
+	const char* s = text.c_str();
+	program = clCreateProgramWithSource( Kernel::GetContext(), 1, &s, 0, 0 );
+	// the CPU's floats: correctly rounded division and square roots, no fast-math options (as the demo builds it)
+	if (clBuildProgram( program, 0, 0, "-cl-fp32-correctly-rounded-divide-sqrt", 0, 0 ) == CL_SUCCESS) return true;
+	static char log[32768];
+	clGetProgramBuildInfo( program, Kernel::GetDevice(), CL_PROGRAM_BUILD_LOG, sizeof( log ), log, 0 );
+	printf( "%s\n", log );
+	return false;
+}
+static Buffer* Upload( const void* data, const size_t bytes )
+{
+	Buffer* b = new Buffer( (uint32_t)std::max<size_t>( bytes, 16 ), (void*)data );
+	b->CopyToDevice();
+	return b;
+}
+struct GpuDisplaced
+{
+	std::vector<bvhvec4> corners;
+	uint32_t meta[104] = {};
+	Buffer* buf[7] = {};
+	explicit GpuDisplaced( const BVH_Displaced& bvh )
+	{
+		const BVH& prisms = bvh.GetPrismBVH();
+		for (uint32_t c = 0; c < bvh.triCount * 3; c++)
+			corners.push_back( bvhvec4( bvh.GetCornerPositions()[c], bvh.GetCornerScales()[c] ) ),
+			corners.push_back( bvhvec4( bvh.GetCornerNormals()[c], 0 ) ),
+			corners.push_back( bvhvec4( bvh.GetCornerUVs()[c].x, bvh.GetCornerUVs()[c].y, 0, 0 ) );
+		const BVH_Displaced::DisplacementSettings& ds = bvh.displacementSettings;
+		meta[0] = bvh.MapWidth(), meta[1] = bvh.MapHeight(), meta[2] = bvh.MipLevels(), meta[3] = 1u << bvh.Level();
+		memcpy( meta + 4, &ds.heightScale, 4 ), memcpy( meta + 5, &ds.heightOffset, 4 ), memcpy( meta + 6, &ds.creaseCos, 4 );
+		meta[7] = ds.skipping ? 1 : 0;
+		for (uint32_t L = 0; L < bvh.MipLevels() && L < 32; L++) meta[8 + L] = bvh.MipOffset( L ), meta[40 + L] = bvh.MipWidth( L ), meta[72 + L] = bvh.MipHeight( L );
+		buf[0] = Upload( prisms.bvhNode, prisms.usedNodes * sizeof( BVH::BVHNode ) );
+		buf[1] = Upload( prisms.primIdx, prisms.idxCount * 4 );
+		buf[2] = Upload( corners.data(), corners.size() * sizeof( bvhvec4 ) );
+		buf[3] = Upload( bvh.GetFaces(), bvh.triCount * sizeof( BVH_Displaced::Face ) );
+		buf[4] = Upload( bvh.GetHulls(), bvh.triCount * sizeof( BVH_Displaced::Hull ) );
+		buf[5] = Upload( bvh.GetHeightMap(), bvh.MapFloats() * 4 );
+		buf[6] = Upload( meta, sizeof( meta ) );
+	}
+	~GpuDisplaced() { for (Buffer* b : buf) delete b; }
+	std::vector<bvhvec4> Intersect( const Rays& rs )
+	{
+		const uint32_t n = (uint32_t)rs.r.size();
+		Buffer* rays = Upload( rs.packed.data(), rs.packed.size() * 16 ), * hits = new Buffer( n * 16 );
+		Kernel k( program, (char*)"batch_displaced" );
+		k.SetArguments( buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], rays, hits, n );
+		k.Run( (size_t)((n + 63) / 64 * 64), 64 );
+		hits->CopyFromDevice();
+		std::vector<bvhvec4> out( (bvhvec4*)hits->GetHostPtr(), (bvhvec4*)hits->GetHostPtr() + n );
+		delete rays, delete hits;
+		return out;
+	}
+	std::vector<uint32_t> Occluded( const Rays& rs )
+	{
+		const uint32_t n = (uint32_t)rs.r.size();
+		Buffer* rays = Upload( rs.packed.data(), rs.packed.size() * 16 ), * occ = new Buffer( std::max( n, 4u ) * 4 );
+		Kernel k( program, (char*)"batch_displaced_any" );
+		k.SetArguments( buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], rays, occ, n );
+		k.Run( (size_t)((n + 63) / 64 * 64), 64 );
+		occ->CopyFromDevice();
+		std::vector<uint32_t> out( occ->GetHostPtr(), occ->GetHostPtr() + n );
+		delete rays, delete occ;
+		return out;
+	}
+};
+
+// ---- one scene: nearest hits on the primary rays, occlusion on the shadow rays ----------------------------------------
+static void Scene( const char* name, const Mesh& m, const float heightScale, const bvhvec3 eyeDir, const bvhvec3 light, const int fixedRay = -1, const uint32_t fixedPrim = 0 )
+{
+	BVH_Displaced bvh;
+	bvh.displacementSettings.heightScale = heightScale, bvh.displacementSettings.creaseCos = 0.08715574f;
+	std::vector<uint32_t> idx( m.F * 3 );
+	for (uint32_t i = 0; i < m.F * 3; i++) idx[i] = i;
+	bvh.Build( m.P.data(), m.N.data(), m.UV.data(), m.F * 3, idx.data(), m.F, m.hm.data(), (uint32_t)m.size, (uint32_t)m.size );
+	GpuDisplaced gpu( bvh );
+	char what[128];
+
+	// nearest hits: the CPU class, then the GPU on the same rays
+	Rays prim = Primary( m, 256, eyeDir );
+	Pack( prim );
+	bvh.IntersectBatch( prim.r.data(), (uint32_t)prim.r.size() );
+	const std::vector<bvhvec4> g = gpu.Intersect( prim );
+	uint32_t hits = 0, flips = 0, otherPrim = 0;
+	std::vector<float> err;
+	for (size_t i = 0; i < prim.r.size(); i++)
+	{
+		const Ray& r = prim.r[i];
+		const bool hc = r.hit.t < BVH_FAR, hg = AsUint( g[i].w ) != ~0u;
+		if (hc != hg) { flips++; continue; }
+		if (!hc) continue;
+		hits++;
+		if (AsUint( g[i].w ) != r.hit.prim) otherPrim++; // a tie at a shared edge: t decides
+		err.push_back( fabsf( g[i].x - r.hit.t ) / r.hit.t );
+	}
+	std::sort( err.begin(), err.end() );
+	const float p999 = err.empty() ? 0 : err[std::min( err.size() - 1, (size_t)(err.size() * 0.999) )], mx = err.empty() ? 0 : err.back();
+	printf( "%s: %u faces, level %u, %u of %zu primary rays hit; GPU: %u hit/miss flips, %u other base triangle, t error p99.9 %.2e, max %.2e\n",
+		name, bvh.triCount, bvh.Level(), hits, prim.r.size(), flips, otherPrim, p999, mx );
+	snprintf( what, sizeof( what ), "%s: nearest hits on 256 x 256 primary rays", name );
+	Check( hits > prim.r.size() / 10 && (uint64_t)flips * 10000 <= prim.r.size() && p999 <= 1e-5f, what );
+	if (fixedRay >= 0)
+	{
+		const Ray& r = prim.r[fixedRay];
+		const bool ok = r.hit.prim == fixedPrim && AsUint( g[fixedRay].w ) == fixedPrim && fabsf( g[fixedRay].x - r.hit.t ) <= 1e-5f * r.hit.t;
+		printf( "%s: ray %d: CPU base triangle %u t %.7f, GPU %d t %.7f\n", name, fixedRay, r.hit.prim, r.hit.t, (int)AsUint( g[fixedRay].w ), g[fixedRay].x );
+		snprintf( what, sizeof( what ), "%s: ray %d hits base triangle %u on both sides", name, fixedRay, fixedPrim );
+		Check( ok, what );
+	}
+
+	// occlusion: shadow rays from the CPU's hits
+	Rays shadow = Shadow( m, bvh, prim, light );
+	Pack( shadow );
+	std::vector<bool> oc( shadow.r.size() );
+	uint32_t occluded = 0, oflips = 0;
+	for (size_t i = 0; i < shadow.r.size(); i++) oc[i] = bvh.IsOccluded( shadow.r[i] ), occluded += oc[i] ? 1 : 0;
+	const std::vector<uint32_t> o = gpu.Occluded( shadow );
+	for (size_t i = 0; i < shadow.r.size(); i++) if ((o[i] != 0) != oc[i]) oflips++;
+	printf( "%s: %u of %zu shadow rays occluded; GPU: %u flips\n", name, occluded, shadow.r.size(), oflips );
+	snprintf( what, sizeof( what ), "%s: occlusion on the shadow rays", name );
+	Check( occluded * 20 > shadow.r.size() && occluded * 20 < shadow.r.size() * 19 && (uint64_t)oflips * 10000 <= shadow.r.size(), what );
+}
+
+int main()
+{
+	setvbuf( stdout, 0, _IONBF, 0 ); // in order with tiny_ocl's messages on stderr
+	static_assert( sizeof( BVH_Displaced::Hull ) == 80, "the kernel reads 5 float4 per hull" );
+	if (!Kernel::InitCL())
+	{
+		printf( "no OpenCL device - skipped\nall tests passed\n" );
+		return 0;
+	}
+	if (!BuildProgram()) { printf( "1 tests FAILED\n" ); return 1; }
+	// the camera looks at the grids from below (view = -eyeDir); the lights are on its side, low, so that the shadow
+	// rays are a mix of lit and shadowed
+	const bvhvec3 eyeDir( 0.3f, -0.6f, 0.75f ), light( 3, -0.5f, -2 );
+	{
+		// a 16 x 16 grid with a 4K map; ray 41,678 meets a crest that the kernel's earlier prism clip cut off (albert-031)
+		Mesh m;
+		Grid( m, 16 ), Fbm( m, 4096, 1 );
+		Scene( "grid 16x16, 4K map", m, 0.05f, eyeDir, light, 41678, 487 );
+	}
+	{
+		// two triangles: the prism BVH is a single leaf, so the kernel tests the mesh's box first
+		Mesh m;
+		Grid( m, 1 ), Fbm( m, 512, 1 );
+		Scene( "grid 1x1, 512 map", m, 0.05f, eyeDir, light );
+	}
+	{
+		Mesh m;
+		Sphere( m, 24, 12 ), Fbm( m, 1024, 2 );
+		Scene( "sphere, 1K map", m, 0.05f, bvhvec3( 0.4f, -0.3f, 0.85f ), bvhvec3( 6, -1, 0.5f ) );
+	}
+	if (failures) printf( "%i tests FAILED\n", failures ); else printf( "all tests passed\n" );
+	return failures ? 1 : 0;
+}
+
+#endif
