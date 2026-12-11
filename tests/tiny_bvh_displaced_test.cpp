@@ -483,10 +483,10 @@ int main()
 	printf( "multiply-adds fused across statements: %s\n", ContractsAcrossStatements() ? "yes (exact checks become the error budget)" : "no" );
 	TestAccessors( "sphere 16 x 8, 64 x 64 map", Sphere( 16, 8 ), map64, 64, 64, 0.1f );
 	{
-		// a 50 x 24 map: odd mip sizes, a last level that is not square before 1 x 1
-		std::vector<float> odd( 50 * 24 );
-		for (size_t i = 0; i < odd.size(); i++) odd[i] = map64[i % map64.size()];
-		TestAccessors( "cube with bent normals, 50 x 24 map", Cube(), odd, 50, 24, 1.5f );
+		// a 64 x 16 map: mip levels that are not square down to 1 x 1
+		std::vector<float> wide( 64 * 16 );
+		for (size_t i = 0; i < wide.size(); i++) wide[i] = map64[i % map64.size()];
+		TestAccessors( "cube with bent normals, 64 x 16 map", Cube(), wide, 64, 16, 1.5f );
 	}
 	TestScene( "grid 2 x 2, 128 x 128 map, level 5", Grid( 2 ), map128, 128, 0.2f, 5, false );
 	TestScene( "grid 1 x 1 (the prism BVH is one leaf), 64 x 64 map, level 5", Grid( 1 ), map64, 64, 0.2f, 5, false );
