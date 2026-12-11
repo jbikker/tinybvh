@@ -4,8 +4,8 @@
 // float where the CPU follows the path in double, so a few rays may differ; the limits are the error budget of
 // board/plans/displacement-gpu.md: at most 1 in 10,000 rays a hit on one side only (or occluded on one side only),
 // and the relative error of t at most 1e-5 at the 99.9th percentile (the shadow rays: 5-95% occluded, so both answers
-// are tested). One ray of the grid is a fixed case: a hit the earlier prism clip of the kernel rejected. Skipped when
-// no OpenCL device is found.
+// are tested). One ray of the grid is a fixed case: a hit the earlier prism clip of the kernel rejected. Each scene
+// runs with the kernel built with DISP_POW2_MAPS (masks) and without (modulo). Skipped when no OpenCL device is found.
 
 #define TINYBVH_IMPLEMENTATION
 #include "tiny_bvh.h"
@@ -145,17 +145,19 @@ static Rays Shadow( const Mesh& m, const BVH_Displaced& bvh, const Rays& from, c
 }
 
 // ---- the GPU side: the class's data as kernels/traverse_displaced.cl reads it -----------------------------------------
-static cl_program program = 0;
-static bool BuildProgram()
+// two builds: with DISP_POW2_MAPS (masks; every map here is a power of two) and without (modulo)
+static cl_program programs[2] = {}, program = 0;
+static bool BuildProgram( const bool pow2 )
 {
 	std::stringstream src;
 	src << std::ifstream( "kernels/traverse_displaced.cl" ).rdbuf();
 	const std::string text = src.str();
 	if (text.empty()) { printf( "kernels/traverse_displaced.cl: not found\n" ); return false; }
 	const char* s = text.c_str();
-	program = clCreateProgramWithSource( Kernel::GetContext(), 1, &s, 0, 0 );
+	program = programs[pow2] = clCreateProgramWithSource( Kernel::GetContext(), 1, &s, 0, 0 );
 	// the CPU's floats: correctly rounded division and square roots, no fast-math options (as the demo builds it)
-	if (clBuildProgram( program, 0, 0, "-cl-fp32-correctly-rounded-divide-sqrt", 0, 0 ) == CL_SUCCESS) return true;
+	const char* opts = pow2 ? "-cl-fp32-correctly-rounded-divide-sqrt -DDISP_POW2_MAPS" : "-cl-fp32-correctly-rounded-divide-sqrt";
+	if (clBuildProgram( program, 0, 0, opts, 0, 0 ) == CL_SUCCESS) return true;
 	static char log[32768];
 	clGetProgramBuildInfo( program, Kernel::GetDevice(), CL_PROGRAM_BUILD_LOG, sizeof( log ), log, 0 );
 	printf( "%s\n", log );
@@ -220,7 +222,7 @@ struct GpuDisplaced
 };
 
 // ---- one scene: nearest hits on the primary rays, occlusion on the shadow rays ----------------------------------------
-static void Scene( const char* name, const Mesh& m, const float heightScale, const bvhvec3 eyeDir, const bvhvec3 light, const int fixedRay = -1, const uint32_t fixedPrim = 0 )
+static void Scene1( const char* name, const Mesh& m, const float heightScale, const bvhvec3 eyeDir, const bvhvec3 light, const int fixedRay = -1, const uint32_t fixedPrim = 0 )
 {
 	BVH_Displaced bvh;
 	bvh.displacementSettings.heightScale = heightScale, bvh.displacementSettings.creaseCos = 0.08715574f;
@@ -275,6 +277,16 @@ static void Scene( const char* name, const Mesh& m, const float heightScale, con
 	Check( occluded * 20 > shadow.r.size() && occluded * 20 < shadow.r.size() * 19 && (uint64_t)oflips * 10000 <= shadow.r.size(), what );
 }
 
+// every scene with both builds
+static void Scene( const char* name, const Mesh& m, const float heightScale, const bvhvec3 eyeDir, const bvhvec3 light, const int fixedRay = -1, const uint32_t fixedPrim = 0 )
+{
+	for (int b = 1; b >= 0; b--)
+	{
+		program = programs[b];
+		Scene1( (std::string( name ) + (b ? ", masks" : ", modulo")).c_str(), m, heightScale, eyeDir, light, fixedRay, fixedPrim );
+	}
+}
+
 int main()
 {
 	setvbuf( stdout, 0, _IONBF, 0 ); // in order with tiny_ocl's messages on stderr
@@ -284,7 +296,7 @@ int main()
 		printf( "no OpenCL device - skipped\nall tests passed\n" );
 		return 0;
 	}
-	if (!BuildProgram()) { printf( "1 tests FAILED\n" ); return 1; }
+	if (!BuildProgram( false ) || !BuildProgram( true )) { printf( "1 tests FAILED\n" ); return 1; }
 	// the camera looks at the grids from below (view = -eyeDir); the lights are on its side, low, so that the shadow
 	// rays are a mix of lit and shadowed
 	const bvhvec3 eyeDir( 0.3f, -0.6f, 0.75f ), light( 3, -0.5f, -2 );
