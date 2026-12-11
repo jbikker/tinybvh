@@ -243,7 +243,29 @@ static void TestScene( const char* name, const Mesh& m, const std::vector<float>
 	const Reference ref( d );
 	printf( "  %u base triangles, level %u, %zu micro-triangles, %u degenerate\n", d.triCount, d.Level(), ref.face.size(), d.DegenerateCount() );
 	Check( expectDegenerate == (d.DegenerateCount() > 0), "degenerate prisms where expected" );
-	const std::vector<Ray> rays = MakeRays( d, ref, 4000 );
+	std::vector<Ray> rays = MakeRays( d, ref, 4000 );
+	if (d.PatchCount() > d.triCount)
+	{
+		// faces split into patches: 2000 more rays at micro-vertices and micro-edge midpoints on patch borders
+		// (i or j a multiple of the patch size), from random directions
+		const uint32_t n = 1u << d.Level(), S = 1u << BVH_Displaced::PATCH_LOG2;
+		std::vector<uint32_t> border;
+		for (uint32_t t = 0; t < (uint32_t)ref.face.size(); t++)
+		{
+			const uint32_t cell = ref.local[t] >> 1, i = cell / n, j = cell % n;
+			if (i % S == 0 || j % S == 0 || (i + 1) % S == 0 || (j + 1) % S == 0) border.push_back( t );
+		}
+		const float r = tinybvh_length( d.aabbMax - d.aabbMin );
+		for (uint32_t k = 0; k < 2000 && !border.empty(); k++)
+		{
+			const uint32_t t = border[(size_t)(Rand() * (border.size() - 1))];
+			const bvhvec3 a = tinybvh_xyz( ref.tris[t * 3] ), b = tinybvh_xyz( ref.tris[t * 3 + 1] ), c = tinybvh_xyz( ref.tris[t * 3 + 2] );
+			const bvhvec3 target = (k % 3 == 0) ? a : ((k % 3 == 1) ? (a + b) * 0.5f : (b + c) * 0.5f);
+			const bvhvec3 dir = tinybvh_normalize( bvhvec3( Rand() - 0.5f, Rand() - 0.5f, Rand() - 0.5f ) + bvhvec3( 1e-4f ) );
+			rays.push_back( Ray( target - dir * r, dir ) );
+		}
+		printf( "  %u patches; 2000 rays at patch borders added\n", d.PatchCount() );
+	}
 	for (int skipping = 1; skipping >= 0; skipping--)
 	{
 		d.displacementSettings.skipping = skipping != 0;
@@ -331,12 +353,12 @@ static void TestScene( const char* name, const Mesh& m, const std::vector<float>
 }
 
 // The read-only accessors for GPU traversal: sizes, and the data against the Build input.
-static void TestAccessors( const char* name, const Mesh& m, const std::vector<float>& map, const uint32_t w, const uint32_t h, const float scale )
+static void TestAccessors( const char* name, const Mesh& m, const std::vector<float>& map, const uint32_t w, const uint32_t h, const float scale, const uint32_t level = 3 )
 {
 	printf( "accessors: %s\n", name );
 	static_assert( sizeof( BVH_Displaced::Face ) == 88, "Face is 88 bytes" );
 	BVH_Displaced d;
-	d.displacementSettings.level = 3, d.displacementSettings.heightScale = scale;
+	d.displacementSettings.level = level, d.displacementSettings.heightScale = scale;
 	const uint32_t triCount = (uint32_t)(m.idx.size() / 3);
 	d.Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), triCount, map.data(), w, h );
 	// corners: 3 per base triangle in index order
@@ -410,23 +432,26 @@ static void TestAccessors( const char* name, const Mesh& m, const std::vector<fl
 	}
 	Check( bvhOk, "prism BVH: each base triangle once" );
 	// the 4-wide tree: 112-byte nodes, 8-byte patches in leaf order; every leaf reference in range, every patch in
-	// exactly one leaf, every base triangle in exactly one patch (whole face: i0 = j0 = 0, sizeLog2 = Level()),
-	// every leaf box holding its faces' boxes (the faces' corner boxes from GetFaces)
+	// exactly one leaf, every micro-cell of every base triangle in exactly one patch (a whole face: i0 = j0 = 0,
+	// sizeLog2 = Level(); a split face: aligned squares of 2^PATCH_LOG2 cells), every leaf box holding its patches
+	// (a whole face: its corner box from GetFaces; a split one: the micro-triangles of its cells)
 	static_assert( sizeof( BVH_Displaced::Node ) == 112 && sizeof( BVH_Displaced::Patch ) == 8, "Node and Patch layout" );
-	bool wideOk = d.GetNodes() && d.GetPatches() && d.NodeCount() >= 1 && d.PatchCount() == triCount;
+	const uint32_t n = 1u << d.Level();
+	bool wideOk = d.GetNodes() && d.GetPatches() && d.NodeCount() >= 1 && d.PatchCount() >= triCount;
 	if (wideOk)
 	{
-		std::vector<uint32_t> inLeaf( d.PatchCount(), 0 ), faceSeen( triCount, 0 ), nodeSeen( d.NodeCount(), 0 );
+		std::vector<uint32_t> inLeaf( d.PatchCount(), 0 ), nodeSeen( d.NodeCount(), 0 );
+		std::vector<uint8_t> cellSeen( (size_t)triCount * n * n, 0 );
 		std::vector<uint32_t> todo = { 0 };
 		nodeSeen[0] = 1;
 		while (!todo.empty() && wideOk)
 		{
-			const BVH_Displaced::Node& n = d.GetNodes()[todo.back()];
+			const BVH_Displaced::Node& nd = d.GetNodes()[todo.back()];
 			todo.pop_back();
 			for (int k = 0; k < 4; k++)
 			{
-				const uint32_t c = n.child[k];
-				if (c == 0) { wideOk &= n.xmin[k] == 1e30f; continue; }
+				const uint32_t c = nd.child[k];
+				if (c == 0) { wideOk &= nd.xmin[k] == 1e30f; continue; }
 				if (!(c >> 31)) { wideOk &= c < d.NodeCount() && nodeSeen[c]++ == 0; if (wideOk) todo.push_back( c ); continue; }
 				const uint32_t first = c & ((1u << 27) - 1), count = ((c >> 27) & 15) + 1;
 				wideOk &= first + count <= d.PatchCount();
@@ -434,24 +459,40 @@ static void TestAccessors( const char* name, const Mesh& m, const std::vector<fl
 				{
 					const BVH_Displaced::Patch& pt = d.GetPatches()[p];
 					inLeaf[p]++;
-					wideOk &= pt.face < triCount && pt.ij == (d.Level() << 24);
+					const uint32_t sl = pt.ij >> 24, i0 = pt.ij & 4095, j0 = (pt.ij >> 12) & 4095, S = 1u << sl;
+					const bool whole = sl == d.Level() && i0 == 0 && j0 == 0;
+					wideOk &= pt.face < triCount && (whole || (sl == BVH_Displaced::PATCH_LOG2 && i0 % S == 0 && j0 % S == 0 && i0 + j0 < n));
 					if (!wideOk) break;
-					faceSeen[pt.face]++;
+					auto inside = [&]( const bvhvec3 a ) { return a.x >= nd.xmin[k] && a.y >= nd.ymin[k] && a.z >= nd.zmin[k] && a.x <= nd.xmax[k] && a.y <= nd.ymax[k] && a.z <= nd.zmax[k]; };
+					for (uint32_t i = i0; i < i0 + S && i < n; i++) for (uint32_t j = j0; j < j0 + S && i + j < n; j++)
+					{
+						cellSeen[((size_t)pt.face * n + i) * n + j]++;
+						if (whole) continue;
+						for (uint32_t l = 2 * (i * n + j); l < 2 * (i * n + j) + 2; l++) if (d.MicroValid( l ))
+						{
+							bvhvec4 v0, v1, v2;
+							d.MicroTriangle( pt.face, l, v0, v1, v2 );
+							wideOk &= inside( tinybvh_xyz( v0 ) ) && inside( tinybvh_xyz( v1 ) ) && inside( tinybvh_xyz( v2 ) );
+						}
+					}
+					if (!whole) continue;
 					const BVH_Displaced::Face& fd = d.GetFaces()[pt.face];
 					const int np = fd.degenerate ? 2 : 3; // the clip corners, or for a degenerate face its box min and max
-					for (int q = 0; q < np; q++)
-					{
-						const bvhvec3 a = fd.lo[q], b = fd.degenerate ? fd.lo[q] : fd.hi[q];
-						wideOk &= a.x >= n.xmin[k] && a.y >= n.ymin[k] && a.z >= n.zmin[k] && a.x <= n.xmax[k] && a.y <= n.ymax[k] && a.z <= n.zmax[k];
-						wideOk &= b.x >= n.xmin[k] && b.y >= n.ymin[k] && b.z >= n.zmin[k] && b.x <= n.xmax[k] && b.y <= n.ymax[k] && b.z <= n.zmax[k];
-					}
+					for (int q = 0; q < np; q++) wideOk &= inside( fd.lo[q] ) && inside( fd.degenerate ? fd.lo[q] : fd.hi[q] );
 				}
 			}
 		}
 		for (uint32_t p = 0; wideOk && p < d.PatchCount(); p++) wideOk = inLeaf[p] == 1;
-		for (uint32_t f = 0; wideOk && f < triCount; f++) wideOk = faceSeen[f] == 1;
+		for (uint32_t f = 0; f < triCount; f++) for (uint32_t i = 0; i < n; i++) for (uint32_t j = 0; i + j < n; j++)
+			wideOk &= cellSeen[((size_t)f * n + i) * n + j] == 1;
 	}
-	Check( wideOk, "4-wide tree: nodes, leaf references, one patch per face, boxes" );
+	Check( wideOk, "4-wide tree: nodes, leaf references, patches cover each cell once, boxes" );
+	// faces split into patches: degenerate ones and those with eps of at least PATCH_MIN_EPS cells, above PATCH_LOG2
+	uint32_t splitFaces = 0;
+	for (uint32_t f = 0; f < triCount; f++)
+		splitFaces += d.Level() > BVH_Displaced::PATCH_LOG2 && (d.GetFaces()[f].degenerate || d.GetFaces()[f].eps * (float)n >= BVH_Displaced::PATCH_MIN_EPS);
+	const uint32_t perFace = (n >> BVH_Displaced::PATCH_LOG2) * ((n >> BVH_Displaced::PATCH_LOG2) + 1) / 2;
+	Check( d.PatchCount() == triCount + splitFaces * (perFace - 1), "patches on degenerate and wide-eps faces only" );
 	// height map: level 0 is the input; levels 1.. halve, round up, end at 1 x 1; (lo, hi) bound the texels below
 	bool mapOk = d.GetHeightMap() && d.MapWidth() == w && d.MapHeight() == h && d.MipLevels() >= 1 && d.MipOffset( 0 ) == 0;
 	for (uint32_t i = 0; mapOk && i < w * h; i++) mapOk = d.GetHeightMap()[i] == map[i];
@@ -474,9 +515,10 @@ static void TestAccessors( const char* name, const Mesh& m, const std::vector<fl
 	Check( mapOk, "height map and min-max mips: offsets, sizes, ranges" );
 	// moving the object moves what the accessors see
 	const float* heights = d.GetHeightMap();
+	const uint32_t patches = d.PatchCount();
 	BVH_Displaced moved( std::move( d ) );
 	Check( moved.GetHeightMap() == heights && d.GetHeightMap() == 0 && d.GetFaces() == 0 && d.GetHulls() == 0 && moved.GetHulls() != 0 && moved.GetPrismBVH().triCount == triCount, "accessors after a move" );
-	Check( d.GetNodes() == 0 && d.GetPatches() == 0 && moved.GetNodes() != 0 && moved.PatchCount() == triCount, "4-wide tree after a move" );
+	Check( d.GetNodes() == 0 && d.GetPatches() == 0 && moved.GetNodes() != 0 && moved.PatchCount() == patches, "4-wide tree after a move" );
 }
 
 int main()
@@ -494,6 +536,9 @@ int main()
 	TestScene( "grid 1 x 1 (the prism BVH is one leaf), 64 x 64 map, level 5", Grid( 1 ), map64, 64, 0.2f, 5, false );
 	TestScene( "sphere 16 x 8, 64 x 64 map, level 3", Sphere( 16, 8 ), map64, 64, 0.1f, 3, false );
 	TestScene( "cube with bent normals, 64 x 64 map, level 3", Cube(), map64, 64, 1.5f, 3, true );
+	// level 6: the degenerate faces are split into 16-cell patches
+	TestAccessors( "cube with bent normals, 64 x 64 map, level 6 (patches)", Cube(), map64, 64, 64, 1.5f, 6 );
+	TestScene( "cube with bent normals, 64 x 64 map, level 6 (patches)", Cube(), map64, 64, 1.5f, 6, false ); // tight eps: none degenerate
 	// automatic level: about one texel per micro-triangle
 	{
 		BVH_Displaced d;
