@@ -227,17 +227,17 @@ static void TestScene( const char* name, const Mesh& m, const std::vector<float>
 			tlas.Intersect( r );
 			for (uint32_t k = 0; k < 2; k++)
 			{
+				// the ray as the TLAS gives it to the instance: the same float inverse transform, bit for bit
 				Ray l = best;
-				const float s = k ? 1 / 1.5f : 1.0f;
-				l.O = (best.O - (k ? offs : bvhvec3( 0 ))) * s, l.D = best.D * s, l.rD = tinybvh_rcp( l.D );
+				l.O = tinybvh_transform_point( start.O, inst[k].invTransform ), l.D = tinybvh_transform_vector( start.D, inst[k].invTransform );
+				l.rD = tinybvh_rcp( l.D );
 				l.instIdx = k << impl::bvh_inst_shift<uint32_t>;
 				d.Intersect( l );
 				best.hit = l.hit;
 			}
-			// the TLAS transforms the ray with its own float inverse: t may differ in the last bits (a tie can then
-			// pick the other triangle at a shared edge), the instance may not
+			// the same rays: the same t and instance (a tie at a shared edge may pick the other micro-triangle)
 			bool same = (r.hit.t >= 1e30f) == (best.hit.t >= 1e30f);
-			if (same && r.hit.t < 1e30f) same = fabsf( r.hit.t - best.hit.t ) <= 1e-5f * r.hit.t && (r.hit.prim & ~PRIM_IDX_MASK) == (best.hit.prim & ~PRIM_IDX_MASK);
+			if (same && r.hit.t < 1e30f) same = r.hit.t == best.hit.t && (r.hit.prim & ~PRIM_IDX_MASK) == (best.hit.prim & ~PRIM_IDX_MASK);
 			if constexpr (!impl::bvh_packed_inst<uint32_t>) same &= r.hit.t >= 1e30f || r.hit.inst == best.hit.inst;
 			differ += !same, occDiffer += tlas.IsOccluded( start ) != (r.hit.t < 1e30f);
 			tlasHits += r.hit.t < 1e30f;
@@ -326,6 +326,7 @@ int main()
 		TestAccessors( "cube with bent normals, 50 x 24 map", Cube(), odd, 50, 24, 1.5f );
 	}
 	TestScene( "grid 2 x 2, 128 x 128 map, level 5", Grid( 2 ), map128, 128, 0.2f, 5, false );
+	TestScene( "grid 1 x 1 (the prism BVH is one leaf), 64 x 64 map, level 5", Grid( 1 ), map64, 64, 0.2f, 5, false );
 	TestScene( "sphere 16 x 8, 64 x 64 map, level 3", Sphere( 16, 8 ), map64, 64, 0.1f, 3, false );
 	TestScene( "cube with bent normals, 64 x 64 map, level 3", Cube(), map64, 64, 1.5f, 3, true );
 	// automatic level: about one texel per micro-triangle
