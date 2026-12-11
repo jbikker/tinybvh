@@ -1,33 +1,15 @@
 // BVH_Displaced traversal (tinybvh::BVH_Displaced), in float: a BVH over one prism per base triangle; per prism the
-// clip, the ray's path through it in the prism's coordinates, the min-max walk over the height map, and the march
+// hull clip, the ray's path through it in the prism's coordinates, the min-max walk over the height map, and the march
 // over the micro-triangles near the path. A port of the class's CPU code, with the path in float instead of double.
-// The prism clip (disp_patch, disp_cap, disp_prism) is ported from the CPU reference of R. Hoetzlein, "Projective
-// Displacement Mapping for Ray Traced Editable Surfaces" (Pacific Graphics 2025, arXiv 2502.02011),
-// github.com/quantasci/ProjectiveDisplacement, proj_displace_mesh.cpp (intersect_ray_patch, intersect_tri_inout,
-// intersect_ray_prism), via BVH_Displaced (ruben-026). Its notice:
-//--------------------------------------------------------
-// Copyright 2023-2025 (c) Quanta Sciences, Rama Hoetzlein, ramakarl.com
-//
-// * Derivative works may append the above copyright notice but should not remove or modify earlier notices.
-//
-// MIT License:
-// Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
-// associated documentation files (the "Software"), to deal in the Software without restriction, including without
-// limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software,
-// and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
-// The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
-//
-// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES
-// OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS
-// BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF
-// OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-//--------------------------------------------------------
 // Buffers, from the read-only accessors of BVH_Displaced:
 // - nodes: GetPrismBVH().bvhNode, 32 bytes per node (BVH::BVHNode: aabbMin, leftFirst; aabbMax, triCount).
 // - primIdx: GetPrismBVH().primIdx (base triangle indices).
 // - corners: 3 float4 per corner c = 3 f + k: (GetCornerPositions()[c], GetCornerScales()[c]),
 //   (GetCornerNormals()[c], 0), (GetCornerUVs()[c], 0, 0).
 // - faces: GetFaces(), 22 floats (88 bytes) per base triangle.
+// - hulls: GetHulls(), 5 float4 (80 bytes) per base triangle: (n, dlo), (dhi, 0, 0, 0), then three side planes
+//   (m, w); a point x lies in the prism's hull where dlo <= n.x <= dhi and m.x <= w for each side (unused for a
+//   degenerate triangle, which the clip tests against its box).
 // - map: GetHeightMap(), MapFloats() floats (texels, then the (lo, hi) pairs of each mip level).
 // - meta: 104 uints: MapWidth(), MapHeight(), MipLevels(), 1 << Level(), then as_uint of heightScale, heightOffset
 //   and creaseCos, then skipping (0 or 1), then MipOffset( L ), MipWidth( L ), MipHeight( L ) for L < 32, 32 each.
@@ -55,6 +37,7 @@ typedef struct
 	global const uint* primIdx;
 	global const float4* corners;
 	global const float* faces;
+	global const float4* hulls;
 	global const float* map;
 	global const uint* meta;
 	uint mapW, mapH, mipLevels, n; // n: micro-triangles per base triangle edge
@@ -63,10 +46,10 @@ typedef struct
 } DispMesh;
 
 DispMesh disp_mesh( global const float4* nodes, global const uint* primIdx, global const float4* corners,
-	global const float* faces, global const float* map, global const uint* meta )
+	global const float* faces, global const float4* hulls, global const float* map, global const uint* meta )
 {
 	DispMesh m;
-	m.nodes = nodes, m.primIdx = primIdx, m.corners = corners, m.faces = faces, m.map = map, m.meta = meta;
+	m.nodes = nodes, m.primIdx = primIdx, m.corners = corners, m.faces = faces, m.hulls = hulls, m.map = map, m.meta = meta;
 	m.mapW = meta[0], m.mapH = meta[1], m.mipLevels = meta[2], m.n = meta[3];
 	m.scale = as_float( meta[4] ), m.offset = as_float( meta[5] ), m.creaseCos = as_float( meta[6] ), m.skipping = meta[7];
 	return m;
@@ -204,71 +187,33 @@ bool disp_test_micro( const DispMesh* m, const uint f, const uint id, const floa
 	return true;
 }
 
-// ---- the prism clip (Hoetzlein): entry and exit through the caps and the three bilinear sides -----------------------
-bool disp_patch( const float3 O, const float3 D, float3 q00, float3 q10, const float3 q11, const float3 q01, float* tmin, float* tmax )
+// ---- the prism clip: the five half-spaces of the face's hull (BVH_Displaced's DispHull), each moved out by a few
+// ulps of the distances involved; the interval inside them within [0, tlimit]: [tmin, tmax] -----------------------------
+bool disp_hull( const DispMesh* m, const uint f, const float3 O, const float3 D, const float tlimit, float* tmin, float* tmax )
 {
-	const float3 e10 = q10 - q00, e11 = q11 - q10, e00 = q01 - q00;
-	const float3 qn = disp_cross( e10, q01 - q11 );
-	q00 = q00 - O, q10 = q10 - O;
-	const float a = disp_dot( disp_cross( q00, D ), e00 );
-	float c = disp_dot( qn, D ), b = disp_dot( disp_cross( q10, D ), e11 );
-	b -= a + c;
-	float det = b * b - 4 * a * c;
-	if (det < 0) return false;
-	det = sqrt( det );
-	float u1, u2, u = 0, v = 0, t = 1e10f;
-	if (c == 0) u1 = -a / b, u2 = -1;
-	else u1 = (-b - det * (b < 0 ? -1.0f : 1.0f)) / 2, u2 = a / u1, u1 /= c;
-	if (0 <= u1 && u1 <= 1)
+	const global float4* hl = m->hulls + f * 5;
+	const float4 h0 = hl[0];
+	const float dlo = h0.w, dhi = hl[1].x;
+	float t0 = 0, t1 = tlimit;
+	const float on = disp_dot( h0.xyz, O ), dn = disp_dot( h0.xyz, D ), tol = 1e-5f * (fabs( on ) + fabs( dlo ) + fabs( dhi ));
+	const float lo = dlo - tol, hi = dhi + tol;
+	if (dn == 0) { if (on < lo || on > hi) return false; }
+	else
 	{
-		const float3 pa = q00 + (q10 - q00) * u1, pb = e00 + (e11 - e00) * u1;
-		float3 nn = disp_cross( D, pb );
-		det = disp_dot( nn, nn ), nn = disp_cross( nn, pa );
-		const float t1 = disp_dot( nn, pb ), v1 = disp_dot( nn, D );
-		if (t1 > 0 && 0 <= v1 && v1 <= det) t = t1 / det, u = u1, v = v1 / det;
+		const float r = 1 / dn, a = (lo - on) * r, b = (hi - on) * r;
+		t0 = disp_max( t0, disp_min( a, b ) ), t1 = disp_min( t1, disp_max( a, b ) );
 	}
-	if (0 <= u2 && u2 <= 1)
+	for (int k = 0; k < 3; k++)
 	{
-		const float3 pa = q00 + (q10 - q00) * u2, pb = e00 + (e11 - e00) * u2;
-		float3 nn = disp_cross( D, pb );
-		det = disp_dot( nn, nn ), nn = disp_cross( nn, pa );
-		const float t2 = disp_dot( nn, pb ) / det, v2 = disp_dot( nn, D );
-		if (0 <= v2 && v2 <= det && t > t2 && t2 > 0) t = t2, u = u2, v = v2 / det;
+		const float4 mk = hl[2 + k];
+		const float om = disp_dot( mk.xyz, O ), dm = disp_dot( mk.xyz, D );
+		const float s = om - mk.w - 1e-5f * (fabs( om ) + fabs( mk.w )); // inside where s + t dm <= 0
+		if (dm == 0) { if (s > 0) return false; }
+		else if (dm > 0) t1 = disp_min( t1, -s / dm );
+		else t0 = disp_max( t0, -s / dm );
 	}
-	if (t == 1e10f) return false;
-	const float3 pb = e00 + (e11 - e00) * u, pa = e10 + ((q11 - q01) - e10) * v;
-	c = -disp_dot( disp_cross( pa, pb ), D );
-	if (c >= 0 && t > *tmax) { *tmax = t; return false; } // leaving
-	if (c < 0 && t < *tmin) { *tmin = t; return true; } // entering
-	return false;
-}
-bool disp_cap( const float3 O, const float3 D, const float3 v0, const float3 v1, const float3 v2, float* tmin, float* tmax )
-{
-	const float3 e0 = v1 - v0, e1 = v0 - v2, nn = disp_cross( e1, e0 );
-	const float nd = disp_dot( nn, D );
-	const float3 e2 = (v0 - O) * (1.0f / nd);
-	const float t = disp_dot( nn, e2 );
-	if (t < 0.0f) return false;
-	const float3 i = disp_cross( D, e2 );
-	const float alpha = disp_dot( i, e0 ), beta = disp_dot( i, e1 );
-	if (alpha < 0.0f || beta < 0.0f || (alpha + beta > 1)) return false;
-	if (nd >= 0 && t > *tmax) { *tmax = t; return false; }
-	if (nd < 0 && t < *tmin) { *tmin = t; return true; }
-	return false;
-}
-// Where the ray is inside the prism of a (non-degenerate) base triangle: [tmin, tmax]
-bool disp_prism( const DispMesh* m, const uint f, const float3 O, const float3 D, float* tmin, float* tmax )
-{
-	const float3 b0 = disp_face_vec( m, f, 4 ), b1 = disp_face_vec( m, f, 7 ), b2 = disp_face_vec( m, f, 10 ); // bottom
-	const float3 t0 = disp_face_vec( m, f, 13 ), t1 = disp_face_vec( m, f, 16 ), t2 = disp_face_vec( m, f, 19 ); // top
-	*tmin = 1e10f, * tmax = 0;
-	disp_cap( O, D, t0, t1, t2, tmin, tmax );
-	disp_cap( O, D, b0, b2, b1, tmin, tmax );
-	disp_patch( O, D, b0, t0, t1, b1, tmin, tmax );
-	disp_patch( O, D, b1, t1, t2, b2, tmin, tmax );
-	disp_patch( O, D, b2, t2, t0, b0, tmin, tmax );
-	if (!(*tmax > 0)) return false;
-	if (*tmin == 1e10f) *tmin = 0; // the ray starts inside
+	if (!(t0 <= t1)) return false;
+	*tmin = t0, * tmax = t1;
 	return true;
 }
 // The box of a base triangle's surface, slightly widened (a degenerate triangle stores it)
@@ -584,6 +529,16 @@ float4 disp_trace( const DispMesh* m, const float3 O, const float3 D, const floa
 	const float rox = O.x * rD.x, roy = O.y * rD.y, roz = O.z * rD.z;
 	const bool posX = rD.x >= 0, posY = rD.y >= 0, posZ = rD.z >= 0;
 	uint stack[DISP_STACK_SIZE], sp = 0, node = 0;
+	if (as_uint( m->nodes[1].w ) > 0) // a root that is a leaf gets no box test from its parent: test the mesh's box
+	{
+		const float4 b0 = m->nodes[0], b1 = m->nodes[1];
+		const float tx1 = (b0.x - O.x) * rD.x, tx2 = (b1.x - O.x) * rD.x;
+		const float ty1 = (b0.y - O.y) * rD.y, ty2 = (b1.y - O.y) * rD.y;
+		const float tz1 = (b0.z - O.z) * rD.z, tz2 = (b1.z - O.z) * rD.z;
+		const float t0 = disp_max( disp_max( disp_min( tx1, tx2 ), disp_min( ty1, ty2 ) ), disp_min( tz1, tz2 ) );
+		const float t1 = disp_min( disp_min( disp_max( tx1, tx2 ), disp_max( ty1, ty2 ) ), disp_max( tz1, tz2 ) );
+		if (!(t1 >= t0 && t1 >= 0 && t0 < hit.x)) return hit;
+	}
 	while (1)
 	{
 		const uint count = as_uint( m->nodes[node * 2 + 1].w ), first = as_uint( m->nodes[node * 2].w );
@@ -593,7 +548,7 @@ float4 disp_trace( const DispMesh* m, const float3 O, const float3 D, const floa
 			{
 				const uint f = m->primIdx[first + i];
 				float tmin = 0, tmaxP = 0;
-				if (!disp_degenerate( m, f ) && !disp_prism( m, f, O, D, &tmin, &tmaxP )) continue;
+				if (!disp_degenerate( m, f ) && !disp_hull( m, f, O, D, hit.x, &tmin, &tmaxP )) continue;
 				if (disp_face( m, f, O, D, tmin, tmaxP, anyHit, &hit ) && anyHit) return hit;
 			}
 			if (sp == 0) break;
@@ -637,20 +592,20 @@ float3 disp_normal( const DispMesh* m, const float4 hit, const float3 D )
 // Batch entry points, packed rays: rays[2 i] = (O, tmax), rays[2 i + 1] = (D, 0).
 // Nearest: hits[i] = (t, u, v, base triangle as uint; ~0 on a miss). Any hit: occluded[i] = 1 or 0.
 void kernel batch_displaced( global const float4* nodes, global const uint* primIdx, global const float4* corners,
-	global const float* faces, global const float* map, global const uint* meta, global const float4* rays, global float4* hits, const uint count )
+	global const float* faces, global const float4* hulls, global const float* map, global const uint* meta, global const float4* rays, global float4* hits, const uint count )
 {
 	const uint i = get_global_id( 0 );
 	if (i >= count) return;
-	const DispMesh m = disp_mesh( nodes, primIdx, corners, faces, map, meta );
+	const DispMesh m = disp_mesh( nodes, primIdx, corners, faces, hulls, map, meta );
 	const float4 O4 = rays[2 * i], D4 = rays[2 * i + 1];
 	hits[i] = disp_trace( &m, O4.xyz, D4.xyz, O4.w, false );
 }
 void kernel batch_displaced_any( global const float4* nodes, global const uint* primIdx, global const float4* corners,
-	global const float* faces, global const float* map, global const uint* meta, global const float4* rays, global uint* occluded, const uint count )
+	global const float* faces, global const float4* hulls, global const float* map, global const uint* meta, global const float4* rays, global uint* occluded, const uint count )
 {
 	const uint i = get_global_id( 0 );
 	if (i >= count) return;
-	const DispMesh m = disp_mesh( nodes, primIdx, corners, faces, map, meta );
+	const DispMesh m = disp_mesh( nodes, primIdx, corners, faces, hulls, map, meta );
 	const float4 O4 = rays[2 * i], D4 = rays[2 * i + 1];
 	occluded[i] = as_uint( disp_trace( &m, O4.xyz, D4.xyz, O4.w, true ).w ) != ~0u ? 1 : 0;
 }

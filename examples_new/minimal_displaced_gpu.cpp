@@ -91,7 +91,7 @@ static bool LoadData( const char* colorFile, const char* heightFile )
 
 // The GPU side: the kernel, and buffers with BVH_Displaced's data, the colour texture and the image.
 static tinyocl::Kernel* render = 0;
-static tinyocl::Buffer* gpuData[7], * gpuImage = 0;
+static tinyocl::Buffer* gpuData[8], * gpuImage = 0;
 static std::vector<bvhvec4> corners; // per corner of a base triangle: position and scale, normal, uv
 static uint32_t meta[104]; // sizes and settings, as kernels/traverse_displaced.cl reads them
 static std::vector<uint32_t> image( SCRWIDTH * SCRHEIGHT );
@@ -122,8 +122,9 @@ static void InitGPU()
 	}
 	render = new tinyocl::Kernel( program, (char*)"render" );
 	// BVH_Displaced's data, read-only on the GPU: the BVH over the prisms (one per base triangle), the per-triangle
-	// prism data, the corners (three per triangle: position and the length of its displacement direction, normal,
-	// texture coordinates), the height map with its min-max mipmap, and the sizes and settings.
+	// prism data and the five half-spaces that hold each prism, the corners (three per triangle: position and the length
+	// of its displacement direction, normal, texture coordinates), the height map with its min-max mipmap, and the sizes
+	// and settings.
 	const BVH& prisms = bvh.GetPrismBVH();
 	const bvhvec3* p = bvh.GetCornerPositions(), * n = bvh.GetCornerNormals();
 	const bvhvec2* uv = bvh.GetCornerUVs();
@@ -135,14 +136,15 @@ static void InitGPU()
 	gpuData[1] = new tinyocl::Buffer( prisms.idxCount * 4, prisms.primIdx, ro );
 	gpuData[2] = new tinyocl::Buffer( (unsigned)(corners.size() * sizeof( bvhvec4 )), corners.data(), ro );
 	gpuData[3] = new tinyocl::Buffer( bvh.triCount * (unsigned)sizeof( BVH_Displaced::Face ), (void*)bvh.GetFaces(), ro );
-	gpuData[4] = new tinyocl::Buffer( bvh.MapFloats() * 4, (void*)bvh.GetHeightMap(), ro );
+	gpuData[4] = new tinyocl::Buffer( bvh.triCount * (unsigned)sizeof( BVH_Displaced::Hull ), (void*)bvh.GetHulls(), ro );
+	gpuData[5] = new tinyocl::Buffer( bvh.MapFloats() * 4, (void*)bvh.GetHeightMap(), ro );
 	const BVH_Displaced::DisplacementSettings& ds = bvh.displacementSettings;
 	meta[0] = bvh.MapWidth(), meta[1] = bvh.MapHeight(), meta[2] = bvh.MipLevels(), meta[3] = 1u << bvh.Level();
 	memcpy( meta + 4, &ds.heightScale, 4 ), memcpy( meta + 5, &ds.heightOffset, 4 ), memcpy( meta + 6, &ds.creaseCos, 4 );
 	meta[7] = ds.skipping ? 1 : 0;
 	for (uint32_t L = 0; L < bvh.MipLevels(); L++) meta[8 + L] = bvh.MipOffset( L ), meta[40 + L] = bvh.MipWidth( L ), meta[72 + L] = bvh.MipHeight( L );
-	gpuData[5] = new tinyocl::Buffer( sizeof( meta ), meta, ro );
-	gpuData[6] = new tinyocl::Buffer( (unsigned)texels.size() * 4, texels.data(), ro );
+	gpuData[6] = new tinyocl::Buffer( sizeof( meta ), meta, ro );
+	gpuData[7] = new tinyocl::Buffer( (unsigned)texels.size() * 4, texels.data(), ro );
 	gpuImage = new tinyocl::Buffer( SCRWIDTH * SCRHEIGHT * 4, image.data() );
 }
 
@@ -180,7 +182,7 @@ void Tick( float deltaTime, fenster&, uint32_t* buf ) // deltaTime: seconds sinc
 	const bvhvec3 toLight = Turn( tinybvh_normalize( up - side - view ), c, s ); // from the upper left
 	// One GPU thread per pixel. The kernel gets the data, the texture size, the camera and the light.
 	const Size texSize = { (uint32_t)textureWidth, (uint32_t)textureHeight };
-	render->SetArguments( gpuData[0], gpuData[1], gpuData[2], gpuData[3], gpuData[4], gpuData[5], gpuData[6], gpuImage,
+	render->SetArguments( gpuData[0], gpuData[1], gpuData[2], gpuData[3], gpuData[4], gpuData[5], gpuData[6], gpuData[7], gpuImage,
 		texSize, bvhvec4( eye, 0 ), bvhvec4( topLeft, 0 ), bvhvec4( topRight, 0 ), bvhvec4( bottomLeft, 0 ),
 		bvhvec4( toLight, 0 ), bvhvec2( c, s ) );
 	render->Run2D( tinyocl::oclint2( SCRWIDTH, SCRHEIGHT ) );

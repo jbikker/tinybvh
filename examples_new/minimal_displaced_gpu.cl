@@ -9,10 +9,10 @@ float3 Turn( float3 p, float c, float s ) { return (float3)( c * p.x + s * p.z, 
 
 // One thread per pixel: a primary ray, a shadow ray, Blinn-Phong with the colour texture; as minimal_displaced.cpp.
 kernel void render( global const float4* nodes, global const uint* primIdx, global const float4* corners,
-	global const float* faces, global const float* map, global const uint* meta, global const uint* texels,
+	global const float* faces, global const float4* hulls, global const float* map, global const uint* meta, global const uint* texels,
 	global uint* pixels, uint2 texSize, float4 eye, float4 topLeft, float4 topRight, float4 bottomLeft, float4 toLight, float2 cs )
 {
-	const DispMesh mesh = disp_mesh( nodes, primIdx, corners, faces, map, meta );
+	const DispMesh mesh = disp_mesh( nodes, primIdx, corners, faces, hulls, map, meta );
 	const DispMesh* m = &mesh;
 	const uint x = get_global_id( 0 ), y = get_global_id( 1 ), width = get_global_size( 0 );
 	const float u = (x + 0.5f) / width, v = (y + 0.5f) / get_global_size( 1 );

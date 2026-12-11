@@ -1,7 +1,6 @@
-// Displacement mapping with TinyBVH: BVH_Displaced takes a textured mesh and a height map, and rays hit the displaced
-// surface exactly, without storing its millions of micro-triangles. Here: a sphere of 3072 triangles, made from a cube,
-// with a sci-fi panel (a colour texture and a height map) on each of the six faces. The ball spins in front of a fixed camera; a
-// primary ray and a shadow ray per pixel, on all CPU cores. Build using:
+// Displacement mapping with TinyBVH: BVH_Displaced takes a textured mesh and a height map.
+// Here: a sphere of 3072 triangles, made from a cube, with a sci-fi panel (a colour texture and a 
+// height map) on each of the six faces. Build using:
 // Windows: cl /O2 /EHsc /std:c++17 /I. /I.. minimal_displaced.cpp user32.lib gdi32.lib
 // Linux:   g++ -O2 -std=c++17 -pthread -I. -I.. minimal_displaced.cpp -o minimal_displaced -lX11
 // Apple:   clang++ -O2 -std=c++17 -I. -I.. minimal_displaced.cpp -o minimal_displaced -framework Cocoa
@@ -23,8 +22,7 @@
 
 using namespace tinybvh; // Or prepend tinybvh:: to every TinyBVH object.
 
-// The input of BVH_Displaced: an indexed mesh with normals and texture coordinates, and a height map. Plus a colour
-// texture, for shading.
+// The input of BVH_Displaced: a textured, indexed mesh with normals and texture coordinates.
 static std::vector<bvhvec4> positions;
 static std::vector<bvhvec3> normals;
 static std::vector<bvhvec2> uvs;
@@ -34,12 +32,7 @@ static int textureWidth, textureHeight, mapWidth, mapHeight;
 static BVH_Displaced bvh;
 static bvhvec3 eye, right, up, view, topLeft, topRight, bottomLeft;
 
-// A sphere of radius 1, made from a cube: each of its 6 faces starts as 2 triangles, and every triangle is split
-// SPLITS times into 4, with the new vertices pushed out onto the sphere: 12 * 4^SPLITS triangles. Each face shows the
-// whole texture. Its texture coordinates follow from the direction d of the vertex, measured as angles from the
-// face's centre: u = 0.5 + atan( d.a / d.n ) / (pi / 2), with n the face's axis and a the axis along which u grows
-// (and v likewise along b). Equal steps in u are equal angles, so the texture is spread evenly over the face.
-// Vertices on the cube's edges are stored once per face, with that face's texture coordinates.
+// A sphere of radius 1, starting from a cube, recursively subdivided.
 static const int SPLITS = 4;
 static const bvhvec3 faces[6][3] = { // per face: n, a, b; a x b = n, so the triangles are counter-clockwise
 	{ { 1, 0, 0 }, { 0, 0, -1 }, { 0, 1, 0 } }, { { -1, 0, 0 }, { 0, 0, 1 }, { 0, 1, 0 } }, // seen from outside
