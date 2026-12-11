@@ -2378,6 +2378,24 @@ public:
 	// the slab by 1e-5 (|n . O| + |dlo| + |dhi|) and each m[k] by 1e-5 (|m[k].xyz . O| + |m[k].w|), O the ray origin.
 	// Degenerate faces have no hull (all zero): traversal uses the box in their Face.
 	struct Hull { bvhvec3 n; float dlo; float dhi, pad[3]; bvhvec4 m[3]; };
+	// The tree traversal walks (as BVH_Hair's): Node, 4-wide, 112 bytes, child boxes SoA, then the references: 0 for
+	// an empty slot (box at 1e30), a node index, or a leaf: bit 31 set, patches - 1 in bits 27..30, the first patch
+	// in leaf order in bits 0..26. Node 0 is the root (for a single leaf, a node with that leaf in slot 0). Patch,
+	// 8 bytes: the base triangle and the micro-cells it covers, ij = i0 | j0 << 12 | sizeLog2 << 24: cells
+	// i0 <= i < i0 + 2^sizeLog2 and the same in j, within the triangle. Today one patch per base triangle
+	// (i0 = j0 = 0, sizeLog2 = Level()).
+	struct Node { float xmin[4], xmax[4], ymin[4], ymax[4], zmin[4], zmax[4]; uint32_t child[4]; };
+	struct Patch { uint32_t face, ij; };
+	// Research builds (TINYBVH_DISPLACED_KNOBS) switch variants at run time; all are on by default, and a normal
+	// build has no switch: KNOB_WIDE: the 4-wide loop over Node (off: the BVH over the prism boxes, as before);
+	// KNOB_SIMD_CLIP: the hull clip in SSE.
+	enum { KNOB_WIDE = 1, KNOB_SIMD_CLIP = 2 };
+#ifdef TINYBVH_DISPLACED_KNOBS
+	uint32_t knobs = ~0u;
+	bool Knob( const uint32_t k ) const { return (knobs & k) != 0; }
+#else
+	static constexpr bool Knob( const uint32_t ) { return true; }
+#endif
 	// Read-only access for GPU traversal; the layout may change between versions. Corner arrays hold 3 entries per
 	// base triangle in index order (corner c = 3 f + k): position, unit normal N_k, texture coordinates, and the
 	// scale 1 / c_k, so the micro-vertex direction is N_k * scale. The prism BVH is a plain BVH over one box per
@@ -2388,6 +2406,10 @@ public:
 	const BVH& GetPrismBVH() const { return prisms; }
 	const Face* GetFaces() const { return faceData; }
 	const Hull* GetHulls() const { return faceHull; } // one per base triangle, in face order
+	const Node* GetNodes() const { return wideNode; }
+	uint32_t NodeCount() const { return wideNodes; }
+	const Patch* GetPatches() const { return patch; } // in leaf order
+	uint32_t PatchCount() const { return patchCount; }
 	const bvhvec3* GetCornerPositions() const { return cornerP; }
 	const bvhvec3* GetCornerNormals() const { return cornerN; }
 	const bvhvec2* GetCornerUVs() const { return cornerUV; }
@@ -2424,9 +2446,16 @@ private:
 	static void PrismBox( const uint32_t f, bvhvec3& bmin, bvhvec3& bmax, void* self );
 	static bool PrismIntersect( Ray& ray, const uint32_t f, void* self );
 	static bool PrismOccluded( const Ray& ray, const uint32_t f, void* self );
+	bool VisitFace( const uint32_t f, Ray& ray, const bool anyHit ) const;
 	bool MissesRootLeaf( const Ray& ray ) const;
+	template <bool ANY> int32_t Traverse( Ray& ray ) const;
+	void BuildWide();
 	void Release();
+	static constexpr uint32_t LEAF_BIT = 1u << 31, MAX_PATCHES = 1u << 27;
 	BVH prisms;							// over one box per base triangle, with the three callbacks above
+	Node* wideNode = 0;					// the same tree, 4-wide, over the patches
+	Patch* patch = 0;
+	uint32_t wideNodes = 0, patchCount = 0;
 	bvhvec3* cornerP = 0;				// three corners per base triangle: position, unit normal,
 	bvhvec3* cornerN = 0;				// texture coordinates and 1 / c_i
 	bvhvec2* cornerUV = 0;
@@ -12351,6 +12380,46 @@ static bool DispHull( const bvhvec3& O, const bvhvec3& D, const bvhvec3& n, cons
 	return true;
 }
 
+#ifdef BVH_USESSE
+// DispHull with the four normals n, m[0..2] in one register set: per plane the same operations in the same order,
+// so the same interval.
+static bool DispHullSSE( const bvhvec3& O, const bvhvec3& D, const BVH_Displaced::Hull& h, const float tlimit, float& tmin, float& tmax )
+{
+	__m128 r0 = _mm_loadu_ps( &h.n.x ), r1 = _mm_loadu_ps( &h.m[0].x ), r2 = _mm_loadu_ps( &h.m[1].x ), r3 = _mm_loadu_ps( &h.m[2].x );
+	_MM_TRANSPOSE4_PS( r0, r1, r2, r3 ); // x, y and z of (n, m0, m1, m2); r3: (dlo, w0, w1, w2)
+	const __m128 o = _mm_add_ps( _mm_add_ps( _mm_mul_ps( r0, _mm_set1_ps( O.x ) ), _mm_mul_ps( r1, _mm_set1_ps( O.y ) ) ), _mm_mul_ps( r2, _mm_set1_ps( O.z ) ) );
+	const __m128 d = _mm_add_ps( _mm_add_ps( _mm_mul_ps( r0, _mm_set1_ps( D.x ) ), _mm_mul_ps( r1, _mm_set1_ps( D.y ) ) ), _mm_mul_ps( r2, _mm_set1_ps( D.z ) ) );
+	ALIGNED( 16 ) float od[8];
+	_mm_store_ps( od, o ), _mm_store_ps( od + 4, d );
+	// the slab along n (lane 0), as DispHull
+	float t0 = 0, t1 = tlimit;
+	const float on = od[0], dn = od[4], tol = 1e-5f * (fabsf( on ) + fabsf( h.dlo ) + fabsf( h.dhi ));
+	const float lo = h.dlo - tol, hi = h.dhi + tol;
+	if (dn == 0) { if (on < lo || on > hi) return false; }
+	else
+	{
+		const float r = 1 / dn, a = (lo - on) * r, b = (hi - on) * r;
+		t0 = tinybvh_max( t0, tinybvh_min( a, b ) ), t1 = tinybvh_min( t1, tinybvh_max( a, b ) );
+	}
+	// the side planes (lanes 1..3): inside where s + t dm <= 0
+	const __m128 absMask = _mm_castsi128_ps( _mm_set1_epi32( 0x7fffffff ) ), sign = _mm_castsi128_ps( _mm_set1_epi32( (int)0x80000000u ) );
+	const __m128 s = _mm_sub_ps( _mm_sub_ps( o, r3 ), _mm_mul_ps( _mm_set1_ps( 1e-5f ), _mm_add_ps( _mm_and_ps( o, absMask ), _mm_and_ps( r3, absMask ) ) ) );
+	const __m128 side = _mm_castsi128_ps( _mm_set_epi32( -1, -1, -1, 0 ) ), zero = _mm_setzero_ps();
+	const __m128 dz = _mm_and_ps( side, _mm_cmpeq_ps( d, zero ) );
+	if (_mm_movemask_ps( _mm_and_ps( dz, _mm_cmpgt_ps( s, zero ) ) )) return false;
+	const __m128 t = _mm_div_ps( _mm_xor_ps( s, sign ), d ), inf = _mm_set1_ps( 1e30f );
+	const __m128 pos = _mm_and_ps( side, _mm_cmpgt_ps( d, zero ) ), neg = _mm_and_ps( side, _mm_cmplt_ps( d, zero ) );
+	__m128 up = _mm_or_ps( _mm_and_ps( pos, t ), _mm_andnot_ps( pos, inf ) ); // the far bounds
+	__m128 dn4 = _mm_or_ps( _mm_and_ps( neg, t ), _mm_andnot_ps( neg, _mm_set1_ps( -1e30f ) ) ); // the near bounds
+	up = _mm_min_ps( up, _mm_shuffle_ps( up, up, _MM_SHUFFLE( 1, 0, 3, 2 ) ) ), up = _mm_min_ps( up, _mm_shuffle_ps( up, up, _MM_SHUFFLE( 2, 3, 0, 1 ) ) );
+	dn4 = _mm_max_ps( dn4, _mm_shuffle_ps( dn4, dn4, _MM_SHUFFLE( 1, 0, 3, 2 ) ) ), dn4 = _mm_max_ps( dn4, _mm_shuffle_ps( dn4, dn4, _MM_SHUFFLE( 2, 3, 0, 1 ) ) );
+	t1 = tinybvh_min( t1, _mm_cvtss_f32( up ) ), t0 = tinybvh_max( t0, _mm_cvtss_f32( dn4 ) );
+	if (!(t0 <= t1)) return false;
+	tmin = t0, tmax = t1;
+	return true;
+}
+#endif
+
 // The ray's path through a prism, relative to t0 (tau = t - t0). In the prism's coordinates (barycentric b_k
 // on the base triangle, height d above its plane) a point of the ray has b_k(tau) = B_k(tau) / A(tau), a ratio
 // of quadratics, and d(tau) = d0 + dd tau. Traversal works with chords: over [p, q] a ratio R = P / A stays within
@@ -12441,9 +12510,9 @@ BVH_Displaced::~BVH_Displaced() { Release(); }
 void BVH_Displaced::Release()
 {
 	AlignedFree( cornerP ), AlignedFree( cornerN ), AlignedFree( cornerUV ), AlignedFree( cornerScale );
-	AlignedFree( faceData ), AlignedFree( faceHull ), AlignedFree( mapData );
-	cornerP = cornerN = 0, cornerUV = 0, cornerScale = 0, faceData = 0, faceHull = 0, mapData = 0;
-	mapW = mapH = mipLevels = 0, gridLevel = 0, gridN = 1, degenerateCount = 0;
+	AlignedFree( faceData ), AlignedFree( faceHull ), AlignedFree( mapData ), AlignedFree( wideNode ), AlignedFree( patch );
+	cornerP = cornerN = 0, cornerUV = 0, cornerScale = 0, faceData = 0, faceHull = 0, mapData = 0, wideNode = 0, patch = 0;
+	mapW = mapH = mipLevels = 0, gridLevel = 0, gridN = 1, degenerateCount = 0, wideNodes = patchCount = 0;
 	triCount = idxCount = usedNodes = allocatedNodes = 0;
 }
 
@@ -12455,8 +12524,13 @@ BVH_Displaced::BVH_Displaced( BVH_Displaced&& other ) noexcept : prisms( tinybvh
 	faceData = other.faceData, faceHull = other.faceHull, mapData = other.mapData, mapW = other.mapW, mapH = other.mapH, mipLevels = other.mipLevels;
 	memcpy( mipOffset, other.mipOffset, sizeof( mipOffset ) ), memcpy( mipW, other.mipW, sizeof( mipW ) ), memcpy( mipH, other.mipH, sizeof( mipH ) );
 	gridLevel = other.gridLevel, gridN = other.gridN, degenerateCount = other.degenerateCount;
+	wideNode = other.wideNode, patch = other.patch, wideNodes = other.wideNodes, patchCount = other.patchCount;
+#ifdef TINYBVH_DISPLACED_KNOBS
+	knobs = other.knobs;
+#endif
 	prisms.customUserdata = this; // the callbacks find the mesh through it
 	other.cornerP = other.cornerN = 0, other.cornerUV = 0, other.cornerScale = 0, other.faceData = 0, other.faceHull = 0, other.mapData = 0;
+	other.wideNode = 0, other.patch = 0;
 	other.Release();
 }
 
@@ -12794,6 +12868,10 @@ bool BVH_Displaced::Clip( const uint32_t f, const Ray& ray, Path& path, double& 
 	}
 	float tmin, tmax;
 	const Hull& hl = faceHull[f];
+#ifdef BVH_USESSE
+	if (Knob( KNOB_SIMD_CLIP )) { if (!DispHullSSE( ray.O, ray.D, hl, ray.hit.t, tmin, tmax )) return false; }
+	else
+#endif
 	if (!DispHull( ray.O, ray.D, hl.n, hl.dlo, hl.dhi, hl.m, ray.hit.t, tmin, tmax )) return false;
 	ta = tmin, tb = tinybvh_min( (double)tmax, (double)ray.hit.t );
 	if (ta > tb) return false;
@@ -13009,37 +13087,186 @@ bool BVH_Displaced::Walk( const uint32_t f, Ray& ray, const Path& path, const do
 
 void BVH_Displaced::PrismBox( const uint32_t f, bvhvec3& bmin, bvhvec3& bmax, void* self ) { ((const BVH_Displaced*)self)->FaceBox( f, bmin, bmax ); }
 
-bool BVH_Displaced::PrismIntersect( Ray& ray, const uint32_t f, void* self )
+// One face: clip, walk. A nearest hit sets hit.t, hit.u and hit.v (base barycentrics) and hit.prim = f.
+bool BVH_Displaced::VisitFace( const uint32_t f, Ray& ray, const bool anyHit ) const
 {
-	const BVH_Displaced& d = *(const BVH_Displaced*)self;
 	Path path;
 	double ta, tb;
-	if (!d.Clip( f, ray, path, ta, tb )) return false;
-	if (d.faceData[f].degenerate) path.t0 = 0;
+	if (!Clip( f, ray, path, ta, tb )) return false;
+	if (faceData[f].degenerate) path.t0 = 0;
 	uint32_t local = 0;
 	VertexCache vc;
-	if (!d.Walk( f, ray, path, ta, tb, false, local, vc )) return false;
+	if (!Walk( f, ray, path, ta, tb, anyHit, local, vc )) return false;
+	if (anyHit) return true;
 	// micro-barycentrics to base barycentrics
 	uint32_t g[6];
-	d.MicroGrid( local, g );
-	const float w = 1 - ray.hit.u - ray.hit.v, invn = 1.0f / (float)d.gridN;
+	MicroGrid( local, g );
+	const float w = 1 - ray.hit.u - ray.hit.v, invn = 1.0f / (float)gridN;
 	const float b1 = ((float)g[0] * w + (float)g[2] * ray.hit.u + (float)g[4] * ray.hit.v) * invn;
 	const float b2 = ((float)g[1] * w + (float)g[3] * ray.hit.u + (float)g[5] * ray.hit.v) * invn;
-	ray.hit.u = b1, ray.hit.v = b2, ray.hit.prim = f; // the BVH calls SetHitPrim with it
+	ray.hit.u = b1, ray.hit.v = b2, ray.hit.prim = f;
 	return true;
+}
+
+bool BVH_Displaced::PrismIntersect( Ray& ray, const uint32_t f, void* self )
+{
+	return ((const BVH_Displaced*)self)->VisitFace( f, ray, false ); // the BVH calls SetHitPrim with hit.prim
 }
 
 bool BVH_Displaced::PrismOccluded( const Ray& ray, const uint32_t f, void* self )
 {
-	const BVH_Displaced& d = *(const BVH_Displaced*)self;
-	Path path;
-	double ta, tb;
-	if (!d.Clip( f, ray, path, ta, tb )) return false;
-	if (d.faceData[f].degenerate) path.t0 = 0;
 	Ray r = ray;
-	uint32_t local = 0;
-	VertexCache vc;
-	return d.Walk( f, r, path, ta, tb, true, local, vc );
+	return ((const BVH_Displaced*)self)->VisitFace( f, r, true );
+}
+
+// The 4-wide tree: nodes a leaf of more than 16 patches needs (one per 4 parts, recursively).
+static uint32_t DispLeafNodes( const uint32_t count )
+{
+	if (count <= 16) return 0;
+	uint32_t n = 1;
+	for (uint32_t k = 0; k < 4; k++) n += DispLeafNodes( count * (k + 1) / 4 - count * k / 4 );
+	return n;
+}
+
+// The reference to a leaf of count patches from first: a leaf reference, or a node of up to 4 leaves with the same box.
+static uint32_t DispWideLeaf( BVH_Displaced::Node* nodes, uint32_t& next, const uint32_t first, const uint32_t count, const bvhvec3& bmin, const bvhvec3& bmax )
+{
+	if (count <= 16) return (1u << 31) | ((count - 1) << 27) | first;
+	const uint32_t self = next++;
+	for (uint32_t k = 0; k < 4; k++)
+	{
+		BVH_Displaced::Node& n = nodes[self];
+		n.xmin[k] = bmin.x, n.ymin[k] = bmin.y, n.zmin[k] = bmin.z, n.xmax[k] = bmax.x, n.ymax[k] = bmax.y, n.zmax[k] = bmax.z;
+		const uint32_t a = first + count * k / 4, b = first + count * (k + 1) / 4;
+		const uint32_t ref = DispWideLeaf( nodes, next, a, b - a, bmin, bmax );
+		nodes[self].child[k] = ref;
+	}
+	return self;
+}
+
+// The tree traversal walks, from the BVH over the prism boxes (as BVH_Hair builds its nodes): the patches in leaf
+// order, one per base triangle; nodes depth-first, parents before children.
+void BVH_Displaced::BuildWide()
+{
+	AlignedFree( wideNode ), AlignedFree( patch );
+	wideNode = 0, patch = 0, wideNodes = patchCount = 0;
+	if (triCount == 0) return;
+	BVH_FATAL_ERROR_IF( prisms.idxCount > MAX_PATCHES, "BVH_Displaced::Build( .. ), too many base triangles." );
+	patchCount = prisms.idxCount;
+	patch = (Patch*)AlignedAlloc( (size_t)patchCount * sizeof( Patch ) );
+	for (uint32_t i = 0; i < patchCount; i++) patch[i].face = prisms.primIdx[i], patch[i].ij = gridLevel << 24;
+	MBVH<4> m( context );
+	m.ConvertFrom( prisms );
+	uint32_t capacity = 1;
+	for (uint32_t i = 0; i < m.usedNodes; i++)
+	{
+		const MBVH<4>::MBVHNode& s = m.mbvhNode[i];
+		capacity += s.isLeaf() ? DispLeafNodes( s.triCount ) : 1;
+	}
+	wideNode = (Node*)AlignedAlloc( (size_t)capacity * sizeof( Node ) );
+	auto setBox = [&]( Node& n, const uint32_t k, const bvhvec3& bmin, const bvhvec3& bmax )
+	{
+		n.xmin[k] = bmin.x, n.ymin[k] = bmin.y, n.zmin[k] = bmin.z, n.xmax[k] = bmax.x, n.ymax[k] = bmax.y, n.zmax[k] = bmax.z;
+	};
+	struct Task { uint32_t src, parent, lane; };
+	constexpr uint32_t stackSize = 3 * TINYBVH_STACK_SIZE + 4;
+	Task stack[stackSize];
+	uint32_t sp = 0, next = 0;
+	stack[sp++] = { 0, 0, 0 };
+	while (sp)
+	{
+		const Task t = stack[--sp];
+		const MBVH<4>::MBVHNode& src = m.mbvhNode[t.src];
+		const uint32_t self = next++;
+		if (self > 0) wideNode[t.parent].child[t.lane] = self;
+		for (uint32_t k = 0; k < 4; k++) setBox( wideNode[self], k, bvhvec3( 1e30f ), bvhvec3( 1e30f ) ), wideNode[self].child[k] = 0;
+		if (src.isLeaf()) // a leaf root
+		{
+			setBox( wideNode[self], 0, src.aabbMin, src.aabbMax );
+			const uint32_t ref = DispWideLeaf( wideNode, next, src.firstTri, src.triCount, src.aabbMin, src.aabbMax );
+			wideNode[self].child[0] = ref;
+			continue;
+		}
+		BVH_FATAL_ERROR_IF( sp + src.childCount > stackSize, "BVH_Displaced::Build( .. ), tree too deep." );
+		for (uint32_t k = src.childCount; k-- > 0; )
+		{
+			const MBVH<4>::MBVHNode& c = m.mbvhNode[src.child[k]];
+			setBox( wideNode[self], k, c.aabbMin, c.aabbMax );
+			if (!c.isLeaf()) { stack[sp++] = { src.child[k], self, k }; continue; }
+			const uint32_t ref = DispWideLeaf( wideNode, next, c.firstTri, c.triCount, c.aabbMin, c.aabbMax );
+			wideNode[self].child[k] = ref;
+		}
+	}
+	BVH_FATAL_ERROR_IF( next > capacity, "BVH_Displaced::Build( .. ), node count mismatch." );
+	wideNodes = next;
+}
+
+// Traversal over the 4-wide tree, strictly nearest first: the children a node's boxes hit, leaves included, go on
+// the stack farthest deepest, so a leaf (whose faces are costly to visit) waits behind a nearer interior node. ANY
+// returns 1 at the first hit, in the same order: a shadow ray from the surface is most often blocked near its start.
+template <bool ANY> int32_t BVH_Displaced::Traverse( Ray& ray ) const
+{
+	if (!wideNode) return 0;
+	float tmax = ray.hit.t;
+	uint32_t sp = 0, bestFace = ~0u;
+	int32_t visits = 0;
+	struct Entry { uint32_t ref; float t; };
+	Entry stack[3 * TINYBVH_STACK_SIZE];
+	stack[sp++] = { 0, 0 };
+	const bvhvec3 O = ray.O, rD = ray.rD;
+#ifdef BVH_USESSE
+	const __m128 ox = _mm_set1_ps( O.x ), oy = _mm_set1_ps( O.y ), oz = _mm_set1_ps( O.z );
+	const __m128 rx = _mm_set1_ps( rD.x ), ry = _mm_set1_ps( rD.y ), rz = _mm_set1_ps( rD.z ), zero = _mm_setzero_ps();
+#endif
+	while (sp)
+	{
+		const Entry e = stack[--sp];
+		if (!ANY && !(e.t < tmax)) continue; // behind the nearest hit so far
+		if (e.ref & LEAF_BIT)
+		{
+			const uint32_t first = e.ref & (MAX_PATCHES - 1), last = first + ((e.ref >> 27) & 15) + 1;
+			for (uint32_t p = first; p < last; p++)
+			{
+				if (!VisitFace( patch[p].face, ray, ANY )) continue;
+				if (ANY) return 1;
+				tmax = ray.hit.t, bestFace = patch[p].face;
+			}
+			continue;
+		}
+		visits++;
+		const Node& n = wideNode[e.ref];
+		ALIGNED( 16 ) float tn[4];
+		uint32_t mask;
+	#ifdef BVH_USESSE
+		const __m128 x0 = _mm_mul_ps( _mm_sub_ps( _mm_loadu_ps( n.xmin ), ox ), rx ), x1 = _mm_mul_ps( _mm_sub_ps( _mm_loadu_ps( n.xmax ), ox ), rx );
+		const __m128 y0 = _mm_mul_ps( _mm_sub_ps( _mm_loadu_ps( n.ymin ), oy ), ry ), y1 = _mm_mul_ps( _mm_sub_ps( _mm_loadu_ps( n.ymax ), oy ), ry );
+		const __m128 z0 = _mm_mul_ps( _mm_sub_ps( _mm_loadu_ps( n.zmin ), oz ), rz ), z1 = _mm_mul_ps( _mm_sub_ps( _mm_loadu_ps( n.zmax ), oz ), rz );
+		const __m128 tmin = _mm_max_ps( _mm_max_ps( _mm_min_ps( x0, x1 ), _mm_min_ps( y0, y1 ) ), _mm_max_ps( _mm_min_ps( z0, z1 ), zero ) );
+		const __m128 tfar = _mm_min_ps( _mm_min_ps( _mm_max_ps( x0, x1 ), _mm_max_ps( y0, y1 ) ), _mm_max_ps( z0, z1 ) );
+		_mm_store_ps( tn, tmin );
+		mask = (uint32_t)_mm_movemask_ps( _mm_and_ps( _mm_cmple_ps( tmin, tfar ), _mm_cmplt_ps( tmin, _mm_set1_ps( tmax ) ) ) );
+	#else
+		mask = 0;
+		for (int k = 0; k < 4; k++)
+		{
+			const float x0 = (n.xmin[k] - O.x) * rD.x, x1 = (n.xmax[k] - O.x) * rD.x;
+			const float y0 = (n.ymin[k] - O.y) * rD.y, y1 = (n.ymax[k] - O.y) * rD.y;
+			const float z0 = (n.zmin[k] - O.z) * rD.z, z1 = (n.zmax[k] - O.z) * rD.z;
+			const float tmin = tinybvh_max( tinybvh_max( tinybvh_min( x0, x1 ), tinybvh_min( y0, y1 ) ), tinybvh_max( tinybvh_min( z0, z1 ), 0.0f ) );
+			const float tfar = tinybvh_min( tinybvh_min( tinybvh_max( x0, x1 ), tinybvh_max( y0, y1 ) ), tinybvh_max( z0, z1 ) );
+			tn[k] = tmin;
+			if (tmin <= tfar && tmin < tmax) mask |= 1u << k;
+		}
+	#endif
+		uint32_t order[4], count = 0;
+		for (uint32_t k = 0; k < 4; k++) if ((mask >> k) & 1 && n.child[k]) order[count++] = k;
+		for (uint32_t i = 1; i < count; i++)
+			for (uint32_t j = i; j > 0 && tn[order[j]] < tn[order[j - 1]]; j--) { const uint32_t h = order[j]; order[j] = order[j - 1], order[j - 1] = h; }
+		BVH_FATAL_ERROR_IF( sp + count > 3 * TINYBVH_STACK_SIZE, "BVH_Displaced::Intersect( .. ), stack overflow." );
+		for (uint32_t i = count; i-- > 0; ) stack[sp++] = { n.child[order[i]], tn[order[i]] };
+	}
+	if (!ANY && bestFace != ~0u) ray.SetHitPrim( bestFace );
+	return ANY ? 0 : visits;
 }
 
 void BVH_Displaced::Build( const bvhvec4* positions, const bvhvec3* normals, const bvhvec2* uvs, const uint32_t vertexCount,
@@ -13135,12 +13362,14 @@ void BVH_Displaced::Build( const bvhvec4* positions, const bvhvec3* normals, con
 	if (triangleCount)
 	{
 		prisms.context = context, prisms.settings = settings;
+		prisms.settings.keepSplitting = true, prisms.hqLeafPrims = 4; // leaves of at most 4 base triangles
 		prisms.customUserdata = this;
 		prisms.Build( PrismBox, triangleCount );
 		prisms.customIntersect = PrismIntersect, prisms.customIsOccluded = PrismOccluded, prisms.customUserdata = this;
 		usedNodes = prisms.usedNodes;
 	}
 	aabbMin = prisms.aabbMin, aabbMax = prisms.aabbMax;
+	BuildWide();
 }
 
 // BVH traversal tests the boxes of a node's children, so a root that is a leaf (a mesh of a few base triangles) gets
@@ -13156,8 +13385,19 @@ bool BVH_Displaced::MissesRootLeaf( const Ray& ray ) const
 	return !(tmax >= tmin && tmax >= 0 && tmin < ray.hit.t);
 }
 
-int32_t BVH_Displaced::Intersect( Ray& ray ) const { return triCount && !MissesRootLeaf( ray ) ? prisms.Intersect( ray ) : 0; }
-bool BVH_Displaced::IsOccluded( const Ray& ray ) const { return triCount && !MissesRootLeaf( ray ) ? prisms.IsOccluded( ray ) : false; }
+int32_t BVH_Displaced::Intersect( Ray& ray ) const
+{
+	if (!triCount) return 0;
+	if (Knob( KNOB_WIDE )) return Traverse<false>( ray );
+	return !MissesRootLeaf( ray ) ? prisms.Intersect( ray ) : 0;
+}
+
+bool BVH_Displaced::IsOccluded( const Ray& ray ) const
+{
+	if (!triCount) return false;
+	if (Knob( KNOB_WIDE )) { Ray r = ray; return Traverse<true>( r ) != 0; }
+	return !MissesRootLeaf( ray ) ? prisms.IsOccluded( ray ) : false;
+}
 void BVH_Displaced::IntersectBatch( Ray* rays, const uint32_t count, const uint32_t maxThreads ) const { tinybvh_intersect_batch( *this, rays, count, maxThreads ); }
 void BVH_Displaced::IsOccludedBatch( const Ray* rays, const uint32_t count, bool* occluded, const uint32_t maxThreads ) const { tinybvh_occluded_batch( *this, rays, count, occluded, maxThreads ); }
 
@@ -13189,7 +13429,8 @@ uint64_t BVH_Displaced::Bytes() const
 	uint64_t mapFloats = (uint64_t)mapW * mapH;
 	for (uint32_t L = 1; L < mipLevels; L++) mapFloats += 2ull * mipW[L] * mipH[L];
 	return (uint64_t)triCount * (3 * (2 * sizeof( bvhvec3 ) + sizeof( bvhvec2 ) + sizeof( float )) + sizeof( Face ) + sizeof( Hull ))
-		+ mapFloats * 4 + (uint64_t)prisms.usedNodes * sizeof( BVH::BVHNode ) + (uint64_t)prisms.idxCount * 4;
+		+ mapFloats * 4 + (uint64_t)prisms.usedNodes * sizeof( BVH::BVHNode ) + (uint64_t)prisms.idxCount * 4
+		+ (uint64_t)wideNodes * sizeof( Node ) + (uint64_t)patchCount * sizeof( Patch );
 }
 
 #endif
