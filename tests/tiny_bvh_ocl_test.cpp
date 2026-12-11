@@ -121,7 +121,7 @@ struct Reference
 static const char* Name( const BVHType l )
 {
 	return l == LAYOUT_BVH_GPU ? "BVH_GPU" : l == LAYOUT_BVH4_GPU ? "BVH4_GPU" : l == LAYOUT_CWBVH ? "CWBVH" :
-		l == LAYOUT_BVH4_AMD_HW ? "BVH4_AMD_HW" : l == LAYOUT_CWBVH8_AMD_HW ? "CWBVH8_AMD_HW" : "automatic";
+		l == LAYOUT_BVH4_AMD_HW ? "BVH4_AMD_HW" : l == LAYOUT_CWBVH8_AMD_HW ? "CWBVH8_AMD_HW" : l == LAYOUT_BVH6_INTEL_HW ? "BVH6_INTEL_HW" : "automatic";
 }
 
 int main( int argc, char** argv )
@@ -161,13 +161,19 @@ int main( int argc, char** argv )
 		cpuOccluded[i] = bvh.IsOccluded( shadowRays[i] ) ? 1 : 0, cpuBlocked += cpuOccluded[i];
 	}
 	printf( "%s: %u triangles; CPU: %u of %u rays hit, %u of %u shadow rays blocked\n", fileName, triCount, cpuHits, N, cpuBlocked, N );
-	const BVHType layouts[] = { LAYOUT_UNDEFINED, LAYOUT_BVH_GPU, LAYOUT_BVH4_GPU, LAYOUT_CWBVH, LAYOUT_BVH4_AMD_HW, LAYOUT_CWBVH8_AMD_HW };
+	// the automatic pick, every layout, and Settings::intelHW (Intel ray tracing hardware where the device has it;
+	// elsewhere the automatic pick)
+	struct LayoutCase { BVHType layout; bool intelHW; };
+	const LayoutCase layoutCases[] = { { LAYOUT_UNDEFINED, false }, { LAYOUT_BVH_GPU, false }, { LAYOUT_BVH4_GPU, false }, { LAYOUT_CWBVH, false },
+		{ LAYOUT_BVH4_AMD_HW, false }, { LAYOUT_CWBVH8_AMD_HW, false }, { LAYOUT_UNDEFINED, true } };
+	BVHType automatic[2] = { LAYOUT_UNDEFINED, LAYOUT_UNDEFINED };
 	char label[256];
-	for (const BVHType layout : layouts)
+	for (const LayoutCase& lc : layoutCases)
 	{
+		const BVHType layout = lc.layout;
 		GPUTracer tracer;
 		GPUTracer::Settings settings;
-		settings.layout = layout, settings.capacity = 40000;
+		settings.layout = layout, settings.capacity = 40000, settings.intelHW = lc.intelHW;
 		if (!tracer.Init( bvh, settings ))
 		{
 			const bool hardware = layout == LAYOUT_BVH4_AMD_HW || layout == LAYOUT_CWBVH8_AMD_HW;
@@ -175,14 +181,37 @@ int main( int argc, char** argv )
 			if (hardware) printf( "%-64s not on this device\n", label ); else Check( false, label );
 			continue;
 		}
-		const char* used = layout == LAYOUT_UNDEFINED ? "automatic" : Name( layout );
+		const char* used = lc.intelHW ? "intelHW" : layout == LAYOUT_UNDEFINED ? "automatic" : Name( layout );
 		printf( "%s: nearest on %s, any hit on %s\n", used, Name( tracer.Layout( false ) ), Name( tracer.Layout( true ) ) );
+		const bool onIntelHW = tracer.Layout( false ) == LAYOUT_BVH6_INTEL_HW;
+		if (!lc.intelHW && layout == LAYOUT_UNDEFINED) automatic[0] = tracer.Layout( false ), automatic[1] = tracer.Layout( true );
+		if (lc.intelHW && !onIntelHW) Check( tracer.Layout( false ) == automatic[0] && tracer.Layout( true ) == automatic[1], "intelHW: not on this device, the automatic layouts" );
 		// blocking calls
 		std::vector<Ray> gpu = nearestRays;
 		tracer.IntersectBatch( gpu.data(), N );
 		uint32_t diffs = NearestDiffs( cpu.data(), gpu.data(), N );
 		snprintf( label, sizeof( label ), "%s: IntersectBatch, %u of %u rays differ", used, diffs, N );
 		Check( diffs <= N / 1000, label );
+		if (onIntelHW)
+		{
+			// the hardware's primitive and barycentrics, where it hits at the CPU's distance: the CPU triangle test on
+			// the reported primitive gives that distance and those u, v. A coplanar duplicate may be reported instead of
+			// the CPU's primitive (a tie, counted apart).
+			const Reference tri = { &bvh, scene.data(), nullptr, 0 };
+			uint32_t primDiffs = 0, uvDiffs = 0, ties = 0;
+			for (uint32_t i = 0; i < N; i++)
+			{
+				const Ray& a = cpu[i], & b = gpu[i];
+				if (a.hit.t >= BVH_FAR || fabsf( a.hit.t - b.hit.t ) > a.hit.t * 1e-4f + 1e-5f) continue;
+				float t = 0, u = 0, v = 0;
+				const bool hit = b.hit.prim < triCount && tri.Triangle( nearestRays[i], b.hit.prim, BVH_FAR, t, u, v );
+				if (!hit || fabsf( t - b.hit.t ) > b.hit.t * 1e-4f + 1e-5f) { primDiffs++; continue; }
+				ties += a.hit.prim != b.hit.prim ? 1 : 0;
+				if (fabsf( u - b.hit.u ) > 1e-3f || fabsf( v - b.hit.v ) > 1e-3f) uvDiffs++;
+			}
+			snprintf( label, sizeof( label ), "%s: primitive %u and u, v %u of %u rays differ (ties %u)", used, primDiffs, uvDiffs, N, ties );
+			Check( primDiffs <= N / 1000 && uvDiffs <= N / 1000, label );
+		}
 		std::vector<uint8_t> occluded( N, 2 );
 		tracer.IsOccludedBatch( shadowRays.data(), N, (bool*)occluded.data() );
 		diffs = 0;
