@@ -28,7 +28,7 @@
 using namespace tinybvh; // Or prepend tinybvh:: to every TinyBVH object.
 
 // The input of BVH_Displaced, as in minimal_displaced.cpp: an indexed mesh with normals and texture coordinates, and
-// a height map. Plus a colour texture, for shading.
+// a height map whose width and height are powers of two. Plus a colour texture, for shading.
 static std::vector<bvhvec4> positions;
 static std::vector<bvhvec3> normals;
 static std::vector<bvhvec2> uvs;

@@ -12,6 +12,7 @@
 #include <vector>
 #include <utility>
 #include <algorithm>
+#include <stdexcept>
 
 using namespace tinybvh;
 
@@ -22,6 +23,7 @@ int main() { printf( "BVH_Displaced not in this build - skipped\nall tests passe
 static int failures = 0;
 static uint32_t seed = 0x13579bd;
 static float Rand() { seed ^= seed << 13, seed ^= seed >> 17, seed ^= seed << 5; return (seed >> 8) * (1.0f / 16777216.0f); }
+static void Throw( const char* message ) { throw std::runtime_error( message ); }
 static void Check( const bool ok, const char* what ) { printf( "%-60s %s\n", what, ok ? "ok" : "FAIL" ); if (!ok) failures++; }
 
 struct Mesh { std::vector<bvhvec4> P; std::vector<bvhvec3> N; std::vector<bvhvec2> UV; std::vector<uint32_t> idx; };
@@ -498,6 +500,21 @@ int main()
 		const Mesh g = Grid( 2 );
 		d.Build( g.P.data(), g.N.data(), g.UV.data(), (uint32_t)g.P.size(), g.idx.data(), (uint32_t)(g.idx.size() / 3), map64.data(), 64, 64 );
 		Check( d.Level() == 5, "automatic level: 64 x 64 texels over 8 triangles gives r = 5" );
+	}
+	// map sides must be powers of two: Build refuses others with a fatal error (here a handler that throws)
+	{
+		tinybvh_set_fatal_error_handler( Throw );
+		const Mesh g = Grid( 1 );
+		const std::vector<float> odd( 64 * 64, 0.5f ); // large enough for each size
+		int fatal = 0;
+		for (const uint32_t wh : { 50u << 16 | 24u, 64u << 16 | 24u, 48u << 16 | 64u })
+		{
+			BVH_Displaced d;
+			try { d.Build( g.P.data(), g.N.data(), g.UV.data(), (uint32_t)g.P.size(), g.idx.data(), (uint32_t)(g.idx.size() / 3), odd.data(), wh >> 16, wh & 0xffff ); }
+			catch (const std::runtime_error&) { fatal++; }
+		}
+		tinybvh_set_fatal_error_handler( nullptr );
+		Check( fatal == 3, "maps of 50 x 24, 64 x 24 and 48 x 64 texels are fatal errors" );
 	}
 	if (failures) printf( "%i tests FAILED\n", failures ); else printf( "all tests passed\n" );
 	return failures ? 1 : 0;

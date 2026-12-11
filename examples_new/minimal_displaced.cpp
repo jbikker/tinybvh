@@ -68,7 +68,7 @@ static void MakeSphere()
 }
 
 // Load the mesh and the images. To use other data, replace this function: fill positions, normals, uvs, indices, the
-// colour texture and the height map.
+// colour texture and the height map (power-of-two sizes only).
 static bool LoadData( const char* colorFile, const char* heightFile )
 {
 	MakeSphere();
