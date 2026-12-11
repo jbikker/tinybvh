@@ -2372,6 +2372,12 @@ public:
 	// heightOffset), eps = 0, lo[0] and lo[1] the min and max of a box that holds the surface, the rest zero;
 	// traversal tests all micro-triangles of such a face.
 	struct Face { float dlo, dhi, eps; uint32_t degenerate; bvhvec3 lo[3], hi[3]; };
+	// Per base triangle, 80 bytes (5 x 16): half-spaces that hold the convex hull of its prism, for the ray clip.
+	// A point x is inside when dlo <= n . x <= dhi and m[k].xyz . x <= m[k].w (k = 0..2); n and m[k].xyz are unit
+	// vectors, m[k] is parallel to n through side k of the base triangle. Traversal widens each test at ray time:
+	// the slab by 1e-5 (|n . O| + |dlo| + |dhi|) and each m[k] by 1e-5 (|m[k].xyz . O| + |m[k].w|), O the ray origin.
+	// Degenerate faces have no hull (all zero): traversal uses the box in their Face.
+	struct Hull { bvhvec3 n; float dlo; float dhi, pad[3]; bvhvec4 m[3]; };
 	// Read-only access for GPU traversal; the layout may change between versions. Corner arrays hold 3 entries per
 	// base triangle in index order (corner c = 3 f + k): position, unit normal N_k, texture coordinates, and the
 	// scale 1 / c_k, so the micro-vertex direction is N_k * scale. The prism BVH is a plain BVH over one box per
@@ -2381,6 +2387,7 @@ public:
 	// pairs, each over 2^L x 2^L texels (sizes round up, the last level is 1 x 1).
 	const BVH& GetPrismBVH() const { return prisms; }
 	const Face* GetFaces() const { return faceData; }
+	const Hull* GetHulls() const { return faceHull; } // one per base triangle, in face order
 	const bvhvec3* GetCornerPositions() const { return cornerP; }
 	const bvhvec3* GetCornerNormals() const { return cornerN; }
 	const bvhvec2* GetCornerUVs() const { return cornerUV; }
@@ -2425,8 +2432,6 @@ private:
 	bvhvec2* cornerUV = 0;
 	float* cornerScale = 0;
 	Face* faceData = 0;
-	// per face: half-spaces that hold the convex hull of its prism (a slab along n, and m[k].xyz . x <= m[k].w)
-	struct Hull { bvhvec3 n; float dlo, dhi; bvhvec4 m[3]; };
 	Hull* faceHull = 0;
 	float* mapData = 0;					// the texels, then per mip level >= 1 the (lo, hi) pairs
 	uint32_t mapW = 0, mapH = 0, mipLevels = 0, mipOffset[32] = {}, mipW[32] = {}, mipH[32] = {};
@@ -13052,6 +13057,7 @@ void BVH_Displaced::Build( const bvhvec4* positions, const bvhvec3* normals, con
 	cornerUV = (bvhvec2*)AlignedAlloc( (size_t)C * sizeof( bvhvec2 ) ), cornerScale = (float*)AlignedAlloc( (size_t)C * sizeof( float ) );
 	faceData = (Face*)AlignedAlloc( (size_t)triangleCount * sizeof( Face ) + 1 );
 	faceHull = (Hull*)AlignedAlloc( (size_t)triangleCount * sizeof( Hull ) + 1 );
+	memset( (void*)faceHull, 0, (size_t)triangleCount * sizeof( Hull ) ); // degenerate faces keep an all-zero hull
 	for (uint32_t c = 0; c < C; c++)
 	{
 		const uint32_t v = indices[c];
