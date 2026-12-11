@@ -113,8 +113,8 @@ void Init()
 	Check( tbvh_build( bvh, &geometry, TBVH_QUALITY_DEFAULT ), "tbvh_build" );
 	// Aim the camera at the middle of the head: the screen corners, one unit in front of the eye.
 	view = Normalize( float3{ 0, -0.08f, -0.06f } - eye );
-	right = Normalize( Cross( float3{ 0, 1, 0 }, view ) );
-	up = Cross( view, right );
+	right = Normalize( Cross( view, float3{ 0, 1, 0 } ) );
+	up = Cross( right, view );
 	float3 center = eye + view, screenUp = ((float)SCRHEIGHT / SCRWIDTH) * up; // the screen is 4:3
 	topLeft = center - right + screenUp, topRight = center + right + screenUp, bottomLeft = center - right - screenUp;
 }

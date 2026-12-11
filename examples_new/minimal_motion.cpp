@@ -87,8 +87,8 @@ void Init()
 	bvh.Build( scene0.data(), scene1.data(), (uint32_t)scene0.size() / 3 );
 	// A fixed camera, looking down at the cars on the floor of Sponza.
 	bvhvec3 view = tinybvh_normalize( bvhvec3( 0, -7, -1 ) );
-	bvhvec3 right = tinybvh_normalize( tinybvh_cross( bvhvec3( 0, 1, 0 ), view ) );
-	bvhvec3 up = 0.8f * tinybvh_cross( view, right ), center = eye + 1.2f * view;
+	bvhvec3 right = tinybvh_normalize( tinybvh_cross( view, bvhvec3( 0, 1, 0 ) ) );
+	bvhvec3 up = 0.8f * tinybvh_cross( right, view ), center = eye + 1.2f * view;
 	topLeft = center - right + up, topRight = center + right + up, bottomLeft = center - right - up;
 }
 

@@ -78,8 +78,8 @@ void Init()
 	voxels.UpdateTopGrid();
 	// Aim the camera at the middle of the car: the screen corners, 2.3 units in front of the eye.
 	const bvhvec3 view = tinybvh_normalize( carCenter - eye );
-	const bvhvec3 right = tinybvh_normalize( tinybvh_cross( bvhvec3( 0, 1, 0 ), view ) );
-	const bvhvec3 up = ((float)SCRHEIGHT / SCRWIDTH) * tinybvh_cross( view, right ); // the screen is 4:3
+	const bvhvec3 right = tinybvh_normalize( tinybvh_cross( view, bvhvec3( 0, 1, 0 ) ) );
+	const bvhvec3 up = ((float)SCRHEIGHT / SCRWIDTH) * tinybvh_cross( right, view ); // the screen is 4:3
 	const bvhvec3 center = eye + 2.3f * view;
 	topLeft = center - right + up, topRight = center + right + up, bottomLeft = center - right - up;
 	toLight = tinybvh_normalize( bvhvec3( 1, 2, -3 ) ); // from the right, above, and behind the camera

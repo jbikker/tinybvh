@@ -81,8 +81,8 @@ void Init()
 	bvh.Build( verts.data(), (uint32_t)verts.size() / 3 );
 	// Aim the camera at the middle of the head: the screen corners, one unit in front of the eye.
 	view = tinybvh_normalize( bvhvec3( 0, -0.08f, -0.06f ) - eye );
-	right = tinybvh_normalize( tinybvh_cross( bvhvec3( 0, 1, 0 ), view ) );
-	up = tinybvh_cross( view, right );
+	right = tinybvh_normalize( tinybvh_cross( view, bvhvec3( 0, 1, 0 ) ) );
+	up = tinybvh_cross( right, view );
 	bvhvec3 center = eye + view, screenUp = ((float)SCRHEIGHT / SCRWIDTH) * up; // the screen is 4:3
 	topLeft = center - right + screenUp, topRight = center + right + screenUp, bottomLeft = center - right - screenUp;
 }
