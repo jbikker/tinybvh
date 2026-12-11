@@ -2313,7 +2313,8 @@ private:
 // Displacement Mapping for Ray Traced Editable Surfaces", Pacific Graphics 2025), an exact march over the
 // micro-triangles near the ray's path through the prism, and a walk over a min-max mipmap of the height map that
 // skips stretches where the ray stays above or below the surface (after Tevs, Ihrke and Seidel 2008).
-// The interface speaks of the base mesh and the height map; the internal layout may change between versions.
+// The height map's width and height must be powers of two (not necessarily equal); Build stops with a fatal error
+// otherwise. The interface speaks of the base mesh and the height map; the internal layout may change between versions.
 // Float only; usable as a BLAS in a single precision TLAS. triCount is the base triangle count.
 class BVH_Displaced : public BVHBase
 {
@@ -2334,8 +2335,8 @@ public:
 	BVH_Displaced( BVH_Displaced&& ) noexcept;
 	BVH_Displaced& operator=( BVH_Displaced&& ) noexcept;
 	// The base mesh: vertexCount positions (xyz of each bvhvec4), normals and texture coordinates, three indices
-	// per triangle. The height map: width x height floats, both powers of two, row 0 at v = 0, texel centres at
-	// (x + 0.5) / width; texture coordinates wrap. Everything is copied. Normals are normalized; a zero normal becomes the face normal.
+	// per triangle. The height map: width x height floats, both powers of two (else a fatal error), row 0 at v = 0,
+	// texel centres at (x + 0.5) / width; texture coordinates wrap. Everything is copied. Normals are normalized; a zero normal becomes the face normal.
 	void Build( const bvhvec4* positions, const bvhvec3* normals, const bvhvec2* uvs, const uint32_t vertexCount,
 		const uint32_t* indices, const uint32_t triangleCount, const float* heights, const uint32_t width, const uint32_t height );
 	// Traversal. A hit sets hit.t, hit.u and hit.v (barycentric coordinates b1, b2 of the hit on the base triangle,
