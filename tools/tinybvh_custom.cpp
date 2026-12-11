@@ -1153,7 +1153,7 @@ struct Options
 
 // Which intermediate layouts the other choices require: MBVH for the layouts converted through it,
 // BVH_Verbose for the parts that work on it. Resolve, the Windows window and --describe read these.
-static const Toggle kNeedsMBVH[] = { T_BVH4_GPU, T_BVH4_CPU, T_BVH8_CPU, T_BVH8_CWBVH, T_BVH4_AMD_HW, T_CWBVH8_AMD_HW, T_BVH_DOBB, T_BVH6_INTEL_HW, T_BVH_HAIR };
+static const Toggle kNeedsMBVH[] = { T_BVH4_GPU, T_BVH4_CPU, T_BVH8_CPU, T_BVH8_CWBVH, T_BVH4_AMD_HW, T_CWBVH8_AMD_HW, T_BVH_DOBB, T_BVH6_INTEL_HW, T_BVH_HAIR, T_BVH_DISPLACED };
 static const Toggle kNeedsVerbose[] = { T_OPTIMIZER, T_MERGELEAFS };
 template <size_t N> static bool AnyOn( const Options& o, const Toggle( &list )[N] )
 {
