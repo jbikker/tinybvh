@@ -1,10 +1,13 @@
-// BVH_Displaced traversal (tinybvh::BVH_Displaced), in float: a BVH over one prism per base triangle; per prism the
-// hull clip, the ray's path through it in the prism's coordinates, the min-max walk over the height map, and the march
+// BVH_Displaced traversal (tinybvh::BVH_Displaced), in float: a 4-wide tree over the base triangles' prisms; per prism
+// the hull clip, the ray's path through it in the prism's coordinates, the min-max walk over the height map, and the march
 // over the micro-triangles near the path (a DDA on the path's chord, since albert-033). A port of the class's CPU
 // code, with the path in float instead of double.
 // Buffers, from the read-only accessors of BVH_Displaced:
-// - nodes: GetPrismBVH().bvhNode, 32 bytes per node (BVH::BVHNode: aabbMin, leftFirst; aabbMax, triCount).
-// - primIdx: GetPrismBVH().primIdx (base triangle indices).
+// - nodes: GetNodes(), 7 float4 (112 bytes) per BVH_Displaced::Node: xmin[4], xmax[4], ymin[4], ymax[4], zmin[4],
+//   zmax[4], child[4] (0: empty, bit 31: a leaf, patches - 1 in bits 27..30 and the first patch in bits 0..26; else
+//   a node). Node 0 is the root.
+// - primIdx: GetPatches(), 2 uints per BVH_Displaced::Patch (face, ij = i0 | j0 << 12 | sizeLog2 << 24), in leaf
+//   order: a whole face (sizeLog2 = Level()) or the cells i0 <= i < i0 + 2^sizeLog2, j0 <= j < j0 + 2^sizeLog2.
 // - corners: 3 float4 per corner c = 3 f + k: (GetCornerPositions()[c], GetCornerScales()[c]),
 //   (GetCornerNormals()[c], 0), (GetCornerUVs()[c], 0, 0).
 // - faces: GetFaces(), 22 floats (88 bytes) per base triangle.
@@ -20,12 +23,11 @@
 // and with -cl-fp32-correctly-rounded-divide-sqrt, a hit is the CPU's hit whenever the float path stays within the
 // march's margin of the exact one; the march and the walk only decide which micro-triangles are tested. The
 // march's margin has an empirical float slack (DISP_SLACK), checked against the tessellated surface (albert-033).
-// Options: -DDISP_POW2_MAPS when the height map's width and height are powers of two: masks instead of modulo in the
-// texel addressing (1.14-1.17x on r9700, same hits; a runtime test of the sizes cost more than it saved, albert-033).
+// The height map's sides are powers of two (BVH_Displaced::Build refuses others), so texel addressing wraps with masks.
 
 #pragma OPENCL FP_CONTRACT OFF
 
-#define DISP_STACK_SIZE 64
+#define DISP_STACK_SIZE 96 // 4-wide: 3 entries per level below the root and one more; enough for a depth of 31
 #define DISP_BIG 1e30f
 #define DISP_TINY 1e-30f
 #define DISP_LINEAR 1e-6f // a quadratic whose c2 is this small, relative to its largest coefficient, is linear
@@ -80,12 +82,7 @@ bool disp_degenerate( const DispMesh* m, const uint f ) { return as_uint( m->fac
 
 float disp_texel( const DispMesh* m, int x, int y )
 {
-#ifdef DISP_POW2_MAPS
-	x &= (int)m->mapW - 1, y &= (int)m->mapH - 1;
-#else
-	x %= (int)m->mapW; if (x < 0) x += (int)m->mapW;
-	y %= (int)m->mapH; if (y < 0) y += (int)m->mapH;
-#endif
+	x &= (int)m->mapW - 1, y &= (int)m->mapH - 1; // the sides are powers of two (Build refuses others)
 	return m->map[(uint)x + (uint)y * m->mapW];
 }
 float disp_height( const DispMesh* m, const float2 uv ) // bilinear, wrapping
@@ -114,11 +111,7 @@ void disp_range_rect( const DispMesh* m, const int x0, const int x1, const int y
 void disp_wrap_axis( const int a0, const int a1, const int size, int* s, int* e, int* count )
 {
 	if (a1 - a0 + 1 >= size) { s[0] = 0, e[0] = size - 1, * count = 1; return; }
-#ifdef DISP_POW2_MAPS
 	const int b0 = a0 & (size - 1);
-#else
-	int b0 = a0 % size; if (b0 < 0) b0 += size;
-#endif
 	const int b1 = b0 + (a1 - a0);
 	if (b1 < size) { s[0] = b0, e[0] = b1, * count = 1; return; }
 	s[0] = b0, e[0] = size - 1, s[1] = 0, e[1] = b1 - size, * count = 2;
@@ -178,10 +171,8 @@ void disp_micro_triangle( const DispMesh* m, const uint f, const uint id, float3
 	*v0 = disp_micro_vertex( m, f, g[0], g[1] ), * v1 = disp_micro_vertex( m, f, g[2], g[3] ), * v2 = disp_micro_vertex( m, f, g[4], g[5] );
 }
 // TinyBVH's triangle test (Moeller-Trumbore). hit: (t, u, v, micro-triangle id), u and v on the micro-triangle.
-bool disp_test_micro( const DispMesh* m, const uint f, const uint id, const float3 O, const float3 D, float4* hit )
+bool disp_test_tri( const float3 p0, const float3 p1, const float3 p2, const uint id, const float3 O, const float3 D, float4* hit )
 {
-	float3 p0, p1, p2;
-	disp_micro_triangle( m, f, id, &p0, &p1, &p2 );
 	const float3 e1 = p1 - p0, e2 = p2 - p0, h = disp_cross( D, e2 );
 	const float a = disp_dot( e1, h );
 	if (a == 0) return false;
@@ -195,6 +186,23 @@ bool disp_test_micro( const DispMesh* m, const uint f, const uint id, const floa
 	if (!(t >= 0 && t < hit->x)) return false;
 	*hit = (float4)( t, u, v, as_float( id ) );
 	return true;
+}
+bool disp_test_micro( const DispMesh* m, const uint f, const uint id, const float3 O, const float3 D, float4* hit )
+{
+	float3 p0, p1, p2;
+	disp_micro_triangle( m, f, id, &p0, &p1, &p2 );
+	return disp_test_tri( p0, p1, p2, id, O, D, hit );
+}
+// The up and / or down micro-triangle of cell (i, j), from the cell's four corners: the two they share, (i + 1, j)
+// and (i, j + 1), are evaluated once (albert-034). Same vertices, same order, same hits as disp_test_micro.
+bool disp_test_cell( const DispMesh* m, const uint f, const uint i, const uint j, const bool up, const bool down, const float3 O, const float3 D, const bool anyHit, float4* hit )
+{
+	const uint id = 2 * (i * m->n + j);
+	const float3 v10 = disp_micro_vertex( m, f, i + 1, j ), v01 = disp_micro_vertex( m, f, i, j + 1 );
+	bool found = false;
+	if (up && disp_test_tri( disp_micro_vertex( m, f, i, j ), v10, v01, id, O, D, hit )) { found = true; if (anyHit) return true; }
+	if (down && disp_test_tri( v10, disp_micro_vertex( m, f, i + 1, j + 1 ), v01, id + 1, O, D, hit )) found = true;
+	return found;
 }
 
 // ---- the prism clip: the five half-spaces of the face's hull (BVH_Displaced's DispHull), each moved out by a few
@@ -341,10 +349,9 @@ void disp_path( DispPath* p, const DispMesh* m, const uint f, const float3 O, co
 
 // The part of [tmin, tmax] (the prism clip) where the ray can meet the surface of base triangle f: [ta, tb]. For a
 // degenerate triangle, the part inside its box.
-bool disp_clip( const DispMesh* m, const uint f, const float3 O, const float3 D, const float tray, const float tmin, const float tmax, DispPath* path, float* ta, float* tb )
+// The part of [0, tray] inside the (padded) box of a degenerate face: [ta, tb]
+bool disp_box_clip( const DispMesh* m, const uint f, const float3 O, const float3 D, const float tray, float* ta, float* tb )
 {
-	if (disp_degenerate( m, f ))
-	{
 		float3 bmin, bmax;
 		disp_face_box( m, f, &bmin, &bmax );
 		float t0 = 0, t1 = tray;
@@ -359,7 +366,10 @@ bool disp_clip( const DispMesh* m, const uint f, const float3 O, const float3 D,
 		if (t0 > t1) return false;
 		*ta = t0, * tb = t1;
 		return true;
-	}
+}
+bool disp_clip( const DispMesh* m, const uint f, const float3 O, const float3 D, const float tray, const float tmin, const float tmax, DispPath* path, float* ta, float* tb )
+{
+	if (disp_degenerate( m, f )) return disp_box_clip( m, f, O, D, tray, ta, tb );
 	*ta = tmin, * tb = disp_min( tmax, tray );
 	if (*ta > *tb) return false;
 	disp_path( path, m, f, O, D, *ta );
@@ -426,10 +436,7 @@ bool disp_march( const DispMesh* m, const uint f, const float3 O, const float3 D
 	{
 		// no prism coordinates: every micro-triangle (the BVH box holds them all)
 		for (uint i = 0; i < n; i++) for (uint j = 0; i + j < n; j++)
-		{
-			if (disp_test_micro( m, f, 2 * (i * n + j), O, D, hit )) { found = true; if (anyHit) return true; }
-			if (i + j + 1 < n && disp_test_micro( m, f, 2 * (i * n + j) + 1, O, D, hit )) { found = true; if (anyHit) return true; }
-		}
+			if (disp_test_cell( m, f, i, j, true, i + j + 1 < n, O, D, anyHit, hit )) { found = true; if (anyHit) return true; }
 		return found;
 	}
 	const float eps = m->faces[f * DISP_FACE_FLOATS + 2], dn = (float)n, in = 1.0f / dn;
@@ -478,16 +485,23 @@ bool disp_march( const DispMesh* m, const uint f, const float3 O, const float3 D
 		const int i0 = max( 0, (int)floor( lo[1] * dn ) ), i1 = min( (int)n - 1, (int)floor( hi[1] * dn ) );
 		const int j0 = max( 0, (int)floor( lo[2] * dn ) ), j1 = min( (int)n - 1, (int)floor( hi[2] * dn ) );
 		const float l0 = lo[0] * dn, h0 = hi[0] * dn;
-		for (int i = i0; i <= i1; i++) for (int j = j0; j <= j1; j++) for (int down = 0; down < 2; down++)
+		for (int i = i0; i <= i1; i++) for (int j = j0; j <= j1; j++)
 		{
 			const int c = (int)n - i - j; // b_0 of the cell: [c - 1, c] / n, or [c - 2, c - 1] / n for the down triangle
-			if (c - 1 - down < 0 || (float)(c - down) < l0 || (float)(c - 1 - down) > h0) continue;
+			bool test[2];
+			for (int down = 0; down < 2; down++)
+			{
+				test[down] = !(c - 1 - down < 0 || (float)(c - down) < l0 || (float)(c - 1 - down) > h0);
+				if (!test[down]) continue;
 			const uint id = 2 * ((uint)i * n + (uint)j) + (uint)down;
-			bool seen = false;
-			for (uint q = 0; q < recentCount; q++) if (recent[q] == id) { seen = true; break; }
-			if (seen) continue;
-			recent[recentHead++ & 7] = id, recentCount = min( recentCount + 1, 8u );
-			if (disp_test_micro( m, f, id, O, D, hit )) { found = true; if (anyHit) return true; }
+				for (uint q = 0; q < recentCount; q++) if (recent[q] == id) { test[down] = false; break; }
+				if (test[down]) recent[recentHead++ & 7] = id, recentCount = min( recentCount + 1, 8u );
+			}
+			if ((test[0] || test[1]) && disp_test_cell( m, f, (uint)i, (uint)j, test[0], test[1], O, D, anyHit, hit ))
+			{
+				found = true;
+				if (anyHit) return true;
+			}
 		}
 		// done once the piece passes the nearest hit: every triangle that could be hit earlier is tested
 		if (found) tauEnd = disp_min( tauEnd, hit->x - path->t0 );
@@ -501,7 +515,7 @@ bool disp_march( const DispMesh* m, const uint f, const float3 O, const float3 D
 // ---- the min-max walk (stackless, after Tevs et al. 2008), in texture space: a stretch of the path inside one
 // level-L texel is skipped when the path's height range over it misses the height range of every micro-triangle
 // that can lie near it; at the finest level the stretch goes to the march. Speed only: the result is the march's. --
-bool disp_walk( const DispMesh* m, const uint f, const float3 O, const float3 D, const DispPath* path, const float ta, const float tb, const bool anyHit, float4* hit )
+bool disp_walk( const DispMesh* m, const uint f, const float3 O, const float3 D, const DispPath* path, const float ta, const float tb, const bool anyHit, float4* hit, const bool patch )
 {
 	if (!m->skipping || disp_degenerate( m, f )) return disp_march( m, f, O, D, path, ta, tb, anyHit, hit );
 	const uint c = f * 3;
@@ -509,6 +523,7 @@ bool disp_walk( const DispMesh* m, const uint f, const float3 O, const float3 D,
 	const float W = (float)m->mapW, H = (float)m->mapH;
 	float start = ta;
 	bool firstHit = false;
+	if (!patch) // a patch's path is walked from the start: it is short, but its box is a weaker cull than the walk's
 	{
 		// paths of at most four texels are marched at once, and so is the first texel of a longer one
 		const float s0 = ta - path->t0, s1 = tb - path->t0;
@@ -583,6 +598,15 @@ bool disp_walk( const DispMesh* m, const uint f, const float3 O, const float3 D,
 }
 
 // ---- one base triangle, after its prism test: the hit becomes (t, u, v, f), u and v on the base triangle ----------------
+void disp_set_hit( const DispMesh* m, const uint f, const float4 h, float4* hit ) // h: (t, micro u, micro v, micro id)
+{
+	uint g[6];
+	disp_micro_grid( m, as_uint( h.w ), g );
+	const float w = 1 - h.y - h.z, invn = 1.0f / (float)m->n;
+	const float b1 = ((float)g[0] * w + (float)g[2] * h.y + (float)g[4] * h.z) * invn;
+	const float b2 = ((float)g[1] * w + (float)g[3] * h.y + (float)g[5] * h.z) * invn;
+	*hit = (float4)( h.x, b1, b2, as_float( f ) );
+}
 bool disp_face( const DispMesh* m, const uint f, const float3 O, const float3 D, const float tmin, const float tmax, const bool anyHit, float4* hit )
 {
 	DispPath path;
@@ -590,69 +614,114 @@ bool disp_face( const DispMesh* m, const uint f, const float3 O, const float3 D,
 	if (!disp_clip( m, f, O, D, hit->x, tmin, tmax, &path, &ta, &tb )) return false;
 	if (disp_degenerate( m, f )) path.t0 = 0;
 	float4 h = (float4)( hit->x, 0, 0, 0 );
-	if (!disp_walk( m, f, O, D, &path, ta, tb, anyHit, &h )) return false;
-	uint g[6];
-	disp_micro_grid( m, as_uint( h.w ), g );
-	const float w = 1 - h.y - h.z, invn = 1.0f / (float)m->n;
-	const float b1 = ((float)g[0] * w + (float)g[2] * h.y + (float)g[4] * h.z) * invn;
-	const float b2 = ((float)g[1] * w + (float)g[3] * h.y + (float)g[5] * h.z) * invn;
-	*hit = (float4)( h.x, b1, b2, as_float( f ) );
+	if (!disp_walk( m, f, O, D, &path, ta, tb, anyHit, &h, false )) return false;
+	disp_set_hit( m, f, h, hit );
 	return true;
 }
 
-// ---- the prism BVH, nearest child first (BVH::Intersect) --------------------------------------------------------------
-float disp_rcp( const float x ) { return fabs( x ) >= 1e-30f ? 1 / x : copysign( 1e30f, x ); } // no inf - inf in the slabs
+// ---- one split patch (BVH_Displaced::VisitPatch, ruben-035): cells i0 <= i < i0 + S, j0 <= j < j0 + S of face f.
+// A degenerate face tests the patch's micro-triangles. Otherwise the face's clip, narrowed to [tIn, tOut], the ray's
+// interval in the patch's box (its leaf's box, which holds every micro-triangle of the patch, so a hit in the patch
+// lies in that interval), then the walk from the start; it tests every cell near the path there, in any patch. -------
+bool disp_patch( const DispMesh* m, const uint f, const uint ij, const float3 O, const float3 D, const float tIn, const float tOut, const bool anyHit, float4* hit )
+{
+	float4 h = (float4)( hit->x, 0, 0, 0 );
+	if (disp_degenerate( m, f ))
+	{
+		const uint n = m->n, S = 1u << (ij >> 24), i0 = ij & 4095, j0 = (ij >> 12) & 4095;
+		bool found = false;
+		for (uint i = i0; i < i0 + S && i < n; i++) for (uint j = j0; j < j0 + S && i + j < n; j++)
+			if (disp_test_cell( m, f, i, j, true, i + j + 1 < n, O, D, anyHit, &h ))
+			{
+				found = true;
+				if (anyHit) { disp_set_hit( m, f, h, hit ); return true; }
+			}
+		if (found) disp_set_hit( m, f, h, hit );
+		return found;
+	}
+	float tmin, tmax, ta, tb;
+	if (!disp_hull( m, f, O, D, hit->x, &tmin, &tmax )) return false;
+	DispPath path;
+	if (!disp_clip( m, f, O, D, hit->x, tmin, tmax, &path, &ta, &tb )) return false;
+	ta = disp_max( ta, tIn * (1 - 1e-6f) ), tb = disp_min( tb, tOut * (1 + 1e-6f) + 1e-30f );
+	if (!(ta <= tb)) return false;
+	if (!disp_walk( m, f, O, D, &path, ta, tb, anyHit, &h, true )) return false;
+	disp_set_hit( m, f, h, hit );
+	return true;
+}
 
-// Nearest hit (anyHit false) or the first hit closer than tmax. Returns (t, u, v, base triangle).
+// ---- the tree, nearest first (BVH_Displaced::Traverse) -----------------------------------------------------------------
+float disp_rcp( const float x ) { return fabs( x ) >= 1e-30f ? 1 / x : copysign( 1e30f, x ); } // no inf - inf in the slabs
+// One prism of a leaf: the hull clip, then the face (a degenerate face is clipped to its box in disp_face)
+bool disp_visit( const DispMesh* m, const uint f, const float3 O, const float3 D, const bool anyHit, float4* hit )
+{
+	float tmin = 0, tmaxP = 0;
+	if (!disp_degenerate( m, f ) && !disp_hull( m, f, O, D, hit->x, &tmin, &tmaxP )) return false;
+	return disp_face( m, f, O, D, tmin, tmaxP, anyHit, hit );
+}
+#define DISP_LEAF 0x80000000u
+// The patches of a leaf, p in [first, first + count); [tIn, tOut]: the ray's interval in the leaf's box. A whole face
+// (sizeLog2 = Level()) is visited as before; a split patch (ruben-035) by disp_patch.
+bool disp_leaf( const DispMesh* m, const uint ref, const float3 O, const float3 D, const float tIn, const float tOut, const bool anyHit, float4* hit )
+{
+	const uint first = ref & 0x7ffffffu, last = first + ((ref >> 27) & 15) + 1;
+	bool found = false;
+	for (uint p = first; p < last; p++)
+	{
+		const uint f = m->primIdx[2 * p], ij = m->primIdx[2 * p + 1];
+		if (!((1u << (ij >> 24)) == m->n ? disp_visit( m, f, O, D, anyHit, hit ) : disp_patch( m, f, ij, O, D, tIn, tOut, anyHit, hit ))) continue;
+		found = true;
+		if (anyHit) return true;
+	}
+	return found;
+}
+// Nearest hit (anyHit false) or the first hit closer than tmax. Returns (t, u, v, base triangle). The children a
+// node's boxes hit go on the stack farthest deepest (a stable sort, as the CPU's), so a leaf waits behind a nearer
+// node; an entry whose box starts beyond the nearest hit so far is skipped when it is popped. An occlusion test
+// visits a node's leaves at once, nearest first, before its nodes (1.38x on the head's shadow rays, albert-035).
 float4 disp_trace( const DispMesh* m, const float3 O, const float3 D, const float tmax, const bool anyHit )
 {
 	float4 hit = (float4)( tmax, 0, 0, as_float( ~0u ) );
 	const float3 rD = (float3)( disp_rcp( D.x ), disp_rcp( D.y ), disp_rcp( D.z ) );
-	const float rox = O.x * rD.x, roy = O.y * rD.y, roz = O.z * rD.z;
-	const bool posX = rD.x >= 0, posY = rD.y >= 0, posZ = rD.z >= 0;
-	uint stack[DISP_STACK_SIZE], sp = 0, node = 0;
-	if (as_uint( m->nodes[1].w ) > 0) // a root that is a leaf gets no box test from its parent: test the mesh's box
+	uint stackRef[DISP_STACK_SIZE], sp = 1;
+	float stackT[DISP_STACK_SIZE], stackF[DISP_STACK_SIZE]; // the entry's box: [t, tfar] along the ray
+	stackRef[0] = 0, stackT[0] = 0, stackF[0] = 0;
+	while (sp)
 	{
-		const float4 b0 = m->nodes[0], b1 = m->nodes[1];
-		const float tx1 = (b0.x - O.x) * rD.x, tx2 = (b1.x - O.x) * rD.x;
-		const float ty1 = (b0.y - O.y) * rD.y, ty2 = (b1.y - O.y) * rD.y;
-		const float tz1 = (b0.z - O.z) * rD.z, tz2 = (b1.z - O.z) * rD.z;
-		const float t0 = disp_max( disp_max( disp_min( tx1, tx2 ), disp_min( ty1, ty2 ) ), disp_min( tz1, tz2 ) );
-		const float t1 = disp_min( disp_min( disp_max( tx1, tx2 ), disp_max( ty1, ty2 ) ), disp_max( tz1, tz2 ) );
-		if (!(t1 >= t0 && t1 >= 0 && t0 < hit.x)) return hit;
-	}
-	while (1)
-	{
-		const uint count = as_uint( m->nodes[node * 2 + 1].w ), first = as_uint( m->nodes[node * 2].w );
-		if (count > 0) // a leaf: its base triangles
-		{
-			for (uint i = 0; i < count; i++)
+		sp--;
+		const uint ref = stackRef[sp];
+		const float tIn = stackT[sp], tOut = stackF[sp];
+		if (!(tIn < hit.x)) continue; // behind the nearest hit so far
+		if (ref & DISP_LEAF)
 			{
-				const uint f = m->primIdx[first + i];
-				float tmin = 0, tmaxP = 0;
-				if (!disp_degenerate( m, f ) && !disp_hull( m, f, O, D, hit.x, &tmin, &tmaxP )) continue;
-				if (disp_face( m, f, O, D, tmin, tmaxP, anyHit, &hit ) && anyHit) return hit;
-			}
-			if (sp == 0) break;
-			node = stack[--sp];
+			if (disp_leaf( m, ref, O, D, tIn, tOut, anyHit, &hit ) && anyHit) return hit;
 			continue;
 		}
-		uint c1 = first, c2 = first + 1; // the two children are adjacent
-		float dist1 = 1e30f, dist2 = 1e30f;
+		const global float4* n = m->nodes + ref * 7;
+		const float4 x0 = (n[0] - O.x) * rD.x, x1 = (n[1] - O.x) * rD.x;
+		const float4 y0 = (n[2] - O.y) * rD.y, y1 = (n[3] - O.y) * rD.y;
+		const float4 z0 = (n[4] - O.z) * rD.z, z1 = (n[5] - O.z) * rD.z;
+		const float4 tn = fmax( fmax( fmin( x0, x1 ), fmin( y0, y1 ) ), fmax( fmin( z0, z1 ), (float4)( 0 ) ) );
+		const float4 tf = fmin( fmin( fmax( x0, x1 ), fmax( y0, y1 ) ), fmax( z0, z1 ) );
+		const uint4 c = as_uint4( n[6] );
+		// the children hit, in slot order; a miss gets DISP_BIG and sorts last (a ray's tmax is at most 1e30, BVH_FAR)
+		float t0 = (c.x && tn.x <= tf.x && tn.x < hit.x) ? tn.x : DISP_BIG, t1 = (c.y && tn.y <= tf.y && tn.y < hit.x) ? tn.y : DISP_BIG;
+		float t2 = (c.z && tn.z <= tf.z && tn.z < hit.x) ? tn.z : DISP_BIG, t3 = (c.w && tn.w <= tf.w && tn.w < hit.x) ? tn.w : DISP_BIG;
+		float f0 = tf.x, f1 = tf.y, f2 = tf.z, f3 = tf.w;
+		uint r0 = c.x, r1 = c.y, r2 = c.z, r3 = c.w;
+#define DISP_CSWAP( a, b ) if (t##b < t##a) { float t = t##a; t##a = t##b, t##b = t; t = f##a, f##a = f##b, f##b = t; const uint r = r##a; r##a = r##b, r##b = r; }
+		DISP_CSWAP( 0, 1 ) DISP_CSWAP( 1, 2 ) DISP_CSWAP( 2, 3 ) DISP_CSWAP( 0, 1 ) DISP_CSWAP( 1, 2 ) DISP_CSWAP( 0, 1 )
+#undef DISP_CSWAP
+		if (anyHit)
 		{
-			const float4 a0 = m->nodes[c1 * 2], a1 = m->nodes[c1 * 2 + 1], b0 = m->nodes[c2 * 2], b1 = m->nodes[c2 * 2 + 1];
-			const float tx1a = (posX ? a0.x : a1.x) * rD.x - rox, ty1a = (posY ? a0.y : a1.y) * rD.y - roy, tz1a = (posZ ? a0.z : a1.z) * rD.z - roz;
-			const float tx2a = (posX ? a1.x : a0.x) * rD.x - rox, ty2a = (posY ? a1.y : a0.y) * rD.y - roy, tz2a = (posZ ? a1.z : a0.z) * rD.z - roz;
-			const float tx1b = (posX ? b0.x : b1.x) * rD.x - rox, ty1b = (posY ? b0.y : b1.y) * rD.y - roy, tz1b = (posZ ? b0.z : b1.z) * rD.z - roz;
-			const float tx2b = (posX ? b1.x : b0.x) * rD.x - rox, ty2b = (posY ? b1.y : b0.y) * rD.y - roy, tz2b = (posZ ? b1.z : b0.z) * rD.z - roz;
-			const float tmina = disp_max( disp_max( tx1a, ty1a ), disp_max( tz1a, 0.0f ) ), tminb = disp_max( disp_max( tx1b, ty1b ), disp_max( tz1b, 0.0f ) );
-			const float tmaxa = disp_min( disp_min( tx2a, ty2a ), disp_min( tz2a, hit.x ) ), tmaxb = disp_min( disp_min( tx2b, ty2b ), disp_min( tz2b, hit.x ) );
-			if (tmaxa >= tmina) dist1 = tmina;
-			if (tmaxb >= tminb) dist2 = tminb;
+#define DISP_LEAF_NOW( k ) if (t##k < DISP_BIG && (r##k & DISP_LEAF)) { if (disp_leaf( m, r##k, O, D, t##k, f##k, true, &hit )) return hit; t##k = DISP_BIG; }
+			DISP_LEAF_NOW( 0 ) DISP_LEAF_NOW( 1 ) DISP_LEAF_NOW( 2 ) DISP_LEAF_NOW( 3 )
+#undef DISP_LEAF_NOW
 		}
-		if (dist1 > dist2) { const float t = dist1; dist1 = dist2, dist2 = t; const uint u = c1; c1 = c2, c2 = u; }
-		if (dist1 == 1e30f) { if (sp == 0) break; node = stack[--sp]; }
-		else { node = c1; if (dist2 != 1e30f) stack[sp++] = c2; }
+		if (t3 < DISP_BIG) stackRef[sp] = r3, stackT[sp] = t3, stackF[sp++] = f3;
+		if (t2 < DISP_BIG) stackRef[sp] = r2, stackT[sp] = t2, stackF[sp++] = f2;
+		if (t1 < DISP_BIG) stackRef[sp] = r1, stackT[sp] = t1, stackF[sp++] = f1;
+		if (t0 < DISP_BIG) stackRef[sp] = r0, stackT[sp] = t0, stackF[sp++] = f0;
 	}
 	return hit;
 }

@@ -113,9 +113,7 @@ static void InitGPU()
 	const std::string text = source.str();
 	const char* src = text.c_str();
 	cl_program program = clCreateProgramWithSource( tinyocl::Kernel::GetContext(), 1, &src, 0, 0 );
-	// A height map whose sizes are powers of two can use masks instead of modulo (DISP_POW2_MAPS, faster).
-	const bool pow2 = (mapWidth & (mapWidth - 1)) == 0 && (mapHeight & (mapHeight - 1)) == 0;
-	const char* options = pow2 ? "-cl-fp32-correctly-rounded-divide-sqrt -DDISP_POW2_MAPS" : "-cl-fp32-correctly-rounded-divide-sqrt";
+	const char* options = "-cl-fp32-correctly-rounded-divide-sqrt";
 	if (clBuildProgram( program, 0, 0, options, 0, 0 ) != CL_SUCCESS) // on an error, print the log and stop
 	{
 		static char log[16384];
@@ -124,19 +122,18 @@ static void InitGPU()
 		exit( 1 );
 	}
 	render = new tinyocl::Kernel( program, (char*)"render" );
-	// BVH_Displaced's data, read-only on the GPU: the BVH over the prisms (one per base triangle), the per-triangle
-	// prism data and the five half-spaces that hold each prism, the corners (three per triangle: position and the length
-	// of its displacement direction, normal, texture coordinates), the height map with its min-max mipmap, and the sizes
-	// and settings.
-	const BVH& prisms = bvh.GetPrismBVH();
+	// BVH_Displaced's data, read-only on the GPU: the 4-wide tree over the prisms (one per base triangle) and the
+	// patches its leaves hold, the per-triangle prism data and the five half-spaces that hold each prism, the corners
+	// (three per triangle: position and the length of its displacement direction, normal, texture coordinates), the
+	// height map with its min-max mipmap, and the sizes and settings.
 	const bvhvec3* p = bvh.GetCornerPositions(), * n = bvh.GetCornerNormals();
 	const bvhvec2* uv = bvh.GetCornerUVs();
 	for (uint32_t c = 0; c < bvh.triCount * 3; c++)
 		corners.push_back( bvhvec4( p[c], bvh.GetCornerScales()[c] ) ), corners.push_back( bvhvec4( n[c], 0 ) ),
 		corners.push_back( bvhvec4( uv[c].x, uv[c].y, 0, 0 ) );
 	const unsigned ro = tinyocl::Buffer::READONLY | tinyocl::Buffer::DEVICEONLY; // copied to the GPU here, once
-	gpuData[0] = new tinyocl::Buffer( prisms.usedNodes * (unsigned)sizeof( BVH::BVHNode ), prisms.bvhNode, ro );
-	gpuData[1] = new tinyocl::Buffer( prisms.idxCount * 4, prisms.primIdx, ro );
+	gpuData[0] = new tinyocl::Buffer( bvh.NodeCount() * (unsigned)sizeof( BVH_Displaced::Node ), (void*)bvh.GetNodes(), ro );
+	gpuData[1] = new tinyocl::Buffer( bvh.PatchCount() * (unsigned)sizeof( BVH_Displaced::Patch ), (void*)bvh.GetPatches(), ro );
 	gpuData[2] = new tinyocl::Buffer( (unsigned)(corners.size() * sizeof( bvhvec4 )), corners.data(), ro );
 	gpuData[3] = new tinyocl::Buffer( bvh.triCount * (unsigned)sizeof( BVH_Displaced::Face ), (void*)bvh.GetFaces(), ro );
 	gpuData[4] = new tinyocl::Buffer( bvh.triCount * (unsigned)sizeof( BVH_Displaced::Hull ), (void*)bvh.GetHulls(), ro );
