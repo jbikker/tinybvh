@@ -247,9 +247,84 @@ static void TestScene( const char* name, const Mesh& m, const std::vector<float>
 	}
 }
 
+// The read-only accessors for GPU traversal: sizes, and the data against the Build input.
+static void TestAccessors( const char* name, const Mesh& m, const std::vector<float>& map, const uint32_t w, const uint32_t h, const float scale )
+{
+	printf( "accessors: %s\n", name );
+	static_assert( sizeof( BVH_Displaced::Face ) == 88, "Face is 88 bytes" );
+	BVH_Displaced d;
+	d.displacementSettings.level = 3, d.displacementSettings.heightScale = scale;
+	const uint32_t triCount = (uint32_t)(m.idx.size() / 3);
+	d.Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), triCount, map.data(), w, h );
+	// corners: 3 per base triangle in index order
+	bool corners = d.GetCornerPositions() && d.GetCornerNormals() && d.GetCornerUVs() && d.GetCornerScales();
+	for (uint32_t c = 0; corners && c < triCount * 3; c++)
+	{
+		const uint32_t v = m.idx[c];
+		const bvhvec3 p = d.GetCornerPositions()[c], n = d.GetCornerNormals()[c];
+		const bvhvec2 uv = d.GetCornerUVs()[c];
+		corners = p.x == m.P[v].x && p.y == m.P[v].y && p.z == m.P[v].z && uv.x == m.UV[v].x && uv.y == m.UV[v].y;
+		corners &= fabsf( tinybvh_length( n ) - 1 ) < 1e-5f && tinybvh_dot( n, tinybvh_normalize( m.N[v] ) ) > 0.9999f;
+		corners &= d.GetCornerScales()[c] >= 1 && d.GetCornerScales()[c] <= 1 / d.displacementSettings.creaseCos * 1.0001f; // 1 / c_k
+	}
+	Check( corners, "corner arrays: 3 per base triangle, in index order" );
+	// faces: count, the degenerate flags against DegenerateCount, a box per degenerate face
+	uint32_t degenerate = 0;
+	bool faces = d.GetFaces() != 0;
+	for (uint32_t f = 0; faces && f < triCount; f++)
+	{
+		const BVH_Displaced::Face& fd = d.GetFaces()[f];
+		faces = fd.degenerate <= 1 && fd.dlo <= fd.dhi, degenerate += fd.degenerate;
+		if (fd.degenerate) faces &= fd.eps == 0 && fd.lo[0].x <= fd.lo[1].x && fd.lo[0].y <= fd.lo[1].y && fd.lo[0].z <= fd.lo[1].z;
+		else faces &= fd.eps >= 0 && fd.eps < 0.5f;
+	}
+	Check( faces && degenerate == d.DegenerateCount(), "faces: one per base triangle, degenerate flags" );
+	// the prism BVH: one primitive per base triangle, each once
+	const BVH& prisms = d.GetPrismBVH();
+	bool bvhOk = prisms.triCount == triCount && prisms.idxCount == triCount && prisms.usedNodes == d.usedNodes && prisms.bvhNode && prisms.primIdx;
+	if (bvhOk)
+	{
+		std::vector<uint32_t> seen( triCount, 0 );
+		for (uint32_t i = 0; i < triCount; i++) if (prisms.primIdx[i] < triCount) seen[prisms.primIdx[i]]++;
+		for (uint32_t i = 0; i < triCount; i++) bvhOk &= seen[i] == 1;
+	}
+	Check( bvhOk, "prism BVH: each base triangle once" );
+	// height map: level 0 is the input; levels 1.. halve, round up, end at 1 x 1; (lo, hi) bound the texels below
+	bool mapOk = d.GetHeightMap() && d.MapWidth() == w && d.MapHeight() == h && d.MipLevels() >= 1 && d.MipOffset( 0 ) == 0;
+	for (uint32_t i = 0; mapOk && i < w * h; i++) mapOk = d.GetHeightMap()[i] == map[i];
+	for (uint32_t L = 1; mapOk && L < d.MipLevels(); L++)
+	{
+		mapOk = d.MipWidth( L ) == (d.MipWidth( L - 1 ) + 1) / 2 && d.MipHeight( L ) == (d.MipHeight( L - 1 ) + 1) / 2;
+		mapOk &= d.MipOffset( L ) == (L == 1 ? w * h : d.MipOffset( L - 1 ) + 2 * d.MipWidth( L - 1 ) * d.MipHeight( L - 1 ));
+		const uint32_t span = 1u << L;
+		for (uint32_t y = 0; mapOk && y < d.MipHeight( L ); y++) for (uint32_t x = 0; mapOk && x < d.MipWidth( L ); x++)
+		{
+			const float* p = d.GetHeightMap() + d.MipOffset( L ) + 2 * (x + y * d.MipWidth( L ));
+			float lo = 1e30f, hi = -1e30f;
+			for (uint32_t ty = y * span; ty < tinybvh_min( (y + 1) * span, h ); ty++)
+				for (uint32_t tx = x * span; tx < tinybvh_min( (x + 1) * span, w ); tx++) lo = tinybvh_min( lo, map[tx + ty * w] ), hi = tinybvh_max( hi, map[tx + ty * w] );
+			mapOk = p[0] == lo && p[1] == hi;
+		}
+	}
+	const uint32_t last = d.MipLevels() - 1;
+	mapOk &= d.MipWidth( last ) == 1 && d.MipHeight( last ) == 1 && d.MapFloats() == (last ? d.MipOffset( last ) + 2 : w * h);
+	Check( mapOk, "height map and min-max mips: offsets, sizes, ranges" );
+	// moving the object moves what the accessors see
+	const float* heights = d.GetHeightMap();
+	BVH_Displaced moved( std::move( d ) );
+	Check( moved.GetHeightMap() == heights && d.GetHeightMap() == 0 && d.GetFaces() == 0 && moved.GetPrismBVH().triCount == triCount, "accessors after a move" );
+}
+
 int main()
 {
 	const std::vector<float> map64 = Noise( 64, 4 ), map128 = Noise( 128, 5 );
+	TestAccessors( "sphere 16 x 8, 64 x 64 map", Sphere( 16, 8 ), map64, 64, 64, 0.1f );
+	{
+		// a 50 x 24 map: odd mip sizes, a last level that is not square before 1 x 1
+		std::vector<float> odd( 50 * 24 );
+		for (size_t i = 0; i < odd.size(); i++) odd[i] = map64[i % map64.size()];
+		TestAccessors( "cube with bent normals, 50 x 24 map", Cube(), odd, 50, 24, 1.5f );
+	}
 	TestScene( "grid 2 x 2, 128 x 128 map, level 5", Grid( 2 ), map128, 128, 0.2f, 5, false );
 	TestScene( "sphere 16 x 8, 64 x 64 map, level 3", Sphere( 16, 8 ), map64, 64, 0.1f, 3, false );
 	TestScene( "cube with bent normals, 64 x 64 map, level 3", Cube(), map64, 64, 1.5f, 3, true );
