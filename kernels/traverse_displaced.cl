@@ -47,20 +47,37 @@ typedef struct
 	uint mapW, mapH, mipLevels, n; // n: micro-triangles per base triangle edge
 	float scale, offset, creaseCos;
 	uint skipping;
+#ifdef DISP_COUNT_FACES
+	global uint* count; // a research counter (albert-037): this ray's last face, face visits, face changes
+#endif
 } DispMesh;
 
+// -DDISP_CONST_META=<the 104 meta values> (albert-037, TOM 3, a research build): the mesh's sizes and settings
+// as compile-time constants instead of loads (the kernel is then built per mesh)
+#ifdef DISP_CONST_META
+constant uint disp_cmeta[104] = { DISP_CONST_META };
+#define DISP_META( k ) disp_cmeta[k]
+#else
+#define DISP_META( k ) meta[k]
+#endif
 DispMesh disp_mesh( global const float4* nodes, global const uint* primIdx, global const float4* corners,
 	global const float* faces, global const float4* hulls, global const float* map, global const uint* meta )
 {
 	DispMesh m;
 	m.nodes = nodes, m.primIdx = primIdx, m.corners = corners, m.faces = faces, m.hulls = hulls, m.map = map, m.meta = meta;
-	m.mapW = meta[0], m.mapH = meta[1], m.mipLevels = meta[2], m.n = meta[3];
-	m.scale = as_float( meta[4] ), m.offset = as_float( meta[5] ), m.creaseCos = as_float( meta[6] ), m.skipping = meta[7];
+	m.mapW = DISP_META( 0 ), m.mapH = DISP_META( 1 ), m.mipLevels = DISP_META( 2 ), m.n = DISP_META( 3 );
+	m.scale = as_float( DISP_META( 4 ) ), m.offset = as_float( DISP_META( 5 ) ), m.creaseCos = as_float( DISP_META( 6 ) ), m.skipping = DISP_META( 7 );
 	return m;
 }
+#ifdef DISP_CONST_META
+uint disp_mip_offset( const DispMesh* m, const uint L ) { return disp_cmeta[8 + L]; }
+uint disp_mip_w( const DispMesh* m, const uint L ) { return disp_cmeta[40 + L]; }
+uint disp_mip_h( const DispMesh* m, const uint L ) { return disp_cmeta[72 + L]; }
+#else
 uint disp_mip_offset( const DispMesh* m, const uint L ) { return m->meta[8 + L]; }
 uint disp_mip_w( const DispMesh* m, const uint L ) { return m->meta[40 + L]; }
 uint disp_mip_h( const DispMesh* m, const uint L ) { return m->meta[72 + L]; }
+#endif
 
 // ---- vector math in TinyBVH's operation order (the built-in dot and cross may fuse) --------------------------------
 float3 disp_cross( const float3 a, const float3 b ) { return (float3)( a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x ); }
@@ -130,31 +147,52 @@ void disp_height_range( const DispMesh* m, const float u0, const float u1, const
 }
 
 // ---- the surface: micro-vertex = position + height * direction, interpolated over the base triangle ----------------
-float3 disp_corner( const DispMesh* m, const uint c ) { return disp_P( m, c ) + disp_height( m, disp_UV( m, c ) ) * disp_dir( m, c ); }
-float3 disp_edge( const DispMesh* m, uint ca, uint cb, uint k ) // from the smaller corner, so neighbours agree
+// The height of micro-vertex (i, j) of face f, at uv: from the map, or with -DDISP_BAKED=<offset> (albert-037, a
+// research build) from a table after the map's floats: per face, (n + 1)(n + 2) / 2 heights, row i from
+// i (2 n + 3 - i) / 2, the floats disp_height returns for them here (baked by the same code: bit-exact).
+float disp_vh( const DispMesh* m, const uint f, const uint i, const uint j, const float2 uv )
+{
+#ifdef DISP_BAKED
+	const uint n = m->n;
+	return m->map[(uint)(DISP_BAKED) + f * ((n + 1) * (n + 2) / 2) + i * (2 * n + 3 - i) / 2 + j];
+#else
+	return disp_height( m, uv );
+#endif
+}
+// A micro-vertex's position on the base triangle, displacement direction and uv: a corner, a point on an edge
+// (from the edge's smaller corner, so neighbours agree), or inside
+void disp_frame_corner( const DispMesh* m, const uint c, float3* p, float3* d, float2* uv ) { *p = disp_P( m, c ), * d = disp_dir( m, c ), * uv = disp_UV( m, c ); }
+void disp_frame_edge( const DispMesh* m, uint ca, uint cb, uint k, float3* p, float3* d, float2* uv )
 {
 	const float3 pa = disp_P( m, ca ), pb = disp_P( m, cb );
 	if (pb.x < pa.x || (pb.x == pa.x && (pb.y < pa.y || (pb.y == pa.y && pb.z < pa.z)))) { const uint t = ca; ca = cb, cb = t, k = m->n - k; }
 	const float f = (float)k / (float)m->n;
-	const float3 p = disp_P( m, ca ) + (disp_P( m, cb ) - disp_P( m, ca )) * f;
-	const float3 da = disp_dir( m, ca ), db = disp_dir( m, cb ), d = da + (db - da) * f;
-	const float2 uv = disp_UV( m, ca ) + (disp_UV( m, cb ) - disp_UV( m, ca )) * f;
-	return p + disp_height( m, uv ) * d;
+	*p = disp_P( m, ca ) + (disp_P( m, cb ) - disp_P( m, ca )) * f;
+	const float3 da = disp_dir( m, ca ), db = disp_dir( m, cb );
+	*d = da + (db - da) * f;
+	*uv = disp_UV( m, ca ) + (disp_UV( m, cb ) - disp_UV( m, ca )) * f;
 }
-float3 disp_micro_vertex( const DispMesh* m, const uint f, const uint i, const uint j ) // at barycentrics (i / n, j / n)
+#define DISP_HAS_FRAME // disp_frame exists (research tools test for it)
+void disp_frame( const DispMesh* m, const uint f, const uint i, const uint j, float3* p, float3* d, float2* uv ) // at barycentrics (i / n, j / n)
 {
 	const uint c = f * 3, n = m->n;
-	if (i == 0 && j == 0) return disp_corner( m, c );
-	if (i == n) return disp_corner( m, c + 1 );
-	if (j == n) return disp_corner( m, c + 2 );
-	if (j == 0) return disp_edge( m, c, c + 1, i );
-	if (i == 0) return disp_edge( m, c, c + 2, j );
-	if (i + j == n) return disp_edge( m, c + 1, c + 2, j );
+	if (i == 0 && j == 0) { disp_frame_corner( m, c, p, d, uv ); return; }
+	if (i == n) { disp_frame_corner( m, c + 1, p, d, uv ); return; }
+	if (j == n) { disp_frame_corner( m, c + 2, p, d, uv ); return; }
+	if (j == 0) { disp_frame_edge( m, c, c + 1, i, p, d, uv ); return; }
+	if (i == 0) { disp_frame_edge( m, c, c + 2, j, p, d, uv ); return; }
+	if (i + j == n) { disp_frame_edge( m, c + 1, c + 2, j, p, d, uv ); return; }
 	const float s = 1.0f / (float)n, b1 = (float)i * s, b2 = (float)j * s, b0 = (float)(n - i - j) * s;
-	const float3 p = disp_P( m, c ) * b0 + disp_P( m, c + 1 ) * b1 + disp_P( m, c + 2 ) * b2;
-	const float3 d = disp_dir( m, c ) * b0 + disp_dir( m, c + 1 ) * b1 + disp_dir( m, c + 2 ) * b2;
-	const float2 uv = disp_UV( m, c ) * b0 + disp_UV( m, c + 1 ) * b1 + disp_UV( m, c + 2 ) * b2;
-	return p + disp_height( m, uv ) * d;
+	*p = disp_P( m, c ) * b0 + disp_P( m, c + 1 ) * b1 + disp_P( m, c + 2 ) * b2;
+	*d = disp_dir( m, c ) * b0 + disp_dir( m, c + 1 ) * b1 + disp_dir( m, c + 2 ) * b2;
+	*uv = disp_UV( m, c ) * b0 + disp_UV( m, c + 1 ) * b1 + disp_UV( m, c + 2 ) * b2;
+}
+float3 disp_micro_vertex( const DispMesh* m, const uint f, const uint i, const uint j ) // position + height * direction
+{
+	float3 p, d;
+	float2 uv;
+	disp_frame( m, f, i, j, &p, &d, &uv );
+	return p + disp_vh( m, f, i, j, uv ) * d;
 }
 // Micro-triangle id = 2 (i n + j) + down; its corners on the grid: (i, j), (i + 1, j), (i, j + 1), or for down:
 // (i + 1, j), (i + 1, j + 1), (i, j + 1)
@@ -176,11 +214,13 @@ bool disp_test_tri( const float3 p0, const float3 p1, const float3 p2, const uin
 	const float3 e1 = p1 - p0, e2 = p2 - p0, h = disp_cross( D, e2 );
 	const float a = disp_dot( e1, h );
 	if (a == 0) return false;
-	const float k = 1 / a;
 	const float3 s = O - p0;
-	const float u = k * disp_dot( s, h );
+	const float xs = disp_dot( s, h );
 	const float3 q = disp_cross( s, e1 );
-	const float v = k * disp_dot( D, q );
+	const float ys = disp_dot( D, q );
+	const float k = 1 / a;
+	const float u = k * xs;
+	const float v = k * ys;
 	if (!(u >= 0 && v >= 0 && u + v <= 1)) return false;
 	const float t = k * disp_dot( e2, q );
 	if (!(t >= 0 && t < hit->x)) return false;
@@ -352,20 +392,20 @@ void disp_path( DispPath* p, const DispMesh* m, const uint f, const float3 O, co
 // The part of [0, tray] inside the (padded) box of a degenerate face: [ta, tb]
 bool disp_box_clip( const DispMesh* m, const uint f, const float3 O, const float3 D, const float tray, float* ta, float* tb )
 {
-		float3 bmin, bmax;
-		disp_face_box( m, f, &bmin, &bmax );
-		float t0 = 0, t1 = tray;
-		for (int a = 0; a < 3; a++)
-		{
-			const float o = disp_axis_of( O, a ), dr = disp_axis_of( D, a ), lo = disp_axis_of( bmin, a ), hi = disp_axis_of( bmax, a );
-			if (dr == 0) { if (o < lo || o > hi) return false; continue; }
-			float u = (lo - o) / dr, v = (hi - o) / dr;
-			if (u > v) { const float t = u; u = v, v = t; }
-			t0 = disp_max( t0, u - DISP_PAD * fabs( u ) ), t1 = disp_min( t1, v + DISP_PAD * fabs( v ) );
-		}
-		if (t0 > t1) return false;
-		*ta = t0, * tb = t1;
-		return true;
+	float3 bmin, bmax;
+	disp_face_box( m, f, &bmin, &bmax );
+	float t0 = 0, t1 = tray;
+	for (int a = 0; a < 3; a++)
+	{
+		const float o = disp_axis_of( O, a ), dr = disp_axis_of( D, a ), lo = disp_axis_of( bmin, a ), hi = disp_axis_of( bmax, a );
+		if (dr == 0) { if (o < lo || o > hi) return false; continue; }
+		float u = (lo - o) / dr, v = (hi - o) / dr;
+		if (u > v) { const float t = u; u = v, v = t; }
+		t0 = disp_max( t0, u - DISP_PAD * fabs( u ) ), t1 = disp_min( t1, v + DISP_PAD * fabs( v ) );
+	}
+	if (t0 > t1) return false;
+	*ta = t0, * tb = t1;
+	return true;
 }
 bool disp_clip( const DispMesh* m, const uint f, const float3 O, const float3 D, const float tray, const float tmin, const float tmax, DispPath* path, float* ta, float* tb )
 {
@@ -493,7 +533,7 @@ bool disp_march( const DispMesh* m, const uint f, const float3 O, const float3 D
 			{
 				test[down] = !(c - 1 - down < 0 || (float)(c - down) < l0 || (float)(c - 1 - down) > h0);
 				if (!test[down]) continue;
-			const uint id = 2 * ((uint)i * n + (uint)j) + (uint)down;
+				const uint id = 2 * ((uint)i * n + (uint)j) + (uint)down;
 				for (uint q = 0; q < recentCount; q++) if (recent[q] == id) { test[down] = false; break; }
 				if (test[down]) recent[recentHead++ & 7] = id, recentCount = min( recentCount + 1, 8u );
 			}
@@ -619,16 +659,26 @@ bool disp_face( const DispMesh* m, const uint f, const float3 O, const float3 D,
 	return true;
 }
 
-// ---- one split patch (BVH_Displaced::VisitPatch, ruben-035): cells i0 <= i < i0 + S, j0 <= j < j0 + S of face f.
-// A degenerate face tests the patch's micro-triangles. Otherwise the face's clip, narrowed to [tIn, tOut], the ray's
-// interval in the patch's box (its leaf's box, which holds every micro-triangle of the patch, so a hit in the patch
-// lies in that interval), then the walk from the start; it tests every cell near the path there, in any patch. -------
+// ---- one patch of a leaf (BVH_Displaced::VisitFace and VisitPatch, ruben-035): the cells i0 <= i < i0 + S,
+// j0 <= j < j0 + S of face f; a whole face when S = n. A degenerate face's split patch tests its micro-triangles.
+// Otherwise the prism clip, narrowed for a split patch to [tIn, tOut], the ray's interval in the patch's box (its
+// leaf's box, which holds every micro-triangle of the patch, so a hit in the patch lies in that interval), then the
+// walk (from the start, for a split patch); it tests every cell near the path there, in any patch. One copy of the
+// clip and the walk serves both (albert-037: two copies spilled 144 VGPRs, 7-10% on primary rays).
 bool disp_patch( const DispMesh* m, const uint f, const uint ij, const float3 O, const float3 D, const float tIn, const float tOut, const bool anyHit, float4* hit )
 {
+	const uint n = m->n, S = 1u << (ij >> 24);
+	const bool split = S != n, degenerate = disp_degenerate( m, f );
+#ifdef DISP_COUNT_FACES // a face whose cells this ray tests: a degenerate split patch, or a face past the clip
+#define DISP_COUNT_FACE() { m->count[1]++; if (m->count[0] != f) m->count[0] = f, m->count[2]++; }
+#else
+#define DISP_COUNT_FACE()
+#endif
 	float4 h = (float4)( hit->x, 0, 0, 0 );
-	if (disp_degenerate( m, f ))
+	if (split && degenerate)
 	{
-		const uint n = m->n, S = 1u << (ij >> 24), i0 = ij & 4095, j0 = (ij >> 12) & 4095;
+		DISP_COUNT_FACE()
+		const uint i0 = ij & 4095, j0 = (ij >> 12) & 4095;
 		bool found = false;
 		for (uint i = i0; i < i0 + S && i < n; i++) for (uint j = j0; j < j0 + S && i + j < n; j++)
 			if (disp_test_cell( m, f, i, j, true, i + j + 1 < n, O, D, anyHit, &h ))
@@ -639,37 +689,33 @@ bool disp_patch( const DispMesh* m, const uint f, const uint ij, const float3 O,
 		if (found) disp_set_hit( m, f, h, hit );
 		return found;
 	}
-	float tmin, tmax, ta, tb;
-	if (!disp_hull( m, f, O, D, hit->x, &tmin, &tmax )) return false;
+	float tmin = 0, tmax = 0, ta, tb;
+	if (!degenerate && !disp_hull( m, f, O, D, hit->x, &tmin, &tmax )) return false;
 	DispPath path;
 	if (!disp_clip( m, f, O, D, hit->x, tmin, tmax, &path, &ta, &tb )) return false;
-	ta = disp_max( ta, tIn * (1 - 1e-6f) ), tb = disp_min( tb, tOut * (1 + 1e-6f) + 1e-30f );
-	if (!(ta <= tb)) return false;
-	if (!disp_walk( m, f, O, D, &path, ta, tb, anyHit, &h, true )) return false;
+	if (degenerate) path.t0 = 0;
+	if (split)
+	{
+		ta = disp_max( ta, tIn * (1 - 1e-6f) ), tb = disp_min( tb, tOut * (1 + 1e-6f) + 1e-30f );
+		if (!(ta <= tb)) return false;
+	}
+	DISP_COUNT_FACE()
+	if (!disp_walk( m, f, O, D, &path, ta, tb, anyHit, &h, split )) return false;
 	disp_set_hit( m, f, h, hit );
 	return true;
 }
 
 // ---- the tree, nearest first (BVH_Displaced::Traverse) -----------------------------------------------------------------
 float disp_rcp( const float x ) { return fabs( x ) >= 1e-30f ? 1 / x : copysign( 1e30f, x ); } // no inf - inf in the slabs
-// One prism of a leaf: the hull clip, then the face (a degenerate face is clipped to its box in disp_face)
-bool disp_visit( const DispMesh* m, const uint f, const float3 O, const float3 D, const bool anyHit, float4* hit )
-{
-	float tmin = 0, tmaxP = 0;
-	if (!disp_degenerate( m, f ) && !disp_hull( m, f, O, D, hit->x, &tmin, &tmaxP )) return false;
-	return disp_face( m, f, O, D, tmin, tmaxP, anyHit, hit );
-}
 #define DISP_LEAF 0x80000000u
-// The patches of a leaf, p in [first, first + count); [tIn, tOut]: the ray's interval in the leaf's box. A whole face
-// (sizeLog2 = Level()) is visited as before; a split patch (ruben-035) by disp_patch.
+// The patches of a leaf, p in [first, first + count); [tIn, tOut]: the ray's interval in the leaf's box
 bool disp_leaf( const DispMesh* m, const uint ref, const float3 O, const float3 D, const float tIn, const float tOut, const bool anyHit, float4* hit )
 {
 	const uint first = ref & 0x7ffffffu, last = first + ((ref >> 27) & 15) + 1;
 	bool found = false;
 	for (uint p = first; p < last; p++)
 	{
-		const uint f = m->primIdx[2 * p], ij = m->primIdx[2 * p + 1];
-		if (!((1u << (ij >> 24)) == m->n ? disp_visit( m, f, O, D, anyHit, hit ) : disp_patch( m, f, ij, O, D, tIn, tOut, anyHit, hit ))) continue;
+		if (!disp_patch( m, m->primIdx[2 * p], m->primIdx[2 * p + 1], O, D, tIn, tOut, anyHit, hit )) continue;
 		found = true;
 		if (anyHit) return true;
 	}
@@ -693,7 +739,7 @@ float4 disp_trace( const DispMesh* m, const float3 O, const float3 D, const floa
 		const float tIn = stackT[sp], tOut = stackF[sp];
 		if (!(tIn < hit.x)) continue; // behind the nearest hit so far
 		if (ref & DISP_LEAF)
-			{
+		{
 			if (disp_leaf( m, ref, O, D, tIn, tOut, anyHit, &hit ) && anyHit) return hit;
 			continue;
 		}

@@ -145,22 +145,23 @@ static Rays Shadow( const Mesh& m, const BVH_Displaced& bvh, const Rays& from, c
 }
 
 // ---- the GPU side: the class's data as kernels/traverse_displaced.cl reads it -----------------------------------------
-static cl_program program = 0;
-static bool BuildProgram()
+static cl_program program = 0; // heights from the map
+// extra: more build options; with "-DDISP_BAKED=<MapFloats()>u" the kernel reads the class's baked heights after the map
+static cl_program BuildProgram( const std::string& extra = "" )
 {
 	std::stringstream src;
 	src << std::ifstream( "kernels/traverse_displaced.cl" ).rdbuf();
 	const std::string text = src.str();
-	if (text.empty()) { printf( "kernels/traverse_displaced.cl: not found\n" ); return false; }
+	if (text.empty()) { printf( "kernels/traverse_displaced.cl: not found\n" ); return 0; }
 	const char* s = text.c_str();
-	program = clCreateProgramWithSource( Kernel::GetContext(), 1, &s, 0, 0 );
+	cl_program prog = clCreateProgramWithSource( Kernel::GetContext(), 1, &s, 0, 0 );
 	// the CPU's floats: correctly rounded division and square roots, no fast-math options (as the demo builds it)
-	const char* opts = "-cl-fp32-correctly-rounded-divide-sqrt";
-	if (clBuildProgram( program, 0, 0, opts, 0, 0 ) == CL_SUCCESS) return true;
+	const std::string opts = "-cl-fp32-correctly-rounded-divide-sqrt" + extra;
+	if (clBuildProgram( prog, 0, 0, opts.c_str(), 0, 0 ) == CL_SUCCESS) return prog;
 	static char log[32768];
-	clGetProgramBuildInfo( program, Kernel::GetDevice(), CL_PROGRAM_BUILD_LOG, sizeof( log ), log, 0 );
+	clGetProgramBuildInfo( prog, Kernel::GetDevice(), CL_PROGRAM_BUILD_LOG, sizeof( log ), log, 0 );
 	printf( "%s\n", log );
-	return false;
+	return 0;
 }
 static Buffer* Upload( const void* data, const size_t bytes )
 {
@@ -173,7 +174,9 @@ struct GpuDisplaced
 	std::vector<bvhvec4> corners;
 	uint32_t meta[104] = {};
 	Buffer* buf[7] = {};
-	explicit GpuDisplaced( const BVH_Displaced& bvh )
+	cl_program prog = 0;
+	std::vector<float> heights; // the map, then the baked heights (baked: as the demo uploads them)
+	GpuDisplaced( const BVH_Displaced& bvh, const cl_program p, const bool baked ) : prog( p )
 	{
 		for (uint32_t c = 0; c < bvh.triCount * 3; c++)
 			corners.push_back( bvhvec4( bvh.GetCornerPositions()[c], bvh.GetCornerScales()[c] ) ),
@@ -189,7 +192,9 @@ struct GpuDisplaced
 		buf[2] = Upload( corners.data(), corners.size() * sizeof( bvhvec4 ) );
 		buf[3] = Upload( bvh.GetFaces(), bvh.triCount * sizeof( BVH_Displaced::Face ) );
 		buf[4] = Upload( bvh.GetHulls(), bvh.triCount * sizeof( BVH_Displaced::Hull ) );
-		buf[5] = Upload( bvh.GetHeightMap(), bvh.MapFloats() * 4 );
+		heights.assign( bvh.GetHeightMap(), bvh.GetHeightMap() + bvh.MapFloats() );
+		if (baked) heights.insert( heights.end(), bvh.GetMicroHeights(), bvh.GetMicroHeights() + (size_t)bvh.triCount * bvh.MicroHeightsPerFace() );
+		buf[5] = Upload( heights.data(), heights.size() * 4 );
 		buf[6] = Upload( meta, sizeof( meta ) );
 	}
 	~GpuDisplaced() { for (Buffer* b : buf) delete b; }
@@ -197,7 +202,7 @@ struct GpuDisplaced
 	{
 		const uint32_t n = (uint32_t)rs.r.size();
 		Buffer* rays = Upload( rs.packed.data(), rs.packed.size() * 16 ), * hits = new Buffer( n * 16 );
-		Kernel k( program, (char*)"batch_displaced" );
+		Kernel k( prog, (char*)"batch_displaced" );
 		k.SetArguments( buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], rays, hits, n );
 		k.Run( (size_t)((n + 63) / 64 * 64), 64 );
 		hits->CopyFromDevice();
@@ -209,7 +214,7 @@ struct GpuDisplaced
 	{
 		const uint32_t n = (uint32_t)rs.r.size();
 		Buffer* rays = Upload( rs.packed.data(), rs.packed.size() * 16 ), * occ = new Buffer( std::max( n, 4u ) * 4 );
-		Kernel k( program, (char*)"batch_displaced_any" );
+		Kernel k( prog, (char*)"batch_displaced_any" );
 		k.SetArguments( buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], rays, occ, n );
 		k.Run( (size_t)((n + 63) / 64 * 64), 64 );
 		occ->CopyFromDevice();
@@ -220,6 +225,8 @@ struct GpuDisplaced
 };
 
 // ---- one scene: nearest hits on the primary rays, occlusion on the shadow rays ----------------------------------------
+static void ScenePass( const char* name, const BVH_Displaced& bvh, GpuDisplaced& gpu, const Rays& prim, const Rays& shadow, const std::vector<bool>& oc,
+	const uint32_t occluded, const int fixedRay, const uint32_t fixedPrim );
 static void Scene( const char* name, const Mesh& m, const float heightScale, const bvhvec3 eyeDir, const bvhvec3 light, const int fixedRay = -1, const uint32_t fixedPrim = 0 )
 {
 	BVH_Displaced bvh;
@@ -227,13 +234,31 @@ static void Scene( const char* name, const Mesh& m, const float heightScale, con
 	std::vector<uint32_t> idx( m.F * 3 );
 	for (uint32_t i = 0; i < m.F * 3; i++) idx[i] = i;
 	bvh.Build( m.P.data(), m.N.data(), m.UV.data(), m.F * 3, idx.data(), m.F, m.hm.data(), (uint32_t)m.size, (uint32_t)m.size );
-	GpuDisplaced gpu( bvh );
-	char what[128];
-
-	// nearest hits: the CPU class, then the GPU on the same rays
+	// the CPU class's nearest hits and occlusion, once
 	Rays prim = Primary( m, 256, eyeDir );
 	Pack( prim );
 	bvh.IntersectBatch( prim.r.data(), (uint32_t)prim.r.size() );
+	Rays shadow = Shadow( m, bvh, prim, light );
+	Pack( shadow );
+	std::vector<bool> oc( shadow.r.size() );
+	uint32_t occluded = 0;
+	for (size_t i = 0; i < shadow.r.size(); i++) oc[i] = bvh.IsOccluded( shadow.r[i] ), occluded += oc[i] ? 1 : 0;
+	// the GPU: heights from the map, and (albert-037) from the baked table when Build stored one, as the demo does
+	cl_program baked = bvh.GetMicroHeights() ? BuildProgram( " -DDISP_BAKED=" + std::to_string( bvh.MapFloats() ) + "u" ) : 0;
+	if (bvh.GetMicroHeights() && !baked) failures++, printf( "%s: the baked-heights build FAILED\n", name );
+	for (int pass = 0; pass < (baked ? 2 : 1); pass++)
+	{
+		GpuDisplaced gpu( bvh, pass ? baked : program, pass == 1 );
+		char name2[96];
+		snprintf( name2, sizeof( name2 ), "%s%s", name, pass ? " (baked heights)" : "" );
+		ScenePass( name2, bvh, gpu, prim, shadow, oc, occluded, fixedRay, fixedPrim );
+	}
+	if (baked) clReleaseProgram( baked );
+}
+static void ScenePass( const char* name, const BVH_Displaced& bvh, GpuDisplaced& gpu, const Rays& prim, const Rays& shadow, const std::vector<bool>& oc,
+	const uint32_t occluded, const int fixedRay, const uint32_t fixedPrim )
+{
+	char what[128];
 	const std::vector<bvhvec4> g = gpu.Intersect( prim );
 	uint32_t hits = 0, flips = 0, otherPrim = 0;
 	std::vector<float> err;
@@ -263,11 +288,7 @@ static void Scene( const char* name, const Mesh& m, const float heightScale, con
 	}
 
 	// occlusion: shadow rays from the CPU's hits
-	Rays shadow = Shadow( m, bvh, prim, light );
-	Pack( shadow );
-	std::vector<bool> oc( shadow.r.size() );
-	uint32_t occluded = 0, oflips = 0;
-	for (size_t i = 0; i < shadow.r.size(); i++) oc[i] = bvh.IsOccluded( shadow.r[i] ), occluded += oc[i] ? 1 : 0;
+	uint32_t oflips = 0;
 	const std::vector<uint32_t> o = gpu.Occluded( shadow );
 	for (size_t i = 0; i < shadow.r.size(); i++) if ((o[i] != 0) != oc[i]) oflips++;
 	printf( "%s: %u of %zu shadow rays occluded; GPU: %u flips\n", name, occluded, shadow.r.size(), oflips );
@@ -286,7 +307,7 @@ int main()
 		printf( "no OpenCL device - skipped\nall tests passed\n" );
 		return 0;
 	}
-	if (!BuildProgram()) { printf( "1 tests FAILED\n" ); return 1; }
+	if (!(program = BuildProgram())) { printf( "1 tests FAILED\n" ); return 1; }
 	// the camera looks at the grids from below (view = -eyeDir); the lights are on its side, low, so that the shadow
 	// rays are a mix of lit and shadowed
 	const bvhvec3 eyeDir( 0.3f, -0.6f, 0.75f ), light( 3, -0.5f, -2 );

@@ -113,8 +113,11 @@ static void InitGPU()
 	const std::string text = source.str();
 	const char* src = text.c_str();
 	cl_program program = clCreateProgramWithSource( tinyocl::Kernel::GetContext(), 1, &src, 0, 0 );
-	const char* options = "-cl-fp32-correctly-rounded-divide-sqrt";
-	if (clBuildProgram( program, 0, 0, options, 0, 0 ) != CL_SUCCESS) // on an error, print the log and stop
+	// When Build stored every micro-vertex's height (displacementSettings.bakeLimit), the kernel reads those instead of
+	// filtering the map: the same floats, one load each. DISP_BAKED tells it where they start, after the map.
+	std::string options = "-cl-fp32-correctly-rounded-divide-sqrt";
+	if (bvh.GetMicroHeights()) options += " -DDISP_BAKED=" + std::to_string( bvh.MapFloats() ) + "u";
+	if (clBuildProgram( program, 0, 0, options.c_str(), 0, 0 ) != CL_SUCCESS) // on an error, print the log and stop
 	{
 		static char log[16384];
 		clGetProgramBuildInfo( program, tinyocl::Kernel::GetDevice(), CL_PROGRAM_BUILD_LOG, sizeof( log ), log, 0 );
@@ -125,7 +128,7 @@ static void InitGPU()
 	// BVH_Displaced's data, read-only on the GPU: the 4-wide tree over the prisms (one per base triangle) and the
 	// patches its leaves hold, the per-triangle prism data and the five half-spaces that hold each prism, the corners
 	// (three per triangle: position and the length of its displacement direction, normal, texture coordinates), the
-	// height map with its min-max mipmap, and the sizes and settings.
+	// height map with its min-max mipmap (and the baked heights), and the sizes and settings.
 	const bvhvec3* p = bvh.GetCornerPositions(), * n = bvh.GetCornerNormals();
 	const bvhvec2* uv = bvh.GetCornerUVs();
 	for (uint32_t c = 0; c < bvh.triCount * 3; c++)
@@ -137,7 +140,9 @@ static void InitGPU()
 	gpuData[2] = new tinyocl::Buffer( (unsigned)(corners.size() * sizeof( bvhvec4 )), corners.data(), ro );
 	gpuData[3] = new tinyocl::Buffer( bvh.triCount * (unsigned)sizeof( BVH_Displaced::Face ), (void*)bvh.GetFaces(), ro );
 	gpuData[4] = new tinyocl::Buffer( bvh.triCount * (unsigned)sizeof( BVH_Displaced::Hull ), (void*)bvh.GetHulls(), ro );
-	gpuData[5] = new tinyocl::Buffer( bvh.MapFloats() * 4, (void*)bvh.GetHeightMap(), ro );
+	std::vector<float> mapData( bvh.GetHeightMap(), bvh.GetHeightMap() + bvh.MapFloats() ); // the map, then the baked heights
+	if (bvh.GetMicroHeights()) mapData.insert( mapData.end(), bvh.GetMicroHeights(), bvh.GetMicroHeights() + (size_t)bvh.triCount * bvh.MicroHeightsPerFace() );
+	gpuData[5] = new tinyocl::Buffer( (unsigned)(mapData.size() * 4), mapData.data(), ro );
 	const BVH_Displaced::DisplacementSettings& ds = bvh.displacementSettings;
 	meta[0] = bvh.MapWidth(), meta[1] = bvh.MapHeight(), meta[2] = bvh.MipLevels(), meta[3] = 1u << bvh.Level();
 	memcpy( meta + 4, &ds.heightScale, 4 ), memcpy( meta + 5, &ds.heightOffset, 4 ), memcpy( meta + 6, &ds.creaseCos, 4 );
