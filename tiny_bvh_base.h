@@ -2326,6 +2326,8 @@ public:
 		float heightOffset = 0;
 		float creaseCos = 0.08715574f;	// cos 85 degrees: N_i . N_g is clamped to at least this (0.01 .. 1)
 		bool skipping = true;			// the min-max walk; false: march every micro-cell along the path (same hits)
+		float bakeLimit = 2;			// Build stores every micro-vertex's height (GetMicroHeights) when that table holds at most
+										// bakeLimit x the map's texel count floats; 0: never. Same hits, faster vertices.
 	} displacementSettings;
 	static constexpr uint32_t MAX_LEVEL = 12;
 	BVH_Displaced( BVHContext ctx = {} ) { layout = LAYOUT_DISPLACED; context = ctx; }
@@ -2361,9 +2363,20 @@ public:
 	// Base triangles whose prism cannot be inverted safely (strongly bent normals against a large height range,
 	// or zero area): traversal tests all their micro-triangles. Each costs 4^r triangle tests per visit.
 	uint32_t DegenerateCount() const { return degenerateCount; }
+	// What makes this mesh slow, after Build. degenerateFaces: as DegenerateCount(), zeroAreaFaces of them have no
+	// area. fineFaces: faces whose micro-triangles cover less than a quarter texel each (in texture space): there the
+	// level adds little to the map's detail. autoLevel: the level Build picks with level 0. hint: one line on the main
+	// issue (a static string), or "" when there is none.
+	// Base-mesh rule: rho = (the largest |height| on the face) x (the largest angle between its corner normals, in
+	// radians) / (its smallest altitude, 2 area / longest edge). Faces with rho < 0.5 were never degenerate in our
+	// scenes; at rho 1 .. 2 about half were. Split base triangles with a large rho, or lower heightScale.
+	// Level (lisa-029): pick the level for silhouettes and shadows. For fine shading detail, shade with the height
+	// map's normal instead of a higher level; on the CPU a lower level saves little time.
+	struct BuildReport { uint32_t degenerateFaces, zeroAreaFaces, fineFaces, autoLevel; bool heightsBaked; const char* hint; };
+	BuildReport Report() const;
 	// Unit geometric normal of the micro-triangle at the hit (after Intersect), turned to face the ray.
 	bvhvec3 GetNormal( const Ray& ray ) const;
-	uint64_t Bytes() const; // memory held: base mesh copy, per-face data, height map and mipmap, prism BVH
+	uint64_t Bytes() const; // memory held: base mesh copy, per-face data, height map and mipmap, prism BVH, baked heights
 	// Per base triangle data, 88 bytes. A prism (degenerate == 0): the surface lies where the scaled normals
 	// S_k = N_g + (N_k - (N_k . N_g) N_g) / max( N_k . N_g, creaseCos ) put it at offsets d in [dlo, dhi] from the
 	// base triangle; lo[k] and hi[k] are corner k at dlo and at dhi, after pushing the corners P_k and the S_k
@@ -2398,9 +2411,15 @@ public:
 	// against the error budget, ruben-034); KNOB_TIGHT_EPS (read by Build): epsilon's bilinear term from the spread
 	// of d over one micro-triangle, bounded by the map's texel steps near the face, instead of the face's d range
 	// (exact; a smaller epsilon also leaves fewer faces degenerate); KNOB_ALWAYS_WALK (research, ruben-035): a whole
-	// face walks a short path after its first texel instead of marching it at once (balls 1.02-1.24x, head 0.96-0.98x).
-	enum { KNOB_WIDE = 1, KNOB_SIMD_CLIP = 2, KNOB_EPS_MARGIN = 8, KNOB_TIGHT_EPS = 16, KNOB_ALWAYS_WALK = 32 };
-	static constexpr uint32_t KNOBS_DEFAULT = KNOB_WIDE | KNOB_SIMD_CLIP | KNOB_EPS_MARGIN | KNOB_TIGHT_EPS;
+	// face walks a short path after its first texel instead of marching it at once (balls 1.02-1.24x, head 0.96-0.98x);
+	// KNOB_MID_FRAME (research, ruben-037, read by Build): each face's prism frame (path, hull, epsilon) is built around
+	// P_k + h_mid D_k, h_mid the middle of the face's height range (kept in Hull::pad[0]), instead of the base triangle;
+	// KNOB_PATCH_CELLS (ruben-037, on by default): a visit to a split face's patch marches only the patch's own cells, each
+	// micro-triangle at most once (exact: a micro-triangle the ray hits lies in its own patch's leaf box, which the ray
+	// then enters too), against marching every cell of the face within epsilon of the path, again for every patch;
+	// KNOB_PATCH_NOMASK (research): the same without the per-visit mask (the march's own last-8 check), for the GPU.
+	enum { KNOB_WIDE = 1, KNOB_SIMD_CLIP = 2, KNOB_EPS_MARGIN = 8, KNOB_TIGHT_EPS = 16, KNOB_ALWAYS_WALK = 32, KNOB_MID_FRAME = 64, KNOB_PATCH_CELLS = 128, KNOB_PATCH_NOMASK = 256 };
+	static constexpr uint32_t KNOBS_DEFAULT = KNOB_WIDE | KNOB_SIMD_CLIP | KNOB_EPS_MARGIN | KNOB_TIGHT_EPS | KNOB_PATCH_CELLS;
 	// patches (ruben-035): 16 x 16 cells, on degenerate faces and faces with eps of at least 2 micro-cells
 	static constexpr uint32_t PATCH_LOG2 = 4;
 	static constexpr float PATCH_MIN_EPS = 2.0f;
@@ -2414,7 +2433,13 @@ public:
 	float patchMinEps = PATCH_MIN_EPS;
 	uint32_t PatchLog2() const { return patchLog2; }
 	float PatchMinEps() const { return patchMinEps; }
+	// research (ruben-037, read by Build): no degenerate faces except those without area. 1: the computed epsilon,
+	// capped below half a face (eps 0.4999 where it is not finite); 2: epsilon 0 on every face that would have been
+	// degenerate. Not exact: an estimate of what not handling them costs in hits and gains in speed.
+	uint32_t noDegen = 0;
+	uint32_t NoDegen() const { return noDegen; }
 #else
+	static constexpr uint32_t NoDegen() { return 0; }
 	static constexpr bool Knob( const uint32_t k ) { return (KNOBS_DEFAULT & k) != 0; }
 	static constexpr uint32_t PatchLog2() { return PATCH_LOG2; }
 	static constexpr float PatchMinEps() { return PATCH_MIN_EPS; }
@@ -2445,6 +2470,14 @@ public:
 	uint32_t MipOffset( const uint32_t L ) const { return mipOffset[L]; } // L < MipLevels(), in floats
 	uint32_t MipWidth( const uint32_t L ) const { return mipW[L]; }
 	uint32_t MipHeight( const uint32_t L ) const { return mipH[L]; }
+	// Baked heights (displacementSettings.bakeLimit), 0 when Build did not store them: per base triangle f,
+	// MicroHeightsPerFace() = (n + 1)(n + 2) / 2 floats (n = 2^Level()), micro-vertex (i, j), i + j <= n, at
+	// f * MicroHeightsPerFace() + i (2n + 3 - i) / 2 + j (64-bit index). Each holds the height h (after heightScale and
+	// heightOffset) of that micro-vertex, the vertex is P + h D with P and D as MicroTriangle computes them (on a base
+	// edge in the edge's canonical corner order: the corner with the smaller position first). Faces that share an
+	// edge hold equal values for it.
+	const float* GetMicroHeights() const { return microH; }
+	uint32_t MicroHeightsPerFace() const { return microH ? (gridN + 1) * (gridN + 2) / 2 : 0; }
 private:
 	struct Path; // the ray's path through a prism, in double precision
 	float Texel( int32_t x, int32_t y ) const;
@@ -2452,12 +2485,18 @@ private:
 	void HeightRange( const float u0, const float u1, const float v0, const float v1, float& hlo, float& hhi ) const;
 	void RangeRect( const int32_t x0, const int32_t x1, const int32_t y0, const int32_t y1, float& lo, float& hi ) const;
 	bvhvec3 Dir( const uint32_t c ) const { return cornerN[c] * cornerScale[c]; }
-	bvhvec4 Corner( const uint32_t c ) const;
-	bvhvec4 Edge( uint32_t ca, uint32_t cb, uint32_t k ) const;
-	bvhvec4 MicroVertex( const uint32_t f, const uint32_t i, const uint32_t j ) const;
+	bvhvec4 MicroVertex( const uint32_t f, const uint32_t i, const uint32_t j, float* hOut = 0 ) const;
+	void BakeHeights();
+	uint32_t AutoLevel() const;
 	void MicroGrid( const uint32_t local, uint32_t g[6] ) const;
 	// micro-vertices of one face visit, direct mapped on (i, j): neighbouring micro-triangles share them
-	struct VertexCache { uint32_t key[64]; bvhvec4 p[64]; VertexCache() { memset( key, 0xff, sizeof( key ) ); } };
+	// KNOB_PATCH_CELLS (default): a patch visit marches only its own cells (pS > 0), each micro-triangle once (seen)
+	struct VertexCache
+	{
+		uint32_t key[64]; bvhvec4 p[64]; uint32_t pi0 = 0, pj0 = 0, pS = 0; uint64_t seen[8];
+		VertexCache() { memset( key, 0xff, sizeof( key ) ); }
+		void SetPatch( const uint32_t i0, const uint32_t j0, const uint32_t S ) { pi0 = i0, pj0 = j0, pS = S, memset( seen, 0, sizeof( seen ) ); }
+	};
 	bvhvec4 CachedVertex( const uint32_t f, const uint32_t i, const uint32_t j, VertexCache& vc ) const;
 	bool TestMicro( const uint32_t f, const uint32_t local, Ray& ray, uint32_t& hitLocal, VertexCache& vc ) const;
 	bool Clip( const uint32_t f, const Ray& ray, Path& path, double& ta, double& tb ) const;
@@ -2466,6 +2505,7 @@ private:
 	void BuildMip( const float* heights, const uint32_t width, const uint32_t height );
 	void TexelSteps( const double u0, const double u1, const double v0, const double v1, double& sx, double& sy, double& amax ) const;
 	void PrepareFace( const uint32_t f );
+	bool FrameCorners( const uint32_t f, bvhvec3 P[3] ) const;
 	void FaceBox( const uint32_t f, bvhvec3& bmin, bvhvec3& bmax ) const;
 	static void PrismBox( const uint32_t f, bvhvec3& bmin, bvhvec3& bmax, void* self );
 	static bool PrismIntersect( Ray& ray, const uint32_t f, void* self );
@@ -2498,6 +2538,7 @@ private:
 	float* stepGrid = 0;					// of horizontal and of vertical neighbours and the largest |texel|
 	uint32_t stepW = 0, stepH = 0;
 	uint32_t gridLevel = 0, gridN = 1, degenerateCount = 0;
+	float* microH = 0;						// baked micro-vertex heights, or 0
 };
 
 #endif
@@ -2591,38 +2632,62 @@ struct ScopedFlag
 	const bool saved;
 };
 
-// Batches: body( first, last ) over [0, count) in chunks that the tasks take from one counter, so fast and slow
-// cores balance: 64 to 1024 rays, at least 8 per task (64-ray chunks lost up to 9% to 1024 at 24 threads, ruben-010).
-// One task per hardware thread, at most maxThreads. Small batches, and builds without threading (as for the
-// builders), stay on the calling thread.
-template <typename F> void tinybvh_batch( const BVHContext& ctx, const uint32_t count, const uint32_t maxThreads, const F& body )
+// Batches: body( first, last ) over [0, count), by lazy binary splitting (Tzannes et al., PPoPP 2010): each task
+// starts on an even share and takes it in steps of 'grain' items, at most half of what is left; a task whose share runs
+// out steals the back half of the largest range left. A slow stretch of rays is then split over the idle tasks instead
+// of holding up the call (one shared counter with 533-ray chunks: 43% busy on grazing rays, fred-028). One task per
+// hardware thread, at most maxThreads, each with at least one step. Small batches, and builds without threading (as for the builders), stay on
+// the calling thread. Cheap, memory-bound bodies want larger steps (64-byte copies: 32 cost 3-17%, 512 none).
+template <typename F> void tinybvh_batch( const BVHContext& ctx, const uint32_t count, const uint32_t maxThreads, const F& body, const uint32_t grain = 32 )
 {
 #ifdef ENABLE_THREADED_BUILDS
-	constexpr uint32_t minChunk = 64, maxChunk = 1024, serialBelow = 256;
+	constexpr uint32_t serialBelow = 256;
+	const uint32_t step = tinybvh_max( 1u, grain );
 #ifndef TINYBVH_NO_BUILTIN_POOL
 	static const uint32_t hardwareThreads = tinybvh_max( 1u, (uint32_t)std::thread::hardware_concurrency() );
 #else
-	const uint32_t hardwareThreads = 64; // the pool's size is unknown; surplus tasks find no chunk left
+	const uint32_t hardwareThreads = 64; // the pool's size is unknown; tasks that start late find their share stolen
 #endif
 	const uint32_t threads = maxThreads ? tinybvh_min( maxThreads, hardwareThreads ) : hardwareThreads;
-	const uint32_t chunk = tinybvh_min( maxChunk, tinybvh_max( minChunk, count / (threads * 8) ) );
-	const uint32_t chunks = count / chunk + (count % chunk ? 1 : 0);
-	const uint32_t tasks = tinybvh_min( threads, chunks );
+	const uint32_t tasks = tinybvh_min( threads, count / step );
 	if (ctx.parallel_for && tasks > 1 && count >= serialBelow)
 	{
-		std::atomic<uint32_t> next{ 0 };
-		tinybvh_parallel_for( ctx, tasks, [&]( uint32_t )
+		// per task: its range, first | end << 32, a cache line apart. Only the owner moves first, thieves move end.
+		constexpr uint32_t stride = 64 / sizeof( uint64_t );
+		std::atomic<uint64_t>* range = new std::atomic<uint64_t>[(size_t)tasks * stride];
+		for (uint32_t t = 0; t < tasks; t++)
+			range[t * stride].store( (uint64_t)count * t / tasks | ((uint64_t)count * (t + 1) / tasks) << 32, std::memory_order_relaxed );
+		tinybvh_parallel_for( ctx, tasks, [&]( uint32_t t )
 		{
-			for (uint32_t c = next.fetch_add( 1, std::memory_order_relaxed ); c < chunks; c = next.fetch_add( 1, std::memory_order_relaxed ))
+			std::atomic<uint64_t>& own = range[t * stride];
+			for (;;)
 			{
-				const uint32_t first = c * chunk;
-				body( first, first + tinybvh_min( count - first, chunk ) );
+				for (uint64_t r = own.load( std::memory_order_relaxed ); (uint32_t)r < (uint32_t)(r >> 32);)
+			{
+					const uint32_t first = (uint32_t)r, end = (uint32_t)(r >> 32), last = first + tinybvh_min( step, (end - first + 1) / 2 );
+					if (!own.compare_exchange_weak( r, last | (uint64_t)end << 32, std::memory_order_relaxed )) continue;
+					body( first, last );
+					r = own.load( std::memory_order_relaxed );
+				}
+				// steal the back half of the largest range; done when none holds two items
+				uint32_t victim = tasks, most = 1;
+				uint64_t v = 0;
+				for (uint32_t i = 0; i < tasks; i++)
+				{
+					const uint64_t r = range[i * stride].load( std::memory_order_relaxed );
+					if ((uint32_t)(r >> 32) - (uint32_t)r > most) most = (uint32_t)(r >> 32) - (uint32_t)r, victim = i, v = r;
+				}
+				if (victim == tasks) return;
+				const uint32_t first = (uint32_t)v, end = (uint32_t)(v >> 32), mid = first + (end - first) / 2;
+				if (range[victim * stride].compare_exchange_strong( v, first | (uint64_t)mid << 32, std::memory_order_relaxed ))
+					own.store( mid | (uint64_t)end << 32, std::memory_order_relaxed );
 			}
 		} );
+		delete[] range;
 		return;
 	}
 #else
-	(void)ctx, (void)maxThreads;
+	(void)ctx, (void)maxThreads, (void)grain;
 #endif
 	body( 0u, count );
 }
@@ -12545,8 +12610,8 @@ BVH_Displaced::~BVH_Displaced() { Release(); }
 void BVH_Displaced::Release()
 {
 	AlignedFree( cornerP ), AlignedFree( cornerN ), AlignedFree( cornerUV ), AlignedFree( cornerScale );
-	AlignedFree( faceData ), AlignedFree( faceHull ), AlignedFree( mapData ), AlignedFree( wideNode ), AlignedFree( patch ), AlignedFree( stepGrid );
-	cornerP = cornerN = 0, cornerUV = 0, cornerScale = 0, faceData = 0, faceHull = 0, mapData = 0, wideNode = 0, patch = 0, stepGrid = 0, stepW = stepH = 0;
+	AlignedFree( faceData ), AlignedFree( faceHull ), AlignedFree( mapData ), AlignedFree( wideNode ), AlignedFree( patch ), AlignedFree( stepGrid ), AlignedFree( microH );
+	cornerP = cornerN = 0, cornerUV = 0, cornerScale = 0, faceData = 0, faceHull = 0, mapData = 0, wideNode = 0, patch = 0, stepGrid = 0, stepW = stepH = 0, microH = 0;
 	mapW = mapH = mipLevels = 0, gridLevel = 0, gridN = 1, degenerateCount = 0, wideNodes = patchCount = 0, mapLogW = 0;
 	triCount = idxCount = usedNodes = allocatedNodes = 0;
 }
@@ -12560,10 +12625,10 @@ BVH_Displaced::BVH_Displaced( BVH_Displaced&& other ) noexcept : prisms( tinybvh
 	memcpy( mipOffset, other.mipOffset, sizeof( mipOffset ) ), memcpy( mipW, other.mipW, sizeof( mipW ) ), memcpy( mipH, other.mipH, sizeof( mipH ) );
 	gridLevel = other.gridLevel, gridN = other.gridN, degenerateCount = other.degenerateCount;
 	wideNode = other.wideNode, patch = other.patch, wideNodes = other.wideNodes, patchCount = other.patchCount;
-	mapLogW = other.mapLogW, stepGrid = other.stepGrid, stepW = other.stepW, stepH = other.stepH;
-	other.stepGrid = 0;
+	mapLogW = other.mapLogW, stepGrid = other.stepGrid, stepW = other.stepW, stepH = other.stepH, microH = other.microH;
+	other.stepGrid = 0, other.microH = 0;
 #ifdef TINYBVH_DISPLACED_KNOBS
-	knobs = other.knobs, patchLog2 = other.patchLog2, patchMinEps = other.patchMinEps;
+	knobs = other.knobs, patchLog2 = other.patchLog2, patchMinEps = other.patchMinEps, noDegen = other.noDegen;
 #endif
 	prisms.customUserdata = this; // the callbacks find the mesh through it
 	other.cornerP = other.cornerN = 0, other.cornerUV = 0, other.cornerScale = 0, other.faceData = 0, other.faceHull = 0, other.mapData = 0;
@@ -12688,46 +12753,66 @@ void BVH_Displaced::HeightRange( const float u0, const float u1, const float v0,
 	if (hlo > hhi) { const float t = hlo; hlo = hhi, hhi = t; }
 }
 
-// The surface. Out of line on purpose: one compiled copy serves traversal and MicroTriangle, so a tessellated
-// reference gets the very same floats, also under -ffast-math.
-bvhvec4 BVH_Displaced::Corner( const uint32_t c ) const
-{
-	return bvhvec4( cornerP[c] + Height( cornerUV[c] ) * Dir( c ), 0 );
-}
-
-// The micro-vertex k / n of the way along a base edge, evaluated in one canonical corner order (the corner with
-// the smaller position first), so both triangles that share the edge compute the same point.
-bvhvec4 BVH_Displaced::Edge( uint32_t ca, uint32_t cb, uint32_t k ) const
-{
-	const bvhvec3 &pa = cornerP[ca], &pb = cornerP[cb];
-	const bool swap = pb.x < pa.x || (pb.x == pa.x && (pb.y < pa.y || (pb.y == pa.y && pb.z < pa.z)));
-	if (swap) { const uint32_t t = ca; ca = cb, cb = t, k = gridN - k; }
-	const float f = (float)k / (float)gridN;
-	const bvhvec3 p = cornerP[ca] + (cornerP[cb] - cornerP[ca]) * f;
-	const bvhvec3 da = Dir( ca ), db = Dir( cb ), d = da + (db - da) * f;
-	const bvhvec2 uv = cornerUV[ca] + (cornerUV[cb] - cornerUV[ca]) * f;
-	return bvhvec4( p + Height( uv ) * d, 0 );
-}
-
+// The surface. Out of line on purpose: one compiled copy serves Build (baked heights: hOut), traversal and
+// MicroTriangle, so a tessellated reference gets the very same floats, also under -ffast-math, with or without baked
+// heights. The micro-vertex k / n of the way along a base edge is evaluated in one canonical corner order (the corner
+// with the smaller position first), so both triangles that share the edge compute the same point.
 #if defined _MSC_VER
 __declspec(noinline)
 #elif defined __GNUC__ || defined __clang__
 __attribute__( (noinline) )
 #endif
-bvhvec4 BVH_Displaced::MicroVertex( const uint32_t f, const uint32_t i, const uint32_t j ) const
+bvhvec4 BVH_Displaced::MicroVertex( const uint32_t f, const uint32_t i, const uint32_t j, float* hOut ) const
 {
 	const uint32_t c = f * 3, n = gridN;
-	if (i == 0 && j == 0) return Corner( c );
-	if (i == n) return Corner( c + 1 );
-	if (j == n) return Corner( c + 2 );
-	if (j == 0) return Edge( c, c + 1, i );
-	if (i == 0) return Edge( c, c + 2, j );
-	if (i + j == n) return Edge( c + 1, c + 2, j );
+	const float* hb = microH ? microH + ((size_t)f * ((n + 1) * (n + 2) / 2) + i * (2 * n + 3 - i) / 2 + j) : 0;
+	bvhvec3 p, d;
+	float h;
+	if (i + j == 0 || i == n || j == n) // a corner
+	{
+		const uint32_t k = c + (i == n ? 1 : (j == n ? 2 : 0));
+		p = cornerP[k], d = Dir( k ), h = hb ? *hb : Height( cornerUV[k] );
+	}
+	else if (j == 0 || i == 0 || i + j == n) // a base edge
+	{
+		uint32_t ca = j == 0 ? c : (i == 0 ? c : c + 1), cb = j == 0 ? c + 1 : c + 2, k = j == 0 ? i : j;
+		const bvhvec3 &pa = cornerP[ca], &pb = cornerP[cb];
+		if (pb.x < pa.x || (pb.x == pa.x && (pb.y < pa.y || (pb.y == pa.y && pb.z < pa.z)))) { const uint32_t t = ca; ca = cb, cb = t, k = n - k; }
+		const float w = (float)k / (float)n;
+		p = cornerP[ca] + (cornerP[cb] - cornerP[ca]) * w;
+		const bvhvec3 da = Dir( ca ), db = Dir( cb );
+		d = da + (db - da) * w;
+		h = hb ? *hb : Height( cornerUV[ca] + (cornerUV[cb] - cornerUV[ca]) * w );
+	}
+	else
+	{
 	const float invn = 1.0f / (float)n, b1 = (float)i * invn, b2 = (float)j * invn, b0 = (float)(n - i - j) * invn;
-	const bvhvec3 p = cornerP[c] * b0 + cornerP[c + 1] * b1 + cornerP[c + 2] * b2;
-	const bvhvec3 d = Dir( c ) * b0 + Dir( c + 1 ) * b1 + Dir( c + 2 ) * b2;
-	const bvhvec2 uv = cornerUV[c] * b0 + cornerUV[c + 1] * b1 + cornerUV[c + 2] * b2;
-	return bvhvec4( p + Height( uv ) * d, 0 );
+		p = cornerP[c] * b0 + cornerP[c + 1] * b1 + cornerP[c + 2] * b2;
+		d = Dir( c ) * b0 + Dir( c + 1 ) * b1 + Dir( c + 2 ) * b2;
+		h = hb ? *hb : Height( cornerUV[c] * b0 + cornerUV[c + 1] * b1 + cornerUV[c + 2] * b2 );
+	}
+	if (hOut) *hOut = h;
+	return bvhvec4( p + h * d, 0 );
+}
+
+// displacementSettings.bakeLimit: every micro-vertex's height, by MicroVertex itself (before the table is attached),
+// when the table is small enough.
+void BVH_Displaced::BakeHeights()
+{
+	const uint32_t n = gridN, perFace = (n + 1) * (n + 2) / 2;
+	const double floats = (double)triCount * perFace;
+	if (!triCount || !(floats <= (double)displacementSettings.bakeLimit * mapW * mapH)) return;
+	float* table = (float*)AlignedAlloc( (size_t)triCount * perFace * sizeof( float ) + 4 );
+	const uint32_t slices = TaskCount( PoolAvailable(), triCount, 256, MT_PREP_MAX_TASKS );
+	ParallelFor( PoolAvailable(), slices, [&]( uint32_t sl )
+	{
+		for (uint32_t f = SliceStart( triCount, sl, slices ); f < SliceStart( triCount, sl + 1, slices ); f++)
+		{
+			float* row = table + (size_t)f * perFace;
+			for (uint32_t i = 0; i <= n; i++) for (uint32_t j = 0; i + j <= n; j++) MicroVertex( f, i, j, row++ );
+		}
+	} );
+	microH = table;
 }
 
 void BVH_Displaced::MicroGrid( const uint32_t local, uint32_t g[6] ) const
@@ -12769,6 +12854,21 @@ bool BVH_Displaced::TestMicro( const uint32_t f, const uint32_t local, Ray& ray,
 	return true;
 }
 
+// KNOB_MID_FRAME (research): the corners of the face's prism frame, P_k + h_mid D_k, when they are not the base
+// triangle's; false: the frame is the base triangle.
+bool BVH_Displaced::FrameCorners( const uint32_t f, bvhvec3 P[3] ) const
+{
+#ifdef TINYBVH_DISPLACED_KNOBS
+	const float hm = faceHull[f].pad[0];
+	if (hm == 0) return false;
+	for (uint32_t k = 0; k < 3; k++) P[k] = cornerP[f * 3 + k] + hm * Dir( f * 3 + k );
+	return true;
+#else
+	(void)f, (void)P;
+	return false;
+#endif
+}
+
 // Per face: the range d (distance to the base plane) of every surface point; epsilon, a bound on how far (in
 // barycentric coordinates) a point of a micro-triangle can lie from its grid cell in the prism's coordinates;
 // and the prism corners, dilated by epsilon. A face whose prism coordinates are ill-conditioned over its height
@@ -12779,13 +12879,18 @@ void BVH_Displaced::PrepareFace( const uint32_t f )
 	const uint32_t c = f * 3;
 	const double minDot = displacementSettings.creaseCos, s = 1.0 / gridN;
 	Face& fd = faceData[f];
-	const DispD3 V[3] = { DispD3( cornerP[c] ), DispD3( cornerP[c + 1] ), DispD3( cornerP[c + 2] ) };
-	const DispD3 cr = tinybvh_cross( V[1] - V[0], V[2] - V[0] );
-	const double area2 = tinybvh_length( cr );
 	const bvhvec2 uv0 = cornerUV[c], uv1 = cornerUV[c + 1], uv2 = cornerUV[c + 2];
 	float hlo, hhi;
 	HeightRange( tinybvh_min( uv0.x, tinybvh_min( uv1.x, uv2.x ) ), tinybvh_max( uv0.x, tinybvh_max( uv1.x, uv2.x ) ),
 		tinybvh_min( uv0.y, tinybvh_min( uv1.y, uv2.y ) ), tinybvh_max( uv0.y, tinybvh_max( uv1.y, uv2.y ) ), hlo, hhi );
+	// the prism frame: the base triangle, or (KNOB_MID_FRAME) the triangle at the middle of the height range, with
+	// heights fl .. fh relative to it
+	const float hm = Knob( KNOB_MID_FRAME ) ? 0.5f * (hlo + hhi) : 0.0f, fl = hlo - hm, fh = hhi - hm;
+	bvhvec3 Pf[3] = { cornerP[c], cornerP[c + 1], cornerP[c + 2] };
+	if (hm != 0) for (int k = 0; k < 3; k++) Pf[k] = cornerP[c + k] + hm * Dir( c + k );
+	const DispD3 V[3] = { DispD3( Pf[0] ), DispD3( Pf[1] ), DispD3( Pf[2] ) };
+	const DispD3 cr = tinybvh_cross( V[1] - V[0], V[2] - V[0] );
+	const double area2 = tinybvh_length( cr );
 	bool degen = !(area2 > 0);
 	double dlo = 0, dhi = 0, eps = 0;
 	if (!degen)
@@ -12803,7 +12908,7 @@ void BVH_Displaced::PrepareFace( const uint32_t f )
 			tau = tinybvh_max( tau, tinybvh_length( Dk - S[k] * g[k] ) );
 		}
 		const double gmin = tinybvh_min( g[0], tinybvh_min( g[1], g[2] ) ), gmax = tinybvh_max( g[0], tinybvh_max( g[1], g[2] ) );
-		const double cand[4] = { hlo * gmin, hlo * gmax, hhi * gmin, hhi * gmax };
+		const double cand[4] = { fl * gmin, fl * gmax, fh * gmin, fh * gmax };
 		dlo = tinybvh_min( tinybvh_min( cand[0], cand[1] ), tinybvh_min( cand[2], cand[3] ) );
 		dhi = tinybvh_max( tinybvh_max( cand[0], cand[1] ), tinybvh_max( cand[2], cand[3] ) );
 		// float rounding of the micro-vertices and of the clip: a few ulps of the largest coordinate
@@ -12828,14 +12933,15 @@ void BVH_Displaced::PrepareFace( const uint32_t f )
 		const double sigmaMid = detAt( 0.5 * (dlo + dhi) ) / frobAt( 0.5 * (dlo + dhi) );
 		const double sigma = detMin / tinybvh_max( frobAt( dlo ), frobAt( dhi ) );
 		const double sumF = tinybvh_length( f1 ) + tinybvh_length( f2 );
-		const double H = tinybvh_max( fabs( (double)hlo ), fabs( (double)hhi ) );
+		const double H = tinybvh_max( fabs( (double)fl ), fabs( (double)fh ) );
 		// a micro-vertex lies h (sum b_k g_k S_k - G S) + h sum b_k r_k, |r_k| <= tau, off the prism's surface d = h G,
 		// G = sum b_k g_k, S = sum b_k S_k. The first term is the b-weighted covariance of g_k and S_k: at most
 		// (gmax - gmin) sumF; KNOB_TIGHT_EPS: by Cauchy-Schwarz at most sqrt( (gmax - gmin)^2 / 4 ) sqrt( Dm^2 / 3 ),
 		// Dm the largest |S_j - S_k| (the weighted spread of three points is at most Dm^2 (1 - sum b_k^2) / 2).
 		const double Dm = tinybvh_max( tinybvh_length( f1 ), tinybvh_max( tinybvh_length( f2 ), tinybvh_length( f2 - f1 ) ) );
 		const double kappa = (Knob( KNOB_TIGHT_EPS ) ? (gmax - gmin) * Dm * 0.28867513459481287 : (gmax - gmin) * sumF) + tau;
-		degen = !(sigmaMid > 0) || !(sigma > 0.02 * sigmaMid);
+		const bool wouldDegen = !(sigmaMid > 0) || !(sigma > 0.02 * sigmaMid);
+		degen = wouldDegen && !NoDegen();
 		if (!degen)
 		{
 			const double eta = 1.4142135623730951 * H * kappa / sigma;
@@ -12869,10 +12975,11 @@ void BVH_Displaced::PrepareFace( const uint32_t f )
 			const double epsF = 64 * ulp * 1.4142135623730951 / sigma;
 			eps = eta + epsBil + epsF;
 			degen = !(eps < 0.5); // the march would test half the face anyway
+			if (NoDegen() && (wouldDegen || degen)) eps = NoDegen() == 2 ? 0.0 : (eps < 0.4999 ? eps : 0.4999), degen = false; // research
 		}
 		if (!degen)
 		{
-			const bvhvec3 ngf = tinybvh_normalize( tinybvh_cross( cornerP[c + 1] - cornerP[c], cornerP[c + 2] - cornerP[c] ) );
+			const bvhvec3 ngf = tinybvh_normalize( tinybvh_cross( Pf[1] - Pf[0], Pf[2] - Pf[0] ) );
 			bvhvec3 Sf[3];
 			for (int k = 0; k < 3; k++)
 			{
@@ -12881,10 +12988,10 @@ void BVH_Displaced::PrepareFace( const uint32_t f )
 			}
 			fd.dlo = (float)dlo, fd.dhi = (float)dhi, fd.eps = (float)eps, fd.degenerate = 0;
 			const float e = fd.eps * 1.5f + 1e-6f;
-			const bvhvec3 vs = cornerP[c] + cornerP[c + 1] + cornerP[c + 2], ss = Sf[0] + Sf[1] + Sf[2];
+			const bvhvec3 vs = Pf[0] + Pf[1] + Pf[2], ss = Sf[0] + Sf[1] + Sf[2];
 			for (int k = 0; k < 3; k++)
 			{
-				const bvhvec3 v = cornerP[c + k] + (cornerP[c + k] * 3.0f - vs) * e, sk = Sf[k] + (Sf[k] * 3.0f - ss) * e;
+				const bvhvec3 v = Pf[k] + (Pf[k] * 3.0f - vs) * e, sk = Sf[k] + (Sf[k] * 3.0f - ss) * e;
 				fd.lo[k] = v + sk * fd.dlo, fd.hi[k] = v + sk * fd.dhi;
 			}
 			// half-spaces that hold the convex hull of the six corners (so the prism): a slab along the face normal
@@ -12899,11 +13006,12 @@ void BVH_Displaced::PrepareFace( const uint32_t f )
 			hl.dlo -= hp, hl.dhi += hp;
 			for (int k = 0; k < 3; k++)
 			{
-				const bvhvec3 m = tinybvh_normalize( tinybvh_cross( cornerP[c + (k + 1) % 3] - cornerP[c + k], ngf ) );
+				const bvhvec3 m = tinybvh_normalize( tinybvh_cross( Pf[(k + 1) % 3] - Pf[k], ngf ) );
 				float off = -1e30f;
 				for (int i = 0; i < 6; i++) off = tinybvh_max( off, tinybvh_dot( m, *q[i] ) );
 				hl.m[k] = bvhvec4( m, off + hp );
 			}
+			hl.pad[0] = hm;
 			return;
 		}
 	}
@@ -12966,7 +13074,8 @@ bool BVH_Displaced::Clip( const uint32_t f, const Ray& ray, Path& path, double& 
 	if (!DispHull( ray.O, ray.D, hl.n, hl.dlo, hl.dhi, hl.m, ray.hit.t, tmin, tmax )) return false;
 	ta = tmin, tb = tinybvh_min( (double)tmax, (double)ray.hit.t );
 	if (ta > tb) return false;
-	path.Setup( cornerP + c, cornerN + c, minDot, ray, ta );
+	bvhvec3 Pf[3];
+	path.Setup( FrameCorners( f, Pf ) ? Pf : cornerP + c, cornerN + c, minDot, ray, ta );
 	// keep d within the face's height range (double precision slab)
 	double s0 = 0, s1 = tb - ta;
 	if (fabs( path.dd ) < 1e-300) { if (path.d0 < fd.dlo || path.d0 > fd.dhi) return false; }
@@ -13040,7 +13149,10 @@ bool BVH_Displaced::March( const uint32_t f, Ray& ray, const Path& path, const d
 		const int32_t i0 = tinybvh_max( 0, (int32_t)floor( lo[1] * dn ) ), i1 = tinybvh_min( (int32_t)n - 1, (int32_t)floor( hi[1] * dn ) );
 		const int32_t j0 = tinybvh_max( 0, (int32_t)floor( lo[2] * dn ) ), j1 = tinybvh_min( (int32_t)n - 1, (int32_t)floor( hi[2] * dn ) );
 		const double l0 = lo[0] * dn, h0 = hi[0] * dn;
-		for (int32_t i = i0; i <= i1; i++) for (int32_t j = j0; j <= j1; j++)
+		const bool inPatch = Knob( KNOB_PATCH_CELLS ) && vc.pS != 0; // pS: set by VisitPatch only
+		const int32_t pa0 = inPatch ? tinybvh_max( i0, (int32_t)vc.pi0 ) : i0, pa1 = inPatch ? tinybvh_min( i1, (int32_t)(vc.pi0 + vc.pS) - 1 ) : i1;
+		const int32_t pb0 = inPatch ? tinybvh_max( j0, (int32_t)vc.pj0 ) : j0, pb1 = inPatch ? tinybvh_min( j1, (int32_t)(vc.pj0 + vc.pS) - 1 ) : j1;
+		for (int32_t i = pa0; i <= pa1; i++) for (int32_t j = pb0; j <= pb1; j++)
 		{
 			const int32_t s = (int32_t)n - i - j; // up cell: b0 in [s - 1, s] / n; down cell: [s - 2, s - 1] / n
 			for (int32_t down = 0; down < 2; down++)
@@ -13049,10 +13161,19 @@ bool BVH_Displaced::March( const uint32_t f, Ray& ray, const Path& path, const d
 				const double cl = s - 1 - down, ch = s - down;
 				if (ch < l0 || cl > h0) continue;
 				const uint32_t local = 2 * ((uint32_t)i * n + (uint32_t)j) + (uint32_t)down;
+				if (inPatch && !Knob( KNOB_PATCH_NOMASK ))
+				{
+					const uint32_t bit = (((uint32_t)i - vc.pi0) * vc.pS + ((uint32_t)j - vc.pj0)) * 2 + (uint32_t)down;
+					if (vc.seen[bit >> 6] >> (bit & 63) & 1) continue;
+					vc.seen[bit >> 6] |= 1ull << (bit & 63);
+				}
+				else
+				{
 				bool seen = false;
 				for (uint32_t q = 0; q < recentCount; q++) if (recent[q] == local) { seen = true; break; }
 				if (seen) continue;
 				recent[recentHead++ & 7] = local, recentCount = tinybvh_min( recentCount + 1, 8u );
+				}
 				if (TestMicro( f, local, ray, hitLocal, vc ))
 				{
 					hit = true;
@@ -13117,7 +13238,10 @@ bool BVH_Displaced::Walk( const uint32_t f, Ray& ray, const Path& path, const do
 	const Path::Quad U{ uv0.x * path.B[0].c0 + uv1.x * path.B[1].c0 + uv2.x * path.B[2].c0, uv0.x * path.B[0].c1 + uv1.x * path.B[1].c1 + uv2.x * path.B[2].c1, uv0.x * path.B[0].c2 + uv1.x * path.B[1].c2 + uv2.x * path.B[2].c2 };
 	const Path::Quad V{ uv0.y * path.B[0].c0 + uv1.y * path.B[1].c0 + uv2.y * path.B[2].c0, uv0.y * path.B[0].c1 + uv1.y * path.B[1].c1 + uv2.y * path.B[2].c1, uv0.y * path.B[0].c2 + uv1.y * path.B[1].c2 + uv2.y * path.B[2].c2 };
 	// g = D . N_g at the corners: the surface's d is h g
-	const DispD3 V0( cornerP[c] ), ng = tinybvh_normalize( tinybvh_cross( DispD3( cornerP[c + 1] ) - V0, DispD3( cornerP[c + 2] ) - V0 ) );
+	bvhvec3 Pf[3];
+	const bvhvec3* P = FrameCorners( f, Pf ) ? Pf : cornerP + c;
+	const DispD3 V0( P[0] ), ng = tinybvh_normalize( tinybvh_cross( DispD3( P[1] ) - V0, DispD3( P[2] ) - V0 ) );
+	const double hmid = P == Pf ? (double)faceHull[f].pad[0] : 0.0; // heights relative to the frame
 	double gmin = 1e300, gmax = -1e300;
 	for (int k = 0; k < 3; k++) { const double g = tinybvh_dot( DispD3( Dir( c + k ) ), ng ); gmin = tinybvh_min( gmin, g ), gmax = tinybvh_max( gmax, g ); }
 	const Face& fd = faceData[f];
@@ -13151,7 +13275,8 @@ bool BVH_Displaced::Walk( const uint32_t f, Ray& ray, const Path& path, const do
 			if (vhi - vlo >= 1) vlo = 0, vhi = 1;
 		float hlo, hhi;
 			HeightRange( (float)ulo, (float)uhi, (float)vlo, (float)vhi, hlo, hhi );
-		const double dlo = tinybvh_min( hlo * gmin, hlo * gmax ) - pad, dhi = tinybvh_max( hhi * gmin, hhi * gmax ) + pad;
+			const double flo = hlo - hmid, fhi = hhi - hmid;
+			const double dlo = tinybvh_min( flo * gmin, flo * gmax ) - pad, dhi = tinybvh_max( fhi * gmin, fhi * gmax ) + pad;
 			const double ra = path.d0 + path.dd * cur.a, rb = path.d0 + path.dd * cur.b;
 			if (!(tinybvh_max( ra, rb ) < dlo || tinybvh_min( ra, rb ) > dhi))
 			{
@@ -13231,6 +13356,7 @@ bool BVH_Displaced::VisitPatch( const Patch& pr, Ray& ray, const bool anyHit, co
 	if (!cc.ok) return false;
 	const double ta = tinybvh_max( cc.ta, (double)tIn * (1 - 1e-6) ), tb = tinybvh_min( cc.tb, (double)tOut * (1 + 1e-6) + 1e-30 );
 	if (!(ta <= tb)) return false;
+	if (Knob( KNOB_PATCH_CELLS ) && (pr.ij >> 24) <= 4) vc.SetPatch( pr.ij & 4095, (pr.ij >> 12) & 4095, 1u << (pr.ij >> 24) );
 	if (!Walk( f, ray, cc.path, ta, tb, anyHit, local, vc, 2 )) return false;
 	if (!anyHit) SetHitBary( f, local, ray );
 	return true;
@@ -13526,18 +13652,7 @@ void BVH_Displaced::Build( const bvhvec4* positions, const bvhvec3* normals, con
 		}
 	}
 	// level: micro-triangles of about one texel (mean over the base triangles, in texture space)
-	if (displacementSettings.level) gridLevel = displacementSettings.level;
-	else
-	{
-		double area = 0;
-		for (uint32_t f = 0; f < triangleCount; f++)
-		{
-			const bvhvec2 a = cornerUV[f * 3], b = cornerUV[f * 3 + 1], c = cornerUV[f * 3 + 2];
-			area += fabs( (double)(b.x - a.x) * (c.y - a.y) - (double)(b.y - a.y) * (c.x - a.x) ) * 0.5;
-		}
-		const double texels = triangleCount ? area / triangleCount * mapW * mapH : 1, lv = log( tinybvh_max( 1.0, texels ) ) / log( 4.0 );
-		gridLevel = (uint32_t)tinybvh_max( 1.0, tinybvh_min( (double)MAX_LEVEL, floor( lv + 0.5 ) ) );
-	}
+	gridLevel = displacementSettings.level ? displacementSettings.level : AutoLevel();
 	gridN = 1u << gridLevel;
 	// c_i: the mean of max( N_i . N_g, creaseCos ) over the faces that share the corner's position and normal
 	{
@@ -13582,6 +13697,7 @@ void BVH_Displaced::Build( const bvhvec4* positions, const bvhvec3* normals, con
 	AlignedFree( stepGrid ), stepGrid = 0, stepW = stepH = 0; // only PrepareFace reads it
 	degenerateCount = 0;
 	for (uint32_t f = 0; f < triangleCount; f++) degenerateCount += faceData[f].degenerate;
+	BakeHeights();
 	if (triangleCount)
 	{
 		prisms.context = context, prisms.settings = settings;
@@ -13593,6 +13709,38 @@ void BVH_Displaced::Build( const bvhvec4* positions, const bvhvec3* normals, con
 	}
 	aabbMin = prisms.aabbMin, aabbMax = prisms.aabbMax;
 	BuildWide();
+}
+
+// The level for level 0: micro-triangles of about one texel (mean over the base triangles, in texture space).
+uint32_t BVH_Displaced::AutoLevel() const
+{
+	double area = 0;
+	for (uint32_t f = 0; f < triCount; f++)
+	{
+		const bvhvec2 a = cornerUV[f * 3], b = cornerUV[f * 3 + 1], c = cornerUV[f * 3 + 2];
+		area += fabs( (double)(b.x - a.x) * (c.y - a.y) - (double)(b.y - a.y) * (c.x - a.x) ) * 0.5;
+	}
+	const double texels = triCount ? area / triCount * mapW * mapH : 1, lv = log( tinybvh_max( 1.0, texels ) ) / log( 4.0 );
+	return (uint32_t)tinybvh_max( 1.0, tinybvh_min( (double)MAX_LEVEL, floor( lv + 0.5 ) ) );
+}
+
+BVH_Displaced::BuildReport BVH_Displaced::Report() const
+{
+	BuildReport r = { degenerateCount, 0, 0, AutoLevel(), microH != 0, "" };
+	const double cells = (double)gridN * gridN, texelArea = 1.0 / ((double)mapW * mapH);
+	for (uint32_t f = 0; f < triCount; f++)
+	{
+		const uint32_t c = f * 3;
+		const DispD3 V0( cornerP[c] );
+		if (!(tinybvh_length( tinybvh_cross( DispD3( cornerP[c + 1] ) - V0, DispD3( cornerP[c + 2] ) - V0 ) ) > 0)) r.zeroAreaFaces++;
+		const bvhvec2 a = cornerUV[c], b = cornerUV[c + 1], e = cornerUV[c + 2];
+		const double uvArea = fabs( (double)(b.x - a.x) * (e.y - a.y) - (double)(b.y - a.y) * (e.x - a.x) ) * 0.5;
+		if (uvArea / cells < 0.25 * texelArea) r.fineFaces++;
+	}
+	if (r.zeroAreaFaces) r.hint = "Base triangles without area are degenerate: remove them from the mesh.";
+	else if (r.degenerateFaces) r.hint = "Degenerate faces test their micro-triangles by brute force: split base triangles whose corner normals bend strongly against the height range (the base-mesh rule at Report), or lower heightScale.";
+	else if (triCount && r.fineFaces * 2 > triCount) r.hint = "The level is finer than the map on most faces: a lower level, or level 0, adds little detail and costs less.";
+	return r;
 }
 
 // BVH traversal tests the boxes of a node's children, so a root that is a leaf (a mesh of a few base triangles) gets
@@ -13653,7 +13801,7 @@ uint64_t BVH_Displaced::Bytes() const
 	for (uint32_t L = 1; L < mipLevels; L++) mapFloats += 2ull * mipW[L] * mipH[L];
 	return (uint64_t)triCount * (3 * (2 * sizeof( bvhvec3 ) + sizeof( bvhvec2 ) + sizeof( float )) + sizeof( Face ) + sizeof( Hull ))
 		+ mapFloats * 4 + (uint64_t)prisms.usedNodes * sizeof( BVH::BVHNode ) + (uint64_t)prisms.idxCount * 4
-		+ (uint64_t)wideNodes * sizeof( Node ) + (uint64_t)patchCount * sizeof( Patch );
+		+ (uint64_t)wideNodes * sizeof( Node ) + (uint64_t)patchCount * sizeof( Patch ) + (uint64_t)triCount * MicroHeightsPerFace() * 4;
 }
 
 #endif
@@ -13887,8 +14035,9 @@ public:
 		#endif
 		}
 	}
-	// 'local' selects where the job goes, and the two callers want opposite things.
-	void Execute( JobGroup& group, void (*fn)(void*), const void* payload, uint32_t size, bool local )
+	// 'local' selects where the job goes, and the two callers want opposite things. A fan-out passes wake = false;
+	// its Wait then wakes all workers once.
+	void Execute( JobGroup& group, void (*fn)(void*), const void* payload, uint32_t size, bool local, bool wake = true )
 	{
 		assert( size <= JOB_PAYLOAD_MAX );
 		group.counter.fetch_add( 1 );
@@ -13900,7 +14049,7 @@ public:
 		const uint32_t q = own ? (uint32_t)self : (res.nextQueue.fetch_add( 1 ) % res.numThreads);
 		res.jobQueue[q].push_back( job );
 		res.pushed.fetch_add( 1 );
-		res.wake( false );
+		if (wake) res.wake( false );
 	}
 	void Wait( JobGroup& group )
 	{
@@ -13985,9 +14134,9 @@ void tinybvh_builtin_parallel_for( uint32_t n, void (*fn)(uint32_t, void*), void
 	{
 		BVHParallelForArgs a = { fn, i, payload };
 		// flat fan-out: spread it across the queues, not onto ours.
-		jobs.Execute( group, &tinybvh_parallel_for_task, &a, sizeof( a ), false );
+		jobs.Execute( group, &tinybvh_parallel_for_task, &a, sizeof( a ), false, false );
 	}
-	jobs.Wait( group );
+	jobs.Wait( group ); // wakes all workers at once
 }
 
 #endif
