@@ -115,7 +115,7 @@ template <class B, class R> void CheckLayout( const char* name, const B& bvh, co
 // The batch on the BVHContext's hooks: tasks, thread cap, serial without a pool, concurrent calls, nested calls.
 static void CheckThreading( BVH& bvh, const std::vector<Ray>& rays )
 {
-	const uint32_t n = (uint32_t)rays.size(), chunks = (n + 63) / 64;
+	const uint32_t n = (uint32_t)rays.size(), steps = n / 32; // a task per hardware thread, each at least 32 rays
 	const size_t bytes = sizeof( Ray ) * n;
 	std::vector<Ray> ref( n ), b( n );
 	memcpy( (void*)ref.data(), (const void*)rays.data(), bytes );
@@ -135,8 +135,8 @@ static void CheckThreading( BVH& bvh, const std::vector<Ray>& rays )
 #endif
 	struct Case { uint32_t count, maxThreads, calls, tasks; };
 	const Case cases[] = {
-		{ n, 0, 1, tinybvh_min( hw, chunks ) }, { n, 3, 1, tinybvh_min( 3u, hw ) }, { n, 1, 0, 0 },
-		{ 255, 0, 0, 0 }, { 256, 0, 1, tinybvh_min( hw, 4u ) }, { 257, 2, 1, tinybvh_min( 2u, hw ) } };
+		{ n, 0, 1, tinybvh_min( hw, steps ) }, { n, 3, 1, tinybvh_min( 3u, hw ) }, { n, 1, 0, 0 },
+		{ 255, 0, 0, 0 }, { 256, 0, 1, tinybvh_min( hw, 8u ) }, { 257, 2, 1, tinybvh_min( 2u, hw ) } };
 	for (const Case& c : cases)
 	{
 		memcpy( (void*)b.data(), (const void*)rays.data(), bytes );
@@ -171,6 +171,43 @@ static void CheckThreading( BVH& bvh, const std::vector<Ray>& rays )
 	} );
 	Check( memcmp( (const void*)b.data(), (const void*)ref.data(), bytes ) == 0, "threads", "nested batches differ" );
 	printf( "hooks, thread caps, concurrent and nested batches: checked\n" );
+}
+
+// The split itself, for steps of 1, 32 (the default) and 512: every index exactly once (Intersect twice gives the same ray, so the checks above would not see
+// a repeat). On the context's pool with a slow stretch, so that tasks steal, and on hooks that run the tasks one by
+// one, in order and in reverse.
+static void ReverseParallelFor( uint32_t n, void (*fn)(uint32_t, void*), void* payload, void* )
+{
+	for (uint32_t i = n; i-- > 0;) fn( i, payload );
+}
+static void CheckCoverage( const BVHContext& pool )
+{
+	uint32_t calls = 0;
+	for (int h = 0; h < 3; h++)
+	{
+		BVHContext ctx = pool;
+		if (h == 1) ctx.parallel_for = &CountingParallelFor;
+		if (h == 2) ctx.parallel_for = &ReverseParallelFor;
+		for (const uint32_t count : { 256u, 257u, 1000u, 4097u, 100003u }) for (const uint32_t maxThreads : { 0u, 2u, 7u }) for (const uint32_t grain : { 1u, 32u, 512u })
+		{
+			std::unique_ptr<std::atomic<uint32_t>[]> seen( new std::atomic<uint32_t>[count] );
+			for (uint32_t i = 0; i < count; i++) seen[i].store( 0 );
+			const uint32_t slow = count / 3; // 64 indices of about 10 us each
+			tinybvh_batch( ctx, count, maxThreads, [&]( const uint32_t first, const uint32_t last )
+			{
+				for (uint32_t i = first; i < last; i++)
+				{
+					if (i >= slow && i < slow + 64) { volatile uint32_t x = 0; for (uint32_t k = 0; k < 20000; k++) x = x + k; }
+					seen[i].fetch_add( 1, std::memory_order_relaxed );
+				}
+			}, grain );
+			uint32_t bad = 0;
+			for (uint32_t i = 0; i < count; i++) bad += seen[i].load() != 1;
+			Check( bad == 0, "coverage", "an index done more or less than once" );
+			calls++;
+		}
+	}
+	printf( "split coverage: %u batches checked\n", calls );
 }
 
 int main( int argc, char** argv )
@@ -262,6 +299,7 @@ int main( int argc, char** argv )
 	}
 #endif
 	CheckThreading( bvh, rays );
-	printf( failures ? "%i check(s) FAILED.\n" : "All checks passed.\n", failures );
+	CheckCoverage( bvh.context );
+	printf( failures ?"%i check(s) FAILED.\n" : "All checks passed.\n", failures );
 	return failures ? 1 : 0;
 }

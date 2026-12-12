@@ -304,6 +304,23 @@ static void TestScene( const char* name, const Mesh& m, const std::vector<float>
 		Check( normalBad == 0, "GetNormal: unit length, facing the ray" );
 	}
 	d.displacementSettings.skipping = true;
+	// baked heights: the same mesh built the other way (baked if d is not, and the reverse) gives the same hits, bit for bit
+	{
+		BVH_Displaced o;
+		o.displacementSettings = d.displacementSettings, o.displacementSettings.bakeLimit = d.GetMicroHeights() ? 0.0f : 1e30f;
+		o.Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), (uint32_t)(m.idx.size() / 3), map.data(), w, w );
+		uint32_t differ = 0;
+		for (const Ray& r0 : rays)
+		{
+			Ray a = r0, b = r0;
+			d.Intersect( a ), o.Intersect( b );
+			differ += memcmp( &a.hit.t, &b.hit.t, 4 ) != 0 || memcmp( &a.hit.u, &b.hit.u, 4 ) != 0 || memcmp( &a.hit.v, &b.hit.v, 4 ) != 0 || a.hit.prim != b.hit.prim;
+			Ray s1( r0.O, r0.D, a.hit.t < 1e30f ? a.hit.t * 1.0001f : 1e30f );
+			differ += d.IsOccluded( s1 ) != o.IsOccluded( s1 );
+		}
+		printf( "  heights baked: %s; built the other way: %s\n", d.GetMicroHeights() ? "yes" : "no", o.GetMicroHeights() ? "yes" : "no" );
+		Check( differ == 0 && (d.GetMicroHeights() != 0) != (o.GetMicroHeights() != 0), "baked heights: the same hits as unbaked, bit for bit" );
+	}
 	// move: the callbacks follow the object
 	{
 		BVH_Displaced moved( std::move( d ) );
@@ -358,9 +375,58 @@ static void TestAccessors( const char* name, const Mesh& m, const std::vector<fl
 	printf( "accessors: %s\n", name );
 	static_assert( sizeof( BVH_Displaced::Face ) == 88, "Face is 88 bytes" );
 	BVH_Displaced d;
-	d.displacementSettings.level = level, d.displacementSettings.heightScale = scale;
+	d.displacementSettings.level = level, d.displacementSettings.heightScale = scale, d.displacementSettings.bakeLimit = 1e30f;
 	const uint32_t triCount = (uint32_t)(m.idx.size() / 3);
 	d.Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), triCount, map.data(), w, h );
+	// baked heights: (n + 1)(n + 2) / 2 per face, (i, j) at i (2n + 3 - i) / 2 + j; vertex = P + h D (within rounding),
+	// and the micro-triangles equal those of an unbaked build bit for bit
+	{
+		BVH_Displaced u;
+		u.displacementSettings = d.displacementSettings, u.displacementSettings.bakeLimit = 0;
+		u.Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), triCount, map.data(), w, h );
+		const uint32_t n = 1u << d.Level(), V = (n + 1) * (n + 2) / 2;
+		bool baked = d.GetMicroHeights() != 0 && u.GetMicroHeights() == 0 && d.MicroHeightsPerFace() == V && u.MicroHeightsPerFace() == 0;
+		const BVH_Displaced::BuildReport rd = d.Report(), ru = u.Report();
+		baked &= rd.heightsBaked && !ru.heightsBaked && d.Bytes() == u.Bytes() + (uint64_t)triCount * V * 4;
+		const bvhvec3* P = d.GetCornerPositions(), *N = d.GetCornerNormals();
+		const float* sc = d.GetCornerScales();
+		float worst = 0, span = tinybvh_length( d.aabbMax - d.aabbMin );
+		for (uint32_t f = 0; baked && f < triCount; f++)
+		{
+			for (uint32_t i = 0; i <= n; i++) for (uint32_t j = 0; i + j <= n; j++)
+			{
+				const float hgt = d.GetMicroHeights()[(size_t)f * V + i * (2 * n + 3 - i) / 2 + j];
+				const float b1 = (float)i / n, b2 = (float)j / n, b0 = 1 - b1 - b2;
+				const bvhvec3 p = P[f * 3] * b0 + P[f * 3 + 1] * b1 + P[f * 3 + 2] * b2;
+				const bvhvec3 dir = N[f * 3] * sc[f * 3] * b0 + N[f * 3 + 1] * sc[f * 3 + 1] * b1 + N[f * 3 + 2] * sc[f * 3 + 2] * b2;
+				// an up micro-triangle with (i, j) as a corner: cell (i, j), else (i - 1, j), else (0, n - 1)
+				const uint32_t cell = i + j < n ? i * n + j : (i > 0 ? (i - 1) * n + j : n - 1);
+				bvhvec4 v0, v1, v2;
+				d.MicroTriangle( f, 2 * cell, v0, v1, v2 );
+				const bvhvec4 vs[3] = { v0, v1, v2 };
+				float best = 1e30f;
+				for (int k = 0; k < 3; k++) best = tinybvh_min( best, tinybvh_length( tinybvh_xyz( vs[k] ) - (p + dir * hgt) ) );
+				worst = tinybvh_max( worst, best );
+			}
+			for (uint32_t l = 0; l < d.MicroSlots(); l++) if (d.MicroValid( l ))
+			{
+				bvhvec4 a0, a1, a2, c0, c1, c2;
+				d.MicroTriangle( f, l, a0, a1, a2 ), u.MicroTriangle( f, l, c0, c1, c2 );
+				baked &= memcmp( &a0, &c0, 12 ) == 0 && memcmp( &a1, &c1, 12 ) == 0 && memcmp( &a2, &c2, 12 ) == 0;
+			}
+		}
+		baked &= worst <= 1e-5f * span;
+		Check( baked, "baked heights: layout, P + h D, micro-triangles as unbaked" );
+		BVH_Displaced none;
+		none.displacementSettings = d.displacementSettings, none.displacementSettings.bakeLimit = 1;
+		none.Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), triCount, map.data(), w, h );
+		Check( (none.GetMicroHeights() != 0) == ((uint64_t)triCount * V <= (uint64_t)w * h), "bakeLimit 1: baked only when the table is no larger than the map" );
+		BVH_Displaced def; // the default bakeLimit (2)
+		def.displacementSettings = d.displacementSettings, def.displacementSettings.bakeLimit = BVH_Displaced().displacementSettings.bakeLimit;
+		def.Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), triCount, map.data(), w, h );
+		Check( def.displacementSettings.bakeLimit == 2 && (def.GetMicroHeights() != 0) == ((uint64_t)triCount * V <= 2ull * w * h), "default bakeLimit 2: baked when the table is at most twice the map" );
+		Check( rd.degenerateFaces == d.DegenerateCount() && rd.zeroAreaFaces == 0 && rd.fineFaces <= triCount && (rd.degenerateFaces == 0 || rd.hint[0] != 0), "build report: counts and hint" );
+	}
 	// corners: 3 per base triangle in index order
 	bool corners = d.GetCornerPositions() && d.GetCornerNormals() && d.GetCornerUVs() && d.GetCornerScales();
 	for (uint32_t c = 0; corners && c < triCount * 3; c++)
@@ -544,7 +610,12 @@ int main()
 		BVH_Displaced d;
 		const Mesh g = Grid( 2 );
 		d.Build( g.P.data(), g.N.data(), g.UV.data(), (uint32_t)g.P.size(), g.idx.data(), (uint32_t)(g.idx.size() / 3), map64.data(), 64, 64 );
-		Check( d.Level() == 5, "automatic level: 64 x 64 texels over 8 triangles gives r = 5" );
+		Check( d.Level() == 5 && d.Report().autoLevel == 5 && d.Report().fineFaces == 0, "automatic level: 64 x 64 texels over 8 triangles gives r = 5" );
+		BVH_Displaced e;
+		e.displacementSettings.level = 7;
+		e.Build( g.P.data(), g.N.data(), g.UV.data(), (uint32_t)g.P.size(), g.idx.data(), (uint32_t)(g.idx.size() / 3), map64.data(), 64, 64 );
+		const BVH_Displaced::BuildReport r = e.Report();
+		Check( r.autoLevel == 5 && r.fineFaces == e.triCount && r.degenerateFaces == 0 && r.hint[0] != 0, "build report: level 7 is finer than the map on every face" );
 	}
 	// map sides must be powers of two: Build refuses others with a fatal error (here a handler that throws)
 	{
