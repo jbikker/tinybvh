@@ -137,21 +137,12 @@ inline float _native_fma( const float a, const float b, const float c )
 
 inline float fmin_fmin( const float a, const float b, const float c )
 {
-#if defined( ISNVIDIA ) && defined( ISPASCAL )
-	// not a win on Turing
-	return as_float( min_min( as_int( a ), as_int( b ), as_int( c ) ) );
-#else
 	return fmin( fmin( a, b ), c );
-#endif
 }
 
 inline float fmax_fmax( const float a, const float b, const float c )
 {
-#if defined( ISNVIDIA ) && defined( ISPASCAL )
-	return as_float( max_max( as_int( a ), as_int( b ), as_int( c ) ) );
-#else
 	return fmax( fmax( a, b ), c );
-#endif
 }
 
 #ifdef CWBVH_COMPRESSED_TRIS
