@@ -35,7 +35,9 @@
 // The per-face tree (BVH_Displaced's GPU data comment): heap order, node m has the children 4m + 1 .. 4m + 4, the root
 // (m = 0) is the face, the nodes of level DISP_TREE_L are the micro-triangles. A node's children's boxes come from its
 // six lattice points and the children's height ranges: per axis P = (PA + i PEi) + j PEj and D likewise, per child
-// the min and max of P + hl D and P + hh D over its three points, minus and plus eps. The ranges: relative to the
+// the min and max of P + hl D and P + hh D over its three points, minus and plus eps. The box arithmetic uses fused
+// multiply-add (albert-044: 1.04-1.09x on filled frames): a box only has to hold its micro-vertices, and eps covers far
+// more than the one-ulp difference; the micro-triangle test keeps the CPU's floats, so the hits do not change. The ranges: relative to the
 // parent's (2 bytes each), or from the mips; either way clamped to the face's range [hlo, hhi].
 // The height map's sides are powers of two (BVH_Displaced::Build refuses others), so texel addressing wraps with masks.
 
@@ -244,11 +246,11 @@ void disp_zero_boxes( const DispMesh* m, const uint f, const uint sub, const flo
 		const float DA = DISP_ZC( z[3], a ), DEi = DISP_ZC( z[4], a ), DEj = DISP_ZC( z[5], a );
 		float P[6], Dv[6];
 #pragma unroll
-		for (int x = 0; x < 6; x++) P[x] = (PA + fi[x] * PEi) + fj[x] * PEj, Dv[x] = (DA + fi[x] * DEi) + fj[x] * DEj;
+		for (int x = 0; x < 6; x++) P[x] = fma( fj[x], PEj, fma( fi[x], PEi, PA ) ), Dv[x] = fma( fj[x], DEj, fma( fi[x], DEi, DA ) );
 #define DISP_ZBOX( c, p, q, r, LO, HI ) { \
 			const float l = DISP_ZC4( hl, c ), u = DISP_ZC4( hh, c ); \
-			const float a0 = P[p] + l * Dv[p], a1 = P[q] + l * Dv[q], a2 = P[r] + l * Dv[r]; \
-			const float a3 = P[p] + u * Dv[p], a4 = P[q] + u * Dv[q], a5 = P[r] + u * Dv[r]; \
+			const float a0 = fma( l, Dv[p], P[p] ), a1 = fma( l, Dv[q], P[q] ), a2 = fma( l, Dv[r], P[r] ); \
+			const float a3 = fma( u, Dv[p], P[p] ), a4 = fma( u, Dv[q], P[q] ), a5 = fma( u, Dv[r], P[r] ); \
 			LO = fmin( fmin( fmin( a0, a1 ), fmin( a2, a3 ) ), fmin( a4, a5 ) ) - eps; \
 			HI = fmax( fmax( fmax( a0, a1 ), fmax( a2, a3 ) ), fmax( a4, a5 ) ) + eps; }
 		float4 lo, hi;

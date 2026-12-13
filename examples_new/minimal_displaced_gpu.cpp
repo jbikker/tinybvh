@@ -8,8 +8,8 @@
 // Apple:   clang++ -O2 -std=c++17 -I. -I.. minimal_displaced_gpu.cpp -o minimal_displaced_gpu -framework Cocoa -framework OpenCL
 
 #define FENSTER_APP_IMPLEMENTATION // fenster opens the window and calls Init, Tick and Shutdown.
-#define SCRWIDTH 1280
-#define SCRHEIGHT 1024
+#define SCRWIDTH 800
+#define SCRHEIGHT 600
 #include "external/fenster.h" // Header-only, cross-platform graphics.
 #define TINYBVH_IMPLEMENTATION // Add this line to one source file in your project.
 #include "tiny_bvh.h"

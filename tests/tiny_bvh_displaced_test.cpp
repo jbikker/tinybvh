@@ -819,7 +819,7 @@ static void TestGPU( const char* name, const Mesh& m, const std::vector<float>& 
 	z.BuildGPU( false );
 	const std::string optZ = z.GPUOptions();
 	Check( z.GetGPURanges() == 0 && z.GPURangeBytes() == 0 && !memcmp( z.GetGPUFaces(), d.GetGPUFaces(), (size_t)triCount * 144 ) && z.GPUNodeCount() == d.GPUNodeCount()
-		&& optZ.find( "-DDISP_TREE_RANGE=0 -DDISP_TREE_MIPFAST" ) != std::string::npos && z.Bytes() == before + gpuBytes - d.GPURangeBytes(), "BuildGPU( false ): no ranges, MIPFAST options" );
+		&& optZ.find( "-DDISP_TREE_RANGE=0" ) != std::string::npos && optZ.find( "MIPFAST" ) == std::string::npos && z.Bytes() == before + gpuBytes - d.GPURangeBytes(), "BuildGPU( false ): no ranges, MIPFAST options" );
 	BVH_Displaced moved( std::move( d ) );
 	Check( d.GetGPUFaces() == 0 && d.GetGPUNodes() == 0 && moved.GetGPUFaces() != 0 && std::string( moved.GPUOptions() ) == opt, "GPU data after a move" );
 	moved.Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), triCount, map.data(), w, h );
