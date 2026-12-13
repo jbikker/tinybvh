@@ -2478,6 +2478,46 @@ public:
 	// edge hold equal values for it.
 	const float* GetMicroHeights() const { return microH; }
 	uint32_t MicroHeightsPerFace() const { return microH ? (gridN + 1) * (gridN + 2) / 2 : 0; }
+	// GPU traversal data (ruben-043, for kernels/traverse_displaced.cl): the full zero tree, an implicit 4-ary box tree
+	// per base triangle whose boxes the kernel computes. Call BuildGPU after Build; the next Build, Release and the
+	// destructor free it, Bytes() counts it. ranges true: a 2-byte height range per tree node (GPURangeBytes(), about
+	// 2.7 bytes per micro-triangle), the kernel's default; false: none, the kernel takes ranges from the mips (MIPFAST).
+	// Per base triangle the tree's nodes are sub-triangles of the micro-grid in heap order: node m has the children
+	// 4m + 1 .. 4m + 4, the root (m = 0) is the face (up, i0 = j0 = 0, side n = 2^Level()), the nodes of level Level()
+	// are the micro-triangles. An up node (i0, j0, S), corners (i0, j0), (i0 + S, j0), (i0, j0 + S), has the children
+	// up (i0, j0, h), up (i0 + h, j0, h), up (i0, j0 + h, h), down (i0, j0, h), h = S / 2; a down node, corners
+	// (i0 + S, j0), (i0, j0 + S), (i0 + S, j0 + S), has down (i0 + h, j0, h), down (i0, j0 + h, h), down (i0 + h,
+	// j0 + h, h), up (i0 + h, j0 + h, h). GetGPUSubs(): per heap index m (GPUSubCount() = (4^(Level() + 1) - 1) / 3,
+	// the same for every face) down | i0 << 1 | j0 << 14 | level << 27.
+	// GetGPUFaces(): GPU_FACE_FLOAT4 (9) float4 per base triangle: (root box min xyz, eps), (root box max xyz, 0), then
+	// the frame (PA, hlo), (PEi, hhi), (PEj, UA.x), (DA, UA.y), (DEi, UEi.x), (DEj, UEi.y), (UEj.x, UEj.y, 0, 0), with
+	// PA = P0, PEi = (P1 - P0) / n, PEj = (P2 - P0) / n, DA, DEi, DEj the same over D_k = N_k * scale_k, UA, UEi, UEj the
+	// same over the texture coordinates, [hlo, hhi] the face's micro-vertex height range, eps = 4e-6 x the largest
+	// |coordinate| of the corners P_k + hlo D_k and P_k + hhi D_k. The root box holds the face's micro-vertices, padded
+	// by the larger of eps and 1e-5 x its largest extent + 1e-6 x its largest |coordinate| + 1e-30.
+	// A node's children's boxes: its six lattice points (i, j) (up: (0, 0), (h, 0), (S, 0), (0, h), (h, h), (0, S);
+	// down: (S, 0), (0, S), (S, S), (h, h), (S, h), (h, S), offsets from (i0, j0)), P = (PA + i PEi) + j PEj and D the
+	// same; children (up) 0 1 3, 1 2 4, 3 4 5, 1 3 4 or (down) 0 3 4, 3 1 5, 4 5 2, 3 4 5 of those points; child c's box
+	// is the min and max of P + hl D and P + hh D over its three points, minus and plus eps, [hl, hh] its height range.
+	// GetGPURanges() (ranges true): per face f and node m >= 1, the bytes (qlo, qhi) at 2 (f (GPUSubCount() - 1) + m - 1):
+	// relative to the parent's range [plo, phi] (the root's: [hlo, hhi]), step = (phi - plo) / 255, hl = plo + qlo step,
+	// hh = plo + qhi step, then clamped to [hlo, hhi]; each range holds the heights of the node's micro-vertices.
+	// Without ranges: the mips over the child's texture rectangle (traverse_displaced.cl, MIPFAST).
+	// GetGPUNodes(): a tree over whole faces in Node's format (GetNodes()), each slot's box refit to its faces' root
+	// boxes; a leaf's faces are GetGPUFaceList()[first .. first + count - 1], base triangle indices.
+	// GPUOptions(): the kernel's build options for this data.
+	void BuildGPU( const bool ranges = true );
+	static constexpr uint32_t GPU_FACE_FLOAT4 = 9;
+	const Node* GetGPUNodes() const { return gpuNode; }
+	uint32_t GPUNodeCount() const { return gpuNodes; }
+	const uint32_t* GetGPUFaceList() const { return gpuFaceList; } // triCount entries after BuildGPU
+	const bvhvec4* GetGPUFaces() const { return gpuFace; }
+	const uint32_t* GetGPUSubs() const { return gpuSub; }
+	uint64_t GPUSubCount() const { return gpuSub ? ((1ull << (2 * gridLevel + 2)) - 1) / 3 : 0; }
+	const uint8_t* GetGPURanges() const { return gpuRange; }
+	uint64_t GPURangeBytes() const { return gpuRange ? 2ull * triCount * (GPUSubCount() - 1) : 0; }
+	const char* GPUOptions() const { return gpuOptions; }
+	uint32_t GPUStackSize() const { return gpuStack; } // the kernel's stack entries needed (DISP_TREE_STACK)
 private:
 	struct Path; // the ray's path through a prism, in double precision
 	float Texel( int32_t x, int32_t y ) const;
@@ -2519,6 +2559,7 @@ private:
 	template <bool ANY> int32_t Traverse( Ray& ray ) const;
 	void BuildWide();
 	void EmitWide( BVH& tree, const Patch* recs );
+	void EmitNodes( BVH& tree, Node*& outNode, uint32_t& outCount );
 	void Release();
 	static constexpr uint32_t LEAF_BIT = 1u << 31, MAX_PATCHES = 1u << 27;
 	BVH prisms;							// over one box per base triangle, with the three callbacks above
@@ -2539,6 +2580,16 @@ private:
 	uint32_t stepW = 0, stepH = 0;
 	uint32_t gridLevel = 0, gridN = 1, degenerateCount = 0;
 	float* microH = 0;						// baked micro-vertex heights, or 0
+	// BuildGPU's data
+	void ReleaseGPU();
+	void BuildGPUFace( const uint32_t f, const bool ranges, float* hUp, float* dUp );
+	Node* gpuNode = 0;
+	uint32_t* gpuFaceList = 0;
+	bvhvec4* gpuFace = 0;
+	uint32_t* gpuSub = 0;
+	uint8_t* gpuRange = 0;
+	uint32_t gpuNodes = 0, gpuStack = 0;
+	char gpuOptions[160] = {};
 };
 
 #endif
@@ -12614,6 +12665,13 @@ void BVH_Displaced::Release()
 	cornerP = cornerN = 0, cornerUV = 0, cornerScale = 0, faceData = 0, faceHull = 0, mapData = 0, wideNode = 0, patch = 0, stepGrid = 0, stepW = stepH = 0, microH = 0;
 	mapW = mapH = mipLevels = 0, gridLevel = 0, gridN = 1, degenerateCount = 0, wideNodes = patchCount = 0, mapLogW = 0;
 	triCount = idxCount = usedNodes = allocatedNodes = 0;
+	ReleaseGPU();
+}
+
+void BVH_Displaced::ReleaseGPU()
+{
+	AlignedFree( gpuNode ), AlignedFree( gpuFaceList ), AlignedFree( gpuFace ), AlignedFree( gpuSub ), AlignedFree( gpuRange );
+	gpuNode = 0, gpuFaceList = 0, gpuFace = 0, gpuSub = 0, gpuRange = 0, gpuNodes = gpuStack = 0, gpuOptions[0] = 0;
 }
 
 BVH_Displaced::BVH_Displaced( BVH_Displaced&& other ) noexcept : prisms( tinybvh_move( other.prisms ) )
@@ -12627,6 +12685,9 @@ BVH_Displaced::BVH_Displaced( BVH_Displaced&& other ) noexcept : prisms( tinybvh
 	wideNode = other.wideNode, patch = other.patch, wideNodes = other.wideNodes, patchCount = other.patchCount;
 	mapLogW = other.mapLogW, stepGrid = other.stepGrid, stepW = other.stepW, stepH = other.stepH, microH = other.microH;
 	other.stepGrid = 0, other.microH = 0;
+	gpuNode = other.gpuNode, gpuFaceList = other.gpuFaceList, gpuFace = other.gpuFace, gpuSub = other.gpuSub, gpuRange = other.gpuRange;
+	gpuNodes = other.gpuNodes, gpuStack = other.gpuStack, memcpy( gpuOptions, other.gpuOptions, sizeof( gpuOptions ) );
+	other.gpuNode = 0, other.gpuFaceList = 0, other.gpuFace = 0, other.gpuSub = 0, other.gpuRange = 0;
 #ifdef TINYBVH_DISPLACED_KNOBS
 	knobs = other.knobs, patchLog2 = other.patchLog2, patchMinEps = other.patchMinEps, noDegen = other.noDegen;
 #endif
@@ -13482,6 +13543,12 @@ void BVH_Displaced::EmitWide( BVH& tree, const Patch* recs )
 	patchCount = tree.idxCount;
 	patch = (Patch*)AlignedAlloc( (size_t)patchCount * sizeof( Patch ) );
 	for (uint32_t i = 0; i < patchCount; i++) patch[i] = recs ? recs[tree.primIdx[i]] : Patch{ tree.primIdx[i], gridLevel << 24 };
+	EmitNodes( tree, wideNode, wideNodes );
+}
+
+// Node, 4-wide, from a binary tree: leaves reference the tree's primIdx order (first, count).
+void BVH_Displaced::EmitNodes( BVH& tree, Node*& outNode, uint32_t& outCount )
+{
 	MBVH<4> m( context );
 	m.ConvertFrom( tree );
 	uint32_t capacity = 1;
@@ -13490,7 +13557,7 @@ void BVH_Displaced::EmitWide( BVH& tree, const Patch* recs )
 		const MBVH<4>::MBVHNode& s = m.mbvhNode[i];
 		capacity += s.isLeaf() ? DispLeafNodes( s.triCount ) : 1;
 	}
-	wideNode = (Node*)AlignedAlloc( (size_t)capacity * sizeof( Node ) );
+	outNode = (Node*)AlignedAlloc( (size_t)capacity * sizeof( Node ) );
 	auto setBox = [&]( Node& n, const uint32_t k, const bvhvec3& bmin, const bvhvec3& bmax )
 	{
 		n.xmin[k] = bmin.x, n.ymin[k] = bmin.y, n.zmin[k] = bmin.z, n.xmax[k] = bmax.x, n.ymax[k] = bmax.y, n.zmax[k] = bmax.z;
@@ -13505,27 +13572,27 @@ void BVH_Displaced::EmitWide( BVH& tree, const Patch* recs )
 		const Task t = stack[--sp];
 		const MBVH<4>::MBVHNode& src = m.mbvhNode[t.src];
 		const uint32_t self = next++;
-		if (self > 0) wideNode[t.parent].child[t.lane] = self;
-		for (uint32_t k = 0; k < 4; k++) setBox( wideNode[self], k, bvhvec3( 1e30f ), bvhvec3( 1e30f ) ), wideNode[self].child[k] = 0;
+		if (self > 0) outNode[t.parent].child[t.lane] = self;
+		for (uint32_t k = 0; k < 4; k++) setBox( outNode[self], k, bvhvec3( 1e30f ), bvhvec3( 1e30f ) ), outNode[self].child[k] = 0;
 		if (src.isLeaf()) // a leaf root
 		{
-			setBox( wideNode[self], 0, src.aabbMin, src.aabbMax );
-			const uint32_t ref = DispWideLeaf( wideNode, next, src.firstTri, src.triCount, src.aabbMin, src.aabbMax );
-			wideNode[self].child[0] = ref;
+			setBox( outNode[self], 0, src.aabbMin, src.aabbMax );
+			const uint32_t ref = DispWideLeaf( outNode, next, src.firstTri, src.triCount, src.aabbMin, src.aabbMax );
+			outNode[self].child[0] = ref;
 			continue;
 		}
 		BVH_FATAL_ERROR_IF( sp + src.childCount > stackSize, "BVH_Displaced::Build( .. ), tree too deep." );
 		for (uint32_t k = src.childCount; k-- > 0; )
 		{
 			const MBVH<4>::MBVHNode& c = m.mbvhNode[src.child[k]];
-			setBox( wideNode[self], k, c.aabbMin, c.aabbMax );
+			setBox( outNode[self], k, c.aabbMin, c.aabbMax );
 			if (!c.isLeaf()) { stack[sp++] = { src.child[k], self, k }; continue; }
-			const uint32_t ref = DispWideLeaf( wideNode, next, c.firstTri, c.triCount, c.aabbMin, c.aabbMax );
-			wideNode[self].child[k] = ref;
+			const uint32_t ref = DispWideLeaf( outNode, next, c.firstTri, c.triCount, c.aabbMin, c.aabbMax );
+			outNode[self].child[k] = ref;
 		}
 	}
 	BVH_FATAL_ERROR_IF( next > capacity, "BVH_Displaced::Build( .. ), node count mismatch." );
-	wideNodes = next;
+	outCount = next;
 }
 
 // Traversal over the 4-wide tree, strictly nearest first: the children a node's boxes hit, leaves included, go on
@@ -13801,7 +13868,208 @@ uint64_t BVH_Displaced::Bytes() const
 	for (uint32_t L = 1; L < mipLevels; L++) mapFloats += 2ull * mipW[L] * mipH[L];
 	return (uint64_t)triCount * (3 * (2 * sizeof( bvhvec3 ) + sizeof( bvhvec2 ) + sizeof( float )) + sizeof( Face ) + sizeof( Hull ))
 		+ mapFloats * 4 + (uint64_t)prisms.usedNodes * sizeof( BVH::BVHNode ) + (uint64_t)prisms.idxCount * 4
-		+ (uint64_t)wideNodes * sizeof( Node ) + (uint64_t)patchCount * sizeof( Patch ) + (uint64_t)triCount * MicroHeightsPerFace() * 4;
+		+ (uint64_t)wideNodes * sizeof( Node ) + (uint64_t)patchCount * sizeof( Patch ) + (uint64_t)triCount * MicroHeightsPerFace() * 4
+		+ (gpuFace ? (uint64_t)gpuNodes * sizeof( Node ) + (uint64_t)triCount * (4 + GPU_FACE_FLOAT4 * sizeof( bvhvec4 )) + GPUSubCount() * 4 + GPURangeBytes() : 0);
+}
+
+// BuildGPU (ruben-043): the full zero tree's data, as tools/research/disptree.h builds it (ruben-040/041, the layout
+// agreed with ALBERT for albert-041/042), bit for bit. Per face the bottom (up to) three tree levels are handled in
+// blocks of side 8 micro-cells, so the scratch is the upper levels' ranges only (5.6 MB per task at level 12).
+// min and max as std::min and std::max pick (the research builder's), so that equal values (+0, -0) agree bit for bit
+static inline float DispMin( const float a, const float b ) { return b < a ? b : a; }
+static inline float DispMax( const float a, const float b ) { return a < b ? b : a; }
+static inline uint32_t DispMax( const uint32_t a, const uint32_t b ) { return a < b ? b : a; }
+static inline int DispClampI( const int x, const int a, const int b ) { return x < a ? a : (b < x ? b : x); }
+static inline bool DispSubHolds( const uint32_t s, const uint32_t S, const uint32_t i, const uint32_t j )
+{
+	const uint32_t i0 = (s >> 1) & 0x1fff, j0 = (s >> 14) & 0x1fff;
+	return (s & 1) ? (i0 + S - i) + (j0 + S - j) <= S : (i - i0) + (j - j0) <= S; // (i, j) in the node's square
+}
+
+void BVH_Displaced::BuildGPUFace( const uint32_t f, const bool ranges, float* hUp, float* dUp )
+{
+	const uint32_t L = gridLevel, n = gridN, B = L < 3 ? L : 3, lb = L - B, S8 = 1u << B;
+	const uint64_t up = ((1ull << (2 * lb + 2)) - 1) / 3, firstBlock = ((1ull << (2 * lb)) - 1) / 3, heap1 = GPUSubCount() - 1;
+	// micro-vertices block by block: the root box, the face's height range, each block's height range
+	float rl[3] = { 1e30f, 1e30f, 1e30f }, rh[3] = { -1e30f, -1e30f, -1e30f }, hmin = 1e30f, hmax = -1e30f;
+	for (uint64_t m = firstBlock; m < up; m++)
+	{
+		const uint32_t s = gpuSub[m], i0 = (s >> 1) & 0x1fff, j0 = (s >> 14) & 0x1fff;
+		float lo = 1e30f, hi = -1e30f;
+		for (uint32_t i = i0; i <= i0 + S8; i++) for (uint32_t j = j0; j <= j0 + S8; j++)
+		{
+			if (i + j > n || !DispSubHolds( s, S8, i, j )) continue;
+			float h;
+			const bvhvec4 p = MicroVertex( f, i, j, &h );
+			rl[0] = DispMin( rl[0], p.x ), rh[0] = DispMax( rh[0], p.x ), rl[1] = DispMin( rl[1], p.y ), rh[1] = DispMax( rh[1], p.y );
+			rl[2] = DispMin( rl[2], p.z ), rh[2] = DispMax( rh[2], p.z ), lo = DispMin( lo, h ), hi = DispMax( hi, h );
+		}
+		hUp[m * 2] = lo, hUp[m * 2 + 1] = hi, hmin = DispMin( hmin, lo ), hmax = DispMax( hmax, hi );
+	}
+	for (uint64_t m = firstBlock; m-- > 0; )
+	{
+		float lo = 1e30f, hi = -1e30f;
+		for (uint64_t c = 4 * m + 1; c <= 4 * m + 4; c++) lo = DispMin( lo, hUp[c * 2] ), hi = DispMax( hi, hUp[c * 2 + 1] );
+		hUp[m * 2] = lo, hUp[m * 2 + 1] = hi;
+	}
+	// eps, the padded root box and the frame
+	const uint32_t c0 = f * 3;
+	const bvhvec3 D0 = Dir( c0 ), D1 = Dir( c0 + 1 ), D2 = Dir( c0 + 2 );
+	float mag = 0;
+	for (int k = 0; k < 2; k++)
+	{
+		const float hh = k ? hmax : hmin;
+		const bvhvec3 A = cornerP[c0] + D0 * hh, Bc = cornerP[c0 + 1] + D1 * hh, C = cornerP[c0 + 2] + D2 * hh;
+		const bvhvec3 corner[3] = { A, Bc, C };
+		for (const bvhvec3& q : corner) mag = DispMax( mag, DispMax( fabsf( q.x ), DispMax( fabsf( q.y ), fabsf( q.z ) ) ) );
+	}
+	const float eps = 4e-6f * mag + 1e-30f;
+	float ext = 0, amax = 0;
+	for (int a = 0; a < 3; a++) ext = DispMax( ext, rh[a] - rl[a] ), amax = DispMax( amax, DispMax( fabsf( rl[a] ), fabsf( rh[a] ) ) );
+	const float pad = DispMax( eps, 1e-5f * ext + 1e-6f * amax + 1e-30f );
+	const float invn = 1.0f / (float)n;
+	const bvhvec3 PEi = (cornerP[c0 + 1] - cornerP[c0]) * invn, PEj = (cornerP[c0 + 2] - cornerP[c0]) * invn, DEi = (D1 - D0) * invn, DEj = (D2 - D0) * invn;
+	const bvhvec2 UEi = (cornerUV[c0 + 1] - cornerUV[c0]) * invn, UEj = (cornerUV[c0 + 2] - cornerUV[c0]) * invn;
+	const bvhvec3 P0 = cornerP[c0];
+	const bvhvec2 U0 = cornerUV[c0];
+	bvhvec4* g = gpuFace + (size_t)f * GPU_FACE_FLOAT4;
+	g[0] = bvhvec4( rl[0] - pad, rl[1] - pad, rl[2] - pad, eps ), g[1] = bvhvec4( rh[0] + pad, rh[1] + pad, rh[2] + pad, 0 );
+	g[2] = bvhvec4( P0, hmin ), g[3] = bvhvec4( PEi, hmax ), g[4] = bvhvec4( PEj, U0.x ), g[5] = bvhvec4( D0, U0.y );
+	g[6] = bvhvec4( DEi, UEi.x ), g[7] = bvhvec4( DEj, UEi.y ), g[8] = bvhvec4( UEj.x, UEj.y, 0, 0 );
+	if (!ranges) return;
+	// ranges, top down: the largest qlo and the smallest qhi whose decoded range (these float operations) holds the
+	// node's heights, relative to the parent's decoded and clamped range
+	uint8_t* q = gpuRange + (size_t)f * heap1 * 2;
+	auto encode = [&]( const uint64_t m, const float plo, const float phi, const float tl, const float th, float& dl, float& dh )
+	{
+		const float step = (phi - plo) * (1.0f / 255.0f);
+		int ql = 0, qh = 0;
+		if (step > 0)
+		{
+			ql = DispClampI( (int)floorf( (tl - plo) / step ), 0, 255 ), qh = DispClampI( (int)ceilf( (th - plo) / step ), 0, 255 );
+			while (ql > 0 && plo + (float)ql * step > tl) ql--;
+			while (ql < 255 && plo + (float)(ql + 1) * step <= tl) ql++;
+			while (qh < 255 && plo + (float)qh * step < th) qh++;
+			while (qh > 0 && plo + (float)(qh - 1) * step >= th) qh--;
+		}
+		dl = DispMax( plo + (float)ql * step, hmin ), dh = DispMin( plo + (float)qh * step, hmax );
+		q[(m - 1) * 2] = (uint8_t)ql, q[(m - 1) * 2 + 1] = (uint8_t)qh;
+	};
+	dUp[0] = hmin, dUp[1] = hmax;
+	for (uint64_t m = 1; m < up; m++)
+	{
+		const uint64_t p = (m - 1) / 4;
+		encode( m, dUp[p * 2], dUp[p * 2 + 1], hUp[m * 2], hUp[m * 2 + 1], dUp[m * 2], dUp[m * 2 + 1] );
+	}
+	if (B == 0) return;
+	// the bottom levels, per block: its micro-vertex heights, then its subtree depth first
+	float hb[9 * 9];
+	struct Item { uint64_t m; float lo, hi; };
+	Item stack[3 * 3 + 1];
+	for (uint64_t b = firstBlock; b < up; b++)
+	{
+		const uint32_t s = gpuSub[b], bi = (s >> 1) & 0x1fff, bj = (s >> 14) & 0x1fff;
+		for (uint32_t i = bi; i <= bi + S8; i++) for (uint32_t j = bj; j <= bj + S8; j++)
+			if (i + j <= n && DispSubHolds( s, S8, i, j )) MicroVertex( f, i, j, &hb[(i - bi) * 9 + (j - bj)] );
+		int sp = 0;
+		stack[sp++] = { b, dUp[b * 2], dUp[b * 2 + 1] };
+		while (sp)
+		{
+			const Item it = stack[--sp];
+			const uint32_t S = n >> (gpuSub[it.m] >> 27), h = S / 2;
+			for (uint64_t c = 4 * it.m + 1; c <= 4 * it.m + 4; c++)
+			{
+				const uint32_t cs = gpuSub[c], ci = (cs >> 1) & 0x1fff, cj = (cs >> 14) & 0x1fff;
+				float lo = 1e30f, hi = -1e30f;
+				for (uint32_t i = ci; i <= ci + h; i++) for (uint32_t j = cj; j <= cj + h; j++)
+					if (i + j <= n && DispSubHolds( cs, h, i, j )) lo = DispMin( lo, hb[(i - bi) * 9 + (j - bj)] ), hi = DispMax( hi, hb[(i - bi) * 9 + (j - bj)] );
+				float dl, dh;
+				encode( c, it.lo, it.hi, lo, hi, dl, dh );
+				if (h > 1) stack[sp++] = { c, dl, dh };
+			}
+		}
+	}
+}
+
+void BVH_Displaced::BuildGPU( const bool ranges )
+{
+	ReleaseGPU();
+	BVH_FATAL_ERROR_IF( !cornerP && triCount, "BVH_Displaced::BuildGPU( .. ), call Build first." );
+	if (!triCount) return;
+	const uint32_t L = gridLevel, n = gridN;
+	const uint64_t heap = ((1ull << (2 * L + 2)) - 1) / 3;
+	// the sub-triangles in heap order
+	gpuSub = (uint32_t*)AlignedAlloc( (size_t)heap * 4 );
+	gpuSub[0] = 0;
+	const uint64_t inner = ((1ull << (2 * L)) - 1) / 3;
+	for (uint64_t m = 0; m < inner; m++)
+	{
+		const uint32_t s = gpuSub[m], a = (s >> 1) & 0x1fff, b = (s >> 14) & 0x1fff, l = (s >> 27) + 1, h = n >> l, lv = l << 27;
+		uint32_t* c = gpuSub + 4 * m + 1;
+		if (!(s & 1)) c[0] = a << 1 | b << 14 | lv, c[1] = (a + h) << 1 | b << 14 | lv, c[2] = a << 1 | (b + h) << 14 | lv, c[3] = 1 | a << 1 | b << 14 | lv;
+		else c[0] = 1 | (a + h) << 1 | b << 14 | lv, c[1] = 1 | a << 1 | (b + h) << 14 | lv, c[2] = 1 | (a + h) << 1 | (b + h) << 14 | lv, c[3] = (a + h) << 1 | (b + h) << 14 | lv;
+	}
+	// per face: the record and the ranges
+	gpuFace = (bvhvec4*)AlignedAlloc( (size_t)triCount * GPU_FACE_FLOAT4 * sizeof( bvhvec4 ) );
+	if (ranges) gpuRange = (uint8_t*)AlignedAlloc( (size_t)(2ull * triCount * (heap - 1)) + 4 );
+	const uint32_t B = L < 3 ? L : 3;
+	const uint64_t up = ((1ull << (2 * (L - B) + 2)) - 1) / 3;
+	const uint32_t perTask = L >= 7 ? 1 : 1u << (14 - 2 * L);
+	const uint32_t slices = TaskCount( PoolAvailable(), triCount, perTask, MT_PREP_MAX_TASKS );
+	ParallelFor( PoolAvailable(), slices, [&]( uint32_t sl )
+	{
+		float* hUp = (float*)AlignedAlloc( (size_t)up * 2 * sizeof( float ) ), *dUp = (float*)AlignedAlloc( (size_t)up * 2 * sizeof( float ) );
+		for (uint32_t f = SliceStart( triCount, sl, slices ); f < SliceStart( triCount, sl + 1, slices ); f++) BuildGPUFace( f, ranges, hUp, dUp );
+		AlignedFree( hUp ), AlignedFree( dUp );
+	} );
+	// the tree over whole faces: the prism BVH's leaves as GetNodes() emits them, refit to the root boxes
+	gpuFaceList = (uint32_t*)AlignedAlloc( (size_t)prisms.idxCount * 4 );
+	for (uint32_t i = 0; i < prisms.idxCount; i++) gpuFaceList[i] = prisms.primIdx[i];
+	EmitNodes( prisms, gpuNode, gpuNodes );
+	for (uint32_t k = gpuNodes; k-- > 0; ) // children follow their parents
+	{
+		Node& nd = gpuNode[k];
+		for (uint32_t s = 0; s < 4; s++)
+		{
+			const uint32_t c = nd.child[s];
+			if (!c) continue;
+			float l[3] = { 1e30f, 1e30f, 1e30f }, h[3] = { -1e30f, -1e30f, -1e30f };
+			if (c & LEAF_BIT) for (uint32_t x = c & (MAX_PATCHES - 1), e = x + ((c >> 27) & 15) + 1; x < e; x++)
+			{
+				const bvhvec4* g = gpuFace + (size_t)gpuFaceList[x] * GPU_FACE_FLOAT4;
+				for (int a = 0; a < 3; a++) l[a] = DispMin( l[a], ((const float*)&g[0])[a] ), h[a] = DispMax( h[a], ((const float*)&g[1])[a] );
+			}
+			else
+			{
+				const Node& cn = gpuNode[c];
+				for (uint32_t t = 0; t < 4; t++) if (cn.child[t])
+				{
+					l[0] = DispMin( l[0], cn.xmin[t] ), l[1] = DispMin( l[1], cn.ymin[t] ), l[2] = DispMin( l[2], cn.zmin[t] );
+					h[0] = DispMax( h[0], cn.xmax[t] ), h[1] = DispMax( h[1], cn.ymax[t] ), h[2] = DispMax( h[2], cn.zmax[t] );
+				}
+			}
+			nd.xmin[s] = l[0], nd.xmax[s] = h[0], nd.ymin[s] = l[1], nd.ymax[s] = h[1], nd.zmin[s] = l[2], nd.zmax[s] = h[2];
+		}
+	}
+	// the kernel's stack: a node popped with e entries on the stack leaves e - 1 + its pushes (inner slots and the faces
+	// of its leaf slots); a face node pushes at most 4 children per level
+	uint32_t* depth = (uint32_t*)AlignedAlloc( (size_t)gpuNodes * 4 );
+	depth[0] = 1;
+	uint32_t most = 1;
+	for (uint32_t k = 0; k < gpuNodes; k++)
+	{
+		const Node& nd = gpuNode[k];
+		uint32_t pushes = 0;
+		for (uint32_t s = 0; s < 4; s++) if (nd.child[s]) pushes += (nd.child[s] & LEAF_BIT) ? ((nd.child[s] >> 27) & 15) + 1 : 1;
+		const uint32_t after = depth[k] - 1 + pushes;
+		most = DispMax( most, after );
+		for (uint32_t s = 0; s < 4; s++) if (nd.child[s] && !(nd.child[s] & LEAF_BIT)) depth[nd.child[s]] = after;
+	}
+	AlignedFree( depth );
+	gpuStack = most + 3 * L;
+	int w = snprintf( gpuOptions, sizeof( gpuOptions ), "-DDISP_TREE_L=%u -DDISP_TREE_STACK=%u", L, gpuStack );
+	if (microH) w += snprintf( gpuOptions + w, sizeof( gpuOptions ) - w, " -DDISP_BAKED=%uu", MapFloats() );
+	snprintf( gpuOptions + w, sizeof( gpuOptions ) - w, ranges ? " -DDISP_TREE_RANGE=1" : " -DDISP_TREE_RANGE=0 -DDISP_TREE_MIPFAST" );
 }
 
 #endif

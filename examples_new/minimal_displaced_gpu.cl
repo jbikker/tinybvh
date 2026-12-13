@@ -1,18 +1,18 @@
 // The OpenCL side of minimal_displaced_gpu.cpp: one thread per pixel traces a primary ray and a shadow ray through a
 // BVH_Displaced and shades the pixel as minimal_displaced.cpp does. The traversal is kernels/traverse_displaced.cl
-// (disp_trace, disp_normal and the DispMesh with the class's data); the host compiles that file first and this one
-// after it, as one program.
+// (disp_trace, disp_normal and the DispMesh with the class's GPU data); the host compiles that file first and this one
+// after it, as one program, with BVH_Displaced::GPUOptions().
 #pragma OPENCL FP_CONTRACT OFF // the shading in the CPU's floats too (traverse_displaced.cl turns it back on at its end)
 
 // The ball spins around the y axis: the rays turn the other way, into the ball's space (c, s: of minus the angle).
 float3 Turn( float3 p, float c, float s ) { return (float3)( c * p.x + s * p.z, p.y, c * p.z - s * p.x ); }
 
 // One thread per pixel: a primary ray, a shadow ray, Blinn-Phong with the colour texture; as minimal_displaced.cpp.
-kernel void render( global const float4* nodes, global const uint* primIdx, global const float4* corners,
-	global const float* faces, global const float4* hulls, global const float* map, global const uint* meta, global const uint* texels,
+kernel void render( global const float4* nodes, global const uint* faceList, global const float4* corners, global const float4* faces,
+	global const uint* subs, global const uchar* ranges, global const float* map, global const uint* meta, global const uint* texels,
 	global uint* pixels, uint2 texSize, float4 eye, float4 topLeft, float4 topRight, float4 bottomLeft, float4 toLight, float2 cs )
 {
-	const DispMesh mesh = disp_mesh( nodes, primIdx, corners, faces, hulls, map, meta );
+	const DispMesh mesh = disp_mesh( nodes, faceList, corners, faces, subs, ranges, map, meta );
 	const DispMesh* m = &mesh;
 	const uint x = get_global_id( 0 ), y = get_global_id( 1 ), width = get_global_size( 0 );
 	const float u = (x + 0.5f) / width, v = (y + 0.5f) / get_global_size( 1 );

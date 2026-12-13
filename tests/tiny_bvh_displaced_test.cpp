@@ -1,7 +1,8 @@
 // BVH_Displaced: hit for hit against the tessellated surface (a BVH over MicroTriangle, and brute force where they
 // differ), on a grid, a sphere with smooth normals and a cube with bent corner normals (degenerate prisms); rays
 // at random and aimed exactly at micro-vertices and micro-edges; Intersect against IsOccluded on shadow rays;
-// skipping on and off; GetNormal; move; a TLAS with two instances. Synthetic meshes and height maps only.
+// skipping on and off; GetNormal; move; a TLAS with two instances; BuildGPU's data (ruben-043). Synthetic meshes and
+// height maps only.
 
 #define TINYBVH_IMPLEMENTATION
 #include "tiny_bvh.h"
@@ -13,6 +14,8 @@
 #include <utility>
 #include <algorithm>
 #include <stdexcept>
+#include <string>
+#include <cstring>
 
 using namespace tinybvh;
 
@@ -587,6 +590,242 @@ static void TestAccessors( const char* name, const Mesh& m, const std::vector<fl
 	Check( d.GetNodes() == 0 && d.GetPatches() == 0 && moved.GetNodes() != 0 && moved.PatchCount() == patches, "4-wide tree after a move" );
 }
 
+// BuildGPU (ruben-043): the full zero tree's data for the GPU kernel. Layout (sub-triangles, face records, base tree,
+// options), and the proof the kernel relies on: walking each face's tree top down with the agreed box function, every
+// child box holds the micro-vertices below it, with the 2-byte ranges and with MIPFAST's mip ranges.
+struct ZeroSub { uint32_t down, i0, j0, S; };
+static ZeroSub UnpackSub( const uint32_t s, const uint32_t n ) { return ZeroSub{ s & 1, (s >> 1) & 0x1fff, (s >> 14) & 0x1fff, n >> (s >> 27) }; }
+static bool SubHolds( const ZeroSub& s, const uint32_t i, const uint32_t j )
+{
+	if (i < s.i0 || j < s.j0 || i > s.i0 + s.S || j > s.j0 + s.S) return false;
+	return s.down ? (s.i0 + s.S - i) + (s.j0 + s.S - j) <= s.S : (i - s.i0) + (j - s.j0) <= s.S;
+}
+// the agreed box function (albert-041 section 3, these float operations): node p's children's boxes for ranges [hl, hh]
+static void ZeroBoxes( const float* zf, const float eps, const ZeroSub& p, const float hl[4], const float hh[4], float lo[4][3], float hi[4][3] )
+{
+	static const uint32_t upI[6] = { 0, 1, 2, 0, 1, 0 }, upJ[6] = { 0, 0, 0, 1, 1, 2 }, dnI[6] = { 2, 0, 2, 1, 2, 1 }, dnJ[6] = { 0, 2, 2, 1, 1, 2 };
+	static const int corners[2][4][3] = { { { 0, 1, 3 }, { 1, 2, 4 }, { 3, 4, 5 }, { 1, 3, 4 } }, { { 0, 3, 4 }, { 3, 1, 5 }, { 4, 5, 2 }, { 3, 4, 5 } } };
+	const uint32_t s = p.S / 2;
+	float P[6][3], D[6][3];
+	for (int x = 0; x < 6; x++)
+	{
+		const float fi = (float)(p.i0 + (p.down ? dnI[x] : upI[x]) * s), fj = (float)(p.j0 + (p.down ? dnJ[x] : upJ[x]) * s);
+		for (int a = 0; a < 3; a++) P[x][a] = (zf[a] + fi * zf[4 + a]) + fj * zf[8 + a], D[x][a] = (zf[12 + a] + fi * zf[16 + a]) + fj * zf[20 + a];
+	}
+	for (int c = 0; c < 4; c++) for (int a = 0; a < 3; a++)
+	{
+		float mn = 1e30f, mx = -1e30f;
+		for (int q = 0; q < 3; q++)
+		{
+			const int k = corners[p.down][c][q];
+			const float v0 = P[k][a] + hl[c] * D[k][a], v1 = P[k][a] + hh[c] * D[k][a];
+			mn = std::min( mn, std::min( v0, v1 ) ), mx = std::max( mx, std::max( v0, v1 ) );
+		}
+		lo[c][a] = mn - eps, hi[c][a] = mx + eps;
+	}
+}
+// MIPFAST (the library kernel's lookup without ranges): the A2 rect of the child's uv lattice, the finest mip level whose
+// cells are at least that wide, 2 x 2 entries wrapped by masks
+static void MipFast( const BVH_Displaced& d, const float u0, const float u1, const float v0, const float v1, float& hl, float& hh )
+{
+	const float W = (float)d.MapWidth(), H = (float)d.MapHeight();
+	const int x0 = (int)floorf( u0 * W - 0.515625f ), x1 = (int)floorf( u1 * W - 0.484375f ) + 1;
+	const int y0 = (int)floorf( v0 * H - 0.515625f ), y1 = (int)floorf( v1 * H - 0.484375f ) + 1;
+	const int s = std::max( x1 - x0, y1 - y0 );
+	uint32_t L = 0;
+	while ((1 << L) < s) L++;
+	L = std::min( L, d.MipLevels() - 1 );
+	auto shift = [&]( const int x ) { return (uint32_t)(x >= 0 ? x >> L : ~((~x) >> L)); };
+	const uint32_t xa = shift( x0 ), ya = shift( y0 ), wm = d.MipWidth( L ) - 1, hm = d.MipHeight( L ) - 1, w = wm + 1;
+	const uint32_t at[4] = { (xa & wm) + (ya & hm) * w, ((xa + 1) & wm) + (ya & hm) * w, (xa & wm) + ((ya + 1) & hm) * w, ((xa + 1) & wm) + ((ya + 1) & hm) * w };
+	float lo = 1e30f, hi = -1e30f;
+	for (int k = 0; k < 4; k++)
+		if (L == 0) lo = std::min( lo, d.GetHeightMap()[at[k]] ), hi = std::max( hi, d.GetHeightMap()[at[k]] );
+		else lo = std::min( lo, d.GetHeightMap()[d.MipOffset( L ) + 2 * at[k]] ), hi = std::max( hi, d.GetHeightMap()[d.MipOffset( L ) + 2 * at[k] + 1] );
+	hl = d.displacementSettings.heightOffset + d.displacementSettings.heightScale * lo, hh = d.displacementSettings.heightOffset + d.displacementSettings.heightScale * hi;
+	if (hl > hh) std::swap( hl, hh );
+}
+static void TestGPU( const char* name, const Mesh& m, const std::vector<float>& map, const uint32_t w, const uint32_t h, const float scale, const uint32_t level )
+{
+	printf( "GPU data: %s\n", name );
+	BVH_Displaced d, u, plain;
+	d.displacementSettings.level = level, d.displacementSettings.heightScale = scale, d.displacementSettings.bakeLimit = 1e30f;
+	u.displacementSettings = d.displacementSettings, u.displacementSettings.bakeLimit = 0;
+	plain.displacementSettings = d.displacementSettings;
+	const uint32_t triCount = (uint32_t)(m.idx.size() / 3);
+	for (BVH_Displaced* x : { &d, &u, &plain }) x->Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), triCount, map.data(), w, h );
+	const uint64_t before = d.Bytes();
+	const std::vector<uint8_t> cpuNodes( (const uint8_t*)d.GetNodes(), (const uint8_t*)(d.GetNodes() + d.NodeCount()) );
+	Check( d.GetGPUFaces() == 0 && d.GPUOptions()[0] == 0 && d.GPUSubCount() == 0 && d.GPURangeBytes() == 0, "no GPU data before BuildGPU" );
+	d.BuildGPU(), u.BuildGPU();
+	const uint32_t L = d.Level(), n = 1u << L;
+	const uint64_t heap = ((1ull << (2 * L + 2)) - 1) / 3, inner = ((1ull << (2 * L)) - 1) / 3;
+	// sub-triangles: the root, the child rule, the micro-triangles at level L
+	bool subs = d.GPUSubCount() == heap && d.GetGPUSubs()[0] == 0;
+	for (uint64_t k = 0; subs && k < inner; k++)
+	{
+		const ZeroSub p = UnpackSub( d.GetGPUSubs()[k], n );
+		const uint32_t hs = p.S / 2, a = p.i0, b = p.j0;
+		const ZeroSub e[4] = { !p.down ? ZeroSub{ 0, a, b, hs } : ZeroSub{ 1, a + hs, b, hs }, !p.down ? ZeroSub{ 0, a + hs, b, hs } : ZeroSub{ 1, a, b + hs, hs },
+			!p.down ? ZeroSub{ 0, a, b + hs, hs } : ZeroSub{ 1, a + hs, b + hs, hs }, !p.down ? ZeroSub{ 1, a, b, hs } : ZeroSub{ 0, a + hs, b + hs, hs } };
+		for (uint32_t c = 0; c < 4; c++)
+		{
+			const ZeroSub q = UnpackSub( d.GetGPUSubs()[4 * k + 1 + c], n );
+			subs &= q.down == e[c].down && q.i0 == e[c].i0 && q.j0 == e[c].j0 && q.S == e[c].S;
+		}
+	}
+	for (uint64_t k = inner; subs && k < heap; k++) subs = (d.GetGPUSubs()[k] >> 27) == L;
+	Check( subs, "sub-triangles: heap order, child rule, micro-triangles at the last level" );
+	// micro-vertices and heights (baked)
+	const uint32_t V = (n + 1) * (n + 2) / 2;
+	std::vector<bvhvec3> grid( (size_t)(n + 1) * (n + 1) );
+	std::vector<float> hgt( (size_t)(n + 1) * (n + 1) );
+	auto Load = [&]( const uint32_t f ) {
+		for (uint32_t i = 0; i < n; i++) for (uint32_t j = 0; i + j < n; j++)
+		{
+			bvhvec4 v0, v1, v2;
+			d.MicroTriangle( f, 2 * (i * n + j), v0, v1, v2 );
+			grid[i * (n + 1) + j] = v0, grid[(i + 1) * (n + 1) + j] = v1, grid[i * (n + 1) + j + 1] = v2;
+		}
+		for (uint32_t i = 0; i <= n; i++) for (uint32_t j = 0; i + j <= n; j++) hgt[i * (n + 1) + j] = d.GetMicroHeights()[(size_t)f * V + i * (2 * n + 3 - i) / 2 + j];
+	};
+	// face records, then each face's tree with both range sources
+	bool records = true, ranges = true;
+	uint64_t children = 0, uncovered[2] = { 0, 0 }, short16 = 0;
+	for (uint32_t f = 0; f < triCount; f++)
+	{
+		Load( f );
+		const float* g = (const float*)(d.GetGPUFaces() + (size_t)f * BVH_Displaced::GPU_FACE_FLOAT4), *zf = g + 8;
+		const float eps = g[3], hlo = zf[3], hhi = zf[7];
+		float hmin = 1e30f, hmax = -1e30f;
+		for (uint32_t i = 0; i <= n; i++) for (uint32_t j = 0; i + j <= n; j++)
+		{
+			const bvhvec3& p = grid[i * (n + 1) + j];
+			records &= p.x >= g[0] && p.y >= g[1] && p.z >= g[2] && p.x <= g[4] && p.y <= g[5] && p.z <= g[6];
+			hmin = std::min( hmin, hgt[i * (n + 1) + j] ), hmax = std::max( hmax, hgt[i * (n + 1) + j] );
+		}
+		records &= eps > 0 && g[7] == 0 && hlo == hmin && hhi == hmax && zf[26] == 0 && zf[27] == 0;
+		const bvhvec2 uv0 = d.GetCornerUVs()[f * 3];
+		records &= zf[0] == d.GetCornerPositions()[f * 3].x && zf[11] == uv0.x && zf[15] == uv0.y;
+		for (int src = 0; src < 2; src++) // 0: 2-byte ranges, 1: MIPFAST
+		{
+			struct Item { uint64_t m; float lo, hi; };
+			std::vector<Item> stack = { { 0, hlo, hhi } };
+			while (!stack.empty())
+			{
+				const Item it = stack.back();
+				stack.pop_back();
+				if (it.m >= inner) continue;
+				const ZeroSub p = UnpackSub( d.GetGPUSubs()[it.m], n );
+				float hl[4], hh[4], lo[4][3], hi[4][3];
+				for (int c = 0; c < 4; c++)
+				{
+					const uint64_t cm = 4 * it.m + 1 + c;
+					if (src == 0)
+					{
+						const uint8_t* q = d.GetGPURanges() + 2 * ((size_t)f * (heap - 1) + cm - 1);
+						const float step = (it.hi - it.lo) * (1.0f / 255.0f);
+						hl[c] = it.lo + (float)q[0] * step, hh[c] = it.lo + (float)q[1] * step;
+					}
+					else
+					{
+						const ZeroSub cs = UnpackSub( d.GetGPUSubs()[cm], n );
+						float u0 = 1e30f, u1 = -1e30f, v0 = 1e30f, v1 = -1e30f;
+						for (int k = 0; k < 3; k++) // the child's corners on the uv lattice (zframe)
+						{
+							const uint32_t ci = cs.i0 + (cs.down ? (k == 1 ? 0 : cs.S) : (k == 1 ? cs.S : 0)), cj = cs.j0 + (cs.down ? (k == 0 ? 0 : cs.S) : (k == 2 ? cs.S : 0));
+							const float fi = (float)ci, fj = (float)cj, uu = (zf[11] + fi * zf[19]) + fj * zf[24], vv = (zf[15] + fi * zf[23]) + fj * zf[25];
+							u0 = std::min( u0, uu ), u1 = std::max( u1, uu ), v0 = std::min( v0, vv ), v1 = std::max( v1, vv );
+						}
+						MipFast( d, u0, u1, v0, v1, hl[c], hh[c] );
+					}
+					hl[c] = std::max( hl[c], hlo ), hh[c] = std::min( hh[c], hhi );
+				}
+				ZeroBoxes( zf, eps, p, hl, hh, lo, hi );
+				for (int c = 0; c < 4; c++)
+				{
+					const ZeroSub cs = UnpackSub( d.GetGPUSubs()[4 * it.m + 1 + c], n );
+					bool in = true, held = true;
+					for (uint32_t i = cs.i0; i <= cs.i0 + cs.S; i++) for (uint32_t j = cs.j0; j <= cs.j0 + cs.S; j++)
+					{
+						if (i + j > n || !SubHolds( cs, i, j )) continue;
+						const bvhvec3& v = grid[i * (n + 1) + j];
+						in &= v.x >= lo[c][0] && v.y >= lo[c][1] && v.z >= lo[c][2] && v.x <= hi[c][0] && v.y <= hi[c][1] && v.z <= hi[c][2];
+						held &= hgt[i * (n + 1) + j] >= hl[c] && hgt[i * (n + 1) + j] <= hh[c];
+					}
+					uncovered[src] += !in, children += src == 0;
+					if (src == 0) short16 += !held, ranges &= hl[c] >= hlo && hh[c] <= hhi && hl[c] <= hh[c];
+					stack.push_back( { 4 * it.m + 1 + c, hl[c], hh[c] } );
+				}
+			}
+		}
+	}
+	Check( records, "face records: root box holds the micro-vertices, eps, frame, heights" );
+	printf( "  %llu child boxes; uncovered: ranges %llu, MIPFAST %llu; 2-byte ranges short of their heights (eps covers): %llu\n",
+		(unsigned long long)children, (unsigned long long)uncovered[0], (unsigned long long)uncovered[1], (unsigned long long)short16 );
+	Check( uncovered[0] == 0 && uncovered[1] == 0 && children == (uint64_t)triCount * (heap - 1), "every computed child box holds its micro-vertices (both sources)" );
+	Check( ranges && d.GPURangeBytes() == 2ull * triCount * (heap - 1), "2-byte ranges: within the face's range, one pair per node" );
+	// base tree: every face once; leaf slot boxes hold their faces' root boxes; inner slots hold their child's slots
+	bool base = d.GPUNodeCount() > 0;
+	std::vector<uint32_t> seen( triCount, 0 );
+	for (uint32_t k = 0; base && k < d.GPUNodeCount(); k++)
+	{
+		const BVH_Displaced::Node& nd = d.GetGPUNodes()[k];
+		for (uint32_t s = 0; s < 4; s++)
+		{
+			const uint32_t c = nd.child[s];
+			if (!c) { base &= nd.xmin[s] == 1e30f; continue; }
+			auto inside = [&]( const float* l, const float* x ) { return l[0] >= nd.xmin[s] && l[1] >= nd.ymin[s] && l[2] >= nd.zmin[s] && x[0] <= nd.xmax[s] && x[1] <= nd.ymax[s] && x[2] <= nd.zmax[s]; };
+			if (c >> 31) for (uint32_t x = c & 0x7ffffff, e = x + ((c >> 27) & 15) + 1; base && x < e; x++)
+			{
+				base &= x < triCount;
+				if (!base) break;
+				const uint32_t f = d.GetGPUFaceList()[x];
+				const float* g = (const float*)(d.GetGPUFaces() + (size_t)f * BVH_Displaced::GPU_FACE_FLOAT4);
+				base &= f < triCount && inside( g, g + 4 ), seen[f < triCount ? f : 0]++;
+			}
+			else
+			{
+				base &= c > k && c < d.GPUNodeCount();
+				if (!base) break;
+				const BVH_Displaced::Node& cn = d.GetGPUNodes()[c];
+				for (uint32_t t = 0; t < 4; t++) if (cn.child[t])
+				{
+					const float l[3] = { cn.xmin[t], cn.ymin[t], cn.zmin[t] }, x[3] = { cn.xmax[t], cn.ymax[t], cn.zmax[t] };
+					base &= inside( l, x );
+				}
+			}
+		}
+	}
+	for (uint32_t f = 0; base && f < triCount; f++) base = seen[f] == 1;
+	Check( base, "base tree: each face once, slot boxes hold faces and children" );
+	// options, memory, baked against unbaked, the CPU data untouched, freed by Build, moved
+	char expect[64];
+	snprintf( expect, sizeof( expect ), "-DDISP_TREE_L=%u ", L );
+	const std::string opt = d.GPUOptions(), optU = u.GPUOptions();
+	Check( opt.rfind( expect, 0 ) == 0 && opt.find( "-DDISP_TREE_STACK=" ) != std::string::npos && opt.find( "-DDISP_BAKED=" ) != std::string::npos
+		&& opt.find( "-DDISP_TREE_RANGE=1" ) != std::string::npos && optU.find( "-DDISP_BAKED" ) == std::string::npos && d.GPUStackSize() > 3 * L, "GPUOptions: level, stack, baked, ranges" );
+	const uint64_t gpuBytes = (uint64_t)d.GPUNodeCount() * sizeof( BVH_Displaced::Node ) + (uint64_t)triCount * (4 + 144) + heap * 4 + d.GPURangeBytes();
+	Check( d.Bytes() == before + gpuBytes, "Bytes() counts the GPU data" );
+	bool same = u.GPURangeBytes() == d.GPURangeBytes() && u.GPUNodeCount() == d.GPUNodeCount();
+	same = same && !memcmp( u.GetGPUFaces(), d.GetGPUFaces(), (size_t)triCount * 144 ) && !memcmp( u.GetGPURanges(), d.GetGPURanges(), d.GPURangeBytes() );
+	same = same && !memcmp( u.GetGPUNodes(), d.GetGPUNodes(), d.GPUNodeCount() * sizeof( BVH_Displaced::Node ) ) && !memcmp( u.GetGPUSubs(), d.GetGPUSubs(), heap * 4 );
+	Check( same, "baked and unbaked heights: the same GPU data, bit for bit" );
+	Check( !memcmp( cpuNodes.data(), d.GetNodes(), cpuNodes.size() ) && d.NodeCount() == plain.NodeCount() && !memcmp( d.GetFaces(), plain.GetFaces(), triCount * sizeof( BVH_Displaced::Face ) ), "the CPU data is unchanged by BuildGPU" );
+	// without ranges: the same records and tree, no ranges, MIPFAST options
+	BVH_Displaced z;
+	z.displacementSettings = d.displacementSettings;
+	z.Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), triCount, map.data(), w, h );
+	z.BuildGPU( false );
+	const std::string optZ = z.GPUOptions();
+	Check( z.GetGPURanges() == 0 && z.GPURangeBytes() == 0 && !memcmp( z.GetGPUFaces(), d.GetGPUFaces(), (size_t)triCount * 144 ) && z.GPUNodeCount() == d.GPUNodeCount()
+		&& optZ.find( "-DDISP_TREE_RANGE=0 -DDISP_TREE_MIPFAST" ) != std::string::npos && z.Bytes() == before + gpuBytes - d.GPURangeBytes(), "BuildGPU( false ): no ranges, MIPFAST options" );
+	BVH_Displaced moved( std::move( d ) );
+	Check( d.GetGPUFaces() == 0 && d.GetGPUNodes() == 0 && moved.GetGPUFaces() != 0 && std::string( moved.GPUOptions() ) == opt, "GPU data after a move" );
+	moved.Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), triCount, map.data(), w, h );
+	Check( moved.GetGPUFaces() == 0 && moved.GetGPURanges() == 0 && moved.GPUOptions()[0] == 0 && moved.Bytes() == before, "Build frees the GPU data" );
+}
+
 int main()
 {
 	const std::vector<float> map64 = Noise( 64, 4 ), map128 = Noise( 128, 5 );
@@ -605,6 +844,11 @@ int main()
 	// level 6: the degenerate faces are split into 16-cell patches
 	TestAccessors( "cube with bent normals, 64 x 64 map, level 6 (patches)", Cube(), map64, 64, 64, 1.5f, 6 );
 	TestScene( "cube with bent normals, 64 x 64 map, level 6 (patches)", Cube(), map64, 64, 1.5f, 6, false ); // tight eps: none degenerate
+	// BuildGPU: levels 1 and 2 (fewer than three levels below the root), 5, and 6 with degenerate faces split into patches
+	TestGPU( "grid 1 x 1, 64 x 64 map, level 1", Grid( 1 ), map64, 64, 64, 0.2f, 1 );
+	TestGPU( "grid 2 x 2, 128 x 128 map, level 2", Grid( 2 ), map128, 128, 128, 0.2f, 2 );
+	TestGPU( "sphere 16 x 8, 64 x 64 map, level 5", Sphere( 16, 8 ), map64, 64, 64, 0.1f, 5 );
+	TestGPU( "cube with bent normals, 64 x 64 map, level 6 (patches)", Cube(), map64, 64, 64, 1.5f, 6 );
 	// automatic level: about one texel per micro-triangle
 	{
 		BVH_Displaced d;

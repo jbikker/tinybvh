@@ -1,14 +1,15 @@
 // Displacement mapping on the GPU: minimal_displaced.cpp, with the rays traced by OpenCL. The CPU builds the
-// BVH_Displaced as before (a sphere of 3072 triangles, made from a cube, with a sci-fi panel on each face); its data
-// goes to the GPU once, and a kernel (minimal_displaced_gpu.cl, next to this file) traces a primary ray and a shadow
-// ray per pixel and shades it, every frame. The tracing itself is TinyBVH's kernels/traverse_displaced.cl. Build using:
+// BVH_Displaced as before (a sphere of 3072 triangles, made from a cube, with a sci-fi panel on each face) and its GPU
+// data (BuildGPU); that data goes to the GPU once, and a kernel (minimal_displaced_gpu.cl, next to this file) traces a
+// primary ray and a shadow ray per pixel and shades it, every frame. The tracing itself is TinyBVH's
+// kernels/traverse_displaced.cl. Build using:
 // Windows: cl /O2 /EHsc /std:c++17 /I. /I.. /I../external/OpenCL/inc minimal_displaced_gpu.cpp user32.lib gdi32.lib ../external/OpenCL/lib/OpenCL.lib
 // Linux:   g++ -O2 -std=c++17 -pthread -I. -I.. minimal_displaced_gpu.cpp -o minimal_displaced_gpu -lX11 -lOpenCL
 // Apple:   clang++ -O2 -std=c++17 -I. -I.. minimal_displaced_gpu.cpp -o minimal_displaced_gpu -framework Cocoa -framework OpenCL
 
 #define FENSTER_APP_IMPLEMENTATION // fenster opens the window and calls Init, Tick and Shutdown.
-#define SCRWIDTH 800
-#define SCRHEIGHT 600
+#define SCRWIDTH 1280
+#define SCRHEIGHT 1024
 #include "external/fenster.h" // Header-only, cross-platform graphics.
 #define TINYBVH_IMPLEMENTATION // Add this line to one source file in your project.
 #include "tiny_bvh.h"
@@ -91,7 +92,7 @@ static bool LoadData( const char* colorFile, const char* heightFile )
 
 // The GPU side: the kernel, and buffers with BVH_Displaced's data, the colour texture and the image.
 static tinyocl::Kernel* render = 0;
-static tinyocl::Buffer* gpuData[8], * gpuImage = 0;
+static tinyocl::Buffer* gpuData[9], * gpuImage = 0;
 static std::vector<bvhvec4> corners; // per corner of a base triangle: position and scale, normal, uv
 static uint32_t meta[104]; // sizes and settings, as kernels/traverse_displaced.cl reads them
 static std::vector<uint32_t> image( SCRWIDTH * SCRHEIGHT );
@@ -113,10 +114,10 @@ static void InitGPU()
 	const std::string text = source.str();
 	const char* src = text.c_str();
 	cl_program program = clCreateProgramWithSource( tinyocl::Kernel::GetContext(), 1, &src, 0, 0 );
-	// When Build stored every micro-vertex's height (displacementSettings.bakeLimit), the kernel reads those instead of
-	// filtering the map: the same floats, one load each. DISP_BAKED tells it where they start, after the map.
-	std::string options = "-cl-fp32-correctly-rounded-divide-sqrt";
-	if (bvh.GetMicroHeights()) options += " -DDISP_BAKED=" + std::to_string( bvh.MapFloats() ) + "u";
+	// GPUOptions() tells the kernel the data's sizes and variant: the levels of the per-triangle trees, its stack size,
+	// where the baked heights start (when Build stored every micro-vertex's height, displacementSettings.bakeLimit) and
+	// where the height ranges of the tree nodes come from (BuildGPU( true ): 2 bytes per node, the default).
+	const std::string options = std::string( "-cl-fp32-correctly-rounded-divide-sqrt " ) + bvh.GPUOptions();
 	if (clBuildProgram( program, 0, 0, options.c_str(), 0, 0 ) != CL_SUCCESS) // on an error, print the log and stop
 	{
 		static char log[16384];
@@ -125,31 +126,34 @@ static void InitGPU()
 		exit( 1 );
 	}
 	render = new tinyocl::Kernel( program, (char*)"render" );
-	// BVH_Displaced's data, read-only on the GPU: the 4-wide tree over the prisms (one per base triangle) and the
-	// patches its leaves hold, the per-triangle prism data and the five half-spaces that hold each prism, the corners
-	// (three per triangle: position and the length of its displacement direction, normal, texture coordinates), the
-	// height map with its min-max mipmap (and the baked heights), and the sizes and settings.
+	// BVH_Displaced's GPU data, read-only on the GPU: the 4-wide tree over the base triangles and the triangle list its
+	// leaves index, per triangle the box and frame its tree's boxes are computed from, the tree's sub-triangles (the
+	// same for every triangle) and the nodes' 2-byte height ranges, the corners (three per triangle: position and the
+	// length of its displacement direction, normal, texture coordinates), the height map with its min-max mipmap (and
+	// the baked heights), and the sizes and settings.
 	const bvhvec3* p = bvh.GetCornerPositions(), * n = bvh.GetCornerNormals();
 	const bvhvec2* uv = bvh.GetCornerUVs();
 	for (uint32_t c = 0; c < bvh.triCount * 3; c++)
 		corners.push_back( bvhvec4( p[c], bvh.GetCornerScales()[c] ) ), corners.push_back( bvhvec4( n[c], 0 ) ),
 		corners.push_back( bvhvec4( uv[c].x, uv[c].y, 0, 0 ) );
 	const unsigned ro = tinyocl::Buffer::READONLY | tinyocl::Buffer::DEVICEONLY; // copied to the GPU here, once
-	gpuData[0] = new tinyocl::Buffer( bvh.NodeCount() * (unsigned)sizeof( BVH_Displaced::Node ), (void*)bvh.GetNodes(), ro );
-	gpuData[1] = new tinyocl::Buffer( bvh.PatchCount() * (unsigned)sizeof( BVH_Displaced::Patch ), (void*)bvh.GetPatches(), ro );
+	static uint32_t noRanges = 0; // a stand-in buffer when BuildGPU( false ) made no ranges (the kernel then reads none)
+	gpuData[0] = new tinyocl::Buffer( bvh.GPUNodeCount() * (unsigned)sizeof( BVH_Displaced::Node ), (void*)bvh.GetGPUNodes(), ro );
+	gpuData[1] = new tinyocl::Buffer( bvh.triCount * 4, (void*)bvh.GetGPUFaceList(), ro );
 	gpuData[2] = new tinyocl::Buffer( (unsigned)(corners.size() * sizeof( bvhvec4 )), corners.data(), ro );
-	gpuData[3] = new tinyocl::Buffer( bvh.triCount * (unsigned)sizeof( BVH_Displaced::Face ), (void*)bvh.GetFaces(), ro );
-	gpuData[4] = new tinyocl::Buffer( bvh.triCount * (unsigned)sizeof( BVH_Displaced::Hull ), (void*)bvh.GetHulls(), ro );
+	gpuData[3] = new tinyocl::Buffer( bvh.triCount * BVH_Displaced::GPU_FACE_FLOAT4 * (unsigned)sizeof( bvhvec4 ), (void*)bvh.GetGPUFaces(), ro );
+	gpuData[4] = new tinyocl::Buffer( (unsigned)bvh.GPUSubCount() * 4, (void*)bvh.GetGPUSubs(), ro );
+	gpuData[5] = bvh.GetGPURanges() ? new tinyocl::Buffer( (unsigned)bvh.GPURangeBytes(), (void*)bvh.GetGPURanges(), ro ) : new tinyocl::Buffer( 4, &noRanges, ro );
 	std::vector<float> mapData( bvh.GetHeightMap(), bvh.GetHeightMap() + bvh.MapFloats() ); // the map, then the baked heights
 	if (bvh.GetMicroHeights()) mapData.insert( mapData.end(), bvh.GetMicroHeights(), bvh.GetMicroHeights() + (size_t)bvh.triCount * bvh.MicroHeightsPerFace() );
-	gpuData[5] = new tinyocl::Buffer( (unsigned)(mapData.size() * 4), mapData.data(), ro );
+	gpuData[6] = new tinyocl::Buffer( (unsigned)(mapData.size() * 4), mapData.data(), ro );
 	const BVH_Displaced::DisplacementSettings& ds = bvh.displacementSettings;
 	meta[0] = bvh.MapWidth(), meta[1] = bvh.MapHeight(), meta[2] = bvh.MipLevels(), meta[3] = 1u << bvh.Level();
 	memcpy( meta + 4, &ds.heightScale, 4 ), memcpy( meta + 5, &ds.heightOffset, 4 ), memcpy( meta + 6, &ds.creaseCos, 4 );
 	meta[7] = ds.skipping ? 1 : 0;
 	for (uint32_t L = 0; L < bvh.MipLevels(); L++) meta[8 + L] = bvh.MipOffset( L ), meta[40 + L] = bvh.MipWidth( L ), meta[72 + L] = bvh.MipHeight( L );
-	gpuData[6] = new tinyocl::Buffer( sizeof( meta ), meta, ro );
-	gpuData[7] = new tinyocl::Buffer( (unsigned)texels.size() * 4, texels.data(), ro );
+	gpuData[7] = new tinyocl::Buffer( sizeof( meta ), meta, ro );
+	gpuData[8] = new tinyocl::Buffer( (unsigned)texels.size() * 4, texels.data(), ro );
 	gpuImage = new tinyocl::Buffer( SCRWIDTH * SCRHEIGHT * 4, image.data() );
 }
 
@@ -164,6 +168,7 @@ void Init()
 	bvh.displacementSettings.heightScale = 0.03f; // the sphere has radius 1
 	bvh.Build( positions.data(), normals.data(), uvs.data(), (uint32_t)positions.size(), indices.data(),
 		(uint32_t)indices.size() / 3, heights.data(), mapWidth, mapHeight );
+	bvh.BuildGPU(); // the data the GPU kernel reads: a 2-byte height range per tree node (BuildGPU( false ): none, slower)
 	printf( "%u triangles, %u degenerate, level %u, %.1f MB\n", bvh.triCount, bvh.DegenerateCount(), bvh.Level(),
 		bvh.Bytes() / 1e6 );
 	// The camera, as in minimal_displaced.cpp: the screen corners, one unit in front of the eye.
@@ -187,7 +192,7 @@ void Tick( float deltaTime, fenster&, uint32_t* buf ) // deltaTime: seconds sinc
 	const bvhvec3 toLight = Turn( tinybvh_normalize( up - side - view ), c, s ); // from the upper left
 	// One GPU thread per pixel. The kernel gets the data, the texture size, the camera and the light.
 	const Size texSize = { (uint32_t)textureWidth, (uint32_t)textureHeight };
-	render->SetArguments( gpuData[0], gpuData[1], gpuData[2], gpuData[3], gpuData[4], gpuData[5], gpuData[6], gpuData[7], gpuImage,
+	render->SetArguments( gpuData[0], gpuData[1], gpuData[2], gpuData[3], gpuData[4], gpuData[5], gpuData[6], gpuData[7], gpuData[8], gpuImage,
 		texSize, bvhvec4( eye, 0 ), bvhvec4( topLeft, 0 ), bvhvec4( topRight, 0 ), bvhvec4( bottomLeft, 0 ),
 		bvhvec4( toLight, 0 ), bvhvec2( c, s ) );
 	render->Run2D( tinyocl::oclint2( SCRWIDTH, SCRHEIGHT ) );
