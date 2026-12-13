@@ -48,6 +48,32 @@ static std::vector<bvhvec4> Strands( const uint32_t count )
 	return c;
 }
 
+// 64-byte GPU instance record, matching 'struct Instance' in kernels/tlasblas.cl (tom-037): rows 0-2 of
+// BLASInstance::invTransform (affine: the fourth row must be 0, 0, 0, w), BLAS index, mask, instance index. One record per TLAS leaf slot, in leaf
+// order, so the kernel reads no index array and touches a third of the 192 bytes of a BLASInstance.
+struct GPUInstance
+{
+	bvhvec4 inv[3];
+	uint32_t blasIdx, mask, instIdx, dummy;
+};
+static_assert(sizeof( GPUInstance ) == 64, "GPUInstance must be 64 bytes." );
+
+// PackInstances: writes tlas.bvh.idxCount records to 'out'.
+static void PackInstances( const BVH_GPU& tlas, const BLASInstance* inst, GPUInstance* out )
+{
+	for (uint32_t k = 0; k < (uint32_t)tlas.bvh.idxCount; k++)
+	{
+		const uint32_t i = tlas.bvh.primIdx[k];
+		const BLASInstance& b = inst[i];
+		GPUInstance& r = out[k];
+		// the CPU divides by the fourth row's w, which BLASInstance::InvertTransform leaves at 1 plus rounding: fold it in
+		const float w = b.invTransform[15];
+		for (int row = 0; row < 3; row++) r.inv[row] = bvhvec4( b.invTransform[row * 4], b.invTransform[row * 4 + 1],
+			b.invTransform[row * 4 + 2], b.invTransform[row * 4 + 3] ) * (1 / w);
+		r.blasIdx = (uint32_t)b.blasIdx, r.mask = b.mask, r.instIdx = i, r.dummy = 0;
+	}
+}
+
 static Buffer* Upload( const void* data, const size_t bytes )
 {
 	Buffer* b = new Buffer( (uint32_t)bytes, (void*)data );
@@ -232,8 +258,10 @@ int main()
 		std::vector<bvhvec4> table( (pieces + 1) / 2 );
 		memcpy( table.data(), h.GetPieceTable(), (size_t)pieces * 8 );
 		bvhvec4 zero[8] = {};
-		Buffer* tlasNodes = Upload( tlas.bvhNode, (size_t)tlas.usedNodes * 64 ), * tlasIdx = Upload( tlas.bvh.primIdx, (size_t)tlas.bvh.idxCount * 4 );
-		Buffer* instBuf = Upload( inst, sizeof( inst ) ), * descBuf = Upload( &desc, sizeof( desc ) ), * dummy = Upload( zero, sizeof( zero ) );
+		std::vector<GPUInstance> gpuInst( tlas.bvh.idxCount );
+		PackInstances( tlas, inst, gpuInst.data() );
+		Buffer* tlasNodes = Upload( tlas.bvhNode, (size_t)tlas.usedNodes * 64 );
+		Buffer* instBuf = Upload( gpuInst.data(), gpuInst.size() * sizeof( GPUInstance ) ), * descBuf = Upload( &desc, sizeof( desc ) ), * dummy = Upload( zero, sizeof( zero ) );
 		Buffer* hrNodes = Upload( h.GetNodes(), (size_t)h.usedNodes * sizeof( BVH_Hair::Node ) );
 		Buffer* hrPieces = s ? dummy : Upload( h.GetPieces(), (size_t)pieces * sizeof( BVH_Hair::Capsule ) );
 		Buffer* hrTable = Upload( table.data(), table.size() * 16 ), * hrCurves = Upload( h.GetCurves(), (size_t)N * 64 );
@@ -255,7 +283,7 @@ int main()
 			cpuTlas.Intersect( ref[i] );
 		}
 		Buffer* trBuf = Upload( tr.data(), tr.size() * 16 ), * thBuf = new Buffer( M * 16, th.data() );
-		kernel.SetArguments( tlasNodes, tlasIdx, instBuf, descBuf, dummy, dummy, dummy, dummy, dummy, dummy, hrNodes, hrPieces, hrTable, hrCurves, trBuf, thBuf, M );
+		kernel.SetArguments( tlasNodes, instBuf, descBuf, dummy, dummy, dummy, dummy, dummy, dummy, hrNodes, hrPieces, hrTable, hrCurves, trBuf, thBuf, M );
 		kernel.Run( M, 64 ), thBuf->CopyFromDevice();
 		uint32_t hits = 0, missDiff = 0, instDiff = 0, pieceDiff = 0, tDiff = 0;
 		for (uint32_t i = 0; i < M; i++)
@@ -274,7 +302,7 @@ int main()
 		char what[80];
 		snprintf( what, sizeof( what ), "tlasblas.cl BLAS_HAIR %s vs the CPU TLAS", s ? "compact" : "explicit" );
 		Check( hits > M / 8 && missDiff * 200 <= M && instDiff * 200 <= hits && pieceDiff * 50 <= hits && tDiff * 50 <= hits, what );
-		delete tlasNodes, delete tlasIdx, delete instBuf, delete descBuf, delete hrNodes, delete hrTable, delete hrCurves, delete trBuf, delete thBuf;
+		delete tlasNodes, delete instBuf, delete descBuf, delete hrNodes, delete hrTable, delete hrCurves, delete trBuf, delete thBuf;
 		if (!s) delete hrPieces;
 		delete dummy;
 	}

@@ -43,6 +43,32 @@ using namespace tinyocl;
 //
 // ============================================================================
 
+// 64-byte GPU instance record, matching 'struct Instance' in kernels/tlasblas.cl (tom-037): rows 0-2 of
+// BLASInstance::invTransform (affine: the fourth row must be 0, 0, 0, w), BLAS index, mask, instance index. One record per TLAS leaf slot, in leaf
+// order, so the kernel reads no index array and touches a third of the 192 bytes of a BLASInstance.
+struct GPUInstance
+{
+	bvhvec4 inv[3];
+	uint32_t blasIdx, mask, instIdx, dummy;
+};
+static_assert(sizeof( GPUInstance ) == 64, "GPUInstance must be 64 bytes." );
+
+// PackInstances: writes tlas.bvh.idxCount records to 'out'.
+static void PackInstances( const BVH_GPU& tlas, const BLASInstance* inst, GPUInstance* out )
+{
+	for (uint32_t k = 0; k < (uint32_t)tlas.bvh.idxCount; k++)
+	{
+		const uint32_t i = tlas.bvh.primIdx[k];
+		const BLASInstance& b = inst[i];
+		GPUInstance& r = out[k];
+		// the CPU divides by the fourth row's w, which BLASInstance::InvertTransform leaves at 1 plus rounding: fold it in
+		const float w = b.invTransform[15];
+		for (int row = 0; row < 3; row++) r.inv[row] = bvhvec4( b.invTransform[row * 4], b.invTransform[row * 4 + 1],
+			b.invTransform[row * 4 + 2], b.invTransform[row * 4 + 3] ) * (1 / w);
+		r.blasIdx = (uint32_t)b.blasIdx, r.mask = b.mask, r.instIdx = i, r.dummy = 0;
+	}
+}
+
 class GPUTLAS
 {
 public:
@@ -60,13 +86,13 @@ public:
 	// voxelPools: the kernel was compiled with BLAS_VOXELSET 1 and takes two more pools
 	void SetArgs( Kernel& kernel, bool voxelPools, Buffer* rays, Buffer* out, uint32_t rayCount )
 	{
-		if (voxelPools) kernel.SetArguments( tlasNodeBuf, tlasIdxBuf, instBuf, descBuf, alNodeBuf, alTriBuf,
+		if (voxelPools) kernel.SetArguments( tlasNodeBuf, instBuf, descBuf, alNodeBuf, alTriBuf,
 			cwNodeBuf, cwTriBuf, amd4Buf, amd8Buf, vxGridBuf, vxBrickBuf, rays, out, rayCount );
-		else kernel.SetArguments( tlasNodeBuf, tlasIdxBuf, instBuf, descBuf, alNodeBuf, alTriBuf,
+		else kernel.SetArguments( tlasNodeBuf, instBuf, descBuf, alNodeBuf, alTriBuf,
 			cwNodeBuf, cwTriBuf, amd4Buf, amd8Buf, rays, out, rayCount );
 	}
 	void Clear();
-	Buffer* tlasNodeBuf = 0, * tlasIdxBuf = 0, * instBuf = 0, * descBuf = 0;
+	Buffer* tlasNodeBuf = 0, * instBuf = 0, * descBuf = 0;
 	Buffer* alNodeBuf = 0, * alTriBuf = 0, * cwNodeBuf = 0, * cwTriBuf = 0, * amd4Buf = 0, * amd8Buf = 0;
 	Buffer* vxGridBuf = 0, * vxBrickBuf = 0;
 	uint64_t voxelBytes = 0;
@@ -121,7 +147,7 @@ Buffer* GPUTLAS::MakePoolBuffer( Pool& pool )
 	return MakeBuffer( pool.data, pool.blocks * 16 );
 }
 
-bool GPUTLAS::Build( BVH_GPU& tlas, BLASInstance* inst, uint32_t instCount, BVHBase** blasList, uint32_t blasCount )
+bool GPUTLAS::Build( BVH_GPU& tlas, BLASInstance* inst, uint32_t /* instCount: one record per TLAS leaf slot instead */, BVHBase** blasList, uint32_t blasCount )
 {
 	static_assert(sizeof( BLASInstance ) == 192, "BLASInstance must be 192 bytes." );
 	static_assert(sizeof( BLASDesc ) == 32, "BLASDesc must be 32 bytes." );
@@ -166,8 +192,9 @@ bool GPUTLAS::Build( BVH_GPU& tlas, BLASInstance* inst, uint32_t instCount, BVHB
 		}
 	}
 	tlasNodeBuf = MakeBuffer( tlas.bvhNode, (uint32_t)tlas.usedNodes * 64 );
-	tlasIdxBuf = MakeBuffer( tlas.bvh.primIdx, (uint32_t)tlas.bvh.idxCount * 4 );
-	instBuf = MakeBuffer( inst, instCount * (uint32_t)sizeof( BLASInstance ) );
+	std::vector<GPUInstance> gpuInst( tlas.bvh.idxCount );
+	PackInstances( tlas, inst, gpuInst.data() );
+	instBuf = new Buffer( (uint32_t)(gpuInst.size() * sizeof( GPUInstance )), gpuInst.data(), Buffer::DEVICEONLY ); // copied at creation
 	descBuf = MakeBuffer( desc, blasCount * (uint32_t)sizeof( BLASDesc ) );
 	alNodeBuf = MakePoolBuffer( alNodes ), alTriBuf = MakePoolBuffer( alTris );
 	cwNodeBuf = MakePoolBuffer( cwNodes ), cwTriBuf = MakePoolBuffer( cwTris );
@@ -179,10 +206,10 @@ bool GPUTLAS::Build( BVH_GPU& tlas, BLASInstance* inst, uint32_t instCount, BVHB
 
 void GPUTLAS::Clear()
 {
-	delete tlasNodeBuf, delete tlasIdxBuf, delete instBuf, delete descBuf;
+	delete tlasNodeBuf, delete instBuf, delete descBuf;
 	delete alNodeBuf, delete alTriBuf, delete cwNodeBuf, delete cwTriBuf, delete amd4Buf, delete amd8Buf;
 	delete vxGridBuf, delete vxBrickBuf;
-	tlasNodeBuf = tlasIdxBuf = instBuf = descBuf = 0;
+	tlasNodeBuf = instBuf = descBuf = 0;
 	alNodeBuf = alTriBuf = cwNodeBuf = cwTriBuf = amd4Buf = amd8Buf = vxGridBuf = vxBrickBuf = 0;
 	alNodes.Free(), alTris.Free(), cwNodes.Free(), cwTris.Free(), amd4.Free(), amd8.Free();
 	vxGrids.Free(), vxBricks.Free();

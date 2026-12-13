@@ -32,6 +32,10 @@
 // The reciprocal of the ray direction is computed in the kernel, so the host
 // does not have to supply it.
 //
+// Arguments: TLAS nodes (BVH_GPU), instance records (struct Instance, 64 bytes,
+// one per TLAS leaf slot in leaf order), BLAS descriptors, the BLAS pools, rays.
+// Since tom-037 the kernels take no TLAS index array and no BLASInstance array.
+//
 // ============================================================================
 
 // ----------------------------------------------------------------------------
@@ -129,12 +133,14 @@ struct BVHNode
 
 struct Instance
 {
-	// Matches tinybvh::BLASInstance; 192 bytes.
-	float transform[16];
-	float invTransform[16];
-	float4 aabbMin; // w: uint blasIdx
-	float4 aabbMax; // w: uint mask
-	uint dummy[8]; // padding to 192 bytes
+	// GPU instance record, 64 bytes (tom-037). The host writes one per TLAS leaf
+	// slot, in leaf order (record k is instance tlas.bvh.primIdx[k]), from
+	// tinybvh::BLASInstance: rows 0-2 of its invTransform divided by element 15
+	// (the fourth row must be 0, 0, 0, w; the CPU TLAS divides by w as well),
+	// plus the BLAS index, the mask and the instance index reported in hit.w.
+	// A third of BLASInstance's 192 bytes: large instance counts stay in cache.
+	float4 inv0, inv1, inv2; // rows 0-2 of BLASInstance::invTransform
+	uint blasIdx, mask, instIdx, dummy;
 };
 
 struct BLASDesc
@@ -153,25 +159,18 @@ struct BLASDesc
 // Helpers.
 // ----------------------------------------------------------------------------
 
-// TransformPoint - apply a 4x4 matrix transform to a 3D position. The matrix
-// is explicitly in global memory, so this compiles without the generic address
-// space, i.e. on OpenCL 1.2.
-float3 TransformPoint( const float3 v, const global float* T )
+// TransformPoint - apply an affine 3x4 transform (rows m0, m1, m2) to a 3D position.
+float3 TransformPoint( const float3 v, const float4 m0, const float4 m1, const float4 m2 )
 {
-	const float3 res = (float3)(
-		T[0] * v.x + T[1] * v.y + T[2] * v.z + T[3],
-		T[4] * v.x + T[5] * v.y + T[6] * v.z + T[7],
-		T[8] * v.x + T[9] * v.y + T[10] * v.z + T[11]
-	);
-	const float w = T[12] * v.x + T[13] * v.y + T[14] * v.z + T[15];
-	if (w == 1.0f) return res; else return res * (1.0f / w);
+	return (float3)( m0.x * v.x + m0.y * v.y + m0.z * v.z + m0.w,
+		m1.x * v.x + m1.y * v.y + m1.z * v.z + m1.w, m2.x * v.x + m2.y * v.y + m2.z * v.z + m2.w );
 }
 
-// TransformVector - apply a 4x4 matrix transform to a 3D vector.
-float3 TransformVector( const float3 v, const global float* T )
+// TransformVector - apply an affine 3x4 transform (rows m0, m1, m2) to a 3D vector.
+float3 TransformVector( const float3 v, const float4 m0, const float4 m1, const float4 m2 )
 {
-	return (float3)( T[0] * v.x + T[1] * v.y + T[2] * v.z, T[4] * v.x +
-		T[5] * v.y + T[6] * v.z, T[8] * v.x + T[9] * v.y + T[10] * v.z );
+	return (float3)( m0.x * v.x + m0.y * v.y + m0.z * v.z,
+		m1.x * v.x + m1.y * v.y + m1.z * v.z, m2.x * v.x + m2.y * v.y + m2.z * v.z );
 }
 #if BLAS_AILALAINE
 // ============================================================================
@@ -1628,7 +1627,7 @@ bool IsOccludedBLAS( const global struct BLASDesc* desc, BLAS_POOL_PARAMS,
 // construction - it is rebuilt whenever an instance moves - and traversal.
 
 float4 traverse_tlas(
-	const global struct BVHNode* tlasNodes, const global uint* tlasIdx,
+	const global struct BVHNode* tlasNodes,
 	const global struct Instance* instances, const global struct BLASDesc* blasDesc,
 	BLAS_POOL_PARAMS, const float3 O, const float3 D, const float3 rD,
 	const uint rayMask, const float tmax BLAS_STACK_PARAM )
@@ -1648,12 +1647,14 @@ float4 traverse_tlas(
 			uint firstInst = nodeIdx & 0xffffff;
 			for (uint i = 0; i < instCount; i++)
 			{
-				const uint instIdx = tlasIdx[firstInst + i];
-				const global struct Instance* inst = instances + instIdx;
-				if (!(rayMask & as_uint( inst->aabbMax.w ))) continue;
-				const global struct BLASDesc* desc = blasDesc + as_uint( inst->aabbMin.w );
-				const float3 Oblas = TransformPoint( O, inst->invTransform );
-				const float3 Dblas = TransformVector( D, inst->invTransform );
+				const global struct Instance* inst = instances + firstInst + i;
+				const uint4 meta = vload4( 3, (const global uint*)inst ); // blasIdx, mask, instIdx in one load
+				if (!(rayMask & meta.y)) continue;
+				const uint instIdx = meta.z;
+				const global struct BLASDesc* desc = blasDesc + meta.x;
+				const float4 m0 = inst->inv0, m1 = inst->inv1, m2 = inst->inv2;
+				const float3 Oblas = TransformPoint( O, m0, m1, m2 );
+				const float3 Dblas = TransformVector( D, m0, m1, m2 );
 				const float3 rDblas = native_recip( Dblas );
 				const float4 blasHit = IntersectBLAS( desc, BLAS_POOL_ARGS,
 					Oblas, Dblas, rDblas, hit.x BLAS_STACK_ARG );
@@ -1693,7 +1694,7 @@ float4 traverse_tlas(
 }
 
 bool isoccluded_tlas(
-	const global struct BVHNode* tlasNodes, const global uint* tlasIdx,
+	const global struct BVHNode* tlasNodes,
 	const global struct Instance* instances, const global struct BLASDesc* blasDesc,
 	BLAS_POOL_PARAMS, const float3 O, const float3 D, const float3 rD,
 	const uint rayMask, const float tmax BLAS_STACK_PARAM )
@@ -1712,12 +1713,13 @@ bool isoccluded_tlas(
 			uint firstInst = nodeIdx & 0xffffff;
 			for (uint i = 0; i < instCount; i++)
 			{
-				const uint instIdx = tlasIdx[firstInst + i];
-				const global struct Instance* inst = instances + instIdx;
-				if (!(rayMask & as_uint( inst->aabbMax.w ))) continue;
-				const global struct BLASDesc* desc = blasDesc + as_uint( inst->aabbMin.w );
-				const float3 Oblas = TransformPoint( O, inst->invTransform );
-				const float3 Dblas = TransformVector( D, inst->invTransform );
+				const global struct Instance* inst = instances + firstInst + i;
+				const uint4 meta = vload4( 3, (const global uint*)inst ); // blasIdx, mask, instIdx in one load
+				if (!(rayMask & meta.y)) continue;
+				const global struct BLASDesc* desc = blasDesc + meta.x;
+				const float4 m0 = inst->inv0, m1 = inst->inv1, m2 = inst->inv2;
+				const float3 Oblas = TransformPoint( O, m0, m1, m2 );
+				const float3 Dblas = TransformVector( D, m0, m1, m2 );
 				const float3 rDblas = native_recip( Dblas );
 				if (IsOccludedBLAS( desc, BLAS_POOL_ARGS,
 					Oblas, Dblas, rDblas, tmax BLAS_STACK_ARG )) return true;
@@ -1761,7 +1763,7 @@ bool isoccluded_tlas(
 __attribute__(( reqd_work_group_size( HW_BVH_WORKGROUP_SIZE, 1, 1 ) ))
 #endif
 void kernel batch_nearest_tlas(
-	const global struct BVHNode* tlasNodes, const global uint* tlasIdx,
+	const global struct BVHNode* tlasNodes,
 	const global struct Instance* instances, const global struct BLASDesc* blasDesc,
 	BLAS_POOL_PARAMS, global struct Ray* rayData, const uint rayCount )
 {
@@ -1774,7 +1776,7 @@ void kernel batch_nearest_tlas(
 #endif
 	const float4 O4 = rayData[threadId].O, D4 = rayData[threadId].D;
 	const float3 rD = native_recip( D4.xyz );
-	const float4 hit = traverse_tlas( tlasNodes, tlasIdx, instances, blasDesc,
+	const float4 hit = traverse_tlas( tlasNodes, instances, blasDesc,
 		BLAS_POOL_ARGS, O4.xyz, D4.xyz, rD, as_uint( O4.w ),
 		rayData[threadId].hit.x BLAS_STACK_ARG );
 	rayData[threadId].hit = hit;
@@ -1784,7 +1786,7 @@ void kernel batch_nearest_tlas(
 __attribute__(( reqd_work_group_size( HW_BVH_WORKGROUP_SIZE, 1, 1 ) ))
 #endif
 void kernel batch_any_tlas(
-	const global struct BVHNode* tlasNodes, const global uint* tlasIdx,
+	const global struct BVHNode* tlasNodes,
 	const global struct Instance* instances, const global struct BLASDesc* blasDesc,
 	BLAS_POOL_PARAMS, global struct Ray* rayData, const uint rayCount )
 {
@@ -1798,7 +1800,7 @@ void kernel batch_any_tlas(
 	const float4 O4 = rayData[threadId].O, D4 = rayData[threadId].D;
 	const float3 rD = native_recip( D4.xyz );
 	float4 hit = (float4)(0, 0, 0, 0);
-	if (isoccluded_tlas( tlasNodes, tlasIdx, instances, blasDesc,
+	if (isoccluded_tlas( tlasNodes, instances, blasDesc,
 		BLAS_POOL_ARGS, O4.xyz, D4.xyz, rD, as_uint( O4.w ),
 		rayData[threadId].hit.x BLAS_STACK_ARG )) hit.w = as_float( 1u );
 	rayData[threadId].hit = hit;
@@ -1810,7 +1812,7 @@ void kernel batch_any_tlas(
 __attribute__(( reqd_work_group_size( HW_BVH_WORKGROUP_SIZE, 1, 1 ) ))
 #endif
 void kernel batch_nearest_tlas_packed(
-	const global struct BVHNode* tlasNodes, const global uint* tlasIdx,
+	const global struct BVHNode* tlasNodes,
 	const global struct Instance* instances, const global struct BLASDesc* blasDesc,
 	BLAS_POOL_PARAMS, const global float4* rays, global float4* hits, const uint rayCount )
 {
@@ -1823,7 +1825,7 @@ void kernel batch_nearest_tlas_packed(
 #endif
 	const float4 O4 = rays[threadId * 2], D4 = rays[threadId * 2 + 1];
 	const float3 rD = native_recip( D4.xyz );
-	hits[threadId] = traverse_tlas( tlasNodes, tlasIdx, instances, blasDesc,
+	hits[threadId] = traverse_tlas( tlasNodes, instances, blasDesc,
 		BLAS_POOL_ARGS, O4.xyz, D4.xyz, rD, as_uint( D4.w ), O4.w BLAS_STACK_ARG );
 }
 
@@ -1831,7 +1833,7 @@ void kernel batch_nearest_tlas_packed(
 __attribute__(( reqd_work_group_size( HW_BVH_WORKGROUP_SIZE, 1, 1 ) ))
 #endif
 void kernel batch_any_tlas_packed(
-	const global struct BVHNode* tlasNodes, const global uint* tlasIdx,
+	const global struct BVHNode* tlasNodes,
 	const global struct Instance* instances, const global struct BLASDesc* blasDesc,
 	BLAS_POOL_PARAMS, const global float4* rays, global uint* occluded, const uint rayCount )
 {
@@ -1844,6 +1846,6 @@ void kernel batch_any_tlas_packed(
 #endif
 	const float4 O4 = rays[threadId * 2], D4 = rays[threadId * 2 + 1];
 	const float3 rD = native_recip( D4.xyz );
-	occluded[threadId] = isoccluded_tlas( tlasNodes, tlasIdx, instances, blasDesc,
+	occluded[threadId] = isoccluded_tlas( tlasNodes, instances, blasDesc,
 		BLAS_POOL_ARGS, O4.xyz, D4.xyz, rD, as_uint( D4.w ), O4.w BLAS_STACK_ARG ) ? 1 : 0;
 }

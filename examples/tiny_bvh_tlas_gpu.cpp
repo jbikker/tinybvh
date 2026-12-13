@@ -63,6 +63,32 @@ struct GPURay
 	bvhvec4 hit;	// x: tmax in, t out. y, z: barycentrics. w: prim + inst.
 };
 
+// 64-byte GPU instance record, matching 'struct Instance' in kernels/tlasblas.cl (tom-037): rows 0-2 of
+// BLASInstance::invTransform (affine: the fourth row must be 0, 0, 0, w), BLAS index, mask, instance index. One record per TLAS leaf slot, in leaf
+// order, so the kernel reads no index array and touches a third of the 192 bytes of a BLASInstance.
+struct GPUInstance
+{
+	bvhvec4 inv[3];
+	uint32_t blasIdx, mask, instIdx, dummy;
+};
+static_assert(sizeof( GPUInstance ) == 64, "GPUInstance must be 64 bytes." );
+
+// PackInstances: writes tlas.bvh.idxCount records to 'out'.
+static void PackInstances( const BVH_GPU& tlas, const BLASInstance* inst, GPUInstance* out )
+{
+	for (uint32_t k = 0; k < (uint32_t)tlas.bvh.idxCount; k++)
+	{
+		const uint32_t i = tlas.bvh.primIdx[k];
+		const BLASInstance& b = inst[i];
+		GPUInstance& r = out[k];
+		// the CPU divides by the fourth row's w, which BLASInstance::InvertTransform leaves at 1 plus rounding: fold it in
+		const float w = b.invTransform[15];
+		for (int row = 0; row < 3; row++) r.inv[row] = bvhvec4( b.invTransform[row * 4], b.invTransform[row * 4 + 1],
+			b.invTransform[row * 4 + 2], b.invTransform[row * 4 + 3] ) * (1 / w);
+		r.blasIdx = (uint32_t)b.blasIdx, r.mask = b.mask, r.instIdx = i, r.dummy = 0;
+	}
+}
+
 class GPUTLAS
 {
 public:
@@ -101,7 +127,7 @@ public:
 	// order matches batch_nearest_tlas / batch_any_tlas.
 	void SetArgs( Kernel& kernel, Buffer* rays, uint32_t rayCount )
 	{
-		kernel.SetArguments( tlasNodeBuf, tlasIdxBuf, instBuf, descBuf,
+		kernel.SetArguments( tlasNodeBuf, instBuf, descBuf,
 			alNodeBuf, alTriBuf, cwNodeBuf, cwTriBuf, amd4Buf, amd8Buf,
 			rays, rayCount );
 	}
@@ -110,8 +136,7 @@ public:
 
 	// device buffers, in kernel argument order
 	Buffer* tlasNodeBuf = 0;
-	Buffer* tlasIdxBuf = 0;
-	Buffer* instBuf = 0;
+	Buffer* instBuf = 0;	// GPUInstance records, in TLAS leaf order
 	Buffer* descBuf = 0;
 	Buffer* alNodeBuf = 0;	// BVH_GPU node pool
 	Buffer* alTriBuf = 0;	// BVH_GPU ordered vertex pool
@@ -140,6 +165,9 @@ private:
 	BVH_GPU* tlas = 0;
 	BLASInstance* inst = 0;
 	uint32_t instCount = 0;
+	GPUInstance* gpuInst = 0;	// host copy of instBuf
+	uint32_t gpuInstCapacity = 0;
+	void PackAndUpload();
 	static Buffer* MakeBuffer( void* data, uint32_t bytes );
 	static Buffer* MakePoolBuffer( Pool& pool );
 };
@@ -251,8 +279,7 @@ bool GPUTLAS::Build( BVH_GPU& tlasIn, BLASInstance* instances, uint32_t instance
 	}
 	// create and fill the device buffers
 	tlasNodeBuf = MakeBuffer( tlas->bvhNode, (uint32_t)tlas->usedNodes * 64 );
-	tlasIdxBuf = MakeBuffer( tlas->bvh.primIdx, (uint32_t)tlas->bvh.idxCount * 4 );
-	instBuf = MakeBuffer( inst, instCount * (uint32_t)sizeof( BLASInstance ) );
+	PackAndUpload();
 	descBuf = MakeBuffer( desc, descCount * (uint32_t)sizeof( BLASDesc ) );
 	alNodeBuf = MakePoolBuffer( alNodes ), alTriBuf = MakePoolBuffer( alTris );
 	cwNodeBuf = MakePoolBuffer( cwNodes ), cwTriBuf = MakePoolBuffer( cwTris );
@@ -260,26 +287,41 @@ bool GPUTLAS::Build( BVH_GPU& tlasIn, BLASInstance* instances, uint32_t instance
 	return true;
 }
 
+// PackAndUpload: writes the GPU instance records in the leaf order of the
+// current TLAS and copies them to the device. The leaf order changes with
+// every rebuild, so SyncTLAS repacks.
+void GPUTLAS::PackAndUpload()
+{
+	const uint32_t count = (uint32_t)tlas->bvh.idxCount;
+	if (count > gpuInstCapacity)
+	{
+		delete instBuf, instBuf = 0;
+		tinybvh::free64( gpuInst );
+		gpuInst = (GPUInstance*)tinybvh::malloc64( (size_t)count * sizeof( GPUInstance ) );
+		gpuInstCapacity = count;
+	}
+	PackInstances( *tlas, inst, gpuInst );
+	if (!instBuf) instBuf = MakeBuffer( gpuInst, gpuInstCapacity * (uint32_t)sizeof( GPUInstance ) );
+	else instBuf->CopyToDevice( 0, (int)(count * sizeof( GPUInstance )) );
+}
+
 void GPUTLAS::SyncTLAS()
 {
 	// A rebuild can grow the TLAS or move its arrays, so check before copying.
 	const uint32_t nodeBytes = (uint32_t)tlas->usedNodes * 64;
-	const uint32_t idxBytes = (uint32_t)tlas->bvh.idxCount * 4;
 	if (tlasNodeBuf->hostBuffer != (unsigned*)tlas->bvhNode || tlasNodeBuf->size < nodeBytes)
 		delete tlasNodeBuf, tlasNodeBuf = MakeBuffer( tlas->bvhNode, nodeBytes );
 	else tlasNodeBuf->CopyToDevice( 0, (int)nodeBytes );
-	if (tlasIdxBuf->hostBuffer != (unsigned*)tlas->bvh.primIdx || tlasIdxBuf->size < idxBytes)
-		delete tlasIdxBuf, tlasIdxBuf = MakeBuffer( tlas->bvh.primIdx, idxBytes );
-	else tlasIdxBuf->CopyToDevice( 0, (int)idxBytes );
-	instBuf->CopyToDevice();
+	PackAndUpload();
 }
 
 void GPUTLAS::Clear()
 {
-	delete tlasNodeBuf, delete tlasIdxBuf, delete instBuf, delete descBuf;
+	delete tlasNodeBuf, delete instBuf, delete descBuf;
 	delete alNodeBuf, delete alTriBuf, delete cwNodeBuf, delete cwTriBuf;
 	delete amd4Buf, delete amd8Buf;
-	tlasNodeBuf = tlasIdxBuf = instBuf = descBuf = 0;
+	tlasNodeBuf = instBuf = descBuf = 0;
+	tinybvh::free64( gpuInst ), gpuInst = 0, gpuInstCapacity = 0;
 	alNodeBuf = alTriBuf = cwNodeBuf = cwTriBuf = amd4Buf = amd8Buf = 0;
 	alNodes.Free(), alTris.Free(), cwNodes.Free(), cwTris.Free();
 	amd4.Free(), amd8.Free();

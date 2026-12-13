@@ -258,7 +258,7 @@ static void Scene( const char* name, const Mesh& m, const float heightScale, con
 static void ScenePass( const char* name, const BVH_Displaced& bvh, GpuDisplaced& gpu, const Rays& prim, const Rays& shadow, const std::vector<bool>& oc,
 	const uint32_t occluded, const int fixedRay, const uint32_t fixedPrim )
 {
-	char what[128];
+	char what[256];
 	const std::vector<bvhvec4> g = gpu.Intersect( prim );
 	uint32_t hits = 0, flips = 0, otherPrim = 0;
 	std::vector<float> err;
