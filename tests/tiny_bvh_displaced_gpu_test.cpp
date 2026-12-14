@@ -1,8 +1,7 @@
-// BVH_Displaced on the GPU (kernels/traverse_displaced.cl, batch_displaced and batch_displaced_any, on BuildGPU's data
+// BVH_Displaced on the GPU (kernels/traverse_displaced.cl, batch_displaced and batch_displaced_any, on the zero tree's data
 // and GPUOptions()) against BVH_Displaced::Intersect / IsOccluded on the CPU: primary rays and shadow rays on three
 // scenes, a 16 x 16 grid with a 4096 x 4096 height map, a two-triangle grid (a base tree that is one leaf) and a
-// sphere; each with the 2-byte height ranges (BuildGPU( true )) and with MIPFAST (BuildGPU( false )), heights from the
-// map and (when Build baked them) from the baked table. The kernel tests the CPU's micro-triangles with the CPU's
+// sphere; each with heights from the map and (when Build baked them) from the baked table. The kernel tests the CPU's micro-triangles with the CPU's
 // floats, so the hits should be the CPU's up to ties; the limits are the error budget of board/plans/displacement-gpu.md:
 // at most 1 in 10,000 rays a hit on one side only (or occluded on one side only), and the relative error of t at most
 // 1e-5 at the 99.9th percentile (the shadow rays: 5-95% occluded, so both answers are tested). One ray of the grid is
@@ -164,7 +163,7 @@ static cl_program BuildProgram( const std::string& options )
 }
 static Buffer* Upload( const void* data, const size_t bytes )
 {
-	static const uint32_t none[4] = {}; // a stand-in for data that is not there (no ranges after BuildGPU( false ))
+	static const uint32_t none[4] = {}; // a stand-in for data that is not there
 	Buffer* b = new Buffer( (uint32_t)std::max<size_t>( bytes, 16 ), (void*)(data ? data : none) );
 	b->CopyToDevice();
 	return b;
@@ -185,7 +184,7 @@ struct GpuDisplaced
 		const BVH_Displaced::DisplacementSettings& ds = bvh.displacementSettings;
 		meta[0] = bvh.MapWidth(), meta[1] = bvh.MapHeight(), meta[2] = bvh.MipLevels(), meta[3] = 1u << bvh.Level();
 		memcpy( meta + 4, &ds.heightScale, 4 ), memcpy( meta + 5, &ds.heightOffset, 4 ), memcpy( meta + 6, &ds.creaseCos, 4 );
-		meta[7] = ds.skipping ? 1 : 0;
+		meta[7] = 0; // not read (it held the march's skipping setting until ruben-045)
 		for (uint32_t L = 0; L < bvh.MipLevels() && L < 32; L++) meta[8 + L] = bvh.MipOffset( L ), meta[40 + L] = bvh.MipWidth( L ), meta[72 + L] = bvh.MipHeight( L );
 		buf[0] = Upload( bvh.GetGPUNodes(), bvh.GPUNodeCount() * sizeof( BVH_Displaced::Node ) );
 		buf[1] = Upload( bvh.GetGPUFaceList(), bvh.triCount * 4 );
@@ -244,11 +243,8 @@ static void Scene( const char* name, const Mesh& m, const float heightScale, con
 	std::vector<bool> oc( shadow.r.size() );
 	uint32_t occluded = 0;
 	for (size_t i = 0; i < shadow.r.size(); i++) oc[i] = bvh.IsOccluded( shadow.r[i] ), occluded += oc[i] ? 1 : 0;
-	// the GPU, per range source (2-byte ranges, then MIPFAST): heights from the baked table when Build stored one (as
-	// GPUOptions() and the demo do), and from the map
-	for (int ranges = 1; ranges >= 0; ranges--)
+	// the GPU: heights from the baked table when Build stored one (as GPUOptions() and the demo do), and from the map
 	{
-		bvh.BuildGPU( ranges == 1 );
 		const std::string options = bvh.GPUOptions();
 		for (int pass = 0; pass < (bvh.GetMicroHeights() ? 2 : 1); pass++)
 		{
@@ -257,7 +253,7 @@ static void Scene( const char* name, const Mesh& m, const float heightScale, con
 			if (pass == 1 && at != std::string::npos) opts.erase( at, opts.find( ' ', at + 1 ) - at );
 			const bool baked = opts.find( "-DDISP_BAKED=" ) != std::string::npos;
 			char name2[128];
-			snprintf( name2, sizeof( name2 ), "%s, %s, %s heights", name, ranges ? "2-byte ranges" : "MIPFAST", baked ? "baked" : "map" );
+			snprintf( name2, sizeof( name2 ), "%s, %s heights", name, baked ? "baked" : "map" );
 			const cl_program prog = BuildProgram( opts );
 			if (!prog) { failures++, printf( "%s: the kernel build (%s) FAILED\n", name2, opts.c_str() ); continue; }
 			{
