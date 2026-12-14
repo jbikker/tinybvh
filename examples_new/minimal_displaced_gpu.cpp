@@ -9,10 +9,10 @@
 // Add -DFILL_SCREEN=1 (cl: /DFILL_SCREEN=1) for a closer eye, where the sphere fills the whole window.
 
 #define FENSTER_APP_IMPLEMENTATION // fenster opens the window and calls Init, Tick and Shutdown.
-#define SCRWIDTH 800
-#define SCRHEIGHT 600
+#define SCRWIDTH 1280
+#define SCRHEIGHT 800
 #ifndef FILL_SCREEN
-#define FILL_SCREEN 0 // 1: the eye moves in until the sphere covers the whole window, corners included
+#define FILL_SCREEN 1 // 1: the eye moves in until the sphere covers the whole window, corners included
 #endif
 #include "external/fenster.h" // Header-only, cross-platform graphics.
 #define TINYBVH_IMPLEMENTATION // Add this line to one source file in your project.
