@@ -101,8 +101,7 @@ void Init()
 	bvh.displacementSettings.heightScale = 0.03f; // the sphere has radius 1
 	bvh.Build( positions.data(), normals.data(), uvs.data(), (uint32_t)positions.size(), indices.data(),
 		(uint32_t)indices.size() / 3, heights.data(), mapWidth, mapHeight );
-	printf( "%u triangles, %u degenerate, level %u, %.1f MB\n", bvh.triCount, bvh.DegenerateCount(), bvh.Level(),
-		bvh.Bytes() / 1e6 );
+	printf( "%u triangles, level %u, %.1f MB\n", bvh.triCount, bvh.Level(), bvh.Bytes() / 1e6 );
 	// The camera, fixed, a little above the equator, looking at the centre: the screen corners, one unit in front.
 	eye = bvhvec3( 0, 0.6f, 2.2f );
 	view = tinybvh_normalize( bvhvec3( 0, 0, 0 ) - eye );
