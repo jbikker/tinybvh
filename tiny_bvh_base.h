@@ -1242,7 +1242,6 @@ private:
 	inline Float SplitCostSAH( const Float rAparent, const Float Aleft, const Index Nleft, const Float Aright, const Index Nright ) const;
 	inline Float NoSplitCostSAH( const Index Nparent ) const;
 	Float TriArea( const Index triIdx ) const;
-	Float PrimArea( const Index slot ) const;
 protected:
 	// FILTER: the variant with the filter hook and ray flags.
 	PER_OCTANT_FILTER_DECL int32_t IntersectOctant( Ray& ray ) const;
@@ -1474,8 +1473,6 @@ public:
 	void ConvertFrom( BVH& original, bool compact = true );
 	// pass 3 of ConvertFrom, split so each output level can be decoded in parallel.
 	uint32_t DecodeWalk( const BVH& original, const Index src, const uint8_t* dist, Index* term ) const;
-	void DecodeCount( const BVH& original, const Index from, const Index to, const uint8_t* dist,
-		const Index* srcNode, Index* first ) const;
 	void DecodeWrite( const BVH& original, const Index from, const Index to, const uint8_t* dist,
 		const uint8_t* flag, const Index* subFirst, const Index* subCount, const Index* first, Index* srcNode );
 	void DecodeEmit( const BVH& original, const Index i, const Index* term, const uint32_t n, const Index firstChild,
@@ -1944,6 +1941,7 @@ private:
 	void QuantizeNode( BVHNode& node, const bvhvec3* childMinPoint, const bvhvec3* childMaxPoint, const uint32_t childCount ) const;
 	void UpdateTriangleData( const Index* totalTriIndices, const uint32_t totalTriCount );
 	static void CalcBasisVectorsFromTri( const bvhvec3* triVerts, bvhvec3& a0, bvhvec3& a1, bvhvec3& a2 );
+	void LeafBasis( const typename MBVH8::MBVHNode& leaf, bvhvec3& a0, bvhvec3& a1, bvhvec3& a2 ) const;
 };
 
 // BVH_Motion: the basic BVH layout with motion blur.
@@ -2598,7 +2596,7 @@ template <typename F> void tinybvh_batch( const BVHContext& ctx, const uint32_t 
 			std::atomic<uint64_t>& own = range[t * stride];
 			for (;;)
 			{
-				for (uint64_t r = own.load( std::memory_order_relaxed ); (uint32_t)r < (uint32_t)(r >> 32);)
+				for (uint64_t r = own.load( std::memory_order_relaxed ); (uint32_t)r < (uint32_t)(r >> 32); )
 			{
 					const uint32_t first = (uint32_t)r, end = (uint32_t)(r >> 32), last = first + tinybvh_min( step, (end - first + 1) / 2 );
 					if (!own.compare_exchange_weak( r, last | (uint64_t)end << 32, std::memory_order_relaxed )) continue;
@@ -4976,11 +4974,6 @@ TEMPLATED Float BVH<Float, Index>::TriArea( const Index triIdx ) const
 	return 0.5f * tinybvh_length( tinybvh_cross( v1 - v0, v2 - v0 ) );
 }
 
-TEMPLATED Float BVH<Float, Index>::PrimArea( const Index slot ) const
-{
-	return TriArea( primIdx[slot] );
-}
-
 template <typename Node> inline bool tinybvh_aabbs_overlap( const Node& node1, const Node& node2 )
 {
 	const auto bmin1 = node1.aabbMin, bmin2 = node2.aabbMin;
@@ -6171,7 +6164,6 @@ TEMPLATED template <bool ANY, typename N, typename C, typename T> Index BVH<Floa
 	while (1)
 	{
 		const bool all = whole && inside( *node );
-		if constexpr (ANY) if (all) return 1; // a node has at least one primitive below it
 		if (all && !node->isLeaf())
 		{
 			// every primitive of the subtree, on the stack above this walk's
@@ -6465,9 +6457,7 @@ TEMPLATED int32_t BVH<Float, Index>::Intersect( Ray& ray ) const
 // An oriented tree: trace a copy of the ray rotated into its frame. A rotation keeps t, u and v.
 TEMPLATED int32_t BVH<Float, Index>::IntersectRotated( Ray& ray ) const
 {
-	Ray local = ray;
-	local.O = tinybvh_transform_vector( ray.O, orientation ), local.D = tinybvh_transform_vector( ray.D, orientation );
-	local.rD = tinybvh_rcp( local.D );
+	Ray local = tinybvh_rotated_ray( ray, orientation );
 	const int32_t cost = [&]() -> int32_t { OCTANT_DISPATCH( IntersectOctant, local ) }();
 	ray.hit = local.hit;
 	return cost;
@@ -6475,9 +6465,7 @@ TEMPLATED int32_t BVH<Float, Index>::IntersectRotated( Ray& ray ) const
 
 TEMPLATED bool BVH<Float, Index>::IsOccludedRotated( const Ray& ray ) const
 {
-	Ray local = ray;
-	local.O = tinybvh_transform_vector( ray.O, orientation ), local.D = tinybvh_transform_vector( ray.D, orientation );
-	local.rD = tinybvh_rcp( local.D );
+	const Ray local = tinybvh_rotated_ray( ray, orientation );
 	OCTANT_DISPATCH( IsOccludedOctant, local )
 }
 
@@ -6485,8 +6473,8 @@ TEMPLATED bool BVH<Float, Index>::IsOccludedRotated( const Ray& ray ) const
 // path stays as it was. An oriented tree gets the rotated ray.
 TEMPLATED int32_t BVH<Float, Index>::IntersectFiltered( Ray& ray ) const
 {
-	if (!oriented) OCTANT_DISPATCH_FILTER( IntersectOctant, ray )
-		Ray local = tinybvh_rotated_ray( ray, orientation );
+	if (!oriented) { OCTANT_DISPATCH_FILTER( IntersectOctant, ray ) }
+	Ray local = tinybvh_rotated_ray( ray, orientation );
 	const int32_t cost = [&]() -> int32_t { OCTANT_DISPATCH_FILTER( IntersectOctant, local ) }();
 	ray.hit = local.hit;
 	return cost;
@@ -6494,8 +6482,8 @@ TEMPLATED int32_t BVH<Float, Index>::IntersectFiltered( Ray& ray ) const
 
 TEMPLATED bool BVH<Float, Index>::IsOccludedFiltered( const Ray& ray ) const
 {
-	if (!oriented) OCTANT_DISPATCH_FILTER( IsOccludedOctant, ray )
-		const Ray local = tinybvh_rotated_ray( ray, orientation );
+	if (!oriented) { OCTANT_DISPATCH_FILTER( IsOccludedOctant, ray ) }
+	const Ray local = tinybvh_rotated_ray( ray, orientation );
 	OCTANT_DISPATCH_FILTER( IsOccludedOctant, local )
 }
 
@@ -7786,15 +7774,6 @@ TEMPLATED_M uint32_t MBVH<M, Float, Index>::DecodeWalk( const BVH& original, con
 	return n;
 }
 
-// DecodeCount: number of children of each output node in [from, to); leaves have none.
-TEMPLATED_M void MBVH<M, Float, Index>::DecodeCount( const BVH& original, const Index from, const Index to,
-	const uint8_t* dist, const Index* srcNode, Index* first ) const
-{
-	Index term[M];
-	for (Index i = from; i < to; i++)
-		first[i] = srcNode[i] == NOTANODE ? 0 : DecodeWalk( original, srcNode[i], dist, term );
-}
-
 // DecodeEmit: write output node i, whose children are the binary nodes term[0..n),
 // placed from firstChild on. Writes only node i and its own children, so disjoint
 // ranges of a level can run in parallel; this level's srcNode entries are read, the
@@ -7825,7 +7804,7 @@ TEMPLATED_M void MBVH<M, Float, Index>::DecodeEmit( const BVH& original, const I
 }
 
 // DecodeWrite: walk and emit each output node in [from, to); first[i] is the offset of
-// node i's children, computed beforehand from DecodeCount.
+// node i's children, computed beforehand from the child counts the collapse found.
 TEMPLATED_M void MBVH<M, Float, Index>::DecodeWrite( const BVH& original, const Index from, const Index to,
 	const uint8_t* dist, const uint8_t* flag, const Index* subFirst, const Index* subCount, const Index* first, Index* srcNode )
 {
@@ -8053,7 +8032,7 @@ TEMPLATED_M void MBVH<M, Float, Index>::ConvertFrom( BVH& original, bool compact
 		if (taskCount > 1)
 		{
 			auto from = [&]( uint32_t task ) { return lvlStart + this->SliceStart( count, task, taskCount ); };
-			// the child counts, as DecodeCount would walk them, known from the collapse.
+			// the child counts, as DecodeWalk would find them, known from the collapse.
 			this->ParallelFor( true, taskCount, [&]( uint32_t task )
 			{
 				for (Index i = from( task ), last = from( task + 1 ); i < last; i++) first[i] = srcNode[i] == NOTANODE ? 0 : childTerms[srcNode[i]];
@@ -8602,8 +8581,8 @@ TEMPLATED int32_t BVH4_CPU<Float, Index>::Intersect( Ray& ray ) const
 {
 	VALIDATE_RAY( ray );
 	if (UsesFilter( ray )) ISUNLIKELY return IntersectFiltered( ray ); // hook or ray flags
-	if (!oriented) OCTANT_DISPATCH( IntersectOctant, ray )
-		Ray local = tinybvh_rotated_ray( ray, orientation );
+	if (!oriented) { OCTANT_DISPATCH( IntersectOctant, ray ) }
+	Ray local = tinybvh_rotated_ray( ray, orientation );
 	const int32_t cost = [&]() -> int32_t { OCTANT_DISPATCH( IntersectOctant, local ) }();
 	ray.hit = local.hit;
 	return cost;
@@ -8613,16 +8592,16 @@ TEMPLATED bool BVH4_CPU<Float, Index>::IsOccluded( const Ray& ray ) const
 {
 	VALIDATE_RAY( ray );
 	if (UsesFilter( ray )) ISUNLIKELY return IsOccludedFiltered( ray );
-	if (!oriented) OCTANT_DISPATCH( IsOccludedOctant, ray )
-		const Ray local = tinybvh_rotated_ray( ray, orientation );
+	if (!oriented) { OCTANT_DISPATCH( IsOccludedOctant, ray ) }
+	const Ray local = tinybvh_rotated_ray( ray, orientation );
 	OCTANT_DISPATCH( IsOccludedOctant, local )
 }
 
 // The filter hook or ray flags, in functions of their own so the default path stays as it was.
 TEMPLATED int32_t BVH4_CPU<Float, Index>::IntersectFiltered( Ray& ray ) const
 {
-	if (!oriented) OCTANT_DISPATCH( IntersectOctantFiltered, ray )
-		Ray local = tinybvh_rotated_ray( ray, orientation );
+	if (!oriented) { OCTANT_DISPATCH( IntersectOctantFiltered, ray ) }
+	Ray local = tinybvh_rotated_ray( ray, orientation );
 	const int32_t cost = [&]() -> int32_t { OCTANT_DISPATCH( IntersectOctantFiltered, local ) }();
 	ray.hit = local.hit;
 	return cost;
@@ -8630,8 +8609,8 @@ TEMPLATED int32_t BVH4_CPU<Float, Index>::IntersectFiltered( Ray& ray ) const
 
 TEMPLATED bool BVH4_CPU<Float, Index>::IsOccludedFiltered( const Ray& ray ) const
 {
-	if (!oriented) OCTANT_DISPATCH( IsOccludedOctantFiltered, ray )
-		const Ray local = tinybvh_rotated_ray( ray, orientation );
+	if (!oriented) { OCTANT_DISPATCH( IsOccludedOctantFiltered, ray ) }
+	const Ray local = tinybvh_rotated_ray( ray, orientation );
 	OCTANT_DISPATCH( IsOccludedOctantFiltered, local )
 }
 
@@ -8642,8 +8621,8 @@ TEMPLATED int32_t BVH8_CPU<Float, Index>::Intersect( Ray& ray ) const
 {
 	VALIDATE_RAY( ray );
 	if (UsesFilter( ray )) ISUNLIKELY return IntersectFiltered( ray ); // hook or ray flags
-	if (!oriented) OCTANT_DISPATCH( IntersectOctant, ray )
-		Ray local = tinybvh_rotated_ray( ray, orientation );
+	if (!oriented) { OCTANT_DISPATCH( IntersectOctant, ray ) }
+	Ray local = tinybvh_rotated_ray( ray, orientation );
 	const int32_t cost = [&]() -> int32_t { OCTANT_DISPATCH( IntersectOctant, local ) }();
 	ray.hit = local.hit;
 	return cost;
@@ -8653,16 +8632,16 @@ TEMPLATED bool BVH8_CPU<Float, Index>::IsOccluded( const Ray& ray ) const
 {
 	VALIDATE_RAY( ray );
 	if (UsesFilter( ray )) ISUNLIKELY return IsOccludedFiltered( ray );
-	if (!oriented) OCTANT_DISPATCH( IsOccludedOctant, ray )
-		const Ray local = tinybvh_rotated_ray( ray, orientation );
+	if (!oriented) { OCTANT_DISPATCH( IsOccludedOctant, ray ) }
+	const Ray local = tinybvh_rotated_ray( ray, orientation );
 	OCTANT_DISPATCH( IsOccludedOctant, local )
 }
 
 // The filter hook or ray flags, in functions of their own so the default path stays as it was.
 TEMPLATED int32_t BVH8_CPU<Float, Index>::IntersectFiltered( Ray& ray ) const
 {
-	if (!oriented) OCTANT_DISPATCH( IntersectOctantFiltered, ray )
-		Ray local = tinybvh_rotated_ray( ray, orientation );
+	if (!oriented) { OCTANT_DISPATCH( IntersectOctantFiltered, ray ) }
+	Ray local = tinybvh_rotated_ray( ray, orientation );
 	const int32_t cost = [&]() -> int32_t { OCTANT_DISPATCH( IntersectOctantFiltered, local ) }();
 	ray.hit = local.hit;
 	return cost;
@@ -8670,8 +8649,8 @@ TEMPLATED int32_t BVH8_CPU<Float, Index>::IntersectFiltered( Ray& ray ) const
 
 TEMPLATED bool BVH8_CPU<Float, Index>::IsOccludedFiltered( const Ray& ray ) const
 {
-	if (!oriented) OCTANT_DISPATCH( IsOccludedOctantFiltered, ray )
-		const Ray local = tinybvh_rotated_ray( ray, orientation );
+	if (!oriented) { OCTANT_DISPATCH( IsOccludedOctantFiltered, ray ) }
+	const Ray local = tinybvh_rotated_ray( ray, orientation );
 	OCTANT_DISPATCH( IsOccludedOctantFiltered, local )
 }
 
@@ -9015,7 +8994,7 @@ TEMPLATED void BVH_DOBB<Float, Index>::Quadify()
 			const bvhvec3 extent =
 				tinybvh_max( firstTriMax, tinybvh_max( candidateVert0, tinybvh_max( candidateVert1, candidateVert2 ) ) ) -
 				tinybvh_min( firstTriMin, tinybvh_min( candidateVert0, tinybvh_min( candidateVert1, candidateVert2 ) ) );
-			const float candidateSA = extent.x * extent.y + extent.y * extent.z + extent.z * extent.x;
+			const float candidateSA = tinybvh_halfarea( extent );
 			if (candidateSA < minSA) minSA = candidateSA, minPairIdx = candidateIdx;
 		}
 		// move the partner next to the first triangle
@@ -9100,6 +9079,49 @@ TEMPLATED bool BVH_DOBB<Float, Index>::Load( const char* fileName, const Index e
 
 // Convert an MBVH<8> with at most 3 triangles per leaf to the DOBB layout. Pass 1 builds
 // proxy k-DOPs and candidate rotations bottom-up; pass 2 emits compressed nodes top-down.
+// The frame B = (a0, a1, a2) of a leaf: that of its first triangle, unless its first two share an edge
+// (a third, from an external MBVH, does not count).
+TEMPLATED void BVH_DOBB<Float, Index>::LeafBasis( const typename MBVH8::MBVHNode& leaf, bvhvec3& a0, bvhvec3& a1, bvhvec3& a2 ) const
+{
+	bvhvec3 leafVerts[6];
+	const uint32_t tris = leaf.triCount == 1 ? 1 : 2;
+	for (uint32_t t = 0; t < tris; t++)
+	{
+		const Index prim = bvh8.bvh.primIdx[leaf.firstTri + t];
+		Index i0, i1, i2; // for GET_PRIM_INDICES_I0_I1_I2
+		GET_PRIM_INDICES_I0_I1_I2( bvh8.bvh, prim );
+		leafVerts[3 * t] = tinybvh_xyz( bvh8.bvh.verts[i0] ), leafVerts[3 * t + 1] = tinybvh_xyz( bvh8.bvh.verts[i1] ), leafVerts[3 * t + 2] = tinybvh_xyz( bvh8.bvh.verts[i2] );
+	}
+	// find shared vertices; 6 = none
+	uint32_t sharedVert1[2] = { 6, 6 }, sharedVert2[2] = { 6, 6 };
+	if (tris == 2) for (uint32_t tri1VertIdx = 0; tri1VertIdx < 3; tri1VertIdx++)
+		for (uint32_t tri2VertIdx = 3; tri2VertIdx < 6; tri2VertIdx++)
+		{
+			if (leafVerts[tri1VertIdx].x != leafVerts[tri2VertIdx].x ||
+				leafVerts[tri1VertIdx].y != leafVerts[tri2VertIdx].y ||
+				leafVerts[tri1VertIdx].z != leafVerts[tri2VertIdx].z) continue;
+			if (sharedVert1[0] == 6) sharedVert1[0] = tri1VertIdx, sharedVert1[1] = tri2VertIdx;
+			else if (tri1VertIdx != sharedVert1[0] && tri2VertIdx != sharedVert1[1]) sharedVert2[0] = tri1VertIdx, sharedVert2[1] = tri2VertIdx;
+		}
+	if (sharedVert2[0] == 6) { CalcBasisVectorsFromTri( leafVerts, a0, a1, a2 ); return; } // no shared edge
+	// shared edge: order the 4 vertices so the shared edge is in slots 1 and 2
+	bvhvec3 tmpLeafVerts[6];
+	memcpy( tmpLeafVerts, leafVerts, sizeof( leafVerts ) );
+	for (uint32_t i = 0; i < 3; i++)
+	{
+		if (i != sharedVert1[0] && i != sharedVert2[0]) leafVerts[0] = tmpLeafVerts[i];
+		if (i == sharedVert1[0]) leafVerts[1] = tmpLeafVerts[i];
+		if (i == sharedVert2[0]) leafVerts[2] = tmpLeafVerts[i];
+	}
+	for (uint32_t i = 3; i < 6; i++)
+		if (i != sharedVert1[1] && i != sharedVert2[1]) leafVerts[3] = tmpLeafVerts[i];
+	// a0 and a1 from the unshared vertices to a vertex on the shared edge; their lengths don't matter.
+	a0 = tinybvh_normalize( leafVerts[0] - leafVerts[1] );
+	a1 = leafVerts[3] - leafVerts[1];
+	a2 = tinybvh_normalize( tinybvh_cross( a0, a1 ) );
+	a1 = tinybvh_normalize( tinybvh_cross( a2, a0 ) ); // normalized for safety
+}
+
 TEMPLATED void BVH_DOBB<Float, Index>::ConvertFrom( const MBVH8& original )
 {
 	// an external tree is referenced, not copied: bvh8 then isn't ours to delete.
@@ -9136,64 +9158,9 @@ TEMPLATED void BVH_DOBB<Float, Index>::ConvertFrom( const MBVH8& original )
 		const typename MBVH8::MBVHNode& currNode = bvh8.mbvhNode[nodeIdx];
 		if (currNode.isLeaf())
 		{
-			// leaf: gather vertices and determine the leaf frame B = (a0, a1, a2)
-			bvhvec3 leafVerts[6];
-			Index i0, i1, i2; // for GET_PRIM_INDICES_I0_I1_I2
+			// leaf: the best rotation candidate for its frame B = (a0, a1, a2)
 			bvhvec3 a0, a1, a2;
-			if (currNode.triCount == 1)
-			{
-				const Index prim = bvh8.bvh.primIdx[currNode.firstTri];
-				GET_PRIM_INDICES_I0_I1_I2( bvh8.bvh, prim );
-				leafVerts[0] = tinybvh_xyz( bvh8.bvh.verts[i0] ), leafVerts[1] = tinybvh_xyz( bvh8.bvh.verts[i1] ), leafVerts[2] = tinybvh_xyz( bvh8.bvh.verts[i2] );
-				CalcBasisVectorsFromTri( leafVerts, a0, a1, a2 );
-			}
-			else // leaf has 2 triangles (or 3, from an external MBVH: the frame is that of the first two)
-			{
-				const Index prim0 = bvh8.bvh.primIdx[currNode.firstTri];
-				GET_PRIM_INDICES_I0_I1_I2( bvh8.bvh, prim0 );
-				leafVerts[0] = tinybvh_xyz( bvh8.bvh.verts[i0] ), leafVerts[1] = tinybvh_xyz( bvh8.bvh.verts[i1] ), leafVerts[2] = tinybvh_xyz( bvh8.bvh.verts[i2] );
-				const Index prim1 = bvh8.bvh.primIdx[currNode.firstTri + 1];
-				GET_PRIM_INDICES_I0_I1_I2( bvh8.bvh, prim1 );
-				leafVerts[3] = tinybvh_xyz( bvh8.bvh.verts[i0] ), leafVerts[4] = tinybvh_xyz( bvh8.bvh.verts[i1] ), leafVerts[5] = tinybvh_xyz( bvh8.bvh.verts[i2] );
-				// find shared vertices; 6 = none
-				uint32_t sharedVert1[2] = { 6, 6 }, sharedVert2[2] = { 6, 6 };
-				for (uint32_t tri1VertIdx = 0; tri1VertIdx < 3; tri1VertIdx++)
-					for (uint32_t tri2VertIdx = 3; tri2VertIdx < 6; tri2VertIdx++)
-					{
-						if (leafVerts[tri1VertIdx].x != leafVerts[tri2VertIdx].x ||
-							leafVerts[tri1VertIdx].y != leafVerts[tri2VertIdx].y ||
-							leafVerts[tri1VertIdx].z != leafVerts[tri2VertIdx].z) continue;
-						if (sharedVert1[0] == 6) sharedVert1[0] = tri1VertIdx, sharedVert1[1] = tri2VertIdx;
-						else if (tri1VertIdx != sharedVert1[0] && tri2VertIdx != sharedVert1[1]) sharedVert2[0] = tri1VertIdx, sharedVert2[1] = tri2VertIdx;
-					}
-				if (sharedVert2[0] == 6)
-				{
-					// no shared edge: frame of the first triangle
-					CalcBasisVectorsFromTri( leafVerts, a0, a1, a2 );
-				}
-				else
-				{
-					// shared edge: order the 4 vertices so the shared edge is in slots 1 and 2
-					bvhvec3 tmpLeafVerts[6];
-					for (uint32_t i = 0; i < 6; i++) tmpLeafVerts[i] = leafVerts[i];
-					for (uint32_t i = 0; i < 3; i++)
-					{
-						if (i != sharedVert1[0] && i != sharedVert2[0]) leafVerts[0] = tmpLeafVerts[i];
-						if (i == sharedVert1[0]) leafVerts[1] = tmpLeafVerts[i];
-						if (i == sharedVert2[0]) leafVerts[2] = tmpLeafVerts[i];
-					}
-					for (uint32_t i = 3; i < 6; i++)
-						if (i != sharedVert1[1] && i != sharedVert2[1]) leafVerts[3] = tmpLeafVerts[i];
-					// a0 and a1 from the unshared vertices to a vertex on the shared edge;
-					// their lengths don't matter.
-					a0 = leafVerts[0] - leafVerts[1];
-					a1 = leafVerts[3] - leafVerts[1];
-					a0 = tinybvh_normalize( a0 );
-					a2 = tinybvh_normalize( tinybvh_cross( a0, a1 ) );
-					a1 = tinybvh_normalize( tinybvh_cross( a2, a0 ) ); // normalized for safety
-				}
-			}
-			// best rotation candidate for the leaf frame
+			LeafBasis( currNode, a0, a1, a2 );
 			sideband[nodeIdx].rotation = lut.GetRotationForBasis( { a0, a1, a2 } );
 			continue;
 		}
@@ -9210,7 +9177,7 @@ TEMPLATED void BVH_DOBB<Float, Index>::ConvertFrom( const MBVH8& original )
 			const float a = fabsf( sideband[currChildIdx].kDopPosExtents[0] - sideband[currChildIdx].kDopNegExtents[0] );
 			const float b = fabsf( sideband[currChildIdx].kDopPosExtents[1] - sideband[currChildIdx].kDopNegExtents[1] );
 			const float c = fabsf( sideband[currChildIdx].kDopPosExtents[2] - sideband[currChildIdx].kDopNegExtents[2] );
-			const float childAABBSA = 2.0f * (a * b + b * c + c * a);
+			const float childAABBSA = 2.0f * tinybvh_halfarea( bvhvec3( a, b, c ) );
 			sideband[nodeIdx].AABBSASum += childAABBSA;
 			if (childAABBSA > AABBSAMax) AABBSAMax = childAABBSA, candidateRotationIdx = sideband[currChildIdx].rotation;
 		}
