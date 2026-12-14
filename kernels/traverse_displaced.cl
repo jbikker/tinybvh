@@ -1,17 +1,15 @@
-// BVH_Displaced traversal on the GPU (tinybvh::BVH_Displaced, after BuildGPU), in float: a 4-wide tree over the base
+// BVH_Displaced traversal on the GPU (tinybvh::BVH_Displaced, after Build), in float: a 4-wide tree over the base
 // triangles, and below each base triangle an implicit 4-ary tree over its micro-grid whose boxes are computed during
 // traversal (the full zero tree, albert-041 / ruben-043). Nothing is stored per tree node except, by default, a 2-byte
 // height range. A tree leaf is one micro-triangle, tested with the class's vertices and triangle test, so the hits are
 // the CPU's (BVH_Displaced::Intersect / IsOccluded), up to ties at shared edges.
 //
-// Build options: BVH_Displaced::GPUOptions() (-DDISP_TREE_L, -DDISP_TREE_STACK, -DDISP_BAKED, -DDISP_TREE_RANGE), and
+// Build options: BVH_Displaced::GPUOptions() (-DDISP_TREE_L, -DDISP_TREE_STACK, -DDISP_BAKED), and
 // for the CPU's floats -cl-fp32-correctly-rounded-divide-sqrt, without -cl-fast-relaxed-math.
 // - DISP_TREE_L: Level(), the levels of the per-face trees.
 // - DISP_TREE_STACK: the stack entries a ray may need (GPUStackSize()).
 // - DISP_BAKED=<MapFloats()>u: the micro-vertex heights are read from the baked table after the map (GetMicroHeights());
 //   without it they are filtered from the map.
-// - DISP_TREE_RANGE=1 (BuildGPU( true ), the default): each node's height range from GetGPURanges(); =0
-//   (BuildGPU( false )): from the min-max mips over the node's texture rectangle (MIPFAST: one mip level, 2 x 2 cells).
 //
 // Buffers, from BVH_Displaced's read-only accessors:
 // - nodes: GetGPUNodes(), 7 float4 (112 bytes) per BVH_Displaced::Node: xmin[4], xmax[4], ymin[4], ymax[4], zmin[4],
@@ -20,10 +18,11 @@
 // - faceList: GetGPUFaceList(), base triangle indices.
 // - corners: 3 float4 per corner c = 3 f + k: (GetCornerPositions()[c], GetCornerScales()[c]),
 //   (GetCornerNormals()[c], 0), (GetCornerUVs()[c], 0, 0).
-// - faces: GetGPUFaces(), 9 float4 per base triangle: (root box min, eps), (root box max, 0), then the frame
-//   (PA, hlo), (PEi, hhi), (PEj, UA.x), (DA, UA.y), (DEi, UEi.x), (DEj, UEi.y), (UEj.x, UEj.y, 0, 0).
+// - faces: GetGPUFaces(), 9 float4 per base triangle: (root box min, eps), (root box max, hlo), (origin, hhi), (R0,
+//   PEi.x), (R1, PEi.y), (R2, PEi.z), (PEj, DA.x), (DA.y, DA.z, DEi.x, DEi.y), (DEi.z, DEj): the root box in world
+//   space, the rest in the face's frame (rotation rows R0, R1, R2 about the origin, the face's first corner).
 // - subs: GetGPUSubs(), per heap index: down | i0 << 1 | j0 << 14 | level << 27.
-// - ranges: GetGPURanges() (2 bytes per face and node m >= 1); with DISP_TREE_RANGE=0 any buffer (not read).
+// - ranges: GetGPURanges() (2 bytes per face and node m >= 1).
 // - map: GetHeightMap(), MapFloats() floats (texels, then the (lo, hi) pairs of each mip level), then with DISP_BAKED
 //   the baked heights (GetMicroHeights(), triCount x MicroHeightsPerFace() floats).
 // - meta: 104 uints: MapWidth(), MapHeight(), MipLevels(), 1 << Level(), then as_uint of heightScale, heightOffset
@@ -34,20 +33,20 @@
 //
 // The per-face tree (BVH_Displaced's GPU data comment): heap order, node m has the children 4m + 1 .. 4m + 4, the root
 // (m = 0) is the face, the nodes of level DISP_TREE_L are the micro-triangles. A node's children's boxes come from its
-// six lattice points and the children's height ranges: per axis P = (PA + i PEi) + j PEj and D likewise, per child
-// the min and max of P + hl D and P + hh D over its three points, minus and plus eps. The box arithmetic uses fused
+// six lattice points and the children's height ranges: per axis P = i PEi + j PEj and D = (DA + i DEi) + j DEj, per
+// child the min and max of P + hl D and P + hh D over its three points, minus and plus eps. The boxes are in the
+// face's frame (albert-045: tighter on sloped faces, 0.78-0.83x the node visits of world boxes on filled primary rays
+// and 0.54-0.71x on shadow rays in the CPU count): the ray is rotated when the walk enters a face's tree, and the
+// base tree, root boxes and micro-triangle test stay in world space. The box arithmetic uses fused
 // multiply-add (albert-044: 1.04-1.09x on filled frames): a box only has to hold its micro-vertices, and eps covers far
-// more than the one-ulp difference; the micro-triangle test keeps the CPU's floats, so the hits do not change. The ranges: relative to the
-// parent's (2 bytes each), or from the mips; either way clamped to the face's range [hlo, hhi].
+// more than the one-ulp difference; the micro-triangle test keeps the CPU's floats, so the hits do not change. The ranges:
+// relative to the parent's (2 bytes each), clamped to the face's range [hlo, hhi].
 // The height map's sides are powers of two (BVH_Displaced::Build refuses others), so texel addressing wraps with masks.
 
 #pragma OPENCL FP_CONTRACT OFF
 
 #ifndef DISP_TREE_L
 #error "traverse_displaced.cl: build with BVH_Displaced::GPUOptions() (DISP_TREE_L and the rest)"
-#endif
-#ifndef DISP_TREE_RANGE
-#define DISP_TREE_RANGE 1
 #endif
 #ifndef DISP_TREE_STACK
 #define DISP_TREE_STACK 96
@@ -88,9 +87,6 @@ DispMesh disp_mesh( global const float4* nodes, global const uint* faceList, glo
 	m.scale = as_float( meta[4] ), m.offset = as_float( meta[5] );
 	return m;
 }
-uint disp_mip_offset( const DispMesh* m, const uint L ) { return m->meta[8 + L]; }
-uint disp_mip_w( const DispMesh* m, const uint L ) { return m->meta[40 + L]; }
-uint disp_mip_h( const DispMesh* m, const uint L ) { return m->meta[72 + L]; }
 
 // ---- vector math in TinyBVH's operation order (the built-in dot and cross may fuse) --------------------------------
 float3 disp_cross( const float3 a, const float3 b ) { return (float3)( a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x ); }
@@ -235,18 +231,21 @@ void disp_zero_lattice( const uint sub, const uint n, float* fi, float* fj )
 void disp_zero_boxes( const DispMesh* m, const uint f, const uint sub, const float4 hl, const float4 hh, float4* b )
 {
 	const global float4* fr = DISP_FACE( m, f );
-	const global float4* z = fr + 2;
 	const float eps = fr[0].w;
+	// the frame vectors, in the face's frame (its first corner is 0)
+	const float4 g6 = fr[6], g7 = fr[7], g8 = fr[8];
+	const float3 vEi = (float3)( fr[3].w, fr[4].w, fr[5].w ), vEj = g6.xyz, vDA = (float3)( g6.w, g7.x, g7.y );
+	const float3 vDi = (float3)( g7.z, g7.w, g8.x ), vDj = g8.yzw;
 	float fi[6], fj[6];
 	disp_zero_lattice( sub, m->n, fi, fj );
 #pragma unroll
 	for (int a = 0; a < 3; a++)
 	{
-		const float PA = DISP_ZC( z[0], a ), PEi = DISP_ZC( z[1], a ), PEj = DISP_ZC( z[2], a );
-		const float DA = DISP_ZC( z[3], a ), DEi = DISP_ZC( z[4], a ), DEj = DISP_ZC( z[5], a );
+		const float PEi = DISP_ZC( vEi, a ), PEj = DISP_ZC( vEj, a );
+		const float DA = DISP_ZC( vDA, a ), DEi = DISP_ZC( vDi, a ), DEj = DISP_ZC( vDj, a );
 		float P[6], Dv[6];
 #pragma unroll
-		for (int x = 0; x < 6; x++) P[x] = fma( fj[x], PEj, fma( fi[x], PEi, PA ) ), Dv[x] = fma( fj[x], DEj, fma( fi[x], DEi, DA ) );
+		for (int x = 0; x < 6; x++) P[x] = fma( fj[x], PEj, fi[x] * PEi ), Dv[x] = fma( fj[x], DEj, fma( fi[x], DEi, DA ) );
 #define DISP_ZBOX( c, p, q, r, LO, HI ) { \
 			const float l = DISP_ZC4( hl, c ), u = DISP_ZC4( hh, c ); \
 			const float a0 = fma( l, Dv[p], P[p] ), a1 = fma( l, Dv[q], P[q] ), a2 = fma( l, Dv[r], P[r] ); \
@@ -259,66 +258,19 @@ void disp_zero_boxes( const DispMesh* m, const uint f, const uint sub, const flo
 		b[2 * a] = lo, b[2 * a + 1] = hi;
 	}
 }
-// Every range is clamped to the face's micro-vertex height range (frame floats 3 and 7)
-void disp_zero_clamp( const global float4* z, float4* hl, float4* hh )
+// Every range is clamped to the face's micro-vertex height range (record floats 7 and 11)
+void disp_zero_clamp( const global float4* fr, float4* hl, float4* hh )
 {
-	*hl = fmax( *hl, (float4)( z[0].w ) ), * hh = fmin( *hh, (float4)( z[1].w ) );
+	*hl = fmax( *hl, (float4)( fr[1].w ) ), * hh = fmin( *hh, (float4)( fr[2].w ) );
 }
-#if DISP_TREE_RANGE == 1
 // 2-byte ranges: the four children of node m (heap indices 4m + 1 .. 4m + 4) relative to m's range pr
 void disp_zero_ranges( const DispMesh* m, const uint f, const uint hm, const float2 pr, float4* hl, float4* hh )
 {
 	const uchar8 q = vload8( 0, m->ranges + ((size_t)f * (DISP_TREE_HEAP - 1) + 4 * hm) * 2 );
 	const float step = (pr.y - pr.x) * (1.0f / 255.0f);
 	*hl = (float4)( pr.x ) + convert_float4( q.even ) * step, * hh = (float4)( pr.x ) + convert_float4( q.odd ) * step;
-	disp_zero_clamp( DISP_FACE( m, f ) + 2, hl, hh );
+	disp_zero_clamp( DISP_FACE( m, f ), hl, hh );
 }
-#else
-// MIPFAST: the height range (after scale and offset) over the texels a uv rectangle's bilinear fetches read, with 1/64
-// texel of slack each side, from one mip level: the finest whose cells are at least as wide as the rectangle, so that
-// 2 x 2 cells cover it; wrapped by masks (a level of width 1 covers the whole axis)
-void disp_zero_range( const DispMesh* m, const float u0, const float u1, const float v0, const float v1, float* hlo, float* hhi )
-{
-	const int x0 = (int)floor( u0 * (float)m->mapW - 0.515625f ), x1 = (int)floor( u1 * (float)m->mapW - 0.484375f ) + 1;
-	const int y0 = (int)floor( v0 * (float)m->mapH - 0.515625f ), y1 = (int)floor( v1 * (float)m->mapH - 0.484375f ) + 1;
-	const int s = max( x1 - x0, y1 - y0 );
-	const uint L = min( s <= 1 ? 0u : 32u - clz( (uint)(s - 1) ), m->mipLevels - 1 );
-	const int xa = x0 >= 0 ? x0 >> L : ~((~x0) >> L), ya = y0 >= 0 ? y0 >> L : ~((~y0) >> L); // floor division
-	const uint wm = disp_mip_w( m, L ) - 1, hm = disp_mip_h( m, L ) - 1, w = wm + 1;
-	const uint ax = (uint)xa & wm, bx = (uint)(xa + 1) & wm, ay = ((uint)ya & hm) * w, by = ((uint)(ya + 1) & hm) * w;
-	float lo, hi;
-	if (L == 0)
-	{
-		const float t0 = m->map[ax + ay], t1 = m->map[bx + ay], t2 = m->map[ax + by], t3 = m->map[bx + by];
-		lo = fmin( fmin( t0, t1 ), fmin( t2, t3 ) ), hi = fmax( fmax( t0, t1 ), fmax( t2, t3 ) );
-	}
-	else
-	{
-		const global float* p = m->map + disp_mip_offset( m, L );
-		const float2 e0 = vload2( ax + ay, p ), e1 = vload2( bx + ay, p ), e2 = vload2( ax + by, p ), e3 = vload2( bx + by, p );
-		lo = fmin( fmin( e0.x, e1.x ), fmin( e2.x, e3.x ) ), hi = fmax( fmax( e0.y, e1.y ), fmax( e2.y, e3.y ) );
-	}
-	*hlo = m->offset + m->scale * lo, * hhi = m->offset + m->scale * hi;
-	if (*hlo > *hhi) { const float t = *hlo; *hlo = *hhi, * hhi = t; }
-}
-// The four children's ranges from their uv rectangles (the uv map at the lattice points, (UA + fi UEi) + fj UEj)
-void disp_zero_mip_ranges( const DispMesh* m, const uint f, const uint sub, float4* hl, float4* hh )
-{
-	const global float4* z = DISP_FACE( m, f ) + 2;
-	const float UAx = z[2].w, UAy = z[3].w, UEix = z[4].w, UEiy = z[5].w, UEjx = z[6].x, UEjy = z[6].y;
-	float fi[6], fj[6], U[6], V[6];
-	disp_zero_lattice( sub, m->n, fi, fj );
-#pragma unroll
-	for (int x = 0; x < 6; x++) U[x] = (UAx + fi[x] * UEix) + fj[x] * UEjx, V[x] = (UAy + fi[x] * UEiy) + fj[x] * UEjy;
-	float l0, h0, l1, h1, l2, h2, l3, h3;
-#define DISP_ZRANGE( p, q, r, L, H ) disp_zero_range( m, fmin( fmin( U[p], U[q] ), U[r] ), fmax( fmax( U[p], U[q] ), U[r] ), \
-		fmin( fmin( V[p], V[q] ), V[r] ), fmax( fmax( V[p], V[q] ), V[r] ), &L, &H );
-	DISP_ZRANGE( 0, 1, 3, l0, h0 ) DISP_ZRANGE( 1, 2, 4, l1, h1 ) DISP_ZRANGE( 3, 4, 5, l2, h2 ) DISP_ZRANGE( 1, 3, 4, l3, h3 )
-#undef DISP_ZRANGE
-	*hl = (float4)( l0, l1, l2, l3 ), * hh = (float4)( h0, h1, h2, h3 );
-	disp_zero_clamp( z, hl, hh );
-}
-#endif
 
 // ---- traversal ---------------------------------------------------------------------------------------------------------
 // A box's entry distance if the ray enters it before tmax, else DISP_BIG
@@ -342,10 +294,10 @@ float4 disp_trace( const DispMesh* m, const float3 O, const float3 D, const floa
 	const float3 rD = (float3)( disp_rcp( D.x ), disp_rcp( D.y ), disp_rcp( D.z ) );
 	ulong stackR[DISP_TREE_STACK];
 	float stackT[DISP_TREE_STACK];
-#if DISP_TREE_RANGE == 1
 	float2 stackH[DISP_TREE_STACK], curH = (float2)( 0 ); // a tree node's height range, decoded by its parent
-#endif
 	uint sp = 0;
+	uint lf = ~0u; // the face whose frame lO, lrD hold (albert-045)
+	float3 lO = (float3)( 0 ), lrD = (float3)( 0 );
 	ulong cur = DISP_REF( DISP_K_BASE, 0, 0 ); // the root of the base tree
 	float curT = 0;
 	while (true)
@@ -368,9 +320,7 @@ float4 disp_trace( const DispMesh* m, const float3 O, const float3 D, const floa
 				if (sp < DISP_TREE_STACK)
 				{
 					stackR[sp] = DISP_REF( DISP_TREE_R ? DISP_K_NODE : DISP_K_MICRO, f, 0 ), stackT[sp] = t;
-#if DISP_TREE_RANGE == 1
-					stackH[sp] = (float2)( DISP_FACE( m, f )[2].w, DISP_FACE( m, f )[3].w ); // the root: the face's range
-#endif
+					stackH[sp] = (float2)( DISP_FACE( m, f )[1].w, DISP_FACE( m, f )[2].w ); // the root: the face's range
 					sp++;
 				}
 			}
@@ -390,10 +340,9 @@ float4 disp_trace( const DispMesh* m, const float3 O, const float3 D, const floa
 		{
 			float4 b[6];
 			ulong r0, r1, r2, r3;
-#if DISP_TREE_RANGE == 1
 			float2 g0 = (float2)( 0 ), g1 = g0, g2 = g0, g3 = g0; // the children's ranges, for the stack
-#endif
 			uint4 valid;
+			float3 bO = O, brD = rD; // the ray in the boxes' space: world, or the face's frame
 			if (kind == DISP_K_BASE)
 			{
 				const global float4* n4 = m->nodes + (size_t)lo * 7;
@@ -407,42 +356,36 @@ float4 disp_trace( const DispMesh* m, const float3 O, const float3 D, const floa
 			{
 				const uint sub = m->subs[lo];
 				float4 hl, hh;
-#if DISP_TREE_RANGE == 1
 				disp_zero_ranges( m, hi, lo, curH, &hl, &hh );
 				g0 = (float2)( hl.x, hh.x ), g1 = (float2)( hl.y, hh.y ), g2 = (float2)( hl.z, hh.z ), g3 = (float2)( hl.w, hh.w );
-#else
-				disp_zero_mip_ranges( m, hi, sub, &hl, &hh );
-#endif
 				disp_zero_boxes( m, hi, sub, hl, hh, b );
+				if (hi != lf) // the ray in the face's frame: R (O - origin), R D
+				{
+					const global float4* fr = DISP_FACE( m, hi );
+					const float3 R0 = fr[3].xyz, R1 = fr[4].xyz, R2 = fr[5].xyz, d = O - fr[2].xyz;
+					lO = (float3)( disp_dot( R0, d ), disp_dot( R1, d ), disp_dot( R2, d ) );
+					lrD = (float3)( disp_rcp( disp_dot( R0, D ) ), disp_rcp( disp_dot( R1, D ) ), disp_rcp( disp_dot( R2, D ) ) );
+					lf = hi;
+				}
+				bO = lO, brD = lrD;
 				const uint c0 = 4 * lo + 1, kind1 = c0 >= DISP_TREE_R ? DISP_K_MICRO : DISP_K_NODE;
 				valid = (uint4)( 1 );
 				r0 = DISP_REF( kind1, hi, c0 ), r1 = DISP_REF( kind1, hi, c0 + 1 ), r2 = DISP_REF( kind1, hi, c0 + 2 ), r3 = DISP_REF( kind1, hi, c0 + 3 );
 			}
-			const float4 x0 = (b[0] - O.x) * rD.x, x1 = (b[1] - O.x) * rD.x;
-			const float4 y0 = (b[2] - O.y) * rD.y, y1 = (b[3] - O.y) * rD.y;
-			const float4 z0 = (b[4] - O.z) * rD.z, z1 = (b[5] - O.z) * rD.z;
+			const float4 x0 = (b[0] - bO.x) * brD.x, x1 = (b[1] - bO.x) * brD.x;
+			const float4 y0 = (b[2] - bO.y) * brD.y, y1 = (b[3] - bO.y) * brD.y;
+			const float4 z0 = (b[4] - bO.z) * brD.z, z1 = (b[5] - bO.z) * brD.z;
 			const float4 tn = fmax( fmax( fmin( x0, x1 ), fmin( y0, y1 ) ), fmax( fmin( z0, z1 ), (float4)( 0 ) ) );
 			const float4 tf = fmin( fmin( fmax( x0, x1 ), fmax( y0, y1 ) ), fmax( z0, z1 ) );
 			float t0 = (valid.x && tn.x <= tf.x && tn.x < h.x) ? tn.x : DISP_BIG, t1 = (valid.y && tn.y <= tf.y && tn.y < h.x) ? tn.y : DISP_BIG;
 			float t2 = (valid.z && tn.z <= tf.z && tn.z < h.x) ? tn.z : DISP_BIG, t3 = (valid.w && tn.w <= tf.w && tn.w < h.x) ? tn.w : DISP_BIG;
-#if DISP_TREE_RANGE == 1
 #define DISP_TSWAP( a, b ) if (t##b < t##a) { const float t = t##a; t##a = t##b, t##b = t; const ulong r = r##a; r##a = r##b, r##b = r; const float2 g = g##a; g##a = g##b, g##b = g; }
-#else
-#define DISP_TSWAP( a, b ) if (t##b < t##a) { const float t = t##a; t##a = t##b, t##b = t; const ulong r = r##a; r##a = r##b, r##b = r; }
-#endif
 			DISP_TSWAP( 0, 1 ) DISP_TSWAP( 2, 3 ) DISP_TSWAP( 0, 2 ) DISP_TSWAP( 1, 3 ) DISP_TSWAP( 1, 2 )
 #undef DISP_TSWAP
-#if DISP_TREE_RANGE == 1
 			if (t3 < DISP_BIG && sp < DISP_TREE_STACK) stackR[sp] = r3, stackH[sp] = g3, stackT[sp++] = t3;
 			if (t2 < DISP_BIG && sp < DISP_TREE_STACK) stackR[sp] = r2, stackH[sp] = g2, stackT[sp++] = t2;
 			if (t1 < DISP_BIG && sp < DISP_TREE_STACK) stackR[sp] = r1, stackH[sp] = g1, stackT[sp++] = t1;
 			if (t0 < DISP_BIG) cur = r0, curH = g0, curT = t0, next = true;
-#else
-			if (t3 < DISP_BIG && sp < DISP_TREE_STACK) stackR[sp] = r3, stackT[sp++] = t3;
-			if (t2 < DISP_BIG && sp < DISP_TREE_STACK) stackR[sp] = r2, stackT[sp++] = t2;
-			if (t1 < DISP_BIG && sp < DISP_TREE_STACK) stackR[sp] = r1, stackT[sp++] = t1;
-			if (t0 < DISP_BIG) cur = r0, curT = t0, next = true;
-#endif
 		}
 		if (next) continue;
 		// pop the nearest waiting entry that starts before the nearest hit so far
@@ -450,11 +393,7 @@ float4 disp_trace( const DispMesh* m, const float3 O, const float3 D, const floa
 		while (sp)
 		{
 			sp--;
-#if DISP_TREE_RANGE == 1
 			if (stackT[sp] < h.x) { cur = stackR[sp], curH = stackH[sp], curT = stackT[sp], found = true; break; }
-#else
-			if (stackT[sp] < h.x) { cur = stackR[sp], curT = stackT[sp], found = true; break; }
-#endif
 		}
 		if (!found) break;
 	}
