@@ -389,8 +389,7 @@ static void TestAccessors( const char* name, const Mesh& m, const std::vector<fl
 		bool baked = d.GetMicroHeights() != 0 && u.GetMicroHeights() == 0 && d.MicroHeightsPerFace() == V && u.MicroHeightsPerFace() == 0;
 		const BVH_Displaced::BuildReport rd = d.Report(), ru = u.Report();
 		baked &= rd.heightsBaked && !ru.heightsBaked && d.Bytes() == u.Bytes() + (uint64_t)triCount * V * 4;
-		const bvhvec3* P = d.GetCornerPositions(), *N = d.GetCornerNormals();
-		const float* sc = d.GetCornerScales();
+		const bvhvec4* cn = d.GetGPUCorners();
 		float worst = 0, span = tinybvh_length( d.aabbMax - d.aabbMin );
 		for (uint32_t f = 0; baked && f < triCount; f++)
 		{
@@ -398,8 +397,8 @@ static void TestAccessors( const char* name, const Mesh& m, const std::vector<fl
 			{
 				const float hgt = d.GetMicroHeights()[(size_t)f * V + i * (2 * n + 3 - i) / 2 + j];
 				const float b1 = (float)i / n, b2 = (float)j / n, b0 = 1 - b1 - b2;
-				const bvhvec3 p = P[f * 3] * b0 + P[f * 3 + 1] * b1 + P[f * 3 + 2] * b2;
-				const bvhvec3 dir = N[f * 3] * sc[f * 3] * b0 + N[f * 3 + 1] * sc[f * 3 + 1] * b1 + N[f * 3 + 2] * sc[f * 3 + 2] * b2;
+				const bvhvec3 p = tinybvh_xyz( cn[f * 6] ) * b0 + tinybvh_xyz( cn[f * 6 + 2] ) * b1 + tinybvh_xyz( cn[f * 6 + 4] ) * b2;
+				const bvhvec3 dir = tinybvh_xyz( cn[f * 6 + 1] ) * b0 + tinybvh_xyz( cn[f * 6 + 3] ) * b1 + tinybvh_xyz( cn[f * 6 + 5] ) * b2;
 				// an up micro-triangle with (i, j) as a corner: cell (i, j), else (i - 1, j), else (0, n - 1)
 				const uint32_t cell = i + j < n ? i * n + j : (i > 0 ? (i - 1) * n + j : n - 1);
 				bvhvec4 v0, v1, v2;
@@ -428,38 +427,27 @@ static void TestAccessors( const char* name, const Mesh& m, const std::vector<fl
 		Check( def.displacementSettings.bakeLimit == 2 && (def.GetMicroHeights() != 0) == ((uint64_t)triCount * V <= 2ull * w * h), "default bakeLimit 2: baked when the table is at most twice the map" );
 		Check( rd.fineFaces <= triCount && (rd.fineFaces * 2 > triCount) == (rd.hint[0] != 0), "build report: counts and hint" );
 	}
-	// corners: 3 per base triangle in index order
-	bool corners = d.GetCornerPositions() && d.GetCornerNormals() && d.GetCornerUVs() && d.GetCornerScales();
+	// corners: 2 float4 per corner of the base triangles, in index order: (P, u), (D, v), D = N / c, |D| in [1, 1 / creaseCos]
+	bool corners = d.GetGPUCorners() != 0;
 	for (uint32_t c = 0; corners && c < triCount * 3; c++)
 	{
 		const uint32_t v = m.idx[c];
-		const bvhvec3 p = d.GetCornerPositions()[c], n = d.GetCornerNormals()[c];
-		const bvhvec2 uv = d.GetCornerUVs()[c];
-		corners = p.x == m.P[v].x && p.y == m.P[v].y && p.z == m.P[v].z && uv.x == m.UV[v].x && uv.y == m.UV[v].y;
-		corners &= fabsf( tinybvh_length( n ) - 1 ) < 1e-5f && tinybvh_dot( n, tinybvh_normalize( m.N[v] ) ) > 0.9999f;
-		corners &= d.GetCornerScales()[c] >= 1 && d.GetCornerScales()[c] <= 1 / d.displacementSettings.creaseCos * 1.0001f; // 1 / c_k
+		const bvhvec4 pu = d.GetGPUCorners()[2 * c], dv = d.GetGPUCorners()[2 * c + 1];
+		const bvhvec3 dir = tinybvh_xyz( dv );
+		corners = pu.x == m.P[v].x && pu.y == m.P[v].y && pu.z == m.P[v].z && pu.w == m.UV[v].x && dv.w == m.UV[v].y;
+		corners &= tinybvh_dot( tinybvh_normalize( dir ), tinybvh_normalize( m.N[v] ) ) > 0.9999f;
+		corners &= tinybvh_length( dir ) >= 0.99999f && tinybvh_length( dir ) <= 1 / d.displacementSettings.creaseCos * 1.0001f; // 1 / c_k
 	}
-	Check( corners, "corner arrays: 3 per base triangle, in index order" );
-	// height map: level 0 is the input; levels 1.. halve, round up, end at 1 x 1; (lo, hi) bound the texels below
-	bool mapOk = d.GetHeightMap() && d.MapWidth() == w && d.MapHeight() == h && d.MipLevels() >= 1 && d.MipOffset( 0 ) == 0;
+	Check( corners, "corners: (P, u), (D, v) per corner, in index order" );
+	// height map: the texels as given; the kernel's meta
+	bool mapOk = d.GetHeightMap() && d.MapWidth() == w && d.MapHeight() == h && d.MapFloats() == w * h;
 	for (uint32_t i = 0; mapOk && i < w * h; i++) mapOk = d.GetHeightMap()[i] == map[i];
-	for (uint32_t L = 1; mapOk && L < d.MipLevels(); L++)
-	{
-		mapOk = d.MipWidth( L ) == (d.MipWidth( L - 1 ) + 1) / 2 && d.MipHeight( L ) == (d.MipHeight( L - 1 ) + 1) / 2;
-		mapOk &= d.MipOffset( L ) == (L == 1 ? w * h : d.MipOffset( L - 1 ) + 2 * d.MipWidth( L - 1 ) * d.MipHeight( L - 1 ));
-		const uint32_t span = 1u << L;
-		for (uint32_t y = 0; mapOk && y < d.MipHeight( L ); y++) for (uint32_t x = 0; mapOk && x < d.MipWidth( L ); x++)
-		{
-			const float* p = d.GetHeightMap() + d.MipOffset( L ) + 2 * (x + y * d.MipWidth( L ));
-			float lo = 1e30f, hi = -1e30f;
-			for (uint32_t ty = y * span; ty < tinybvh_min( (y + 1) * span, h ); ty++)
-				for (uint32_t tx = x * span; tx < tinybvh_min( (x + 1) * span, w ); tx++) lo = tinybvh_min( lo, map[tx + ty * w] ), hi = tinybvh_max( hi, map[tx + ty * w] );
-			mapOk = p[0] == lo && p[1] == hi;
-		}
-	}
-	const uint32_t last = d.MipLevels() - 1;
-	mapOk &= d.MipWidth( last ) == 1 && d.MipHeight( last ) == 1 && d.MapFloats() == (last ? d.MipOffset( last ) + 2 : w * h);
-	Check( mapOk, "height map and min-max mips: offsets, sizes, ranges" );
+	const uint32_t* meta = d.GetGPUMeta();
+	float hs, ho;
+	memcpy( &hs, meta + 4, 4 ), memcpy( &ho, meta + 5, 4 );
+	mapOk &= meta[0] == w && meta[1] == h && meta[2] == 0 && meta[3] == 1u << d.Level() && meta[6] == 0 && meta[7] == 0;
+	mapOk &= hs == d.displacementSettings.heightScale && ho == d.displacementSettings.heightOffset;
+	Check( mapOk, "height map and GPU meta" );
 	// moving the object moves what the accessors see
 	const float* heights = d.GetHeightMap();
 	BVH_Displaced moved( std::move( d ) );
@@ -545,21 +533,22 @@ static void TestGPU( const char* name, const Mesh& m, const std::vector<float>& 
 	for (uint32_t f = 0; f < triCount; f++)
 	{
 		Load( f );
-		const float* g = (const float*)(d.GetGPUFaces() + (size_t)f * BVH_Displaced::GPU_FACE_FLOAT4);
-		const float eps = g[3], hlo = g[7], hhi = g[11];
-		// the face's frame (albert-045): origin g[8..10], rotation rows g[12..14], g[16..18], g[20..22], and the
-		// frame vectors in it, laid out as ZeroBoxes reads them (the first corner is 0)
-		const float zf[24] = { 0, 0, 0, 0, g[15], g[19], g[23], 0, g[24], g[25], g[26], 0, g[27], g[28], g[29], 0, g[30], g[31], g[32], 0, g[33], g[34], g[35], 0 };
-		const bvhvec3 R0( g[12], g[13], g[14] ), R1( g[16], g[17], g[18] ), R2( g[20], g[21], g[22] ), origin( g[8], g[9], g[10] );
+		const BVH_Displaced::GPUFace& g = d.GetGPUFaces()[f];
+		const float eps = g.eps, hlo = g.hlo, hhi = g.hhi;
+		// the face's frame (albert-045): origin, rotation rows R0, R1, R2, and the frame vectors in it, laid out as
+		// ZeroBoxes reads them (the first corner is 0)
+		const float zf[24] = { 0, 0, 0, 0, g.PEi.x, g.PEi.y, g.PEi.z, 0, g.PEj.x, g.PEj.y, g.PEj.z, 0, g.DA.x, g.DA.y, g.DA.z, 0,
+			g.DEi.x, g.DEi.y, g.DEi.z, 0, g.DEj.x, g.DEj.y, g.DEj.z, 0 };
+		const bvhvec3 R0 = g.R0, R1 = g.R1, R2 = g.R2, origin = g.origin;
 		float hmin = 1e30f, hmax = -1e30f;
 		for (uint32_t i = 0; i <= n; i++) for (uint32_t j = 0; i + j <= n; j++)
 		{
 			const bvhvec3& p = grid[i * (n + 1) + j];
-			records &= p.x >= g[0] && p.y >= g[1] && p.z >= g[2] && p.x <= g[4] && p.y <= g[5] && p.z <= g[6];
+			records &= p.x >= g.bmin.x && p.y >= g.bmin.y && p.z >= g.bmin.z && p.x <= g.bmax.x && p.y <= g.bmax.y && p.z <= g.bmax.z;
 			hmin = std::min( hmin, hgt[i * (n + 1) + j] ), hmax = std::max( hmax, hgt[i * (n + 1) + j] );
 		}
 		records &= eps > 0 && hlo == hmin && hhi == hmax;
-		const bvhvec3 P0 = d.GetCornerPositions()[f * 3];
+		const bvhvec3 P0 = tinybvh_xyz( d.GetGPUCorners()[f * 6] );
 		records &= origin.x == P0.x && origin.y == P0.y && origin.z == P0.z;
 		const float dots[6] = { tinybvh_dot( R0, R0 ) - 1, tinybvh_dot( R1, R1 ) - 1, tinybvh_dot( R2, R2 ) - 1, tinybvh_dot( R0, R1 ), tinybvh_dot( R1, R2 ), tinybvh_dot( R2, R0 ) };
 		for (const float x : dots) records &= fabsf( x ) < 1e-5f; // a rotation
@@ -626,8 +615,8 @@ static void TestGPU( const char* name, const Mesh& m, const std::vector<float>& 
 				base &= x < triCount;
 				if (!base) break;
 				const uint32_t f = d.GetGPUFaceList()[x];
-				const float* g = (const float*)(d.GetGPUFaces() + (size_t)f * BVH_Displaced::GPU_FACE_FLOAT4);
-				base &= f < triCount && inside( g, g + 4 ), seen[f < triCount ? f : 0]++;
+				const BVH_Displaced::GPUFace& g = d.GetGPUFaces()[f];
+				base &= f < triCount && inside( &g.bmin.x, &g.bmax.x ), seen[f < triCount ? f : 0]++;
 			}
 			else
 			{
@@ -650,10 +639,9 @@ static void TestGPU( const char* name, const Mesh& m, const std::vector<float>& 
 	const std::string opt = d.GPUOptions(), optU = u.GPUOptions();
 	Check( opt.rfind( expect, 0 ) == 0 && opt.find( "-DDISP_TREE_STACK=" ) != std::string::npos && opt.find( "-DDISP_BAKED=" ) != std::string::npos
 		&& optU.find( "-DDISP_BAKED" ) == std::string::npos && d.GPUStackSize() > 3 * L, "GPUOptions: level, stack, baked" );
-	uint64_t mapFloats = (uint64_t)d.MapWidth() * d.MapHeight();
-	for (uint32_t k = 1; k < d.MipLevels(); k++) mapFloats += 2ull * d.MipWidth( k ) * d.MipHeight( k );
+	const uint64_t mapFloats = (uint64_t)d.MapWidth() * d.MapHeight();
 	const uint64_t treeBytes = (uint64_t)d.GPUNodeCount() * sizeof( BVH_Displaced::Node ) + (uint64_t)triCount * (4 + 144) + heap * 4 + d.GPURangeBytes();
-	Check( d.Bytes() == (uint64_t)triCount * (3 * 36 + (uint64_t)d.MicroHeightsPerFace() * 4) + mapFloats * 4 + treeBytes, "Bytes(): corners, map, baked heights, the tree" );
+	Check( d.Bytes() == (uint64_t)triCount * (3 * 32 + (uint64_t)d.MicroHeightsPerFace() * 4) + mapFloats * 4 + treeBytes, "Bytes(): corners, map, baked heights, the tree" );
 	bool same = u.GPURangeBytes() == d.GPURangeBytes() && u.GPUNodeCount() == d.GPUNodeCount();
 	same = same && !memcmp( u.GetGPUFaces(), d.GetGPUFaces(), (size_t)triCount * 144 ) && !memcmp( u.GetGPURanges(), d.GetGPURanges(), d.GPURangeBytes() );
 	same = same && !memcmp( u.GetGPUNodes(), d.GetGPUNodes(), d.GPUNodeCount() * sizeof( BVH_Displaced::Node ) ) && !memcmp( u.GetGPUSubs(), d.GetGPUSubs(), heap * 4 );
@@ -671,7 +659,7 @@ int main()
 	printf( "multiply-adds fused across statements: %s\n", ContractsAcrossStatements() ? "yes (exact checks become the error budget)" : "no" );
 	TestAccessors( "sphere 16 x 8, 64 x 64 map", Sphere( 16, 8 ), map64, 64, 64, 0.1f );
 	{
-		// a 64 x 16 map: mip levels that are not square down to 1 x 1
+		// a 64 x 16 map: not square
 		std::vector<float> wide( 64 * 16 );
 		for (size_t i = 0; i < wide.size(); i++) wide[i] = map64[i % map64.size()];
 		TestAccessors( "cube with bent normals, 64 x 16 map", Cube(), wide, 64, 16, 1.5f );

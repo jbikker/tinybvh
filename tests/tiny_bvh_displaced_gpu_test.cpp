@@ -170,32 +170,21 @@ static Buffer* Upload( const void* data, const size_t bytes )
 }
 struct GpuDisplaced
 {
-	std::vector<bvhvec4> corners;
-	uint32_t meta[104] = {};
 	Buffer* buf[8] = {};
 	cl_program prog = 0;
 	std::vector<float> heights; // the map, then the baked heights (baked: as the demo uploads them)
 	GpuDisplaced( const BVH_Displaced& bvh, const cl_program p, const bool baked ) : prog( p )
 	{
-		for (uint32_t c = 0; c < bvh.triCount * 3; c++)
-			corners.push_back( bvhvec4( bvh.GetCornerPositions()[c], bvh.GetCornerScales()[c] ) ),
-			corners.push_back( bvhvec4( bvh.GetCornerNormals()[c], 0 ) ),
-			corners.push_back( bvhvec4( bvh.GetCornerUVs()[c].x, bvh.GetCornerUVs()[c].y, 0, 0 ) );
-		const BVH_Displaced::DisplacementSettings& ds = bvh.displacementSettings;
-		meta[0] = bvh.MapWidth(), meta[1] = bvh.MapHeight(), meta[2] = bvh.MipLevels(), meta[3] = 1u << bvh.Level();
-		memcpy( meta + 4, &ds.heightScale, 4 ), memcpy( meta + 5, &ds.heightOffset, 4 ), memcpy( meta + 6, &ds.creaseCos, 4 );
-		meta[7] = 0; // not read (it held the march's skipping setting until ruben-045)
-		for (uint32_t L = 0; L < bvh.MipLevels() && L < 32; L++) meta[8 + L] = bvh.MipOffset( L ), meta[40 + L] = bvh.MipWidth( L ), meta[72 + L] = bvh.MipHeight( L );
 		buf[0] = Upload( bvh.GetGPUNodes(), bvh.GPUNodeCount() * sizeof( BVH_Displaced::Node ) );
 		buf[1] = Upload( bvh.GetGPUFaceList(), bvh.triCount * 4 );
-		buf[2] = Upload( corners.data(), corners.size() * sizeof( bvhvec4 ) );
+		buf[2] = Upload( bvh.GetGPUCorners(), (size_t)bvh.triCount * 3 * 2 * sizeof( bvhvec4 ) );
 		buf[3] = Upload( bvh.GetGPUFaces(), bvh.triCount * BVH_Displaced::GPU_FACE_FLOAT4 * sizeof( bvhvec4 ) );
 		buf[4] = Upload( bvh.GetGPUSubs(), (size_t)bvh.GPUSubCount() * 4 );
 		buf[5] = Upload( bvh.GetGPURanges(), (size_t)bvh.GPURangeBytes() );
 		heights.assign( bvh.GetHeightMap(), bvh.GetHeightMap() + bvh.MapFloats() );
 		if (baked) heights.insert( heights.end(), bvh.GetMicroHeights(), bvh.GetMicroHeights() + (size_t)bvh.triCount * bvh.MicroHeightsPerFace() );
 		buf[6] = Upload( heights.data(), heights.size() * 4 );
-		buf[7] = Upload( meta, sizeof( meta ) );
+		buf[7] = Upload( bvh.GetGPUMeta(), 8 * 4 );
 	}
 	~GpuDisplaced() { for (Buffer* b : buf) delete b; }
 	std::vector<bvhvec4> Intersect( const Rays& rs )
