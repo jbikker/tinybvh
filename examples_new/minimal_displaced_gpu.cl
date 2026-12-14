@@ -24,7 +24,8 @@ kernel void render( global const float4* nodes, global const uint* faceList, glo
 	// smooth light: tilt the micro-triangle normal by the interpolated vertex normal minus the base triangle's normal
 	const uint c = as_uint( hit.w ) * 3;
 	const float b0 = 1 - hit.y - hit.z;
-	const float3 smooth = disp_normalize( b0 * disp_N( m, c ) + hit.y * disp_N( m, c + 1 ) + hit.z * disp_N( m, c + 2 ) );
+	const float3 N0 = disp_normalize( disp_dir( m, c ) ), N1 = disp_normalize( disp_dir( m, c + 1 ) ), N2 = disp_normalize( disp_dir( m, c + 2 ) );
+	const float3 smooth = disp_normalize( b0 * N0 + hit.y * N1 + hit.z * N2 ); // the corner normals: their directions
 	const float3 flat = disp_normalize( disp_cross( disp_P( m, c + 1 ) - disp_P( m, c ), disp_P( m, c + 2 ) - disp_P( m, c ) ) );
 	const float3 Ns = disp_normalize( Nm + smooth - flat );
 	float light = fmax( 0.0f, disp_dot( Ns, L ) ), highlight = 0;

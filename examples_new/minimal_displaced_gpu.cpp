@@ -9,10 +9,10 @@
 // Add -DFILL_SCREEN=1 (cl: /DFILL_SCREEN=1) for a closer eye, where the sphere fills the whole window.
 
 #define FENSTER_APP_IMPLEMENTATION // fenster opens the window and calls Init, Tick and Shutdown.
-#define SCRWIDTH 1280
-#define SCRHEIGHT 800
+#define SCRWIDTH 800
+#define SCRHEIGHT 600
 #ifndef FILL_SCREEN
-#define FILL_SCREEN 1 // 1: the eye moves in until the sphere covers the whole window, corners included
+#define FILL_SCREEN 0 // 1: the eye moves in until the sphere covers the whole window, corners included
 #endif
 #include "external/fenster.h" // Header-only, cross-platform graphics.
 #define TINYBVH_IMPLEMENTATION // Add this line to one source file in your project.
@@ -97,8 +97,6 @@ static bool LoadData( const char* colorFile, const char* heightFile )
 // The GPU side: the kernel, and buffers with BVH_Displaced's data, the colour texture and the image.
 static tinyocl::Kernel* render = 0;
 static tinyocl::Buffer* gpuData[9], * gpuImage = 0;
-static std::vector<bvhvec4> corners; // per corner of a base triangle: position and scale, normal, uv
-static uint32_t meta[104]; // sizes and settings, as kernels/traverse_displaced.cl reads them
 static std::vector<uint32_t> image( SCRWIDTH * SCRHEIGHT );
 struct Size { uint32_t x, y; }; // an OpenCL uint2 argument
 
@@ -132,30 +130,19 @@ static void InitGPU()
 	render = new tinyocl::Kernel( program, (char*)"render" );
 	// BVH_Displaced's GPU data, read-only on the GPU: the 4-wide tree over the base triangles and the triangle list its
 	// leaves index, per triangle the box and frame its tree's boxes are computed from, the tree's sub-triangles (the
-	// same for every triangle) and the nodes' 2-byte height ranges, the corners (three per triangle: position and the
-	// length of its displacement direction, normal, texture coordinates), the height map with its min-max mipmap (and
-	// the baked heights), and the sizes and settings.
-	const bvhvec3* p = bvh.GetCornerPositions(), * n = bvh.GetCornerNormals();
-	const bvhvec2* uv = bvh.GetCornerUVs();
-	for (uint32_t c = 0; c < bvh.triCount * 3; c++)
-		corners.push_back( bvhvec4( p[c], bvh.GetCornerScales()[c] ) ), corners.push_back( bvhvec4( n[c], 0 ) ),
-		corners.push_back( bvhvec4( uv[c].x, uv[c].y, 0, 0 ) );
+	// same for every triangle) and the nodes' 2-byte height ranges, the corners (two float4 per corner: position and u,
+	// displacement direction and v), the height map (and the baked heights), and the sizes and settings.
 	const unsigned ro = tinyocl::Buffer::READONLY | tinyocl::Buffer::DEVICEONLY; // copied to the GPU here, once
 	gpuData[0] = new tinyocl::Buffer( bvh.GPUNodeCount() * (unsigned)sizeof( BVH_Displaced::Node ), (void*)bvh.GetGPUNodes(), ro );
 	gpuData[1] = new tinyocl::Buffer( bvh.triCount * 4, (void*)bvh.GetGPUFaceList(), ro );
-	gpuData[2] = new tinyocl::Buffer( (unsigned)(corners.size() * sizeof( bvhvec4 )), corners.data(), ro );
+	gpuData[2] = new tinyocl::Buffer( bvh.triCount * 3 * 2 * (unsigned)sizeof( bvhvec4 ), (void*)bvh.GetGPUCorners(), ro );
 	gpuData[3] = new tinyocl::Buffer( bvh.triCount * BVH_Displaced::GPU_FACE_FLOAT4 * (unsigned)sizeof( bvhvec4 ), (void*)bvh.GetGPUFaces(), ro );
 	gpuData[4] = new tinyocl::Buffer( (unsigned)bvh.GPUSubCount() * 4, (void*)bvh.GetGPUSubs(), ro );
 	gpuData[5] = new tinyocl::Buffer( (unsigned)bvh.GPURangeBytes(), (void*)bvh.GetGPURanges(), ro );
 	std::vector<float> mapData( bvh.GetHeightMap(), bvh.GetHeightMap() + bvh.MapFloats() ); // the map, then the baked heights
 	if (bvh.GetMicroHeights()) mapData.insert( mapData.end(), bvh.GetMicroHeights(), bvh.GetMicroHeights() + (size_t)bvh.triCount * bvh.MicroHeightsPerFace() );
 	gpuData[6] = new tinyocl::Buffer( (unsigned)(mapData.size() * 4), mapData.data(), ro );
-	const BVH_Displaced::DisplacementSettings& ds = bvh.displacementSettings;
-	meta[0] = bvh.MapWidth(), meta[1] = bvh.MapHeight(), meta[2] = bvh.MipLevels(), meta[3] = 1u << bvh.Level();
-	memcpy( meta + 4, &ds.heightScale, 4 ), memcpy( meta + 5, &ds.heightOffset, 4 ), memcpy( meta + 6, &ds.creaseCos, 4 );
-	meta[7] = 0; // not read (it held the march's skipping setting until ruben-045)
-	for (uint32_t L = 0; L < bvh.MipLevels(); L++) meta[8 + L] = bvh.MipOffset( L ), meta[40 + L] = bvh.MipWidth( L ), meta[72 + L] = bvh.MipHeight( L );
-	gpuData[7] = new tinyocl::Buffer( sizeof( meta ), meta, ro );
+	gpuData[7] = new tinyocl::Buffer( 8 * 4, (void*)bvh.GetGPUMeta(), ro );
 	gpuData[8] = new tinyocl::Buffer( (unsigned)texels.size() * 4, texels.data(), ro );
 	gpuImage = new tinyocl::Buffer( SCRWIDTH * SCRHEIGHT * 4, image.data() );
 }
