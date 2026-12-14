@@ -1101,6 +1101,11 @@ private:
 	uint32_t CollectSubtreeRoots( const uint32_t target, Index* roots, uint32_t& depth ) const;
 	template <typename F> bool FitBottomUp( const F& fit );
 	void RefitNode( BVHNode& node );
+	TINYBVH_FORCEINLINE void FitToChildren( BVHNode& node ) const // an interior node's box: the union of its children's
+	{
+		const BVHNode& left = bvhNode[node.leftFirst], & right = bvhNode[node.leftFirst + 1];
+		node.aabbMin = tinybvh_min( left.aabbMin, right.aabbMin ), node.aabbMax = tinybvh_max( left.aabbMax, right.aabbMax );
+	}
 	// OverlapPairs: its output, straight into the caller's array, or on the pool through a local buffer
 	// and an atomic slot counter; and its walk over node pairs.
 	struct PairSink
@@ -1235,6 +1240,8 @@ private:
 	static uint32_t SplitFragMask( Fragment& left, Fragment& right );
 	void FitLeafBounds( BVHNode& node ) const;
 	void CombineLeafs( const Index primCount );
+	static constexpr Index PENDING_PRIMS = (Index)-1; // a collapse count not known yet; no subtree holds this many primitives
+	bool CollapseNode( const Index i, const Index limit, const Index nodes, const Index primCount, Index* subtreePrims );
 	Float SplitPriority( const Fragment& f ) const;
 	Index Presplit();
 	static Float GetNodeSize( const Float extent, const Float globalSize );
@@ -1495,6 +1502,7 @@ private:
 	// ConvertFrom and its decode passes: node flags, and the marker for output nodes without a source node.
 	static constexpr uint8_t USED = 1, CONTIG = 2, ASLEAF = 4;
 	static constexpr Index NOTANODE = (Index)-1;
+	template <typename F> void WalkNodes( const Index nodeIdx, const F& visit ) const; // the subtree at nodeIdx, depth first
 	bool acceptOriented = false;	// set by layouts that carry the BVH's orientation themselves (BVH4_CPU, BVH12_NVIDIA_HW, ..)
 	MBVH& operator=( const MBVH& ) = default;
 };
@@ -2047,7 +2055,6 @@ private:
 	static Float MotionSA( const MotionBox& b );
 	void FinishBounds();
 	static Float MotionSA( const BVHNode& n ) { return MotionSA( n.aabbMin0, n.aabbMax0, n.aabbMin1, n.aabbMax1 ); }
-	TINYBVH_FORCEINLINE void TriIndices( const Index prim, Index& i0, Index& i1, Index& i2 ) const;
 	TINYBVH_FORCEINLINE void TriVerts( const Index prim, const Float t0, const Float t1, Vec3& v0, Vec3& v1, Vec3& v2 ) const;
 	// construction of a subtree, on the calling thread or as a task in the pool.
 	struct SubtreeArgs { BVH_Motion* bvh; Index node; uint32_t depth; };
@@ -2359,7 +2366,7 @@ public:
 	// What makes this mesh slow, after Build. fineFaces: faces whose micro-triangles cover less than a quarter texel each
 	// (in texture space): there the level adds little to the map's detail. autoLevel: the level Build picks with level 0.
 	// hint: one line on the main issue (a static string), or "" when there is none.
-	// Level (lisa-029): pick the level for silhouettes and shadows. For fine shading detail, shade with the height
+	// Level: pick the level for silhouettes and shadows. For fine shading detail, shade with the height
 	// map's normal instead of a higher level; on the CPU a lower level saves little time.
 	struct BuildReport { uint32_t fineFaces, autoLevel; bool heightsBaked; const char* hint; };
 	BuildReport Report() const;
@@ -2370,24 +2377,18 @@ public:
 	// or a leaf: bit 31 set, faces - 1 in bits 27..30, the first face in leaf order (GetGPUFaceList()) in bits 0..26. Node 0
 	// is the root (for a single leaf, a node with that leaf in slot 0).
 	struct Node { float xmin[4], xmax[4], ymin[4], ymax[4], zmin[4], zmax[4]; uint32_t child[4]; };
-	// Read-only access for GPU traversal; the layout may change between versions. Corner arrays hold 3 entries per
-	// base triangle in index order (corner c = 3 f + k): position, unit normal N_k, texture coordinates, and the
-	// scale 1 / c_k, so the micro-vertex direction is N_k * scale. The height map holds MapFloats() floats: level 0 is
-	// the MapWidth() x MapHeight() texels as given to Build (row 0 at v = 0, before heightScale and heightOffset);
-	// level L in 1 .. MipLevels() - 1 starts at MipOffset( L ) and holds MipWidth( L ) x MipHeight( L ) (lo, hi)
-	// pairs, each over 2^L x 2^L texels (sizes round up, the last level is 1 x 1).
-	const bvhvec3* GetCornerPositions() const { return cornerP; }
-	const bvhvec3* GetCornerNormals() const { return cornerN; }
-	const bvhvec2* GetCornerUVs() const { return cornerUV; }
-	const float* GetCornerScales() const { return cornerScale; }
+	// Read-only access for GPU traversal; the layout may change between versions. GetGPUCorners(): 2 float4 per corner
+	// of the base triangles in index order (corner c = 3 f + k): (P_k, u_k), (D_k, v_k), with D_k = N_k / c_k the
+	// micro-vertex direction (N_k the unit normal) and (u_k, v_k) the texture coordinates. GetHeightMap(): the MapWidth() x
+	// MapHeight() texels as given to Build (row 0 at v = 0, before heightScale and heightOffset), MapFloats() floats.
+	// GetGPUMeta(): 8 uints for the kernel: MapWidth(), MapHeight(), 0, 2^Level(), then heightScale and heightOffset as
+	// bits, 0, 0.
+	const bvhvec4* GetGPUCorners() const { return corner; }
 	const float* GetHeightMap() const { return mapData; }
 	uint32_t MapWidth() const { return mapW; }
 	uint32_t MapHeight() const { return mapH; }
-	uint32_t MapFloats() const { return mipLevels > 1 ? mipOffset[mipLevels - 1] + 2 * mipW[mipLevels - 1] * mipH[mipLevels - 1] : mapW * mapH; }
-	uint32_t MipLevels() const { return mipLevels; }
-	uint32_t MipOffset( const uint32_t L ) const { return mipOffset[L]; } // L < MipLevels(), in floats
-	uint32_t MipWidth( const uint32_t L ) const { return mipW[L]; }
-	uint32_t MipHeight( const uint32_t L ) const { return mipH[L]; }
+	uint32_t MapFloats() const { return mapW * mapH; }
+	const uint32_t* GetGPUMeta() const { return gpuMeta; }
 	// Baked heights (displacementSettings.bakeLimit), 0 when Build did not store them: per base triangle f,
 	// MicroHeightsPerFace() = (n + 1)(n + 2) / 2 floats (n = 2^Level()), micro-vertex (i, j), i + j <= n, at
 	// f * MicroHeightsPerFace() + i (2n + 3 - i) / 2 + j (64-bit index). Each holds the height h (after heightScale and
@@ -2396,7 +2397,7 @@ public:
 	// edge hold equal values for it.
 	const float* GetMicroHeights() const { return microH; }
 	uint32_t MicroHeightsPerFace() const { return microH ? (gridN + 1) * (gridN + 2) / 2 : 0; }
-	// The zero tree (ruben-040..045), which Intersect walks and kernels/traverse_displaced.cl walks on the GPU.
+	// The zero tree, which Intersect walks and kernels/traverse_displaced.cl walks on the GPU.
 	// Per base triangle the tree's nodes are sub-triangles of the micro-grid in heap order: node m has the children
 	// 4m + 1 .. 4m + 4, the root (m = 0) is the face (up, i0 = j0 = 0, side n = 2^Level()), the nodes of level Level()
 	// are the micro-triangles. An up node (i0, j0, S), corners (i0, j0), (i0 + S, j0), (i0, j0 + S), has the children
@@ -2404,12 +2405,11 @@ public:
 	// (i0 + S, j0), (i0, j0 + S), (i0 + S, j0 + S), has down (i0 + h, j0, h), down (i0, j0 + h, h), down (i0 + h,
 	// j0 + h, h), up (i0 + h, j0 + h, h). GetGPUSubs(): per heap index m (GPUSubCount() = (4^(Level() + 1) - 1) / 3,
 	// the same for every face) down | i0 << 1 | j0 << 14 | level << 27.
-	// GetGPUFaces(): GPU_FACE_FLOAT4 (9) float4 per base triangle: (root box min xyz, eps), (root box max xyz, hlo),
-	// (O, hhi), (R0, PEi.x), (R1, PEi.y), (R2, PEi.z), (PEj, DA.x), (DA.y, DA.z, DEi.x, DEi.y), (DEi.z, DEj) (albert-045).
-	// The root box is in world space. The rest is the face's frame: origin O = P0 and a rotation with rows R0, R1, R2;
-	// a point p is R (p - O) there, a vector v is R v, a ray (R (O_ray - O), R D) with the same t. PEi, PEj, DA, DEi,
-	// DEj are R (P1 - P0) / n, R (P2 - P0) / n, R D0, R (D1 - D0) / n, R (D2 - D0) / n, with D_k = N_k * scale_k; the
-	// face's first corner is 0 in its frame. The rotation: z along the face normal (P1 - P0) x (P2 - P0), x along the
+	// GetGPUFaces(): a GPUFace (GPU_FACE_FLOAT4 = 9 float4) per base triangle. The root box (bmin, bmax) is in world
+	// space. The rest is the face's frame: origin = P0 and a rotation with rows R0, R1, R2; a point p is R (p - origin)
+	// there, a vector v is R v, a ray (R (O_ray - origin), R D) with the same t. PEi, PEj, DA, DEi, DEj are
+	// R (P1 - P0) / n, R (P2 - P0) / n, R D0, R (D1 - D0) / n, R (D2 - D0) / n; the face's first corner is 0 in its
+	// frame. A face node visit reads the first 18 floats, face entry the last 12. The rotation: z along the face normal (P1 - P0) x (P2 - P0), x along the
 	// edge whose aligned rectangle around the triangle is smallest, y = z x x; the identity when that does not shrink
 	// the surface area of the box around the points P_k + hlo D_k and P_k + hhi D_k by 1% (axis-aligned flat faces), or
 	// the face has no area. [hlo, hhi]: the face's micro-vertex height range; eps = 4e-6 x the largest |coordinate|
@@ -2426,11 +2426,12 @@ public:
 	// GetGPUNodes(): a tree over whole faces in Node's format, each slot's box the union of its faces' root boxes; a leaf's
 	// faces are GetGPUFaceList()[first .. first + count - 1], base triangle indices.
 	// GPUOptions(): the kernel's build options for this data.
+	struct GPUFace { bvhvec3 PEi; float eps; bvhvec3 PEj; float hlo; bvhvec3 DA; float hhi; bvhvec3 DEi, DEj, bmin, bmax, origin, R0, R1, R2; };
 	static constexpr uint32_t GPU_FACE_FLOAT4 = 9;
 	const Node* GetGPUNodes() const { return gpuNode; }
 	uint32_t GPUNodeCount() const { return gpuNodes; }
 	const uint32_t* GetGPUFaceList() const { return gpuFaceList; } // triCount entries
-	const bvhvec4* GetGPUFaces() const { return gpuFace; }
+	const GPUFace* GetGPUFaces() const { return gpuFace; }
 	const uint32_t* GetGPUSubs() const { return gpuSub; }
 	uint64_t GPUSubCount() const { return gpuSub ? ((1ull << (2 * gridLevel + 2)) - 1) / 3 : 0; }
 	const uint8_t* GetGPURanges() const { return gpuRange; }
@@ -2439,12 +2440,13 @@ public:
 	uint32_t GPUStackSize() const { return gpuStack; } // the kernel's stack entries needed (DISP_TREE_STACK)
 private:
 	float Height( const bvhvec2& uv ) const;
-	bvhvec3 Dir( const uint32_t c ) const { return cornerN[c] * cornerScale[c]; }
+	bvhvec3 Pos( const uint32_t c ) const { return tinybvh_xyz( corner[2 * c] ); }
+	bvhvec3 Dir( const uint32_t c ) const { return tinybvh_xyz( corner[2 * c + 1] ); }
+	bvhvec2 UV( const uint32_t c ) const { return bvhvec2( corner[2 * c].w, corner[2 * c + 1].w ); }
 	bvhvec4 MicroVertex( const uint32_t f, const uint32_t i, const uint32_t j, float* hOut = 0 ) const;
 	void BakeHeights();
 	uint32_t AutoLevel() const;
 	void MicroGrid( const uint32_t local, uint32_t g[6] ) const;
-	void BuildMip( const float* heights, const uint32_t width, const uint32_t height );
 	void SetHitBary( const uint32_t f, const uint32_t local, Ray& ray ) const;
 	void EmitNodes( BVH& tree, Node*& outNode, uint32_t& outCount );
 	void BuildTree();
@@ -2456,22 +2458,18 @@ private:
 	bool TestBlock( Ray& ray, const bool anyHit, const uint32_t f, const uint32_t i0, const uint32_t j0, const uint32_t S, const uint32_t down, uint32_t mask, uint32_t& local ) const;
 	void Release();
 	static constexpr uint32_t LEAF_BIT = 1u << 31, MAX_FACES = 1u << 27;
-	bvhvec3* cornerP = 0;				// three corners per base triangle: position, unit normal,
-	bvhvec3* cornerN = 0;				// texture coordinates and 1 / c_i
-	bvhvec2* cornerUV = 0;
-	float* cornerScale = 0;
-	float* mapData = 0;					// the texels, then per mip level >= 1 the (lo, hi) pairs
-	uint32_t mapW = 0, mapH = 0, mipLevels = 0, mipOffset[32] = {}, mipW[32] = {}, mipH[32] = {};
-	uint32_t mapLogW = 0;					// log2( mapW )
+	bvhvec4* corner = 0;				// per corner of the base triangles: (P, u), (D, v)
+	float* mapData = 0;					// the texels
+	uint32_t mapW = 0, mapH = 0, mapLogW = 0;	// mapLogW: log2( mapW )
 	uint32_t gridLevel = 0, gridN = 1;
 	float* microH = 0;						// baked micro-vertex heights, or 0
 	// the zero tree
 	Node* gpuNode = 0;
 	uint32_t* gpuFaceList = 0;
-	bvhvec4* gpuFace = 0;
+	GPUFace* gpuFace = 0;
 	uint32_t* gpuSub = 0;
 	uint8_t* gpuRange = 0;
-	uint32_t gpuNodes = 0, gpuStack = 0;
+	uint32_t gpuNodes = 0, gpuStack = 0, gpuMeta[8] = {};
 	char gpuOptions[160] = {};
 };
 
@@ -4880,21 +4878,27 @@ TEMPLATED Index BVH<Float, Index>::CollectNodes( const Index root, Index* list, 
 	return count;
 }
 
-TEMPLATED Float BVH<Float, Index>::SAHCost( const Index nodeIdx, uint32_t ) const
+// The vertex indices of triangle 'prim', through vertIdx if the mesh is indexed.
+template <typename Index> TINYBVH_FORCEINLINE void tinybvh_tri_indices( const Index* vertIdx, const Index prim, Index& i0, Index& i1, Index& i2 )
 {
-	BVH_FATAL_ERROR_IF( bvhNode == 0, "BVH::SAHCost( .. ), bvhNode == 0." );
-	const BVHNode& root = bvhNode[nodeIdx];
-	if (root.isLeaf()) return c_int * root.SurfaceArea() * root.triCount;
+	if (vertIdx) i0 = vertIdx[prim * 3], i1 = vertIdx[prim * 3 + 1], i2 = vertIdx[prim * 3 + 2];
+	else i0 = prim * 3, i1 = prim * 3 + 1, i2 = prim * 3 + 2;
+}
+
+// SAH cost of the binary subtree at nodeIdx with area( node ) per node; for a whole tree, divided by the root's area.
+template <typename Float, typename Node, typename Index, typename Area> Float tinybvh_sah_cost( const Node* nodes, const Index nodeIdx,
+	const double cInt, const double cTrav, const Area& area, const char* tooDeep )
+{
 	double cost = 0;
 	Index idx = nodeIdx, stack[TINYBVH_STACK_SIZE], stackPtr = 0;
 	while (1)
 	{
-		const BVHNode& n = bvhNode[idx];
-		if (n.isLeaf()) cost += (double)c_int * n.triCount * n.SurfaceArea();
+		const Node& n = nodes[idx];
+		if (n.isLeaf()) cost += cInt * n.triCount * area( n );
 		else
 		{
-			cost += (double)c_trav * n.SurfaceArea();
-			BVH_FATAL_ERROR_IF( stackPtr == TINYBVH_STACK_SIZE, "BVH::SAHCost, tree too deep." );
+			cost += cTrav * area( n );
+			BVH_FATAL_ERROR_IF( stackPtr == TINYBVH_STACK_SIZE, tooDeep );
 			stack[stackPtr++] = n.leftFirst + 1, idx = n.leftFirst;
 			continue;
 		}
@@ -4902,8 +4906,16 @@ TEMPLATED Float BVH<Float, Index>::SAHCost( const Index nodeIdx, uint32_t ) cons
 		idx = stack[--stackPtr];
 	}
 	if (nodeIdx != 0) return (Float)cost;
-	const Float rootArea = root.SurfaceArea();
-	return rootArea > 0 ? (Float)(cost / rootArea) : 0.0f;
+	const Float rootArea = area( nodes[0] );
+	return rootArea > 0 ? (Float)(cost / rootArea) : Float( 0 );
+}
+
+TEMPLATED Float BVH<Float, Index>::SAHCost( const Index nodeIdx, uint32_t ) const
+{
+	BVH_FATAL_ERROR_IF( bvhNode == 0, "BVH::SAHCost( .. ), bvhNode == 0." );
+	const BVHNode& root = bvhNode[nodeIdx];
+	if (root.isLeaf()) return c_int * root.SurfaceArea() * root.triCount;
+	return tinybvh_sah_cost<Float>( bvhNode, nodeIdx, c_int, c_trav, []( const BVHNode& n ) { return n.SurfaceArea(); }, "BVH::SAHCost, tree too deep." );
 }
 
 TEMPLATED void BVH<Float, Index>::ConvertFrom( const BVH_Verbose& original, bool compact )
@@ -4967,10 +4979,9 @@ TEMPLATED void BVH<Float, Index>::ConvertFrom( const BVH_Verbose& original, bool
 
 TEMPLATED Float BVH<Float, Index>::TriArea( const Index triIdx ) const
 {
-	const Index vidx = triIdx * 3;
-	Vec3 v0, v1, v2;
-	if (vertIdx) v0 = tinybvh_xyz( verts[vertIdx[vidx]] ), v1 = tinybvh_xyz( verts[vertIdx[vidx + 1]] ), v2 = tinybvh_xyz( verts[vertIdx[vidx + 2]] );
-	else v0 = tinybvh_xyz( verts[vidx] ), v1 = tinybvh_xyz( verts[vidx + 1] ), v2 = tinybvh_xyz( verts[vidx + 2] );
+	Index i0, i1, i2;
+	tinybvh_tri_indices( vertIdx, triIdx, i0, i1, i2 );
+	const Vec3 v0 = tinybvh_xyz( verts[i0] ), v1 = tinybvh_xyz( verts[i1] ), v2 = tinybvh_xyz( verts[i2] );
 	return 0.5f * tinybvh_length( tinybvh_cross( v1 - v0, v2 - v0 ) );
 }
 
@@ -5087,10 +5098,9 @@ TEMPLATED Float BVH<Float, Index>::EPOCost( const Index nodeIdx, uint32_t ) cons
 		{
 			const Index r0 = refStart[t], r1 = refStart[t + 1];
 			if (r0 == r1) continue; // not referenced: not part of this tree's geometry
-			const Index vidx = t * 3;
-			Vertex v0, v1, v2;
-			if (vertIdx) v0 = verts[vertIdx[vidx]], v1 = verts[vertIdx[vidx + 1]], v2 = verts[vertIdx[vidx + 2]];
-			else v0 = verts[vidx], v1 = verts[vidx + 1], v2 = verts[vidx + 2];
+			Index i0, i1, i2;
+			tinybvh_tri_indices( vertIdx, t, i0, i1, i2 );
+			const Vertex v0 = verts[i0], v1 = verts[i1], v2 = verts[i2];
 			const Float full = Float( 0.5 ) * tinybvh_length( tinybvh_cross( tinybvh_xyz( v1 - v0 ), tinybvh_xyz( v2 - v0 ) ) );
 			ar += (double)full;
 			if (!(full > 0)) continue; // no area to overlap anything with
@@ -5430,10 +5440,7 @@ TEMPLATED TINYBVH_FORCEINLINE void BVH<Float, Index>::RefitNode( BVHNode& node )
 		node.aabbMin = tinybvh_xyz( bmin ), node.aabbMax = tinybvh_xyz( bmax );
 		return;
 	}
-	// interior node: adjust to child bounds
-	const BVHNode& left = bvhNode[node.leftFirst], & right = bvhNode[node.leftFirst + 1];
-	node.aabbMin = tinybvh_min( left.aabbMin, right.aabbMin );
-	node.aabbMax = tinybvh_max( left.aabbMax, right.aabbMax );
+	FitToChildren( node ); // interior node: adjust to child bounds
 }
 TEMPLATED void BVH<Float, Index>::Refit( const Index /* unused */ )
 {
@@ -5449,7 +5456,7 @@ TEMPLATED void BVH<Float, Index>::Refit( const Index /* unused */ )
 		aabbMin = bvhNode[0].aabbMin, aabbMax = bvhNode[0].aabbMax;
 		return;
 	}
-	// serial: the same work as RefitNode, written out; gcc 15 runs this loop 10-15% slower through RefitNode
+	// serial: the same work as RefitNode, written out; gcc 15 runs this loop 11-17% slower through RefitNode (don-029)
 	for (int64_t i = (int64_t)usedNodes - 1; i >= 0; i--) if (i != 1)
 	{
 		BVHNode& node = bvhNode[i];
@@ -5519,8 +5526,7 @@ TEMPLATED void BVH<Float, Index>::RefitAABB( const Vertex* aabbs )
 			node.aabbMin = bmin, node.aabbMax = bmax;
 			return;
 		}
-		const BVHNode& left = bvhNode[node.leftFirst], & right = bvhNode[node.leftFirst + 1];
-		node.aabbMin = tinybvh_min( left.aabbMin, right.aabbMin ), node.aabbMax = tinybvh_max( left.aabbMax, right.aabbMax );
+		FitToChildren( node );
 	};
 	if (!FitBottomUp( fit )) for (int64_t i = (int64_t)usedNodes - 1; i >= 0; i--) if (i != 1) fit( bvhNode[i] );
 	aabbMin = bvhNode[0].aabbMin, aabbMax = bvhNode[0].aabbMax;
@@ -5711,6 +5717,28 @@ TEMPLATED uint64_t BVH<Float, Index>::OverlapPairsFrom( const BVH& other, const 
 	return total.load();
 }
 
+// One node of the collapse in CombineLeafs and FitLeafs: the prim count of its subtree, and the subtree merged into
+// one leaf if that holds at most primCount. False: a child's count is not final yet (at or past 'limit', or pending).
+TEMPLATED TINYBVH_FORCEINLINE bool BVH<Float, Index>::CollapseNode( const Index i, const Index limit, const Index nodes, const Index primCount, Index* subtreePrims )
+{
+	BVHNode& node = bvhNode[i];
+	if (node.isLeaf()) { subtreePrims[i] = node.triCount; return true; }
+	const Index first = node.leftFirst;
+	// Nodes that were never allocated, or that an earlier collapse orphaned, are not
+	// necessarily well-formed; their child pointer is only trusted if it can be one.
+	if (first <= i || first + 1 >= nodes) { subtreePrims[i] = 0; return true; }
+	if (first + 1 >= limit) { subtreePrims[i] = PENDING_PRIMS; return false; }
+	const Index l = subtreePrims[first], r = subtreePrims[first + 1];
+	if (l == PENDING_PRIMS || r == PENDING_PRIMS) { subtreePrims[i] = PENDING_PRIMS; return false; }
+	const Index total = l + r;
+	subtreePrims[i] = total;
+	if (total == 0 || total > primCount) return true;
+	// A subtree small enough to merge has both children merged already, so their 'leftFirst'
+	// is the first primitive of each, not a child pointer.
+	node.leftFirst = tinybvh_min( bvhNode[first].leftFirst, bvhNode[first + 1].leftFirst ), node.triCount = total;
+	return true;
+}
+
 // CombineLeafs: Collapse subtrees if the summed leaf prim count does not
 // exceed the specified number. For BVH8_CPU construction.
 TEMPLATED void BVH<Float, Index>::CombineLeafs( const Index primCount )
@@ -5721,22 +5749,7 @@ TEMPLATED void BVH<Float, Index>::CombineLeafs( const Index primCount )
 	if (nodes == 0) return;
 	Index* subtreePrims = (Index*)AlignedAlloc( (size_t)nodes * sizeof( Index ) );
 	if (nodes > 1) subtreePrims[1] = 0; // node 1 is never part of the tree: the root has no sibling.
-	for (Index i = nodes; i-- > 0; )
-	{
-		if (i == 1) continue;
-		BVHNode& node = bvhNode[i];
-		if (node.isLeaf()) { subtreePrims[i] = node.triCount; continue; }
-		const Index first = node.leftFirst;
-		// Nodes that were never allocated, or that an earlier collapse orphaned, are not
-		// necessarily well-formed; their child pointer is only trusted if it can be one.
-		if (first <= i || first + 1 >= nodes) { subtreePrims[i] = 0; continue; }
-		const Index total = subtreePrims[first] + subtreePrims[first + 1];
-		subtreePrims[i] = total;
-		if (total == 0 || total > primCount) continue;
-		// A subtree small enough to merge has both children merged already, so their 'leftFirst'
-		// is the first primitive of each, not a child pointer.
-		node.leftFirst = tinybvh_min( bvhNode[first].leftFirst, bvhNode[first + 1].leftFirst ), node.triCount = total;
-	}
+	for (Index i = nodes; i-- > 0; ) if (i != 1) CollapseNode( i, nodes, nodes, primCount, subtreePrims );
 	AlignedFree( subtreePrims );
 	leafsSplit = 0; // leaves grew; their size is no longer known.
 }
@@ -5751,30 +5764,11 @@ TEMPLATED void BVH<Float, Index>::FitLeafs( const Index primCount )
 		nodes, MT_CONVERT_TASK_NODES, MT_CONVERT_MAX_TASKS );
 	Index pendFirst[MT_CONVERT_MAX_TASKS], pendLast[MT_CONVERT_MAX_TASKS], slicePairs[MT_CONVERT_MAX_TASKS];
 	uint32_t pendCount[MT_CONVERT_MAX_TASKS];
-	const Index pending = (Index)-1; // no subtree holds this many primitives.
 	// 1. Collapse.
 	Index* subtreePrims = (Index*)AlignedAlloc( (size_t)nodes * sizeof( Index ) );
 	Index* pendList = (Index*)AlignedAlloc( (size_t)slices * MT_FIT_PENDING * sizeof( Index ) );
 	// Counts for (i, limit) must be final; returns false if the node has to wait for a later slice.
-	auto Collapse = [&]( const Index i, const Index limit )
-	{
-		BVHNode& node = bvhNode[i];
-		if (node.isLeaf()) { subtreePrims[i] = node.triCount; return true; }
-		const Index first = node.leftFirst;
-		// Nodes that were never allocated, or that an earlier collapse orphaned, are not
-		// necessarily well-formed; their child pointer is only trusted if it can be one.
-		if (first <= i || first + 1 >= nodes) { subtreePrims[i] = 0; return true; }
-		if (first + 1 >= limit) { subtreePrims[i] = pending; return false; }
-		const Index l = subtreePrims[first], r = subtreePrims[first + 1];
-		if (l == pending || r == pending) { subtreePrims[i] = pending; return false; }
-		const Index total = l + r;
-		subtreePrims[i] = total;
-		if (total == 0 || total > primCount) return true;
-		// A subtree small enough to merge has both children merged already, so their 'leftFirst'
-		// is the first primitive of each, not a child pointer.
-		node.leftFirst = tinybvh_min( bvhNode[first].leftFirst, bvhNode[first + 1].leftFirst ), node.triCount = total;
-		return true;
-	};
+	auto Collapse = [&]( const Index i, const Index limit ) { return CollapseNode( i, limit, nodes, primCount, subtreePrims ); };
 	ParallelFor( true, slices, [&]( uint32_t s )
 	{
 		const Index start = SliceStart( nodes, s, slices ), end = SliceStart( nodes, s + 1, slices );
@@ -5801,7 +5795,7 @@ TEMPLATED void BVH<Float, Index>::FitLeafs( const Index primCount )
 			const Index* list = pendList + (size_t)s * MT_FIT_PENDING;
 			for (uint32_t p = 0; p < pendCount[s]; p++) Collapse( list[p], nodes );
 		}
-		else for (Index i = pendLast[s] + 1; i-- > pendFirst[s]; ) if (subtreePrims[i] == pending) Collapse( i, nodes );
+		else for (Index i = pendLast[s] + 1; i-- > pendFirst[s]; ) if (subtreePrims[i] == PENDING_PRIMS) Collapse( i, nodes );
 	}
 	AlignedFree( pendList );
 	AlignedFree( subtreePrims );
@@ -5831,12 +5825,7 @@ TEMPLATED void BVH<Float, Index>::FitLeafs( const Index primCount )
 			const Index first = at;
 			Halve( bvhNode[i] );
 			for (Index j = first; j < at; j++) if (bvhNode[j].triCount > primCount) Halve( bvhNode[j] ); else FitLeafBounds( bvhNode[j] );
-			for (Index j = at; j-- > first; ) if (!bvhNode[j].isLeaf())
-			{
-				BVHNode& node = bvhNode[j];
-				const BVHNode& left = bvhNode[node.leftFirst], & right = bvhNode[node.leftFirst + 1];
-				node.aabbMin = tinybvh_min( left.aabbMin, right.aabbMin ), node.aabbMax = tinybvh_max( left.aabbMax, right.aabbMax );
-			}
+			for (Index j = at; j-- > first; ) if (!bvhNode[j].isLeaf()) FitToChildren( bvhNode[j] );
 		}
 	} );
 	newNodePtr = usedNodes = nodes + 2 * pairs, leafsSplit = primCount;
@@ -7649,25 +7638,32 @@ TEMPLATED_M Index MBVH<M, Float, Index>::LeafCount( const Index nodeIdx ) const
 		}
 		return count;
 	}
-	// A subtree, or a node pool with holes: walk it with an explicit stack.
-	Index stack[MBVH_WALK_STACK], stackPtr = 0, count = 0, n = nodeIdx;
+	// A subtree, or a node pool with holes: walk it.
+	Index count = 0;
+	WalkNodes( nodeIdx, [&]( const MBVHNode& node ) { if (node.isLeaf()) count++; } );
+	return count;
+}
+
+TEMPLATED_M template <typename F> void MBVH<M, Float, Index>::WalkNodes( const Index nodeIdx, const F& visit ) const
+{
+	Index stack[MBVH_WALK_STACK], stackPtr = 0, n = nodeIdx;
 	while (1)
 	{
 		const MBVHNode& node = mbvhNode[n];
-		if (node.isLeaf()) count++; else
+		visit( node );
+		if (!node.isLeaf())
 		{
-			BVH_FATAL_ERROR_IF( node.childCount > M, "MBVH::LeafCount( .. ), corrupt node: childCount > M." );
-			BVH_FATAL_ERROR_IF( stackPtr + node.childCount > MBVH_WALK_STACK, "MBVH::LeafCount( .. ), tree too deep." );
+			BVH_FATAL_ERROR_IF( node.childCount > M, "MBVH::WalkNodes( .. ), corrupt node: childCount > M." );
+			BVH_FATAL_ERROR_IF( stackPtr + node.childCount > MBVH_WALK_STACK, "MBVH::WalkNodes( .. ), tree too deep." );
 			for (uint32_t j = 0; j < node.childCount; j++)
 			{
-				BVH_FATAL_ERROR_IF( node.child[j] >= usedNodes, "MBVH::LeafCount( .. ), corrupt node: child index out of range." );
+				BVH_FATAL_ERROR_IF( node.child[j] >= usedNodes, "MBVH::WalkNodes( .. ), corrupt node: child index out of range." );
 				stack[stackPtr++] = node.child[j];
 			}
 		}
 		if (!stackPtr) break;
 		n = stack[--stackPtr];
 	}
-	return count;
 }
 
 TEMPLATED_M void MBVH<M, Float, Index>::Refit( const Index /* unused */ )
@@ -7681,18 +7677,11 @@ TEMPLATED_M void MBVH<M, Float, Index>::Refit( const Index /* unused */ )
 		if (node.isLeaf())
 		{
 			Vec3 bmin( bvh_far<Float> ), bmax( -bvh_far<Float> );
-			if (bvh.vertIdx) for (Index first = node.firstTri, j = 0; j < node.triCount; j++)
+			for (Index first = node.firstTri, j = 0; j < node.triCount; j++)
 			{
-				const Index vidx = bvh.primIdx[first + j] * 3;
-				const Index i0 = bvh.vertIdx[vidx], i1 = bvh.vertIdx[vidx + 1], i2 = bvh.vertIdx[vidx + 2];
+				Index i0, i1, i2;
+				tinybvh_tri_indices( bvh.vertIdx, bvh.primIdx[first + j], i0, i1, i2 );
 				const Vec3 v0 = tinybvh_xyz( bvh.verts[i0] ), v1 = tinybvh_xyz( bvh.verts[i1] ), v2 = tinybvh_xyz( bvh.verts[i2] );
-				bmin = tinybvh_min( bmin, tinybvh_min( tinybvh_min( v0, v1 ), v2 ) );
-				bmax = tinybvh_max( bmax, tinybvh_max( tinybvh_max( v0, v1 ), v2 ) );
-			}
-			else for (Index first = node.firstTri, j = 0; j < node.triCount; j++)
-			{
-				const Index vidx = bvh.primIdx[first + j] * 3;
-				const Vec3 v0 = tinybvh_xyz( bvh.verts[vidx] ), v1 = tinybvh_xyz( bvh.verts[vidx + 1] ), v2 = tinybvh_xyz( bvh.verts[vidx + 2] );
 				bmin = tinybvh_min( bmin, tinybvh_min( tinybvh_min( v0, v1 ), v2 ) );
 				bmax = tinybvh_max( bmax, tinybvh_max( tinybvh_max( v0, v1 ), v2 ) );
 			}
@@ -7720,30 +7709,13 @@ TEMPLATED_M Float MBVH<M, Float, Index>::SAHCost( const Index nodeIdx ) const
 {
 	BVH_FATAL_ERROR_IF( mbvhNode == 0, "MBVH::SAHCost( .. ), mbvhNode == 0." );
 	double cost = 0;
-	if (nodeIdx == 0 && !hasHoles) // flat scan if done for root node.
+	auto add = [&]( const MBVHNode& n )
 	{
-		for (Index i = 0; i < usedNodes; i++)
-		{
-			const MBVHNode& n = mbvhNode[i];
 			const double sa = (double)BVH::SA( n.aabbMin, n.aabbMax );
 			cost += n.isLeaf() ? ((double)c_int * sa * (double)n.triCount) : ((double)c_trav * sa);
-		}
-		return (Float)(cost / (double)BVH::SA( mbvhNode[0].aabbMin, mbvhNode[0].aabbMax ));
-	}
-	// subtree SAH: walk tree.
-	Index stack[MBVH_WALK_STACK], stackPtr = 0, n = nodeIdx;
-	while (1)
-	{
-		const MBVHNode& node = mbvhNode[n];
-		const double sa = (double)BVH::SA( node.aabbMin, node.aabbMax );
-		if (node.isLeaf()) cost += (double)c_int * sa * (double)node.triCount; else
-		{
-			cost += (double)c_trav * sa;
-			for (uint32_t j = 0; j < node.childCount; j++) stack[stackPtr++] = node.child[j];
-		}
-		if (!stackPtr) break;
-		n = stack[--stackPtr];
-	}
+	};
+	if (nodeIdx == 0 && !hasHoles) for (Index i = 0; i < usedNodes; i++) add( mbvhNode[i] ); // the root: a flat scan
+	else WalkNodes( nodeIdx, add );
 	return (Float)(nodeIdx == 0 ? cost / (double)BVH::SA( mbvhNode[0].aabbMin, mbvhNode[0].aabbMax ) : cost);
 }
 
@@ -10519,7 +10491,7 @@ TEMPLATED void BVH_Motion<Float, Index>::Build( const Slice& vertices0, const Sl
 		for (Index i = SliceStart( primCount, s, slices ), last = SliceStart( primCount, s + 1, slices ); i < last; i++)
 		{
 			Index i0, i1, i2;
-			TriIndices( i, i0, i1, i2 );
+			tinybvh_tri_indices( vertIdx, i, i0, i1, i2 );
 			const Vec3 a0 = tinybvh_xyz( verts0[i0] ), b0 = tinybvh_xyz( verts0[i1] ), c0 = tinybvh_xyz( verts0[i2] );
 			const Vec3 a1 = tinybvh_xyz( verts1[i0] ), b1 = tinybvh_xyz( verts1[i1] ), c1 = tinybvh_xyz( verts1[i2] );
 			MotionBox& box = buildPrims[i];
@@ -10707,7 +10679,7 @@ TEMPLATED void BVH_Motion<Float, Index>::Refit()
 		for (Index j = 0; j < node.triCount; j++)
 		{
 			Index i0, i1, i2;
-			TriIndices( primIdx[node.leftFirst + j], i0, i1, i2 );
+			tinybvh_tri_indices( vertIdx, primIdx[node.leftFirst + j], i0, i1, i2 );
 			const Vec3 a0 = tinybvh_xyz( verts0[i0] ), b0 = tinybvh_xyz( verts0[i1] ), c0 = tinybvh_xyz( verts0[i2] );
 			const Vec3 a1 = tinybvh_xyz( verts1[i0] ), b1 = tinybvh_xyz( verts1[i1] ), c1 = tinybvh_xyz( verts1[i2] );
 			bmin0 = tinybvh_min( bmin0, tinybvh_min( a0, tinybvh_min( b0, c0 ) ) );
@@ -10759,38 +10731,14 @@ TEMPLATED Float BVH_Motion<Float, Index>::MotionSA( const MotionBox& b ) { retur
 TEMPLATED Float BVH_Motion<Float, Index>::SAHCost( const Index nodeIdx ) const
 {
 	BVH_FATAL_ERROR_IF( bvhNode == 0, "BVH_Motion::SAHCost( .. ), bvhNode == 0." );
-	double cost = 0;
-	Index idx = nodeIdx, stack[TINYBVH_STACK_SIZE], stackPtr = 0;
-	while (1)
-	{
-		const BVHNode& n = bvhNode[idx];
-		if (n.isLeaf()) cost += (double)c_int * n.triCount * MotionSA( n );
-		else
-		{
-			cost += (double)c_trav * MotionSA( n );
-			BVH_FATAL_ERROR_IF( stackPtr == TINYBVH_STACK_SIZE, "BVH_Motion::SAHCost( .. ), tree too deep." );
-			stack[stackPtr++] = n.leftFirst + 1, idx = n.leftFirst;
-			continue;
-		}
-		if (stackPtr == 0) break;
-		idx = stack[--stackPtr];
-	}
-	if (nodeIdx != 0) return (Float)cost;
-	const Float rootArea = MotionSA( bvhNode[0] );
-	return rootArea > 0 ? (Float)(cost / rootArea) : 0;
-}
-
-TEMPLATED void BVH_Motion<Float, Index>::TriIndices( const Index prim, Index& i0, Index& i1, Index& i2 ) const
-{
-	if (vertIdx) i0 = vertIdx[prim * 3], i1 = vertIdx[prim * 3 + 1], i2 = vertIdx[prim * 3 + 2];
-	else i0 = prim * 3, i1 = prim * 3 + 1, i2 = prim * 3 + 2;
+	return tinybvh_sah_cost<Float>( bvhNode, nodeIdx, c_int, c_trav, []( const BVHNode& n ) { return MotionSA( n ); }, "BVH_Motion::SAHCost( .. ), tree too deep." );
 }
 
 // The vertices of a triangle at time t1 = 1 - t0, interpolated like the node boxes.
 TEMPLATED void BVH_Motion<Float, Index>::TriVerts( const Index prim, const Float t0, const Float t1, Vec3& v0, Vec3& v1, Vec3& v2 ) const
 {
 	Index i0, i1, i2;
-	TriIndices( prim, i0, i1, i2 );
+	tinybvh_tri_indices( vertIdx, prim, i0, i1, i2 );
 	v0 = tinybvh_motion_lerp( tinybvh_xyz( verts0[i0] ), tinybvh_xyz( verts1[i0] ), t0, t1 );
 	v1 = tinybvh_motion_lerp( tinybvh_xyz( verts0[i1] ), tinybvh_xyz( verts1[i1] ), t0, t1 );
 	v2 = tinybvh_motion_lerp( tinybvh_xyz( verts0[i2] ), tinybvh_xyz( verts1[i2] ), t0, t1 );
@@ -12331,34 +12279,20 @@ bvhvec3 BVH_Hair::GetNormal( const Ray& ray ) const
 
 // BVH_Displaced implementation
 // ----------------------------------------------------------------------------
-// Traversal walks the zero tree (ruben-040..045): per base triangle an implicit 4-ary tree over the micro-grid whose
-// boxes are computed from the face's frame and a 2-byte height range per node, the data kernels/traverse_displaced.cl
-// reads on the GPU. Until ruben-045 the CPU clipped the ray against a prism per face (after R. Hoetzlein, "Projective
-// Displacement Mapping for Ray Traced Editable Surfaces", Pacific Graphics 2025, arXiv 2502.02011) and marched the
-// micro-cells near its path; that code is in the repository's history.
-
-// Double precision vector for the corner scales (bvhdbl3 is not part of every build).
-struct DispD3
-{
-	double x, y, z;
-	DispD3() = default;
-	DispD3( const double a, const double b, const double c ) : x( a ), y( b ), z( c ) {}
-	explicit DispD3( const bvhvec3& v ) : x( v.x ), y( v.y ), z( v.z ) {}
-};
-static inline DispD3 operator-( const DispD3& a, const DispD3& b ) { return DispD3( a.x - b.x, a.y - b.y, a.z - b.z ); }
-static inline double tinybvh_dot( const DispD3& a, const DispD3& b ) { return a.x * b.x + a.y * b.y + a.z * b.z; }
-static inline DispD3 tinybvh_cross( const DispD3& a, const DispD3& b ) { return DispD3( a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x ); }
-static inline double tinybvh_length( const DispD3& a ) { return sqrt( tinybvh_dot( a, a ) ); }
+// The surface, the zero tree and the GPU data are described with the class. Every function that rounds a hit or a
+// vertex (MicroVertex, TestBlock, SetHitBary) is out of line, so all its callers get the same floats also when the
+// compiler fuses multiply-adds.
 
 BVH_Displaced::~BVH_Displaced() { Release(); }
 
 void BVH_Displaced::Release()
 {
-	AlignedFree( cornerP ), AlignedFree( cornerN ), AlignedFree( cornerUV ), AlignedFree( cornerScale ), AlignedFree( mapData ), AlignedFree( microH );
+	AlignedFree( corner ), AlignedFree( mapData ), AlignedFree( microH );
 	AlignedFree( gpuNode ), AlignedFree( gpuFaceList ), AlignedFree( gpuFace ), AlignedFree( gpuSub ), AlignedFree( gpuRange );
-	cornerP = cornerN = 0, cornerUV = 0, cornerScale = 0, mapData = 0, microH = 0;
+	corner = 0, mapData = 0, microH = 0;
 	gpuNode = 0, gpuFaceList = 0, gpuFace = 0, gpuSub = 0, gpuRange = 0, gpuNodes = gpuStack = 0, gpuOptions[0] = 0;
-	mapW = mapH = mipLevels = 0, gridLevel = 0, gridN = 1, mapLogW = 0;
+	memset( gpuMeta, 0, sizeof( gpuMeta ) );
+	mapW = mapH = 0, gridLevel = 0, gridN = 1, mapLogW = 0;
 	triCount = idxCount = usedNodes = allocatedNodes = 0;
 }
 
@@ -12366,13 +12300,12 @@ BVH_Displaced::BVH_Displaced( BVH_Displaced&& other ) noexcept
 {
 	(BVHBase&)*this = (const BVHBase&)other;
 	displacementSettings = other.displacementSettings;
-	cornerP = other.cornerP, cornerN = other.cornerN, cornerUV = other.cornerUV, cornerScale = other.cornerScale;
-	mapData = other.mapData, mapW = other.mapW, mapH = other.mapH, mipLevels = other.mipLevels, mapLogW = other.mapLogW;
-	memcpy( mipOffset, other.mipOffset, sizeof( mipOffset ) ), memcpy( mipW, other.mipW, sizeof( mipW ) ), memcpy( mipH, other.mipH, sizeof( mipH ) );
+	corner = other.corner, mapData = other.mapData, mapW = other.mapW, mapH = other.mapH, mapLogW = other.mapLogW;
 	gridLevel = other.gridLevel, gridN = other.gridN, microH = other.microH;
 	gpuNode = other.gpuNode, gpuFaceList = other.gpuFaceList, gpuFace = other.gpuFace, gpuSub = other.gpuSub, gpuRange = other.gpuRange;
-	gpuNodes = other.gpuNodes, gpuStack = other.gpuStack, memcpy( gpuOptions, other.gpuOptions, sizeof( gpuOptions ) );
-	other.cornerP = other.cornerN = 0, other.cornerUV = 0, other.cornerScale = 0, other.mapData = 0, other.microH = 0;
+	gpuNodes = other.gpuNodes, gpuStack = other.gpuStack, memcpy( gpuMeta, other.gpuMeta, sizeof( gpuMeta ) );
+	memcpy( gpuOptions, other.gpuOptions, sizeof( gpuOptions ) );
+	other.corner = 0, other.mapData = 0, other.microH = 0;
 	other.gpuNode = 0, other.gpuFaceList = 0, other.gpuFace = 0, other.gpuSub = 0, other.gpuRange = 0;
 	other.Release();
 }
@@ -12396,47 +12329,11 @@ float BVH_Displaced::Height( const bvhvec2& uv ) const
 	return displacementSettings.heightOffset + displacementSettings.heightScale * (top + (bottom - top) * ay);
 }
 
-// Min-max mipmap: level L >= 1 holds (lo, hi) over 2^L x 2^L texels (sizes round up); level 0 is the texels.
-void BVH_Displaced::BuildMip( const float* heights, const uint32_t width, const uint32_t height )
-{
-	mapW = width, mapH = height, mipLevels = 1, mipW[0] = width, mipH[0] = height, mipOffset[0] = 0;
-	mapLogW = 0;
-	while ((1u << mapLogW) < width) mapLogW++;
-	uint64_t total = (uint64_t)width * height;
-	for (uint32_t w = width, h = height; w > 1 || h > 1; mipLevels++)
-		w = (w + 1) / 2, h = (h + 1) / 2, mipW[mipLevels] = w, mipH[mipLevels] = h, mipOffset[mipLevels] = (uint32_t)total, total += 2ull * w * h;
-	BVH_FATAL_ERROR_IF( total > 0xffffffffull, "BVH_Displaced::Build( .. ), height map too large." );
-	mapData = (float*)AlignedAlloc( total * sizeof( float ) );
-	memcpy( mapData, heights, (size_t)width * height * sizeof( float ) );
-	for (uint32_t L = 1; L < mipLevels; L++)
-	{
-		const uint32_t cw = mipW[L - 1], ch = mipH[L - 1];
-		for (uint32_t y = 0; y < mipH[L]; y++) for (uint32_t x = 0; x < mipW[L]; x++)
-		{
-			float lo = 1e30f, hi = -1e30f;
-			for (uint32_t dy = 0; dy < 2; dy++) for (uint32_t dx = 0; dx < 2; dx++)
-			{
-				const uint32_t cx = x * 2 + dx, cy = y * 2 + dy;
-				if (cx >= cw || cy >= ch) continue;
-				const float* c = L == 1 ? mapData + cx + cy * cw : mapData + mipOffset[L - 1] + 2 * (cx + cy * cw);
-				lo = tinybvh_min( lo, c[0] ), hi = tinybvh_max( hi, L == 1 ? c[0] : c[1] );
-			}
-			float* p = mapData + mipOffset[L] + 2 * (x + y * mipW[L]);
-			p[0] = lo, p[1] = hi;
-		}
-	}
-}
-
 // The surface. Out of line on purpose: one compiled copy serves Build (baked heights: hOut), traversal and
 // MicroTriangle, so a tessellated reference gets the very same floats, also under -ffast-math, with or without baked
 // heights. The micro-vertex k / n of the way along a base edge is evaluated in one canonical corner order (the corner
 // with the smaller position first), so both triangles that share the edge compute the same point.
-#if defined _MSC_VER
-__declspec(noinline)
-#elif defined __GNUC__ || defined __clang__
-__attribute__( (noinline) )
-#endif
-bvhvec4 BVH_Displaced::MicroVertex( const uint32_t f, const uint32_t i, const uint32_t j, float* hOut ) const
+TINYBVH_NOINLINE bvhvec4 BVH_Displaced::MicroVertex( const uint32_t f, const uint32_t i, const uint32_t j, float* hOut ) const
 {
 	const uint32_t c = f * 3, n = gridN;
 	const float* hb = microH ? microH + ((size_t)f * ((n + 1) * (n + 2) / 2) + i * (2 * n + 3 - i) / 2 + j) : 0;
@@ -12445,25 +12342,26 @@ bvhvec4 BVH_Displaced::MicroVertex( const uint32_t f, const uint32_t i, const ui
 	if (i + j == 0 || i == n || j == n) // a corner
 	{
 		const uint32_t k = c + (i == n ? 1 : (j == n ? 2 : 0));
-		p = cornerP[k], d = Dir( k ), h = hb ? *hb : Height( cornerUV[k] );
+		p = Pos( k ), d = Dir( k ), h = hb ? *hb : Height( UV( k ) );
 	}
 	else if (j == 0 || i == 0 || i + j == n) // a base edge
 	{
 		uint32_t ca = j == 0 ? c : (i == 0 ? c : c + 1), cb = j == 0 ? c + 1 : c + 2, k = j == 0 ? i : j;
-		const bvhvec3 &pa = cornerP[ca], &pb = cornerP[cb];
-		if (pb.x < pa.x || (pb.x == pa.x && (pb.y < pa.y || (pb.y == pa.y && pb.z < pa.z)))) { const uint32_t t = ca; ca = cb, cb = t, k = n - k; }
+		bvhvec3 pa = Pos( ca ), pb = Pos( cb );
+		if (pb.x < pa.x || (pb.x == pa.x && (pb.y < pa.y || (pb.y == pa.y && pb.z < pa.z)))) { const uint32_t t = ca; ca = cb, cb = t, k = n - k, pa = Pos( ca ), pb = Pos( cb ); }
 		const float w = (float)k / (float)n;
-		p = cornerP[ca] + (cornerP[cb] - cornerP[ca]) * w;
+		p = pa + (pb - pa) * w;
 		const bvhvec3 da = Dir( ca ), db = Dir( cb );
 		d = da + (db - da) * w;
-		h = hb ? *hb : Height( cornerUV[ca] + (cornerUV[cb] - cornerUV[ca]) * w );
+		const bvhvec2 ua = UV( ca ), ub = UV( cb );
+		h = hb ? *hb : Height( ua + (ub - ua) * w );
 	}
 	else
 	{
 	const float invn = 1.0f / (float)n, b1 = (float)i * invn, b2 = (float)j * invn, b0 = (float)(n - i - j) * invn;
-		p = cornerP[c] * b0 + cornerP[c + 1] * b1 + cornerP[c + 2] * b2;
+		p = Pos( c ) * b0 + Pos( c + 1 ) * b1 + Pos( c + 2 ) * b2;
 		d = Dir( c ) * b0 + Dir( c + 1 ) * b1 + Dir( c + 2 ) * b2;
-		h = hb ? *hb : Height( cornerUV[c] * b0 + cornerUV[c + 1] * b1 + cornerUV[c + 2] * b2 );
+		h = hb ? *hb : Height( UV( c ) * b0 + UV( c + 1 ) * b1 + UV( c + 2 ) * b2 );
 	}
 	if (hOut) *hOut = h;
 	return bvhvec4( p + h * d, 0 );
@@ -12512,12 +12410,7 @@ void BVH_Displaced::MicroTriangle( const uint32_t tri, const uint32_t local, bvh
 
 // The nearest hit's micro-barycentrics to base barycentrics; hit.prim = f. Out of line, as TestBlock: every Intersect
 // call site reports the same u, v also when the compiler fuses multiply-adds.
-#if defined _MSC_VER
-__declspec(noinline)
-#elif defined __GNUC__ || defined __clang__
-__attribute__( (noinline) )
-#endif
-void BVH_Displaced::SetHitBary( const uint32_t f, const uint32_t local, Ray& ray ) const
+TINYBVH_NOINLINE void BVH_Displaced::SetHitBary( const uint32_t f, const uint32_t local, Ray& ray ) const
 {
 	uint32_t g[6];
 	MicroGrid( local, g );
@@ -12528,50 +12421,23 @@ void BVH_Displaced::SetHitBary( const uint32_t f, const uint32_t local, Ray& ray
 }
 
 
-// The 4-wide tree over the faces: nodes a leaf of more than 16 faces needs (one per 4 parts, recursively).
-static uint32_t DispLeafNodes( const uint32_t count )
-{
-	if (count <= 16) return 0;
-	uint32_t n = 1;
-	for (uint32_t k = 0; k < 4; k++) n += DispLeafNodes( count * (k + 1) / 4 - count * k / 4 );
-	return n;
-}
-
-// The reference to a leaf of count faces from first: a leaf reference, or a node of up to 4 leaves with the same box.
-static uint32_t DispWideLeaf( BVH_Displaced::Node* nodes, uint32_t& next, const uint32_t first, const uint32_t count, const bvhvec3& bmin, const bvhvec3& bmax )
-{
-	if (count <= 16) return (1u << 31) | ((count - 1) << 27) | first;
-	const uint32_t self = next++;
-	for (uint32_t k = 0; k < 4; k++)
-	{
-		BVH_Displaced::Node& n = nodes[self];
-		n.xmin[k] = bmin.x, n.ymin[k] = bmin.y, n.zmin[k] = bmin.z, n.xmax[k] = bmax.x, n.ymax[k] = bmax.y, n.zmax[k] = bmax.z;
-		const uint32_t a = first + count * k / 4, b = first + count * (k + 1) / 4;
-		const uint32_t ref = DispWideLeaf( nodes, next, a, b - a, bmin, bmax );
-		nodes[self].child[k] = ref;
-	}
-	return self;
-}
-
 // The faces' root boxes (GetGPUFaces()), for the BVH the 4-wide tree is made from.
 static void DispRootAABB( const uint32_t i, bvhvec3& bmin, bvhvec3& bmax, void* faces )
 {
-	const bvhvec4* g = (const bvhvec4*)faces + (size_t)i * BVH_Displaced::GPU_FACE_FLOAT4;
-	bmin = tinybvh_xyz( g[0] ), bmax = tinybvh_xyz( g[1] );
+	const BVH_Displaced::GPUFace& g = ((const BVH_Displaced::GPUFace*)faces)[i];
+	bmin = g.bmin, bmax = g.bmax;
 }
 
-// Node, 4-wide, from a binary tree: leaves reference the tree's primIdx order (first, count).
+// Node, 4-wide, from a binary tree whose leaves hold at most 16 faces: leaves reference the tree's primIdx order
+// (first, count).
 void BVH_Displaced::EmitNodes( BVH& tree, Node*& outNode, uint32_t& outCount )
 {
 	MBVH<4> m( context );
 	m.ConvertFrom( tree );
 	uint32_t capacity = 1;
-	for (uint32_t i = 0; i < m.usedNodes; i++)
-	{
-		const MBVH<4>::MBVHNode& s = m.mbvhNode[i];
-		capacity += s.isLeaf() ? DispLeafNodes( s.triCount ) : 1;
-	}
+	for (uint32_t i = 0; i < m.usedNodes; i++) capacity += m.mbvhNode[i].isLeaf() ? 0 : 1;
 	outNode = (Node*)AlignedAlloc( (size_t)capacity * sizeof( Node ) );
+	auto leafRef = []( const uint32_t first, const uint32_t count ) { return LEAF_BIT | ((count - 1) << 27) | first; };
 	auto setBox = [&]( Node& n, const uint32_t k, const bvhvec3& bmin, const bvhvec3& bmax )
 	{
 		n.xmin[k] = bmin.x, n.ymin[k] = bmin.y, n.zmin[k] = bmin.z, n.xmax[k] = bmax.x, n.ymax[k] = bmax.y, n.zmax[k] = bmax.z;
@@ -12591,8 +12457,7 @@ void BVH_Displaced::EmitNodes( BVH& tree, Node*& outNode, uint32_t& outCount )
 		if (src.isLeaf()) // a leaf root
 		{
 			setBox( outNode[self], 0, src.aabbMin, src.aabbMax );
-			const uint32_t ref = DispWideLeaf( outNode, next, src.firstTri, src.triCount, src.aabbMin, src.aabbMax );
-			outNode[self].child[0] = ref;
+			outNode[self].child[0] = leafRef( src.firstTri, src.triCount );
 			continue;
 		}
 		BVH_FATAL_ERROR_IF( sp + src.childCount > stackSize, "BVH_Displaced::Build( .. ), tree too deep." );
@@ -12601,8 +12466,7 @@ void BVH_Displaced::EmitNodes( BVH& tree, Node*& outNode, uint32_t& outCount )
 			const MBVH<4>::MBVHNode& c = m.mbvhNode[src.child[k]];
 			setBox( outNode[self], k, c.aabbMin, c.aabbMax );
 			if (!c.isLeaf()) { stack[sp++] = { src.child[k], self, k }; continue; }
-			const uint32_t ref = DispWideLeaf( outNode, next, c.firstTri, c.triCount, c.aabbMin, c.aabbMax );
-			outNode[self].child[k] = ref;
+			outNode[self].child[k] = leafRef( c.firstTri, c.triCount );
 		}
 	}
 	BVH_FATAL_ERROR_IF( next > capacity, "BVH_Displaced::Build( .. ), node count mismatch." );
@@ -12623,27 +12487,12 @@ static const uint8_t dispB4T[2][16][3] = { { { 0, 0, 0 }, { 1, 0, 0 }, { 0, 1, 0
 ALIGNED( 32 ) static const float dispB4A[2][3][16] = { { { 0, 1, 0, 1, 2, 3, 2, 3, 0, 1, 0, 1, 2, 1, 2, 1 }, { 1, 2, 1, 1, 3, 4, 3, 3, 1, 2, 1, 1, 2, 1, 2, 2 }, { 0, 1, 0, 0, 2, 3, 2, 2, 0, 1, 0, 0, 1, 0, 1, 1 } }, { { 4, 3, 4, 3, 2, 1, 2, 1, 4, 3, 4, 3, 2, 3, 2, 3 }, { 4, 3, 4, 4, 2, 1, 2, 2, 4, 3, 4, 4, 3, 4, 3, 3 }, { 3, 2, 3, 3, 1, 0, 1, 1, 3, 2, 3, 3, 2, 3, 2, 2 } } };
 ALIGNED( 32 ) static const float dispB4B[2][3][16] = { { { 0, 0, 1, 0, 0, 0, 1, 0, 2, 2, 3, 2, 0, 1, 1, 1 }, { 0, 0, 1, 1, 0, 0, 1, 1, 2, 2, 3, 3, 1, 2, 2, 1 }, { 1, 1, 2, 1, 1, 1, 2, 1, 3, 3, 4, 3, 1, 2, 2, 2 } }, { { 0, 1, 1, 1, 2, 3, 3, 3, 2, 3, 3, 3, 2, 2, 3, 2 }, { 1, 2, 2, 1, 3, 4, 4, 3, 3, 4, 4, 3, 2, 2, 3, 3 }, { 1, 2, 2, 2, 3, 4, 4, 4, 3, 4, 4, 4, 3, 3, 4, 3 } } };
 
-// The micro-triangles of a node of side S (2 or 4) whose bit is set in mask, or (S = 1) the face of level 0, by
-// MicroVertex and the triangle test a BVH over them uses (TriHit), so the hits are a tessellated reference's. Vertices
-// are computed once per call. Out of line, as MicroVertex: Intersect and IsOccluded share one compiled copy, so they
-// agree also when the compiler fuses multiply-adds (-Ofast).
-#if defined _MSC_VER
-__declspec(noinline)
-#elif defined __GNUC__ || defined __clang__
-__attribute__( (noinline) )
-#endif
-bool BVH_Displaced::TestBlock( Ray& ray, const bool anyHit, const uint32_t f, const uint32_t i0, const uint32_t j0, const uint32_t S, const uint32_t down,
+// The micro-triangles of a node of side S (2 or 4) whose bit is set in mask, by MicroVertex and the triangle test a BVH
+// over them uses (TriHit), so the hits are a tessellated reference's. Vertices are computed once per call.
+TINYBVH_NOINLINE bool BVH_Displaced::TestBlock( Ray& ray, const bool anyHit, const uint32_t f, const uint32_t i0, const uint32_t j0, const uint32_t S, const uint32_t down,
 	uint32_t mask, uint32_t& local ) const
 {
 	float t, u, v;
-	if (S == 1)
-	{
-		bvhvec4 v0, v1, v2;
-		MicroTriangle( f, 0, v0, v1, v2 );
-		if (!TriHit( ray, v0, v1, v2, t, u, v )) return false;
-		if (!anyHit) ray.hit.t = t, ray.hit.u = u, ray.hit.v = v, local = 0;
-		return true;
-	}
 	const uint8_t( *P )[2] = S == 2 ? dispB2P[down] : dispB4P[down];
 	const uint8_t( *V )[3] = S == 2 ? dispB2V[down] : dispB4V[down];
 	const uint8_t( *T )[3] = S == 2 ? dispB2T[down] : dispB4T[down];
@@ -12666,7 +12515,7 @@ bool BVH_Displaced::TestBlock( Ray& ray, const bool anyHit, const uint32_t f, co
 			edge |= i == 0 || j == 0 || i + j == n;
 		}
 		const float invn = 1.0f / (float)n;
-		const bvhvec3 P0 = cornerP[c], P1 = cornerP[c + 1], P2 = cornerP[c + 2], D0 = Dir( c ), D1 = Dir( c + 1 ), D2 = Dir( c + 2 );
+		const bvhvec3 P0 = Pos( c ), P1 = Pos( c + 1 ), P2 = Pos( c + 2 ), D0 = Dir( c ), D1 = Dir( c + 1 ), D2 = Dir( c + 2 );
 #ifdef BVH_USEAVX
 		const __m256 vn = _mm256_set1_ps( invn );
 		for (uint32_t k = 0; k < points; k += 8)
@@ -12733,7 +12582,26 @@ bool BVH_Displaced::TestBlock( Ray& ray, const bool anyHit, const uint32_t f, co
 	return hit;
 }
 
-// The walk (ruben-044's Trace16): base nodes nearest first, a face entered by its root box, then per face node visit the
+// The slab test: the distance at which a ray (origin O, reciprocal direction rD) enters the box [lo, hi], or 1e30 when
+// it misses the box or enters it at or beyond tmax.
+static inline float DispEnter( const bvhvec3& lo, const bvhvec3& hi, const bvhvec3& O, const bvhvec3& rD, const float tmax )
+{
+	const float x0 = (lo.x - O.x) * rD.x, x1 = (hi.x - O.x) * rD.x;
+	const float y0 = (lo.y - O.y) * rD.y, y1 = (hi.y - O.y) * rD.y;
+	const float z0 = (lo.z - O.z) * rD.z, z1 = (hi.z - O.z) * rD.z;
+	const float tmin = tinybvh_max( tinybvh_max( tinybvh_min( x0, x1 ), tinybvh_min( y0, y1 ) ), tinybvh_max( tinybvh_min( z0, z1 ), 0.0f ) );
+	const float tfar = tinybvh_min( tinybvh_min( tinybvh_max( x0, x1 ), tinybvh_max( y0, y1 ) ), tinybvh_max( z0, z1 ) );
+	return tmin <= tfar && tmin < tmax ? tmin : 1e30f;
+}
+
+// A node's height range: its bytes (qlo, qhi) relative to its parent's range [plo, phi], clamped to the face's [flo, fhi].
+static inline void DispRange( const uint8_t* q, const float plo, const float phi, const float flo, const float fhi, float& lo, float& hi )
+{
+	const float step = (phi - plo) * (1.0f / 255.0f);
+	lo = tinybvh_max( plo + (float)q[0] * step, flo ), hi = tinybvh_min( plo + (float)q[1] * step, fhi );
+}
+
+// The walk: base nodes nearest first, a face entered by its root box, then per face node visit the
 // 16 grandchildren's boxes at once (the box function above, over the grandchildren's 2-byte ranges, relative to their
 // parents' decoded ranges); a node of side 4 tests the micro-triangles whose box the ray hits, a node of side 2 (odd
 // levels) its four micro-triangles. The stack holds the entries Build checked (WALK_STACK).
@@ -12753,9 +12621,22 @@ template <bool ANY> bool BVH_Displaced::Walk( Ray& ray, uint32_t& face, uint32_t
 #ifdef BVH_USEAVX
 	const __m256 zero8 = _mm256_setzero_ps();
 #endif
-	// the ray in the frame of face lf (albert-045): lO = R (O - origin), lrD = 1 / (R D); t is the world t
+	// the ray in the frame of face lf: lO = R (O - origin), lrD = 1 / (R D); t is the world t
 	uint32_t lf = ~0u;
 	bvhvec3 lO( 0 ), lrD( 0 );
+	// entries onto the stack, farthest first, so the nearest ends on top (of equal ones, the later)
+	auto push = [&]( WalkEntry* c, const uint32_t nc )
+	{
+		for (uint32_t x = 1; x < nc; x++)
+		{
+			const WalkEntry v = c[x];
+			uint32_t y = x;
+			while (y > 0 && c[y - 1].t < v.t) c[y] = c[y - 1], y--;
+			c[y] = v;
+		}
+		BVH_FATAL_ERROR_IF( sp + nc > WALK_STACK, "BVH_Displaced::Intersect( .. ), stack overflow." );
+		for (uint32_t x = 0; x < nc; x++) stack[sp++] = c[x];
+	};
 	while (sp)
 	{
 		const WalkEntry e = stack[--sp];
@@ -12777,13 +12658,8 @@ template <bool ANY> bool BVH_Displaced::Walk( Ray& ray, uint32_t& face, uint32_t
 	#else
 		for (int k = 0; k < 4; k++)
 		{
-				const float x0 = (nd.xmin[k] - O.x) * rD.x, x1 = (nd.xmax[k] - O.x) * rD.x;
-				const float y0 = (nd.ymin[k] - O.y) * rD.y, y1 = (nd.ymax[k] - O.y) * rD.y;
-				const float z0 = (nd.zmin[k] - O.z) * rD.z, z1 = (nd.zmax[k] - O.z) * rD.z;
-			const float tmin = tinybvh_max( tinybvh_max( tinybvh_min( x0, x1 ), tinybvh_min( y0, y1 ) ), tinybvh_max( tinybvh_min( z0, z1 ), 0.0f ) );
-			const float tfar = tinybvh_min( tinybvh_min( tinybvh_max( x0, x1 ), tinybvh_max( y0, y1 ) ), tinybvh_max( z0, z1 ) );
-				tn[k] = tmin;
-				if (tmin <= tfar && tmin < ray.hit.t) mask |= 1u << k;
+				tn[k] = DispEnter( bvhvec3( nd.xmin[k], nd.ymin[k], nd.zmin[k] ), bvhvec3( nd.xmax[k], nd.ymax[k], nd.zmax[k] ), O, rD, ray.hit.t );
+				if (tn[k] < 1e30f) mask |= 1u << k;
 			}
 		#endif
 			WalkEntry hits[4 * 16];
@@ -12795,58 +12671,40 @@ template <bool ANY> bool BVH_Displaced::Walk( Ray& ray, uint32_t& face, uint32_t
 				if (!(c & LEAF_BIT)) { hits[nh++] = { c, ~0u, 0, tn[k], 0, 0 }; continue; }
 				for (uint32_t x = c & (MAX_FACES - 1), end = x + ((c >> 27) & 15) + 1; x < end; x++)
 				{
-					const uint32_t fc = gpuFaceList[x];
-					const float* r = (const float*)(gpuFace + (size_t)fc * GPU_FACE_FLOAT4);
-					const float fx0 = (r[0] - O.x) * rD.x, fx1 = (r[4] - O.x) * rD.x;
-					const float fy0 = (r[1] - O.y) * rD.y, fy1 = (r[5] - O.y) * rD.y;
-					const float fz0 = (r[2] - O.z) * rD.z, fz1 = (r[6] - O.z) * rD.z;
-					const float fmin = tinybvh_max( tinybvh_max( tinybvh_min( fx0, fx1 ), tinybvh_min( fy0, fy1 ) ), tinybvh_max( tinybvh_min( fz0, fz1 ), 0.0f ) );
-					const float ffar = tinybvh_min( tinybvh_min( tinybvh_max( fx0, fx1 ), tinybvh_max( fy0, fy1 ) ), tinybvh_max( fz0, fz1 ) );
-					if (fmin <= ffar && fmin < ray.hit.t) hits[nh++] = { fc, 0, 0, fmin, r[7], r[11] }; // the root: the face's range
+					const GPUFace& r = gpuFace[gpuFaceList[x]];
+					const float t = DispEnter( r.bmin, r.bmax, O, rD, ray.hit.t );
+					if (t < 1e30f) hits[nh++] = { gpuFaceList[x], 0, 0, t, r.hlo, r.hhi }; // the root: the face's range
 				}
 			}
-			for (uint32_t x = 1; x < nh; x++) // farthest first, so the nearest ends on top
-			{
-				const WalkEntry v = hits[x];
-				uint32_t y = x;
-				while (y > 0 && hits[y - 1].t < v.t) hits[y] = hits[y - 1], y--;
-				hits[y] = v;
-			}
-			BVH_FATAL_ERROR_IF( sp + nh > WALK_STACK, "BVH_Displaced::Intersect( .. ), stack overflow." );
-			for (uint32_t x = 0; x < nh; x++) stack[sp++] = hits[x];
+			push( hits, nh );
 			continue;
 		}
 		const uint32_t f = e.a, m = e.m, sub = e.sub, lvl = sub >> 27;
 		const uint32_t i0 = (sub >> 1) & 0x1fff, j0 = (sub >> 14) & 0x1fff, down = sub & 1, S = n >> lvl;
-		if (S <= 2) // level 0: the face is one micro-triangle; side 2 (odd levels): four
+		if (S == 2) // odd levels: the four micro-triangles
 		{
 			if (TestBlock( ray, ANY, f, i0, j0, S, down, 15, local )) { if (ANY) return true; hit = true, face = f; }
 			continue;
 		}
 		// the children's ranges, then the grandchildren's (nodes 16 m + 5 + g: range entries 16 m + 4 + g)
-		const float* rec = (const float*)(gpuFace + (size_t)f * GPU_FACE_FLOAT4);
-		const float eps = rec[3], flo = rec[7], fhi = rec[11];
+		const GPUFace& rec = gpuFace[f];
+		const float eps = rec.eps, flo = rec.hlo, fhi = rec.hhi;
 		if (f != lf) // the ray in the face's frame: R (O - origin), R D
 		{
-			const bvhvec3 R0( rec[12], rec[13], rec[14] ), R1( rec[16], rec[17], rec[18] ), R2( rec[20], rec[21], rec[22] );
-			const bvhvec3 d = O - bvhvec3( rec[8], rec[9], rec[10] ), D = ray.D;
-			lO = bvhvec3( tinybvh_dot( R0, d ), tinybvh_dot( R1, d ), tinybvh_dot( R2, d ) );
-			lrD = tinybvh_safercp( bvhvec3( tinybvh_dot( R0, D ), tinybvh_dot( R1, D ), tinybvh_dot( R2, D ) ) );
+			const bvhvec3 d = O - rec.origin, D = ray.D;
+			lO = bvhvec3( tinybvh_dot( rec.R0, d ), tinybvh_dot( rec.R1, d ), tinybvh_dot( rec.R2, d ) );
+			lrD = tinybvh_safercp( bvhvec3( tinybvh_dot( rec.R0, D ), tinybvh_dot( rec.R1, D ), tinybvh_dot( rec.R2, D ) ) );
 			lf = f;
 		}
 		// in the frame: P = i PEi + j PEj (the origin is the first corner), D = (DA + i DEi) + j DEj
-		const float PEi[3] = { rec[15], rec[19], rec[23] }, *PEj = rec + 24, *DA = rec + 27, *DEi = rec + 30, *DEj = rec + 33;
-		const float plo = m ? e.plo : flo, phi = m ? e.phi : fhi, step = (phi - plo) * (1.0f / 255.0f);
+		const float PEi[3] = { rec.PEi.x, rec.PEi.y, rec.PEi.z }, PEj[3] = { rec.PEj.x, rec.PEj.y, rec.PEj.z };
+		const float DA[3] = { rec.DA.x, rec.DA.y, rec.DA.z }, DEi[3] = { rec.DEi.x, rec.DEi.y, rec.DEi.z }, DEj[3] = { rec.DEj.x, rec.DEj.y, rec.DEj.z };
+		const float plo = m ? e.plo : flo, phi = m ? e.phi : fhi;
 		const uint8_t* q = gpuRange + ((size_t)f * heap1 + 4 * (uint64_t)m) * 2, *gq = gpuRange + ((size_t)f * heap1 + 16 * (uint64_t)m + 4) * 2;
 		float cl[4], ch[4];
-		for (uint32_t k = 0; k < 4; k++) cl[k] = tinybvh_max( plo + (float)q[2 * k] * step, flo ), ch[k] = tinybvh_min( plo + (float)q[2 * k + 1] * step, fhi );
 		ALIGNED( 32 ) float gl[16], gh[16], tt[16];
-		for (uint32_t g = 0; g < 16; g++)
-		{
-			const uint32_t k = g >> 2;
-			const float s = (ch[k] - cl[k]) * (1.0f / 255.0f);
-			gl[g] = tinybvh_max( cl[k] + (float)gq[2 * g] * s, flo ), gh[g] = tinybvh_min( cl[k] + (float)gq[2 * g + 1] * s, fhi );
-		}
+		for (uint32_t k = 0; k < 4; k++) DispRange( q + 2 * k, plo, phi, flo, fhi, cl[k], ch[k] );
+		for (uint32_t g = 0; g < 16; g++) DispRange( gq + 2 * g, cl[g >> 2], ch[g >> 2], flo, fhi, gl[g], gh[g] );
 		// the 16 boxes: per grandchild the min and max of P + hl D and P + hh D over its three corners, then +- eps
 		const float fi0 = (float)i0, fj0 = (float)j0, qs = (float)(S >> 2);
 		uint32_t mask = 0;
@@ -12893,13 +12751,8 @@ template <bool ANY> bool BVH_Displaced::Walk( Ray& ray, uint32_t& face, uint32_t
 					lo[a] = c ? tinybvh_min( lo[a], tinybvh_min( u, w ) ) : tinybvh_min( u, w ), hi[a] = c ? tinybvh_max( hi[a], tinybvh_max( u, w ) ) : tinybvh_max( u, w );
 				}
 			}
-			const float x0 = ((lo[0] - eps) - lO.x) * lrD.x, x1 = ((hi[0] + eps) - lO.x) * lrD.x;
-			const float y0 = ((lo[1] - eps) - lO.y) * lrD.y, y1 = ((hi[1] + eps) - lO.y) * lrD.y;
-			const float z0 = ((lo[2] - eps) - lO.z) * lrD.z, z1 = ((hi[2] + eps) - lO.z) * lrD.z;
-			const float tmin = tinybvh_max( tinybvh_max( tinybvh_min( x0, x1 ), tinybvh_min( y0, y1 ) ), tinybvh_max( tinybvh_min( z0, z1 ), 0.0f ) );
-			const float tfar = tinybvh_min( tinybvh_min( tinybvh_max( x0, x1 ), tinybvh_max( y0, y1 ) ), tinybvh_max( z0, z1 ) );
-			tt[g] = tmin;
-			if (tmin <= tfar && tmin < ray.hit.t) mask |= 1u << g;
+			tt[g] = DispEnter( bvhvec3( lo[0] - eps, lo[1] - eps, lo[2] - eps ), bvhvec3( hi[0] + eps, hi[1] + eps, hi[2] + eps ), lO, lrD, ray.hit.t );
+			if (tt[g] < 1e30f) mask |= 1u << g;
 		}
 	#endif
 		if (!mask) continue;
@@ -12908,20 +12761,16 @@ template <bool ANY> bool BVH_Displaced::Walk( Ray& ray, uint32_t& face, uint32_t
 			if (TestBlock( ray, ANY, f, i0, j0, 4, down, mask, local )) { if (ANY) return true; hit = true, face = f; }
 			continue;
 		}
-		// the grandchildren the ray enters, nearest on top
-		uint32_t order[16], nh = 0;
-		for (uint32_t g = 0; g < 16; g++) if ((mask >> g) & 1)
-		{
-			uint32_t y = nh++;
-			while (y > 0 && tt[order[y - 1]] > tt[g]) order[y] = order[y - 1], y--;
-			order[y] = g;
-		}
+		// the grandchildren the ray enters (of equal distances the lower g on top)
+		WalkEntry hits[16];
+		uint32_t nh = 0;
 		const uint32_t qn = S >> 2, lv2 = (lvl + 2) << 27;
-		for (uint32_t x = nh; x-- > 0; )
+		for (uint32_t g = 16; g-- > 0; ) if ((mask >> g) & 1)
 		{
-			const uint32_t g = order[x], gs = lv2 | ((j0 + dispB4T[down][g][1] * qn) << 14) | ((i0 + dispB4T[down][g][0] * qn) << 1) | dispB4T[down][g][2];
-			stack[sp++] = { f, 16 * m + 5 + g, gs, tt[g], gl[g], gh[g] };
+			const uint32_t gs = lv2 | ((j0 + dispB4T[down][g][1] * qn) << 14) | ((i0 + dispB4T[down][g][0] * qn) << 1) | dispB4T[down][g][2];
+			hits[nh++] = { f, 16 * m + 5 + g, gs, tt[g], gl[g], gh[g] };
 		}
+		push( hits, nh );
 	}
 	return hit;
 }
@@ -12935,21 +12784,22 @@ void BVH_Displaced::Build( const bvhvec4* positions, const bvhvec3* normals, con
 	BVH_FATAL_ERROR_IF( !(displacementSettings.creaseCos >= 0.01f && displacementSettings.creaseCos <= 1), "BVH_Displaced::Build( .. ), creaseCos must be 0.01..1." );
 	BVH_FATAL_ERROR_IF( (uint64_t)triangleCount > (uint64_t)PRIM_IDX_MASK + 1, "BVH_Displaced::Build( .. ), too many triangles." );
 	BVH_FATAL_ERROR_IF( width == 0 || height == 0 || (width & (width - 1)) != 0 || (height & (height - 1)) != 0, "BVH_Displaced::Build( .. ), map sides must be powers of two." );
+	BVH_FATAL_ERROR_IF( (uint64_t)width * height > 0xffffffffull, "BVH_Displaced::Build( .. ), height map too large." );
 	Release();
 	triCount = idxCount = triangleCount;
 	const uint32_t C = triangleCount * 3;
-	cornerP = (bvhvec3*)AlignedAlloc( (size_t)C * sizeof( bvhvec3 ) ), cornerN = (bvhvec3*)AlignedAlloc( (size_t)C * sizeof( bvhvec3 ) );
-	cornerUV = (bvhvec2*)AlignedAlloc( (size_t)C * sizeof( bvhvec2 ) ), cornerScale = (float*)AlignedAlloc( (size_t)C * sizeof( float ) );
+	corner = (bvhvec4*)AlignedAlloc( (size_t)C * 2 * sizeof( bvhvec4 ) );
+	bvhvec3* cornerN = (bvhvec3*)AlignedAlloc( (size_t)C * sizeof( bvhvec3 ) ); // the unit normals, during Build
 	for (uint32_t c = 0; c < C; c++)
 	{
 		const uint32_t v = indices[c];
 		BVH_FATAL_ERROR_IF( v >= vertexCount, "BVH_Displaced::Build( .. ), index out of range." );
-		cornerP[c] = tinybvh_xyz( positions[v] ), cornerUV[c] = uvs[v], cornerN[c] = normals[v];
+		corner[2 * c] = bvhvec4( tinybvh_xyz( positions[v] ), uvs[v].x ), corner[2 * c + 1] = bvhvec4( 0, 0, 0, uvs[v].y ), cornerN[c] = normals[v];
 	}
 	// normals: unit length; a zero normal becomes the face normal
 	for (uint32_t f = 0; f < triangleCount; f++)
 	{
-		const bvhvec3 ng = tinybvh_cross( cornerP[f * 3 + 1] - cornerP[f * 3], cornerP[f * 3 + 2] - cornerP[f * 3] );
+		const bvhvec3 ng = tinybvh_cross( Pos( f * 3 + 1 ) - Pos( f * 3 ), Pos( f * 3 + 2 ) - Pos( f * 3 ) );
 		for (uint32_t k = 0; k < 3; k++)
 		{
 			bvhvec3& nk = cornerN[f * 3 + k];
@@ -12957,7 +12807,10 @@ void BVH_Displaced::Build( const bvhvec4* positions, const bvhvec3* normals, con
 			nk = l > 0 ? nk * (1.0f / l) : (lg > 0 ? ng * (1.0f / lg) : bvhvec3( 0, 0, 1 ));
 		}
 	}
-	BuildMip( heights, width, height );
+	mapW = width, mapH = height, mapLogW = 0;
+	while ((1u << mapLogW) < width) mapLogW++;
+	mapData = (float*)AlignedAlloc( (size_t)width * height * sizeof( float ) );
+	memcpy( mapData, heights, (size_t)width * height * sizeof( float ) );
 	// level: micro-triangles of about one texel (mean over the base triangles, in texture space)
 	gridLevel = displacementSettings.level ? displacementSettings.level : AutoLevel();
 	gridN = 1u << gridLevel;
@@ -12968,35 +12821,47 @@ void BVH_Displaced::Build( const bvhvec4* positions, const bvhvec3* normals, con
 		uint32_t* order = (uint32_t*)AlignedAlloc( (size_t)C * 4 + 4 );
 		for (uint32_t f = 0; f < triangleCount; f++)
 		{
-			const DispD3 V0( cornerP[f * 3] ), cr = tinybvh_cross( DispD3( cornerP[f * 3 + 1] ) - V0, DispD3( cornerP[f * 3 + 2] ) - V0 );
-			const double l = tinybvh_length( cr );
+			// the face normal in double: (P1 - P0) x (P2 - P0)
+			const bvhvec3 p0 = Pos( f * 3 ), p1 = Pos( f * 3 + 1 ), p2 = Pos( f * 3 + 2 );
+			const double ax = (double)p1.x - p0.x, ay = (double)p1.y - p0.y, az = (double)p1.z - p0.z;
+			const double bx = (double)p2.x - p0.x, by = (double)p2.y - p0.y, bz = (double)p2.z - p0.z;
+			const double cx = ay * bz - az * by, cy = az * bx - ax * bz, cz = ax * by - ay * bx, l = sqrt( cx * cx + cy * cy + cz * cz );
 			for (uint32_t k = 0; k < 3; k++)
 			{
-				const double d = l > 0 ? tinybvh_dot( DispD3( cornerN[f * 3 + k] ), cr ) / l : -1; // -1: no face normal
+				const bvhvec3& nk = cornerN[f * 3 + k];
+				const double d = l > 0 ? ((double)nk.x * cx + (double)nk.y * cy + (double)nk.z * cz) / l : -1; // -1: no face normal
 				cd[f * 3 + k] = l > 0 ? (d < minDot ? minDot : d) : -1;
 			}
 		}
 		for (uint32_t c = 0; c < C; c++) order[c] = c;
 		auto key = [&]( uint32_t a, uint32_t b ) { // exact position, then exact normal
-			const int p = memcmp( &cornerP[a], &cornerP[b], 12 );
+			const int p = memcmp( &corner[2 * a], &corner[2 * b], 12 );
 			return p != 0 ? p < 0 : memcmp( &cornerN[a], &cornerN[b], 12 ) < 0;
 		};
 		std::sort( order, order + C, key );
 		for (uint32_t s = 0; s < C; )
 		{
 			uint32_t e = s + 1;
-			while (e < C && memcmp( &cornerP[order[s]], &cornerP[order[e]], 12 ) == 0 && memcmp( &cornerN[order[s]], &cornerN[order[e]], 12 ) == 0) e++;
+			while (e < C && memcmp( &corner[2 * order[s]], &corner[2 * order[e]], 12 ) == 0 && memcmp( &cornerN[order[s]], &cornerN[order[e]], 12 ) == 0) e++;
 			double sum = 0;
 			uint32_t count = 0;
 			for (uint32_t i = s; i < e; i++) if (cd[order[i]] > 0) sum += cd[order[i]], count++;
 			const float scale = count ? (float)(count / sum) : 1.0f;
-			for (uint32_t i = s; i < e; i++) cornerScale[order[i]] = scale;
+			for (uint32_t i = s; i < e; i++) // D_k = N_k / c_k
+			{
+				const bvhvec3 d = cornerN[order[i]] * scale;
+				corner[2 * order[i] + 1].x = d.x, corner[2 * order[i] + 1].y = d.y, corner[2 * order[i] + 1].z = d.z;
+			}
 			s = e;
 		}
 		AlignedFree( cd ), AlignedFree( order );
 	}
+	AlignedFree( cornerN );
 	BakeHeights();
 	BuildTree();
+	const float hs = displacementSettings.heightScale, ho = displacementSettings.heightOffset;
+	gpuMeta[0] = mapW, gpuMeta[1] = mapH, gpuMeta[3] = gridN;
+	memcpy( gpuMeta + 4, &hs, 4 ), memcpy( gpuMeta + 5, &ho, 4 );
 }
 
 // The level for level 0: micro-triangles of about one texel (mean over the base triangles, in texture space).
@@ -13005,7 +12870,7 @@ uint32_t BVH_Displaced::AutoLevel() const
 	double area = 0;
 	for (uint32_t f = 0; f < triCount; f++)
 	{
-		const bvhvec2 a = cornerUV[f * 3], b = cornerUV[f * 3 + 1], c = cornerUV[f * 3 + 2];
+		const bvhvec2 a = UV( f * 3 ), b = UV( f * 3 + 1 ), c = UV( f * 3 + 2 );
 		area += fabs( (double)(b.x - a.x) * (c.y - a.y) - (double)(b.y - a.y) * (c.x - a.x) ) * 0.5;
 	}
 	const double texels = triCount ? area / triCount * mapW * mapH : 1, lv = log( tinybvh_max( 1.0, texels ) ) / log( 4.0 );
@@ -13018,7 +12883,7 @@ BVH_Displaced::BuildReport BVH_Displaced::Report() const
 	const double cells = (double)gridN * gridN, texelArea = 1.0 / ((double)mapW * mapH);
 	for (uint32_t f = 0; f < triCount; f++)
 	{
-		const bvhvec2 a = cornerUV[f * 3], b = cornerUV[f * 3 + 1], e = cornerUV[f * 3 + 2];
+		const bvhvec2 a = UV( f * 3 ), b = UV( f * 3 + 1 ), e = UV( f * 3 + 2 );
 		const double uvArea = fabs( (double)(b.x - a.x) * (e.y - a.y) - (double)(b.y - a.y) * (e.x - a.x) ) * 0.5;
 		if (uvArea / cells < 0.25 * texelArea) r.fineFaces++;
 	}
@@ -13071,16 +12936,13 @@ bvhvec3 BVH_Displaced::GetNormal( const Ray& ray ) const
 
 uint64_t BVH_Displaced::Bytes() const
 {
-	uint64_t mapFloats = (uint64_t)mapW * mapH;
-	for (uint32_t L = 1; L < mipLevels; L++) mapFloats += 2ull * mipW[L] * mipH[L];
-	return (uint64_t)triCount * (3 * (2 * sizeof( bvhvec3 ) + sizeof( bvhvec2 ) + sizeof( float )) + 4 + GPU_FACE_FLOAT4 * sizeof( bvhvec4 ))
-		+ mapFloats * 4 + (uint64_t)triCount * MicroHeightsPerFace() * 4 + (uint64_t)gpuNodes * sizeof( Node ) + GPUSubCount() * 4 + GPURangeBytes();
+	return (uint64_t)triCount * (3 * 2 * sizeof( bvhvec4 ) + 4 + sizeof( GPUFace ))
+		+ (uint64_t)mapW * mapH * 4 + (uint64_t)triCount * MicroHeightsPerFace() * 4 + (uint64_t)gpuNodes * sizeof( Node ) + GPUSubCount() * 4 + GPURangeBytes();
 }
 
-// The zero tree's data (ruben-043; ruben-045 builds it in Build), as tools/research/disptree.h builds it (ruben-040/041,
-// the layout agreed with ALBERT for albert-041/042), bit for bit. Per face the bottom (up to) three tree levels are
-// handled in blocks of side 8 micro-cells, so the scratch is the upper levels' ranges only (5.6 MB per task at level 12).
-// min and max as std::min and std::max pick (the research builder's), so that equal values (+0, -0) agree bit for bit
+// The zero tree's data. Per face the bottom (up to) three tree levels are handled in blocks of side 8 micro-cells, so
+// the scratch is the upper levels' ranges only (5.6 MB per task at level 12). DispMin and DispMax pick between equal
+// values (+0, -0) as std::min and std::max do, which keeps the data bit for bit as it was
 static inline float DispMin( const float a, const float b ) { return b < a ? b : a; }
 static inline float DispMax( const float a, const float b ) { return a < b ? b : a; }
 static inline uint32_t DispMax( const uint32_t a, const uint32_t b ) { return a < b ? b : a; }
@@ -13124,20 +12986,20 @@ void BVH_Displaced::BuildTreeFace( const uint32_t f, float* hUp, float* dUp )
 	for (int k = 0; k < 2; k++)
 	{
 		const float hh = k ? hmax : hmin;
-		const bvhvec3 A = cornerP[c0] + D0 * hh, Bc = cornerP[c0 + 1] + D1 * hh, C = cornerP[c0 + 2] + D2 * hh;
-		const bvhvec3 corner[3] = { A, Bc, C };
-		for (const bvhvec3& q : corner) mag = DispMax( mag, DispMax( fabsf( q.x ), DispMax( fabsf( q.y ), fabsf( q.z ) ) ) );
+		const bvhvec3 A = Pos( c0 ) + D0 * hh, Bc = Pos( c0 + 1 ) + D1 * hh, C = Pos( c0 + 2 ) + D2 * hh;
+		const bvhvec3 pts[3] = { A, Bc, C };
+		for (const bvhvec3& q : pts) mag = DispMax( mag, DispMax( fabsf( q.x ), DispMax( fabsf( q.y ), fabsf( q.z ) ) ) );
 	}
 	const float eps = 4e-6f * mag + 1e-30f;
 	float ext = 0, amax = 0;
 	for (int a = 0; a < 3; a++) ext = DispMax( ext, rh[a] - rl[a] ), amax = DispMax( amax, DispMax( fabsf( rl[a] ), fabsf( rh[a] ) ) );
 	const float pad = DispMax( eps, 1e-5f * ext + 1e-6f * amax + 1e-30f );
 	const float invn = 1.0f / (float)n;
-	const bvhvec3 PEi = (cornerP[c0 + 1] - cornerP[c0]) * invn, PEj = (cornerP[c0 + 2] - cornerP[c0]) * invn, DEi = (D1 - D0) * invn, DEj = (D2 - D0) * invn;
-	const bvhvec3 P0 = cornerP[c0];
-	// the face's frame (albert-045): boxes in it are tighter on sloped faces (0.78-0.83x the node visits of world boxes
-	// on filled primary rays, 0.54-0.71x on shadow rays). z along the normal, x along the edge whose aligned rectangle
-	// around the triangle is smallest; kept only if the box around the six points P_k + h D_k shrinks by 1%.
+	const bvhvec3 P0 = Pos( c0 ), PEi = (Pos( c0 + 1 ) - P0) * invn, PEj = (Pos( c0 + 2 ) - P0) * invn, DEi = (D1 - D0) * invn, DEj = (D2 - D0) * invn;
+	// the face's frame (boxes in it are tighter on sloped faces): z along the normal, x along the edge whose aligned
+	// rectangle around the triangle is smallest; kept only if the box around the six points P_k + h D_k shrinks by 1%
+	// (the identity keeps axis-aligned faces, the grid's, on axis-aligned boxes: on a right isosceles triangle the
+	// hypotenuse's rectangle is as small as a leg's)
 	bvhvec3 R0( 1, 0, 0 ), R1( 0, 1, 0 ), R2( 0, 0, 1 );
 	{
 		const bvhvec3 nz = tinybvh_cross( PEi, PEj );
@@ -13166,7 +13028,7 @@ void BVH_Displaced::BuildTreeFace( const uint32_t f, float* hUp, float* dUp )
 				float wl[3] = { 1e30f, 1e30f, 1e30f }, wh[3] = { -1e30f, -1e30f, -1e30f }, ll[3] = { 1e30f, 1e30f, 1e30f }, lh[3] = { -1e30f, -1e30f, -1e30f };
 				for (int k = 0; k < 6; k++)
 				{
-					const bvhvec3 q = cornerP[c0 + k % 3] - P0 + D[k % 3] * (k < 3 ? hmin : hmax);
+					const bvhvec3 q = Pos( c0 + k % 3 ) - P0 + D[k % 3] * (k < 3 ? hmin : hmax);
 					const float w3[3] = { q.x, q.y, q.z }, l3[3] = { tinybvh_dot( q, bx ), tinybvh_dot( q, by ), tinybvh_dot( q, z ) };
 					for (int a = 0; a < 3; a++) wl[a] = DispMin( wl[a], w3[a] ), wh[a] = DispMax( wh[a], w3[a] ), ll[a] = DispMin( ll[a], l3[a] ), lh[a] = DispMax( lh[a], l3[a] );
 				}
@@ -13177,10 +13039,10 @@ void BVH_Displaced::BuildTreeFace( const uint32_t f, float* hUp, float* dUp )
 	}
 	auto rot = [&]( const bvhvec3& v ) { return bvhvec3( tinybvh_dot( R0, v ), tinybvh_dot( R1, v ), tinybvh_dot( R2, v ) ); };
 	const bvhvec3 lEi = rot( PEi ), lEj = rot( PEj ), lDA = rot( D0 ), lDi = rot( DEi ), lDj = rot( DEj );
-	bvhvec4* g = gpuFace + (size_t)f * GPU_FACE_FLOAT4;
-	g[0] = bvhvec4( rl[0] - pad, rl[1] - pad, rl[2] - pad, eps ), g[1] = bvhvec4( rh[0] + pad, rh[1] + pad, rh[2] + pad, hmin );
-	g[2] = bvhvec4( P0, hmax ), g[3] = bvhvec4( R0, lEi.x ), g[4] = bvhvec4( R1, lEi.y ), g[5] = bvhvec4( R2, lEi.z );
-	g[6] = bvhvec4( lEj, lDA.x ), g[7] = bvhvec4( lDA.y, lDA.z, lDi.x, lDi.y ), g[8] = bvhvec4( lDi.z, lDj.x, lDj.y, lDj.z );
+	GPUFace& g = gpuFace[f];
+	g.PEi = lEi, g.eps = eps, g.PEj = lEj, g.hlo = hmin, g.DA = lDA, g.hhi = hmax, g.DEi = lDi, g.DEj = lDj;
+	g.bmin = bvhvec3( rl[0] - pad, rl[1] - pad, rl[2] - pad ), g.bmax = bvhvec3( rh[0] + pad, rh[1] + pad, rh[2] + pad );
+	g.origin = P0, g.R0 = R0, g.R1 = R1, g.R2 = R2;
 	// ranges, top down: the largest qlo and the smallest qhi whose decoded range (these float operations) holds the
 	// node's heights, relative to the parent's decoded and clamped range
 	uint8_t* q = gpuRange + (size_t)f * heap1 * 2;
@@ -13205,7 +13067,6 @@ void BVH_Displaced::BuildTreeFace( const uint32_t f, float* hUp, float* dUp )
 		const uint64_t p = (m - 1) / 4;
 		encode( m, dUp[p * 2], dUp[p * 2 + 1], hUp[m * 2], hUp[m * 2 + 1], dUp[m * 2], dUp[m * 2 + 1] );
 	}
-	if (B == 0) return;
 	// the bottom levels, per block: its micro-vertex heights, then its subtree depth first
 	float hb[9 * 9];
 	struct Item { uint64_t m; float lo, hi; };
@@ -13253,7 +13114,8 @@ void BVH_Displaced::BuildTree()
 		else c[0] = 1 | (a + h) << 1 | b << 14 | lv, c[1] = 1 | a << 1 | (b + h) << 14 | lv, c[2] = 1 | (a + h) << 1 | (b + h) << 14 | lv, c[3] = (a + h) << 1 | (b + h) << 14 | lv;
 	}
 	// per face: the record and the ranges
-	gpuFace = (bvhvec4*)AlignedAlloc( (size_t)triCount * GPU_FACE_FLOAT4 * sizeof( bvhvec4 ) );
+	static_assert( sizeof( GPUFace ) == GPU_FACE_FLOAT4 * 16, "GPUFace: 9 float4" );
+	gpuFace = (GPUFace*)AlignedAlloc( (size_t)triCount * sizeof( GPUFace ) );
 	gpuRange = (uint8_t*)AlignedAlloc( (size_t)(2ull * triCount * (heap - 1)) + 4 );
 	const uint32_t B = L < 3 ? L : 3;
 	const uint64_t up = ((1ull << (2 * (L - B) + 2)) - 1) / 3;
@@ -13270,6 +13132,7 @@ void BVH_Displaced::BuildTree()
 	tree.settings = settings, tree.settings.keepSplitting = true, tree.hqLeafPrims = 4;
 	tree.customUserdata = gpuFace;
 	tree.Build( DispRootAABB, triCount );
+	tree.SplitLeafs( 16 ); // a no-op unless the builder left a larger leaf: a leaf reference holds up to 16 faces
 	BVH_FATAL_ERROR_IF( tree.idxCount > MAX_FACES, "BVH_Displaced::Build( .. ), too many base triangles." );
 	gpuFaceList = (uint32_t*)AlignedAlloc( (size_t)tree.idxCount * 4 );
 	for (uint32_t i = 0; i < tree.idxCount; i++) gpuFaceList[i] = tree.primIdx[i];
