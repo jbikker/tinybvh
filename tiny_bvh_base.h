@@ -2392,6 +2392,15 @@ public:
 	BuildReport Report() const;
 	// Unit geometric normal of the micro-triangle at the hit (after Intersect), turned to face the ray.
 	bvhvec3 GetNormal( const Ray& ray ) const;
+	// Optional smoothed shading normal at the hit (after Intersect), as Projective Displacement Mapping (Hoetzlein 2025,
+	// section 5.1): normalize( N_i + |N_i| (n_m - n_0) ), with n_m GetNormal's micro-triangle normal before it is turned,
+	// n_0 the normal of the same micro-triangle with zero heights (the base face's, in the same floats) and N_i the
+	// barycentric blend of the corners' unit normals (the directions of GetGPUCorners()' D_k) at hit.u, hit.v. It keeps the
+	// map's detail and replaces the flat base face by the interpolated normal, so a coarse base mesh shades smoothly. With
+	// all heights zero it is normalize( N_i ) bit for bit. n_m and n_0 are taken on the corner normals' side of the face;
+	// the result is negated when n_m then faces along the ray (a hit from behind). Shading only: GetNormal and traversal
+	// are unchanged. On the GPU: disp_shading_normal in examples_new/minimal_displaced_gpu.cl.
+	bvhvec3 GetShadingNormal( const Ray& ray ) const;
 	uint64_t Bytes() const; // memory held: base mesh copy, height map and mipmap, baked heights, the trees
 	// Node, 4-wide, 112 bytes, child boxes SoA, then the references: 0 for an empty slot (box at 1e30), a node index,
 	// or a leaf: bit 31 set, faces - 1 in bits 27..30, the first face in leaf order (GetGPUFaceList()) in bits 0..26. Node 0
@@ -2467,6 +2476,8 @@ private:
 	bvhvec3 Dir( const uint32_t c ) const { return tinybvh_xyz( corner[2 * c + 1] ); }
 	bvhvec2 UV( const uint32_t c ) const { return bvhvec2( corner[2 * c].w, corner[2 * c + 1].w ); }
 	bvhvec4 MicroVertex( const uint32_t f, const uint32_t i, const uint32_t j, float* hOut = 0 ) const;
+	bvhvec3 BasePoint( const uint32_t f, const uint32_t i, const uint32_t j ) const; // MicroVertex's p (height 0)
+	uint32_t HitMicro( const Ray& ray ) const; // the micro-triangle (local id) GetNormal takes for a hit
 	void BakeHeights();
 	uint32_t AutoLevel() const;
 	void MicroGrid( const uint32_t local, uint32_t g[6] ) const;
@@ -12822,18 +12833,63 @@ TEMPLATED bool BVH_Displaced::IsOccluded( const impl::Ray<Float, Index>& ) const
 	BVH_FATAL_ERROR( "BVH_Displaced::IsOccluded, a BVH_Displaced can only be traversed with a single precision ray." );
 }
 
-bvhvec3 BVH_Displaced::GetNormal( const Ray& ray ) const
+uint32_t BVH_Displaced::HitMicro( const Ray& ray ) const
 {
-	const uint32_t f = (uint32_t)ray.hit.prim & PRIM_IDX_MASK, n = gridN;
+	const uint32_t n = gridN;
 	const float x = ray.hit.u * n, y = ray.hit.v * n;
 	int32_t i = tinybvh_min( (int32_t)floorf( x ), (int32_t)n - 1 ), j = tinybvh_min( (int32_t)floorf( y ), (int32_t)n - 1 );
 	i = tinybvh_max( i, 0 ), j = tinybvh_max( j, 0 );
 	while (i + j > (int32_t)n - 1) { if (i > j) i--; else j--; }
 	const bool down = (x - i) + (y - j) > 1 && i + j + 1 < (int32_t)n;
+	return 2 * ((uint32_t)i * n + (uint32_t)j) + (down ? 1 : 0);
+}
+
+bvhvec3 BVH_Displaced::GetNormal( const Ray& ray ) const
+{
+	const uint32_t f = (uint32_t)ray.hit.prim & PRIM_IDX_MASK;
 	bvhvec4 v0, v1, v2;
-	MicroTriangle( f, 2 * ((uint32_t)i * n + (uint32_t)j) + (down ? 1 : 0), v0, v1, v2 );
+	MicroTriangle( f, HitMicro( ray ), v0, v1, v2 );
 	bvhvec3 N = tinybvh_normalize( tinybvh_cross( tinybvh_xyz( v1 ) - tinybvh_xyz( v0 ), tinybvh_xyz( v2 ) - tinybvh_xyz( v0 ) ) );
 	return tinybvh_dot( N, ray.D ) > 0 ? N * -1.0f : N;
+}
+
+// MicroVertex's position part, without the height: the corner, the point on the base edge in the edge's canonical
+// order, or the barycentric blend, in the same floats, so that a micro-vertex with height 0 is this point exactly.
+bvhvec3 BVH_Displaced::BasePoint( const uint32_t f, const uint32_t i, const uint32_t j ) const
+{
+	const uint32_t c = f * 3, n = gridN;
+	if (i + j == 0 || i == n || j == n) return Pos( c + (i == n ? 1 : (j == n ? 2 : 0)) );
+	if (j == 0 || i == 0 || i + j == n)
+	{
+		uint32_t ca = j == 0 ? c : (i == 0 ? c : c + 1), cb = j == 0 ? c + 1 : c + 2, k = j == 0 ? i : j;
+		bvhvec3 pa = Pos( ca ), pb = Pos( cb );
+		if (pb.x < pa.x || (pb.x == pa.x && (pb.y < pa.y || (pb.y == pa.y && pb.z < pa.z)))) { const uint32_t t = ca; ca = cb, cb = t, k = n - k, pa = Pos( ca ), pb = Pos( cb ); }
+		const float w = (float)k / (float)n;
+		return pa + (pb - pa) * w;
+	}
+	const float invn = 1.0f / (float)n, b1 = (float)i * invn, b2 = (float)j * invn, b0 = (float)(n - i - j) * invn;
+	return Pos( c ) * b0 + Pos( c + 1 ) * b1 + Pos( c + 2 ) * b2;
+}
+
+bvhvec3 BVH_Displaced::GetShadingNormal( const Ray& ray ) const
+{
+	const uint32_t f = (uint32_t)ray.hit.prim & PRIM_IDX_MASK, c = f * 3, local = HitMicro( ray );
+	// the micro-triangle, displaced and with zero heights
+	uint32_t g[6];
+	MicroGrid( local, g );
+	bvhvec4 v0, v1, v2;
+	MicroTriangle( f, local, v0, v1, v2 );
+	const bvhvec3 p0 = BasePoint( f, g[0], g[1] ), p1 = BasePoint( f, g[2], g[3] ), p2 = BasePoint( f, g[4], g[5] );
+	bvhvec3 Nm = tinybvh_normalize( tinybvh_cross( tinybvh_xyz( v1 ) - tinybvh_xyz( v0 ), tinybvh_xyz( v2 ) - tinybvh_xyz( v0 ) ) );
+	bvhvec3 N0 = tinybvh_normalize( tinybvh_cross( p1 - p0, p2 - p0 ) );
+	// the interpolated corner normal
+	const float b1 = ray.hit.u, b2 = ray.hit.v, b0 = 1 - b1 - b2;
+	const bvhvec3 Ni = tinybvh_normalize( Dir( c ) ) * b0 + tinybvh_normalize( Dir( c + 1 ) ) * b1 + tinybvh_normalize( Dir( c + 2 ) ) * b2;
+	const float li = tinybvh_length( Ni );
+	if (li == 0) return tinybvh_dot( Nm, ray.D ) > 0 ? Nm * -1.0f : Nm; // opposing corner normals: the micro-triangle's
+	if (tinybvh_dot( Ni, N0 ) < 0) Nm = Nm * -1.0f, N0 = N0 * -1.0f; // the corner normals' side of the face
+	const bvhvec3 Ns = tinybvh_normalize( Ni + (Nm - N0) * li );
+	return tinybvh_dot( Nm, ray.D ) > 0 ? Ns * -1.0f : Ns;
 }
 
 uint64_t BVH_Displaced::Bytes() const
@@ -13060,7 +13116,7 @@ void BVH_Displaced::BuildTree()
 	AlignedFree( depth );
 	gpuStack = most + 3 * L;
 	BVH_FATAL_ERROR_IF( most + 15 * (L > 1 ? (L - 1) / 2 : 0) > WALK_STACK, "BVH_Displaced::Build( .. ), traversal stack too small." );
-	int w = snprintf( gpuOptions, sizeof( gpuOptions ), "-DDISP_TREE_L=%u -DDISP_TREE_STACK=%u", L, gpuStack );
+	int w = snprintf( gpuOptions, sizeof( gpuOptions ), "-DDISP_TREE_L=%u -DDISP_TREE_STACK=%u -DDISP_FACES=%u", L, gpuStack, triCount );
 	if (microH) snprintf( gpuOptions + w, sizeof( gpuOptions ) - w, " -DDISP_BAKED=%uu", MapFloats() );
 }
 
