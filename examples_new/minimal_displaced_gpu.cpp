@@ -184,7 +184,10 @@ void Tick( float deltaTime, fenster&, uint32_t* buf ) // deltaTime: seconds sinc
 	render->SetArguments( gpuData[0], gpuData[1], gpuData[2], gpuData[3], gpuData[4], gpuData[5], gpuData[6], gpuData[7], gpuData[8], gpuImage,
 		texSize, bvhvec4( eye, 0 ), bvhvec4( topLeft, 0 ), bvhvec4( topRight, 0 ), bvhvec4( bottomLeft, 0 ),
 		bvhvec4( toLight, 0 ), bvhvec2( c, s ) );
-	render->Run2D( tinyocl::oclint2( SCRWIDTH, SCRHEIGHT ) );
+	// Work-groups of 8 x 8 pixels. A group's threads go to waves (warps) in order, x first, so each wave of 32 threads
+	// traces an 8 x 4 tile: rays that stay close together walk mostly the same nodes, so the wave waits less than on a
+	// 32 x 1 row (the default 32 x 4 groups). A renderer should trace in small tiles like this.
+	render->Run2D( tinyocl::oclint2( SCRWIDTH, SCRHEIGHT ), tinyocl::oclint2( 8, 8 ) );
 	gpuImage->CopyFromDevice(); // waits for the kernel, then copies the image back
 	memcpy( buf, image.data(), SCRWIDTH * SCRHEIGHT * 4 );
 }
