@@ -1,18 +1,16 @@
 // Displacement mapping on the GPU: minimal_displaced.cpp, with the rays traced by OpenCL. The CPU builds the
 // BVH_Displaced as before (a sphere of 3072 triangles, made from a cube, with a sci-fi panel on each face), whose data
-// the CPU and the GPU traverse alike; that data goes to the GPU once, and a kernel (minimal_displaced_gpu.cl, next to this file) traces a
-// primary ray and a shadow ray per pixel and shades it, every frame. The tracing itself is TinyBVH's
-// kernels/traverse_displaced.cl. Build using:
+// the CPU and GPU traverse alike. Kernel code: minimal_displaced_gpu.cl / kernels/traverse_displaced.cl. Build using:
 // Windows: cl /O2 /EHsc /std:c++17 /I. /I.. /I../external/OpenCL/inc minimal_displaced_gpu.cpp user32.lib gdi32.lib ../external/OpenCL/lib/OpenCL.lib
 // Linux:   g++ -O2 -std=c++17 -pthread -I. -I.. minimal_displaced_gpu.cpp -o minimal_displaced_gpu -lX11 -lOpenCL
 // Apple:   clang++ -O2 -std=c++17 -I. -I.. minimal_displaced_gpu.cpp -o minimal_displaced_gpu -framework Cocoa -framework OpenCL
 // Add -DFILL_SCREEN=1 (cl: /DFILL_SCREEN=1) for a closer eye, where the sphere fills the whole window.
 
 #define FENSTER_APP_IMPLEMENTATION // fenster opens the window and calls Init, Tick and Shutdown.
-#define SCRWIDTH 800
-#define SCRHEIGHT 600
+#define SCRWIDTH 1600
+#define SCRHEIGHT 900
 #ifndef FILL_SCREEN
-#define FILL_SCREEN 0 // 1: the eye moves in until the sphere covers the whole window, corners included
+#define FILL_SCREEN 1 // 1: the eye moves in until the sphere covers the whole window, corners included
 #endif
 #include "external/fenster.h" // Header-only, cross-platform graphics.
 #define TINYBVH_IMPLEMENTATION // Add this line to one source file in your project.
@@ -102,8 +100,8 @@ struct Size { uint32_t x, y; }; // an OpenCL uint2 argument
 
 static void InitGPU()
 {
-	// Pick the GPU (NVIDIA, then AMD, then any other) and compile the traversal and the kernel as one program. For the
-	// CPU's floats: correctly rounded division and square roots, and no fast-math options.
+	// Pick the GPU (NVIDIA, then AMD, then any other) and compile the traversal and the kernel as one program. 
+	// For the CPU's floats: correctly rounded division and square roots, and no fast-math options.
 	if (!tinyocl::Kernel::InitCL()) { printf( "no OpenCL GPU found\n" ); exit( 1 ); }
 	std::stringstream source;
 	for (const char* file : { "kernels/traverse_displaced.cl", "examples_new/minimal_displaced_gpu.cl" })
@@ -162,10 +160,7 @@ void Init()
 	// The camera, as in minimal_displaced.cpp: the screen corners, one unit in front of the eye.
 	eye = bvhvec3( 0, 0.6f, 2.2f );
 #if FILL_SCREEN
-	// The corner rays leave the eye at tan = sqrt(1 + 0.75^2) = 1.25 from the view direction. The sphere (radius 1, its
-	// heights only go outward) covers them when 1 / distance > sin( atan( 1.25 ) ) = 0.78, so distance < 1.28; 1.2
-	// leaves a margin. The same direction as the normal view, so the light and the framing stay alike.
-	eye = 1.2f * tinybvh_normalize( eye );
+	eye = 1.9f * tinybvh_normalize( eye );
 #endif
 	view = tinybvh_normalize( bvhvec3( 0, 0, 0 ) - eye );
 	side = tinybvh_normalize( tinybvh_cross( view, bvhvec3( 0, 1, 0 ) ) ); // side: to the right (tiny_ocl.h has std::right in scope)

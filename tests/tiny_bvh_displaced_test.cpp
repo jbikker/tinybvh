@@ -559,8 +559,11 @@ static void TestGPU( const char* name, const Mesh& m, const std::vector<float>& 
 			grid[i * (n + 1) + j] = bvhvec3( tinybvh_dot( R0, q ), tinybvh_dot( R1, q ), tinybvh_dot( R2, q ) );
 		}
 		{
-			struct Item { uint64_t m; float lo, hi; };
-			std::vector<Item> stack = { { 0, hlo, hhi } };
+			// ranges: integer intervals on a 16-bit grid of [hlo, hhi], children relative to their parent (GetGPURanges)
+			struct Item { uint64_t m; uint32_t Pl, Ph; };
+			std::vector<Item> stack = { { 0, 0, 65535 } };
+			const float hs = (hhi - hlo) * (1.0f / 65535.0f);
+			auto hP = [&]( const uint32_t P ) { return P == 65535 ? hhi : hlo + (float)P * hs; };
 			while (!stack.empty())
 			{
 				const Item it = stack.back();
@@ -568,13 +571,14 @@ static void TestGPU( const char* name, const Mesh& m, const std::vector<float>& 
 				if (it.m >= inner) continue;
 				const ZeroSub p = UnpackSub( d.GetGPUSubs()[it.m], n );
 				float hl[4], hh[4], lo[4][3], hi[4][3];
+				uint32_t cl[4], ch[4];
 				for (int c = 0; c < 4; c++)
 				{
 					const uint64_t cm = 4 * it.m + 1 + c;
 					const uint8_t* q = d.GetGPURanges() + 2 * ((size_t)f * (heap - 1) + cm - 1);
-					const float step = (it.hi - it.lo) * (1.0f / 255.0f);
-					hl[c] = it.lo + (float)q[0] * step, hh[c] = it.lo + (float)q[1] * step;
-					hl[c] = std::max( hl[c], hlo ), hh[c] = std::min( hh[c], hhi );
+					const uint32_t pw = it.Ph - it.Pl;
+					cl[c] = it.Pl + (((uint32_t)q[0] * pw) >> 8), ch[c] = it.Pl + ((((uint32_t)q[1] + 1) * pw + 255) >> 8);
+					hl[c] = hP( cl[c] ), hh[c] = hP( ch[c] );
 				}
 				ZeroBoxes( zf, eps, p, hl, hh, lo, hi );
 				for (int c = 0; c < 4; c++)
@@ -588,8 +592,8 @@ static void TestGPU( const char* name, const Mesh& m, const std::vector<float>& 
 						in &= v.x >= lo[c][0] && v.y >= lo[c][1] && v.z >= lo[c][2] && v.x <= hi[c][0] && v.y <= hi[c][1] && v.z <= hi[c][2];
 						held &= hgt[i * (n + 1) + j] >= hl[c] && hgt[i * (n + 1) + j] <= hh[c];
 					}
-					uncovered += !in, children++, short16 += !held, ranges &= hl[c] >= hlo && hh[c] <= hhi && hl[c] <= hh[c];
-					stack.push_back( { 4 * it.m + 1 + c, hl[c], hh[c] } );
+					uncovered += !in, children++, short16 += !held, ranges &= hl[c] >= hlo && hh[c] <= hhi && cl[c] <= ch[c] && cl[c] >= it.Pl && ch[c] <= it.Ph;
+					stack.push_back( { 4 * it.m + 1 + c, cl[c], ch[c] } );
 				}
 			}
 		}
