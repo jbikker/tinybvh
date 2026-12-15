@@ -10,12 +10,15 @@
 // - DISP_FACES: the base triangle count; it sizes the packed stack reference (DISP_PACK_REF below).
 // - DISP_BAKED=<MapFloats()>u: the micro-vertex heights are read from the baked table after the map (GetMicroHeights());
 //   without it they are filtered from the map.
+// - DISP_ITEMS=k (displacementSettings.gpuItemLevel = k > 0): the base tree is over each face's tree nodes of level k
+//   (items) instead of whole faces: nodes is then GetGPUItemNodes() and faceList is GetGPUItems() (below).
 //
 // Buffers, from BVH_Displaced's read-only accessors:
 // - nodes: GetGPUNodes(), 7 float4 (112 bytes) per BVH_Displaced::Node: xmin[4], xmax[4], ymin[4], ymax[4], zmin[4],
 //   zmax[4], child[4] (0: empty; bit 31: a leaf, count - 1 in bits 27..30, the first entry of faceList in bits 0..26;
 //   else a node). Node 0 is the root.
-// - faceList: GetGPUFaceList(), base triangle indices.
+// - faceList: GetGPUFaceList(), base triangle indices; with DISP_ITEMS GetGPUItems(), 3 float4 per item: (bmin, face),
+//   (bmax, heap index), (Pl, Ph, 0, 0), the node's world box and its range interval.
 // - corners: GetGPUCorners(), 2 float4 per corner c = 3 f + k: (P, u), (D, v), D the displacement direction.
 // - faces: GetGPUFaces(), one BVH_Displaced::GPUFace (9 float4) per base triangle: PEi, eps, PEj, hlo, DA, hhi, DEi,
 //   DEj, bmin, bmax, origin, R0, R1, R2 (floats 0..35). The root box (bmin, bmax) is in world space, the rest in the
@@ -41,6 +44,9 @@
 
 #ifndef DISP_TREE_L
 #error "traverse_displaced.cl: build with BVH_Displaced::GPUOptions() (DISP_TREE_L and the rest)"
+#endif
+#ifndef DISP_ITEMS
+#define DISP_ITEMS 0
 #endif
 #ifndef DISP_TREE_STACK
 #define DISP_TREE_STACK 96
@@ -83,7 +89,8 @@
 #define DISP_K_LEAF 1u
 #define DISP_K_NODE 2u
 #define DISP_K_MICRO 3u
-#if DISP_PACK_REF && defined DISP_FACES && DISP_FACES <= (1 << (29 - 2 * DISP_TREE_L)) && DISP_FACES <= (1 << 26)
+#if DISP_PACK_REF && defined DISP_FACES && DISP_FACES <= (1 << (29 - 2 * DISP_TREE_L)) && (DISP_FACES << (2 * DISP_ITEMS)) <= (1 << 26)
+// (with DISP_ITEMS a base leaf's first entry indexes the items, up to DISP_FACES 4^DISP_ITEMS of them)
 // uint: kind in bits 30..31; a base node's index, or a base leaf's first face in bits 0..25 and count - 1 in bits
 // 26..29; or a face in bits DISP_HB..29 and a heap index (below 2^DISP_HB) in bits 0..DISP_HB - 1. DISP_LO is bits
 // 0..29; a face kind's heap index is DISP_HEAP( DISP_LO( r ) ), masked only where the kind is known.
@@ -431,6 +438,24 @@ typedef float2 disp_hst;
 
 // A base leaf's faces as face roots on the stack (lo: the leaf's child reference, t: its entry distance). One face:
 // the leaf's box is its root box; several: those whose root boxes the ray enters before the nearest hit so far.
+// With DISP_ITEMS (ruben-054) a leaf holds items, and an item goes on the stack as its face's tree node of level k,
+// with its range interval: the levels above k are the base tree's.
+#if DISP_ITEMS
+#define DISP_LEAF_FACES( lo, t ) { \
+	const uint first_ = DISP_LEAF_FIRST( lo ), cnt_ = DISP_LEAF_COUNT( lo ); \
+	for (uint p_ = first_; p_ < first_ + cnt_; p_++) \
+	{ \
+		const global float4* it_ = (const global float4*)m->faceList + 3 * (size_t)p_; \
+		const float4 a_ = it_[0], b_ = it_[1]; /* (bmin, face), (bmax, heap index) */ \
+		float tf_ = (t); \
+		if (cnt_ > 1) \
+		{ \
+			tf_ = disp_box( (float4)( a_.xyz, 0 ), (float4)( b_.xyz, 0 ), O, rD, h.x ); \
+			if (tf_ >= DISP_BIG) continue; \
+		} \
+		DISP_PUSH( DISP_REF( DISP_K_NODE, as_uint( a_.w ), as_uint( b_.w ) ), tf_, DISP_HMAKE( it_[2].x, it_[2].y ) ) /* level k < DISP_TREE_L: a node */ \
+	} }
+#else
 #define DISP_LEAF_FACES( lo, t ) { \
 	const uint first_ = DISP_LEAF_FIRST( lo ), cnt_ = DISP_LEAF_COUNT( lo ); \
 	for (uint p_ = first_; p_ < first_ + cnt_; p_++) \
@@ -446,6 +471,7 @@ typedef float2 disp_hst;
 		} \
 		DISP_PUSH( DISP_REF( DISP_K_NODE, f_, 0 ), tf_, DISP_HROOT ) /* level >= 1: the root is a node, interval [0, 65535] */ \
 	} }
+#endif
 
 // Switches (tom-039, timed on the R9700 in board/articles/tom-039.md):
 // - DISP_FOLD_LEAVES (default 1): a base node pushes the faces of its leaf children itself (DISP_LEAF_FACES), so a

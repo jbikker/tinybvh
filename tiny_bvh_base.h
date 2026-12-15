@@ -2351,6 +2351,12 @@ public:
 		float creaseCos = 0.08715574f;	// cos 85 degrees: N_i . N_g is clamped to at least this (0.01 .. 1)
 		float bakeLimit = 2;			// Build stores every micro-vertex's height (GetMicroHeights) when that table holds at most
 										// bakeLimit x the map's texel count floats; 0: never. Same hits, faster vertices.
+		uint32_t gpuItemLevel = 1;		// k: the GPU kernel's base tree is over each face's level-k tree nodes (GetGPUItems),
+										// so a ray skips the levels above k; 0: over whole faces (GetGPUNodes). At most
+										// Level() - 1 (larger values are clamped). The CPU walks the tree over whole faces.
+										// Default 1 (ruben-054, R9700): sphere-1k 1.05-1.17x, filled frames 1.02-1.10x; zoom-1
+										// views can lose (grid 0.94-0.96), and a level-4 head mesh lost at every zoom
+										// (0.51-0.95): use 0 for such meshes.
 	} displacementSettings;
 	static constexpr uint32_t MAX_LEVEL = 12;
 	BVH_Displaced( BVHContext ctx = {} ) { layout = LAYOUT_DISPLACED; context = ctx; }
@@ -2457,6 +2463,11 @@ public:
 	// differ by an ulp (contraction), which eps covers.
 	// GetGPUNodes(): a tree over whole faces in Node's format, each slot's box the union of its faces' root boxes; a leaf's
 	// faces are GetGPUFaceList()[first .. first + count - 1], base triangle indices.
+	// GetGPUItems() (displacementSettings.gpuItemLevel = k > 0, else 0): per face its 4^k tree nodes of level k as
+	// GPUItem records, in the leaf order of GetGPUItemNodes(), a tree in Node's format whose leaves reference items
+	// (first, count) as GetGPUNodes()' leaves reference faces. An item: the node's world box (bmin, bmax) around its
+	// micro-vertices, padded as a root box, its face, its heap index node, and its range interval [Pl, Ph] (the decoded
+	// one, as exact floats). The kernel then walks GetGPUItemNodes() and pushes items instead of face roots.
 	// GPUOptions(): the kernel's build options for this data.
 	struct GPUFace { bvhvec3 PEi; float eps; bvhvec3 PEj; float hlo; bvhvec3 DA; float hhi; bvhvec3 DEi, DEj, bmin, bmax, origin, R0, R1, R2; };
 	static constexpr uint32_t GPU_FACE_FLOAT4 = 9;
@@ -2468,6 +2479,12 @@ public:
 	uint64_t GPUSubCount() const { return gpuSub ? ((1ull << (2 * gridLevel + 2)) - 1) / 3 : 0; }
 	const uint8_t* GetGPURanges() const { return gpuRange; }
 	uint64_t GPURangeBytes() const { return gpuRange ? 2ull * triCount * (GPUSubCount() - 1) : 0; }
+	struct GPUItem { bvhvec3 bmin; uint32_t face; bvhvec3 bmax; uint32_t node; float Pl, Ph, unused[2]; };
+	uint32_t GPUItemLevel() const { return itemLevel; }
+	const GPUItem* GetGPUItems() const { return gpuItem; }
+	uint32_t GPUItemCount() const { return gpuItems; }
+	const Node* GetGPUItemNodes() const { return gpuItemNode; }
+	uint32_t GPUItemNodeCount() const { return gpuItemNodes; }
 	const char* GPUOptions() const { return gpuOptions; }
 	uint32_t GPUStackSize() const { return gpuStack; } // the kernel's stack entries needed (DISP_TREE_STACK)
 private:
@@ -2484,7 +2501,7 @@ private:
 	void SetHitBary( const uint32_t f, const uint32_t local, Ray& ray ) const;
 	void EmitNodes( BVH& tree, Node*& outNode, uint32_t& outCount );
 	void BuildTree();
-	void BuildTreeFace( const uint32_t f, float* hUp, uint32_t* dUp );
+	void BuildTreeFace( const uint32_t f, float* hUp, uint32_t* dUp, float* bUp );
 	// traversal: a face node visit tests its 16 grandchildren's boxes at once; a node of side 2 or 4 tests micro-triangles
 	struct WalkEntry { uint32_t a, m, sub; float t; uint32_t P; }; // a base node: m = ~0u; a face node: a = face, m = heap index, P its range interval
 	static constexpr uint32_t WALK_STACK = 512;
@@ -2504,6 +2521,9 @@ private:
 	uint32_t* gpuSub = 0;
 	uint8_t* gpuRange = 0;
 	uint32_t gpuNodes = 0, gpuStack = 0, gpuMeta[8] = {};
+	GPUItem* gpuItem = 0;				// gpuItemLevel > 0: the level-k nodes and the tree over them
+	Node* gpuItemNode = 0;
+	uint32_t gpuItems = 0, gpuItemNodes = 0, itemLevel = 0;
 	char gpuOptions[160] = {};
 };
 
@@ -12180,8 +12200,10 @@ void BVH_Displaced::Release()
 {
 	AlignedFree( corner ), AlignedFree( mapData ), AlignedFree( microH );
 	AlignedFree( gpuNode ), AlignedFree( gpuFaceList ), AlignedFree( gpuFace ), AlignedFree( gpuSub ), AlignedFree( gpuRange );
+	AlignedFree( gpuItem ), AlignedFree( gpuItemNode );
 	corner = 0, mapData = 0, microH = 0;
 	gpuNode = 0, gpuFaceList = 0, gpuFace = 0, gpuSub = 0, gpuRange = 0, gpuNodes = gpuStack = 0, gpuOptions[0] = 0;
+	gpuItem = 0, gpuItemNode = 0, gpuItems = gpuItemNodes = itemLevel = 0;
 	memset( gpuMeta, 0, sizeof( gpuMeta ) );
 	mapW = mapH = 0, gridLevel = 0, gridN = 1, mapLogW = 0;
 	triCount = idxCount = usedNodes = allocatedNodes = 0;
@@ -12195,9 +12217,10 @@ BVH_Displaced::BVH_Displaced( BVH_Displaced&& other ) noexcept
 	gridLevel = other.gridLevel, gridN = other.gridN, microH = other.microH;
 	gpuNode = other.gpuNode, gpuFaceList = other.gpuFaceList, gpuFace = other.gpuFace, gpuSub = other.gpuSub, gpuRange = other.gpuRange;
 	gpuNodes = other.gpuNodes, gpuStack = other.gpuStack, memcpy( gpuMeta, other.gpuMeta, sizeof( gpuMeta ) );
+	gpuItem = other.gpuItem, gpuItemNode = other.gpuItemNode, gpuItems = other.gpuItems, gpuItemNodes = other.gpuItemNodes, itemLevel = other.itemLevel;
 	memcpy( gpuOptions, other.gpuOptions, sizeof( gpuOptions ) );
 	other.corner = 0, other.mapData = 0, other.microH = 0;
-	other.gpuNode = 0, other.gpuFaceList = 0, other.gpuFace = 0, other.gpuSub = 0, other.gpuRange = 0;
+	other.gpuNode = 0, other.gpuFaceList = 0, other.gpuFace = 0, other.gpuSub = 0, other.gpuRange = 0, other.gpuItem = 0, other.gpuItemNode = 0;
 	other.Release();
 }
 
@@ -12317,6 +12340,13 @@ static void DispRootAABB( const uint32_t i, bvhvec3& bmin, bvhvec3& bmax, void* 
 {
 	const BVH_Displaced::GPUFace& g = ((const BVH_Displaced::GPUFace*)faces)[i];
 	bmin = g.bmin, bmax = g.bmax;
+}
+
+// The items' boxes (GetGPUItems() before they are sorted), for the GPU's tree over them.
+static void DispItemAABB( const uint32_t i, bvhvec3& bmin, bvhvec3& bmax, void* items )
+{
+	const BVH_Displaced::GPUItem& it = ((const BVH_Displaced::GPUItem*)items)[i];
+	bmin = it.bmin, bmax = it.bmax;
 }
 
 // Node, 4-wide, from a binary tree whose leaves hold at most 16 faces: leaves reference the tree's primIdx order
@@ -12895,7 +12925,8 @@ bvhvec3 BVH_Displaced::GetShadingNormal( const Ray& ray ) const
 uint64_t BVH_Displaced::Bytes() const
 {
 	return (uint64_t)triCount * (3 * 2 * sizeof( bvhvec4 ) + 4 + sizeof( GPUFace ))
-		+ (uint64_t)mapW * mapH * 4 + (uint64_t)triCount * MicroHeightsPerFace() * 4 + (uint64_t)gpuNodes * sizeof( Node ) + GPUSubCount() * 4 + GPURangeBytes();
+		+ (uint64_t)mapW * mapH * 4 + (uint64_t)triCount * MicroHeightsPerFace() * 4 + (uint64_t)gpuNodes * sizeof( Node ) + GPUSubCount() * 4 + GPURangeBytes()
+		+ (uint64_t)gpuItems * sizeof( GPUItem ) + (uint64_t)gpuItemNodes * sizeof( Node );
 }
 
 // The zero tree's data. Per face the bottom (up to) three tree levels are handled in blocks of side 8 micro-cells, so
@@ -12905,22 +12936,24 @@ static inline float DispMin( const float a, const float b ) { return b < a ? b :
 static inline float DispMax( const float a, const float b ) { return a < b ? b : a; }
 static inline uint32_t DispMax( const uint32_t a, const uint32_t b ) { return a < b ? b : a; }
 static inline uint32_t DispMinU( const uint32_t a, const uint32_t b ) { return b < a ? b : a; }
+// The bottom levels done per block (up to 3), no more than Level() - k so that the level-k nodes are blocks or above
+static inline uint32_t DispBlockLevels( const uint32_t L, const uint32_t k ) { const uint32_t B = L < 3 ? L : 3; return L - B < k ? L - k : B; }
 static inline bool DispSubHolds( const uint32_t s, const uint32_t S, const uint32_t i, const uint32_t j )
 {
 	const uint32_t i0 = (s >> 1) & 0x1fff, j0 = (s >> 14) & 0x1fff;
 	return (s & 1) ? (i0 + S - i) + (j0 + S - j) <= S : (i - i0) + (j - j0) <= S; // (i, j) in the node's square
 }
 
-void BVH_Displaced::BuildTreeFace( const uint32_t f, float* hUp, uint32_t* dUp )
+void BVH_Displaced::BuildTreeFace( const uint32_t f, float* hUp, uint32_t* dUp, float* bUp )
 {
-	const uint32_t L = gridLevel, n = gridN, B = L < 3 ? L : 3, lb = L - B, S8 = 1u << B;
+	const uint32_t L = gridLevel, n = gridN, B = DispBlockLevels( L, itemLevel ), lb = L - B, S8 = 1u << B;
 	const uint64_t up = ((1ull << (2 * lb + 2)) - 1) / 3, firstBlock = ((1ull << (2 * lb)) - 1) / 3, heap1 = GPUSubCount() - 1;
 	// micro-vertices block by block: the root box, the face's height range, each block's height range
 	float rl[3] = { 1e30f, 1e30f, 1e30f }, rh[3] = { -1e30f, -1e30f, -1e30f }, hmin = 1e30f, hmax = -1e30f;
 	for (uint64_t m = firstBlock; m < up; m++)
 	{
 		const uint32_t s = gpuSub[m], i0 = (s >> 1) & 0x1fff, j0 = (s >> 14) & 0x1fff;
-		float lo = 1e30f, hi = -1e30f;
+		float lo = 1e30f, hi = -1e30f, bl[3] = { 1e30f, 1e30f, 1e30f }, bh[3] = { -1e30f, -1e30f, -1e30f };
 		for (uint32_t i = i0; i <= i0 + S8; i++) for (uint32_t j = j0; j <= j0 + S8; j++)
 		{
 			if (i + j > n || !DispSubHolds( s, S8, i, j )) continue;
@@ -12928,14 +12961,23 @@ void BVH_Displaced::BuildTreeFace( const uint32_t f, float* hUp, uint32_t* dUp )
 			const bvhvec4 p = MicroVertex( f, i, j, &h );
 			rl[0] = DispMin( rl[0], p.x ), rh[0] = DispMax( rh[0], p.x ), rl[1] = DispMin( rl[1], p.y ), rh[1] = DispMax( rh[1], p.y );
 			rl[2] = DispMin( rl[2], p.z ), rh[2] = DispMax( rh[2], p.z ), lo = DispMin( lo, h ), hi = DispMax( hi, h );
+			if (bUp) bl[0] = DispMin( bl[0], p.x ), bh[0] = DispMax( bh[0], p.x ), bl[1] = DispMin( bl[1], p.y ), bh[1] = DispMax( bh[1], p.y ), bl[2] = DispMin( bl[2], p.z ), bh[2] = DispMax( bh[2], p.z );
 		}
 		hUp[m * 2] = lo, hUp[m * 2 + 1] = hi, hmin = DispMin( hmin, lo ), hmax = DispMax( hmax, hi );
+		if (bUp) for (int a = 0; a < 3; a++) bUp[m * 6 + a] = bl[a], bUp[m * 6 + 3 + a] = bh[a];
 	}
 	for (uint64_t m = firstBlock; m-- > 0; )
 	{
 		float lo = 1e30f, hi = -1e30f;
 		for (uint64_t c = 4 * m + 1; c <= 4 * m + 4; c++) lo = DispMin( lo, hUp[c * 2] ), hi = DispMax( hi, hUp[c * 2 + 1] );
 		hUp[m * 2] = lo, hUp[m * 2 + 1] = hi;
+	}
+	const uint64_t firstK = ((1ull << (2 * itemLevel)) - 1) / 3; // the items' heap indices: firstK .. firstK + 4^k - 1
+	if (bUp) for (uint64_t m = firstBlock; m-- > firstK; ) for (int a = 0; a < 3; a++)
+	{
+		float lo = 1e30f, hi = -1e30f;
+		for (uint64_t c = 4 * m + 1; c <= 4 * m + 4; c++) lo = DispMin( lo, bUp[c * 6 + a] ), hi = DispMax( hi, bUp[c * 6 + 3 + a] );
+		bUp[m * 6 + a] = lo, bUp[m * 6 + 3 + a] = hi;
 	}
 	// eps, the padded root box and the frame
 	const uint32_t c0 = f * 3;
@@ -13028,6 +13070,18 @@ void BVH_Displaced::BuildTreeFace( const uint32_t f, float* hUp, uint32_t* dUp )
 	};
 	dUp[0] = DISP_ROOT_P;
 	for (uint64_t m = 1; m < up; m++) dUp[m] = encode( m, dUp[(m - 1) / 4], hUp[m * 2], hUp[m * 2 + 1] );
+	// the items: the level-k nodes' world boxes, padded as the root box, and their decoded intervals
+	if (bUp) for (uint64_t e = 0, per = 1ull << (2 * itemLevel); e < per; e++)
+	{
+		const uint64_t m = firstK + e;
+		const float* x = bUp + m * 6;
+		float iext = 0, iamax = 0;
+		for (int a = 0; a < 3; a++) iext = DispMax( iext, x[3 + a] - x[a] ), iamax = DispMax( iamax, DispMax( fabsf( x[a] ), fabsf( x[3 + a] ) ) );
+		const float ipad = DispMax( eps, 1e-5f * iext + 1e-6f * iamax + 1e-30f );
+		GPUItem& it = gpuItem[(size_t)f * per + e];
+		it.bmin = bvhvec3( x[0] - ipad, x[1] - ipad, x[2] - ipad ), it.bmax = bvhvec3( x[3] + ipad, x[4] + ipad, x[5] + ipad );
+		it.face = f, it.node = (uint32_t)m, it.Pl = (float)(dUp[m] & 0xffff), it.Ph = (float)(dUp[m] >> 16), it.unused[0] = it.unused[1] = 0;
+	}
 	// the bottom levels, per block: its micro-vertex heights, then its subtree depth first
 	float hb[9 * 9];
 	struct Item { uint64_t m; uint32_t P; };
@@ -13077,7 +13131,14 @@ void BVH_Displaced::BuildTree()
 	static_assert( sizeof( GPUFace ) == GPU_FACE_FLOAT4 * 16, "GPUFace: 9 float4" );
 	gpuFace = (GPUFace*)AlignedAlloc( (size_t)triCount * sizeof( GPUFace ) );
 	gpuRange = (uint8_t*)AlignedAlloc( (size_t)(2ull * triCount * (heap - 1)) + 4 );
-	const uint32_t B = L < 3 ? L : 3;
+	itemLevel = DispMinU( displacementSettings.gpuItemLevel, L - 1 );
+	if (itemLevel)
+	{
+		BVH_FATAL_ERROR_IF( ((uint64_t)triCount << (2 * itemLevel)) > MAX_FACES, "BVH_Displaced::Build( .. ), too many items (gpuItemLevel)." );
+		gpuItems = triCount << (2 * itemLevel);
+		gpuItem = (GPUItem*)AlignedAlloc( (size_t)gpuItems * sizeof( GPUItem ) );
+	}
+	const uint32_t B = DispBlockLevels( L, itemLevel );
 	const uint64_t up = ((1ull << (2 * (L - B) + 2)) - 1) / 3;
 	const uint32_t perTask = L >= 7 ? 1 : 1u << (14 - 2 * L);
 	const uint32_t slices = TaskCount( PoolAvailable(), triCount, perTask, MT_PREP_MAX_TASKS );
@@ -13085,8 +13146,9 @@ void BVH_Displaced::BuildTree()
 	{
 		float* hUp = (float*)AlignedAlloc( (size_t)up * 2 * sizeof( float ) );
 		uint32_t* dUp = (uint32_t*)AlignedAlloc( (size_t)up * sizeof( uint32_t ) );
-		for (uint32_t f = SliceStart( triCount, sl, slices ); f < SliceStart( triCount, sl + 1, slices ); f++) BuildTreeFace( f, hUp, dUp );
-		AlignedFree( hUp ), AlignedFree( dUp );
+		float* bUp = itemLevel ? (float*)AlignedAlloc( (size_t)up * 6 * sizeof( float ) ) : 0;
+		for (uint32_t f = SliceStart( triCount, sl, slices ); f < SliceStart( triCount, sl + 1, slices ); f++) BuildTreeFace( f, hUp, dUp, bUp );
+		AlignedFree( hUp ), AlignedFree( dUp ), AlignedFree( bUp );
 	} );
 	// the tree over whole faces: a BVH over the root boxes, at most 4 faces per leaf, emitted 4-wide
 	BVH tree( context );
@@ -13099,14 +13161,30 @@ void BVH_Displaced::BuildTree()
 	for (uint32_t i = 0; i < tree.idxCount; i++) gpuFaceList[i] = tree.primIdx[i];
 	EmitNodes( tree, gpuNode, gpuNodes );
 	usedNodes = gpuNodes, aabbMin = tree.aabbMin, aabbMax = tree.aabbMax;
-	// the stack: a base node popped with e entries on the stack leaves e - 1 + its pushes (inner slots and the faces of
-	// its leaf slots); then the GPU kernel pushes at most 4 children per face level, Walk 16 grandchildren per two levels
-	uint32_t* depth = (uint32_t*)AlignedAlloc( (size_t)gpuNodes * 4 );
+	// the GPU's tree over the items, the items in its leaf order
+	if (itemLevel)
+	{
+		BVH itree( context );
+		itree.settings = settings, itree.settings.keepSplitting = true, itree.hqLeafPrims = 4;
+		itree.customUserdata = gpuItem;
+		itree.Build( DispItemAABB, gpuItems );
+		itree.SplitLeafs( 16 );
+		GPUItem* sorted = (GPUItem*)AlignedAlloc( (size_t)gpuItems * sizeof( GPUItem ) );
+		for (uint32_t i = 0; i < gpuItems; i++) sorted[i] = gpuItem[itree.primIdx[i]];
+		AlignedFree( gpuItem ), gpuItem = sorted;
+		EmitNodes( itree, gpuItemNode, gpuItemNodes );
+	}
+	// the stack: a base node popped with e entries on the stack leaves e - 1 + its pushes (inner slots and the faces or
+	// items of its leaf slots); then the GPU kernel pushes at most 3 more per face level below the face root or the item
+	// (4 children, one of them visited next), Walk 16 grandchildren per two levels
+	auto deepest = [&]( const Node* nodes, const uint32_t count )
+	{
+		uint32_t* depth = (uint32_t*)AlignedAlloc( (size_t)count * 4 );
 	depth[0] = 1;
 	uint32_t most = 1;
-	for (uint32_t k = 0; k < gpuNodes; k++)
+		for (uint32_t k = 0; k < count; k++)
 	{
-		const Node& nd = gpuNode[k];
+			const Node& nd = nodes[k];
 		uint32_t pushes = 0;
 		for (uint32_t s = 0; s < 4; s++) if (nd.child[s]) pushes += (nd.child[s] & LEAF_BIT) ? ((nd.child[s] >> 27) & 15) + 1 : 1;
 		const uint32_t after = depth[k] - 1 + pushes;
@@ -13114,9 +13192,13 @@ void BVH_Displaced::BuildTree()
 		for (uint32_t s = 0; s < 4; s++) if (nd.child[s] && !(nd.child[s] & LEAF_BIT)) depth[nd.child[s]] = after;
 	}
 	AlignedFree( depth );
-	gpuStack = most + 3 * L;
+		return most;
+	};
+	const uint32_t most = deepest( gpuNode, gpuNodes );
+	gpuStack = itemLevel ? deepest( gpuItemNode, gpuItemNodes ) + 3 * (L - itemLevel) : most + 3 * L;
 	BVH_FATAL_ERROR_IF( most + 15 * (L > 1 ? (L - 1) / 2 : 0) > WALK_STACK, "BVH_Displaced::Build( .. ), traversal stack too small." );
 	int w = snprintf( gpuOptions, sizeof( gpuOptions ), "-DDISP_TREE_L=%u -DDISP_TREE_STACK=%u -DDISP_FACES=%u", L, gpuStack, triCount );
+	if (itemLevel) w += snprintf( gpuOptions + w, sizeof( gpuOptions ) - w, " -DDISP_ITEMS=%u", itemLevel );
 	if (microH) snprintf( gpuOptions + w, sizeof( gpuOptions ) - w, " -DDISP_BAKED=%uu", MapFloats() );
 }
 

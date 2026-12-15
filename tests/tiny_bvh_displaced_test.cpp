@@ -494,6 +494,7 @@ static void TestGPU( const char* name, const Mesh& m, const std::vector<float>& 
 	printf( "zero tree: %s\n", name );
 	BVH_Displaced d, u;
 	d.displacementSettings.level = level, d.displacementSettings.heightScale = scale, d.displacementSettings.bakeLimit = 1e30f;
+	d.displacementSettings.gpuItemLevel = 0; // the tree over whole faces (TestItems checks k > 0)
 	u.displacementSettings = d.displacementSettings, u.displacementSettings.bakeLimit = 0;
 	const uint32_t triCount = (uint32_t)(m.idx.size() / 3);
 	for (BVH_Displaced* x : { &d, &u }) x->Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), triCount, map.data(), w, h );
@@ -658,6 +659,115 @@ static void TestGPU( const char* name, const Mesh& m, const std::vector<float>& 
 	Check( moved.GetGPUFaces() != 0 && !memcmp( faces.data(), moved.GetGPUFaces(), faces.size() ) && std::string( moved.GPUOptions() ) == opt, "Build again: the same tree data" );
 }
 
+// The GPU items (displacementSettings.gpuItemLevel = k): the face data and the CPU's tree as with k = 0, bit for bit;
+// per face its 4^k level-k nodes once, each box holding the node's micro-vertices, each interval the decoded one; the
+// tree over the items as the base tree over faces; options, stack, memory, the clamp to Level() - 1, a move
+static void TestItems( const char* name, const Mesh& m, const std::vector<float>& map, const uint32_t w, const uint32_t h, const float scale, const uint32_t level, const uint32_t k )
+{
+	printf( "GPU items, level %u: %s\n", k, name );
+	BVH_Displaced d, z;
+	z.displacementSettings.level = level, z.displacementSettings.heightScale = scale, z.displacementSettings.gpuItemLevel = 0;
+	d.displacementSettings = z.displacementSettings, d.displacementSettings.gpuItemLevel = k;
+	const uint32_t triCount = (uint32_t)(m.idx.size() / 3);
+	for (BVH_Displaced* x : { &d, &z }) x->Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), triCount, map.data(), w, h );
+	const uint32_t L = d.Level(), n = 1u << L, per = 1u << (2 * k);
+	const uint64_t heap = d.GPUSubCount(), firstK = ((1ull << (2 * k)) - 1) / 3;
+	bool same = d.GPUItemLevel() == k && z.GPUItemLevel() == 0 && z.GetGPUItems() == 0 && z.GPUItemNodeCount() == 0;
+	same = same && d.GPURangeBytes() == z.GPURangeBytes() && d.GPUNodeCount() == z.GPUNodeCount();
+	same = same && !memcmp( d.GetGPUFaces(), z.GetGPUFaces(), (size_t)triCount * sizeof( BVH_Displaced::GPUFace ) ) && !memcmp( d.GetGPURanges(), z.GetGPURanges(), d.GPURangeBytes() );
+	same = same && !memcmp( d.GetGPUNodes(), z.GetGPUNodes(), d.GPUNodeCount() * sizeof( BVH_Displaced::Node ) ) && !memcmp( d.GetGPUFaceList(), z.GetGPUFaceList(), triCount * 4 );
+	Check( same, "items: faces, ranges and the tree over whole faces as with k = 0" );
+	// each item: its node at level k once; its box holds the node's micro-vertices; its interval is the decoded one
+	bool items = d.GPUItemCount() == triCount * per && d.GetGPUItems() != 0;
+	std::vector<uint8_t> seen( (size_t)triCount * per, 0 );
+	std::vector<bvhvec3> grid( (size_t)(n + 1) * (n + 1) );
+	uint32_t loaded = ~0u;
+	for (uint32_t x = 0; items && x < d.GPUItemCount(); x++)
+	{
+		const BVH_Displaced::GPUItem& it = d.GetGPUItems()[x];
+		items &= it.face < triCount && it.node >= firstK && it.node < firstK + per;
+		if (!items) break;
+		seen[(size_t)it.face * per + (it.node - firstK)]++;
+		if (it.face != loaded)
+		{
+			for (uint32_t i = 0; i < n; i++) for (uint32_t j = 0; i + j < n; j++)
+			{
+				bvhvec4 v0, v1, v2;
+				d.MicroTriangle( it.face, 2 * (i * n + j), v0, v1, v2 );
+				grid[i * (n + 1) + j] = tinybvh_xyz( v0 ), grid[(i + 1) * (n + 1) + j] = tinybvh_xyz( v1 ), grid[i * (n + 1) + j + 1] = tinybvh_xyz( v2 );
+			}
+			loaded = it.face;
+		}
+		const ZeroSub q = UnpackSub( d.GetGPUSubs()[it.node], n );
+		items &= q.S == (n >> k);
+		for (uint32_t i = 0; i <= n; i++) for (uint32_t j = 0; i + j <= n; j++)
+		{
+			if (!SubHolds( q, i, j )) continue;
+			const bvhvec3& v = grid[i * (n + 1) + j];
+			items &= v.x >= it.bmin.x && v.y >= it.bmin.y && v.z >= it.bmin.z && v.x <= it.bmax.x && v.y <= it.bmax.y && v.z <= it.bmax.z;
+		}
+		uint64_t path[BVH_Displaced::MAX_LEVEL + 1];
+		int dp = 0;
+		for (uint64_t a = it.node; a > 0; a = (a - 1) / 4) path[dp++] = a;
+		uint32_t Pl = 0, Ph = 65535;
+		for (int e = dp - 1; e >= 0; e--)
+		{
+			const uint8_t* qq = d.GetGPURanges() + ((size_t)it.face * (heap - 1) + (path[e] - 1)) * 2;
+			const uint32_t wd = Ph - Pl, cl = Pl + ((qq[0] * wd) >> 8), ch = Pl + (((qq[1] + 1) * wd + 255) >> 8);
+			Pl = cl, Ph = ch;
+		}
+		items &= it.Pl == (float)Pl && it.Ph == (float)Ph;
+	}
+	for (size_t x = 0; items && x < seen.size(); x++) items = seen[x] == 1;
+	Check( items, "items: each level-k node once, its box holds its micro-vertices, its interval is the decoded one" );
+	// the tree over the items: each item once, slot boxes hold their items and children
+	bool tree = d.GPUItemNodeCount() > 0;
+	std::vector<uint32_t> once( d.GPUItemCount(), 0 );
+	for (uint32_t c0 = 0; tree && c0 < d.GPUItemNodeCount(); c0++)
+	{
+		const BVH_Displaced::Node& nd = d.GetGPUItemNodes()[c0];
+		for (uint32_t s = 0; s < 4; s++)
+		{
+			const uint32_t c = nd.child[s];
+			if (!c) { tree &= nd.xmin[s] == 1e30f; continue; }
+			auto inside = [&]( const float* l, const float* x ) { return l[0] >= nd.xmin[s] && l[1] >= nd.ymin[s] && l[2] >= nd.zmin[s] && x[0] <= nd.xmax[s] && x[1] <= nd.ymax[s] && x[2] <= nd.zmax[s]; };
+			if (c >> 31) for (uint32_t x = c & 0x7ffffff, e = x + ((c >> 27) & 15) + 1; tree && x < e; x++)
+			{
+				tree &= x < d.GPUItemCount();
+				if (!tree) break;
+				const BVH_Displaced::GPUItem& it = d.GetGPUItems()[x];
+				tree &= inside( &it.bmin.x, &it.bmax.x ), once[x]++;
+			}
+			else
+			{
+				tree &= c > c0 && c < d.GPUItemNodeCount();
+				if (!tree) break;
+				const BVH_Displaced::Node& cn = d.GetGPUItemNodes()[c];
+				for (uint32_t t = 0; t < 4; t++) if (cn.child[t])
+				{
+					const float l[3] = { cn.xmin[t], cn.ymin[t], cn.zmin[t] }, x[3] = { cn.xmax[t], cn.ymax[t], cn.zmax[t] };
+					tree &= inside( l, x );
+				}
+			}
+		}
+	}
+	for (size_t x = 0; tree && x < once.size(); x++) tree = once[x] == 1;
+	Check( tree, "item tree: each item once, slot boxes hold items and children" );
+	char expect[48];
+	snprintf( expect, sizeof( expect ), " -DDISP_ITEMS=%u", k );
+	const std::string opt = d.GPUOptions();
+	Check( opt.find( expect ) != std::string::npos && std::string( z.GPUOptions() ).find( "DISP_ITEMS" ) == std::string::npos && d.GPUStackSize() > 3 * (L - k), "GPUOptions: DISP_ITEMS" );
+	Check( d.Bytes() == z.Bytes() + (uint64_t)d.GPUItemCount() * sizeof( BVH_Displaced::GPUItem ) + (uint64_t)d.GPUItemNodeCount() * sizeof( BVH_Displaced::Node ), "Bytes(): items and their tree" );
+	BVH_Displaced c;
+	c.displacementSettings = d.displacementSettings, c.displacementSettings.gpuItemLevel = 99;
+	c.Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), triCount, map.data(), w, h );
+	Check( c.GPUItemLevel() == L - 1 && c.GPUItemCount() == triCount << (2 * (L - 1)), "gpuItemLevel above Level() - 1 is clamped" );
+	Check( BVH_Displaced().displacementSettings.gpuItemLevel == 1, "gpuItemLevel defaults to 1" );
+	const uint32_t count = d.GPUItemCount();
+	BVH_Displaced moved( std::move( d ) );
+	Check( d.GetGPUItems() == 0 && d.GetGPUItemNodes() == 0 && d.GPUItemCount() == 0 && moved.GPUItemCount() == count && moved.GetGPUItems() != 0, "items after a move" );
+}
+
 // GetShadingNormal: with all heights zero exactly the normalized blend of the corner normals (the directions of D_k),
 // negated on hits from behind;
 // with the corner normals equal to the face normal (the grid) GetNormal's normal; unit length on displaced meshes.
@@ -726,6 +836,11 @@ int main()
 	TestGPU( "grid 2 x 2, 128 x 128 map, level 2", Grid( 2 ), map128, 128, 128, 0.2f, 2 );
 	TestGPU( "sphere 16 x 8, 64 x 64 map, level 5", Sphere( 16, 8 ), map64, 64, 64, 0.1f, 5 );
 	TestGPU( "cube with bent normals, 64 x 64 map, level 6", Cube(), map64, 64, 64, 1.5f, 6 );
+	// the GPU items: k = 1 and 2 on the sphere (level 5), k = 1 at level 2 (blocks of one level), k = 3 at level 4
+	TestItems( "sphere 16 x 8, 64 x 64 map, level 5", Sphere( 16, 8 ), map64, 64, 64, 0.1f, 5, 1 );
+	TestItems( "sphere 16 x 8, 64 x 64 map, level 5", Sphere( 16, 8 ), map64, 64, 64, 0.1f, 5, 2 );
+	TestItems( "grid 2 x 2, 128 x 128 map, level 2", Grid( 2 ), map128, 128, 128, 0.2f, 2, 1 );
+	TestItems( "cube with bent normals, 64 x 64 map, level 4", Cube(), map64, 64, 64, 1.5f, 4, 3 );
 	// the smoothed shading normal (albert-051)
 	TestShading( "shading, sphere 16 x 8, level 3", Sphere( 16, 8 ), map64, 64, 0.1f, 3, false );
 	TestShading( "shading, cube with bent normals, level 4", Cube(), map64, 64, 1.5f, 4, false );

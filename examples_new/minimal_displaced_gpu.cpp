@@ -131,8 +131,18 @@ static void InitGPU()
 	// same for every triangle) and the nodes' 2-byte height ranges, the corners (two float4 per corner: position and u,
 	// displacement direction and v), the height map (and the baked heights), and the sizes and settings.
 	const unsigned ro = tinyocl::Buffer::READONLY | tinyocl::Buffer::DEVICEONLY; // copied to the GPU here, once
+	// (with displacementSettings.gpuItemLevel > 0 the kernel walks the tree over the items, GetGPUItemNodes(), and reads
+	// the items, GetGPUItems(), in place of the triangle list)
+	if (bvh.GPUItemCount())
+	{
+		gpuData[0] = new tinyocl::Buffer( bvh.GPUItemNodeCount() * (unsigned)sizeof( BVH_Displaced::Node ), (void*)bvh.GetGPUItemNodes(), ro );
+		gpuData[1] = new tinyocl::Buffer( bvh.GPUItemCount() * (unsigned)sizeof( BVH_Displaced::GPUItem ), (void*)bvh.GetGPUItems(), ro );
+	}
+	else
+	{
 	gpuData[0] = new tinyocl::Buffer( bvh.GPUNodeCount() * (unsigned)sizeof( BVH_Displaced::Node ), (void*)bvh.GetGPUNodes(), ro );
 	gpuData[1] = new tinyocl::Buffer( bvh.triCount * 4, (void*)bvh.GetGPUFaceList(), ro );
+	}
 	gpuData[2] = new tinyocl::Buffer( bvh.triCount * 3 * 2 * (unsigned)sizeof( bvhvec4 ), (void*)bvh.GetGPUCorners(), ro );
 	gpuData[3] = new tinyocl::Buffer( bvh.triCount * BVH_Displaced::GPU_FACE_FLOAT4 * (unsigned)sizeof( bvhvec4 ), (void*)bvh.GetGPUFaces(), ro );
 	gpuData[4] = new tinyocl::Buffer( (unsigned)bvh.GPUSubCount() * 4, (void*)bvh.GetGPUSubs(), ro );

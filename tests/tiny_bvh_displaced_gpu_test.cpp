@@ -175,8 +175,9 @@ struct GpuDisplaced
 	std::vector<float> heights; // the map, then the baked heights (baked: as the demo uploads them)
 	GpuDisplaced( const BVH_Displaced& bvh, const cl_program p, const bool baked ) : prog( p )
 	{
-		buf[0] = Upload( bvh.GetGPUNodes(), bvh.GPUNodeCount() * sizeof( BVH_Displaced::Node ) );
-		buf[1] = Upload( bvh.GetGPUFaceList(), bvh.triCount * 4 );
+		// with items (gpuItemLevel > 0, -DDISP_ITEMS) the kernel walks the tree over the items and reads them in place of the face list
+		if (bvh.GPUItemCount()) buf[0] = Upload( bvh.GetGPUItemNodes(), bvh.GPUItemNodeCount() * sizeof( BVH_Displaced::Node ) ), buf[1] = Upload( bvh.GetGPUItems(), (size_t)bvh.GPUItemCount() * sizeof( BVH_Displaced::GPUItem ) );
+		else buf[0] = Upload( bvh.GetGPUNodes(), bvh.GPUNodeCount() * sizeof( BVH_Displaced::Node ) ), buf[1] = Upload( bvh.GetGPUFaceList(), bvh.triCount * 4 );
 		buf[2] = Upload( bvh.GetGPUCorners(), (size_t)bvh.triCount * 3 * 2 * sizeof( bvhvec4 ) );
 		buf[3] = Upload( bvh.GetGPUFaces(), bvh.triCount * BVH_Displaced::GPU_FACE_FLOAT4 * sizeof( bvhvec4 ) );
 		buf[4] = Upload( bvh.GetGPUSubs(), (size_t)bvh.GPUSubCount() * 4 );
@@ -216,10 +217,10 @@ struct GpuDisplaced
 // ---- one scene: nearest hits on the primary rays, occlusion on the shadow rays ----------------------------------------
 static void ScenePass( const char* name, const BVH_Displaced& bvh, GpuDisplaced& gpu, const Rays& prim, const Rays& shadow, const std::vector<bool>& oc,
 	const uint32_t occluded, const int fixedRay, const uint32_t fixedPrim );
-static void Scene( const char* name, const Mesh& m, const float heightScale, const bvhvec3 eyeDir, const bvhvec3 light, const int fixedRay = -1, const uint32_t fixedPrim = 0 )
+static void Scene( const char* name, const Mesh& m, const float heightScale, const bvhvec3 eyeDir, const bvhvec3 light, const int fixedRay = -1, const uint32_t fixedPrim = 0, const uint32_t items = 1 )
 {
 	BVH_Displaced bvh;
-	bvh.displacementSettings.heightScale = heightScale, bvh.displacementSettings.creaseCos = 0.08715574f;
+	bvh.displacementSettings.heightScale = heightScale, bvh.displacementSettings.creaseCos = 0.08715574f, bvh.displacementSettings.gpuItemLevel = items;
 	std::vector<uint32_t> idx( m.F * 3 );
 	for (uint32_t i = 0; i < m.F * 3; i++) idx[i] = i;
 	bvh.Build( m.P.data(), m.N.data(), m.UV.data(), m.F * 3, idx.data(), m.F, m.hm.data(), (uint32_t)m.size, (uint32_t)m.size );
@@ -316,6 +317,7 @@ int main()
 		Mesh m;
 		Grid( m, 16 ), Fbm( m, 4096, 1 );
 		Scene( "grid 16x16, 4K map", m, 0.05f, eyeDir, light, 41678, 487 );
+		Scene( "grid 16x16, 4K map, items of level 2", m, 0.05f, eyeDir, light, 41678, 487, 2 );
 	}
 	{
 		// two triangles: the base tree is a single leaf with both, so the kernel tests their root boxes
@@ -327,6 +329,7 @@ int main()
 		Mesh m;
 		Sphere( m, 24, 12 ), Fbm( m, 1024, 2 );
 		Scene( "sphere, 1K map", m, 0.05f, bvhvec3( 0.4f, -0.3f, 0.85f ), bvhvec3( 6, -1, 0.5f ) );
+		Scene( "sphere, 1K map, the tree over whole faces (gpuItemLevel 0)", m, 0.05f, bvhvec3( 0.4f, -0.3f, 0.85f ), bvhvec3( 6, -1, 0.5f ), -1, 0, 0 );
 	}
 	if (failures) printf( "%i tests FAILED\n", failures ); else printf( "all tests passed\n" );
 	return failures ? 1 : 0;
