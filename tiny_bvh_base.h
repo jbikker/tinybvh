@@ -265,6 +265,18 @@ TINYBVH_FORCEINLINE int32_t tinybvh_clamp( const int32_t x, const int32_t a, con
 template <class T> inline static void tinybvh_swap( T& a, T& b ) { T t = a; a = b; b = t; }
 // Cast to an rvalue reference
 template <class T> TINYBVH_FORCEINLINE T&& tinybvh_move( T& a ) { return static_cast<T&&>( a ); }
+// Move assignment of the layouts: release what 'self' holds, then take over 'other'.
+template <class T> T& tinybvh_move_assign( T& self, T& other ) { if (&self != &other) self.~T(), new (&self) T( tinybvh_move( other ) ); return self; }
+// ScopedFlag: sets a flag for the lifetime of the object and restores it afterwards.
+struct ScopedFlag
+{
+	ScopedFlag( bool& f, const bool value ) : flag( f ), saved( f ) { flag = value; }
+	~ScopedFlag() { flag = saved; }
+	ScopedFlag( const ScopedFlag& ) = delete;
+	ScopedFlag& operator=( const ScopedFlag& ) = delete;
+	bool& flag;
+	const bool saved;
+};
 TINYBVH_FORCEINLINE float tinybvh_halfarea( const bvhvec3& v ) { return v.x < -BVH_FAR ? 0 : (v.x * v.y + v.y * v.z + v.z * v.x); } // for SAH calculations
 TINYBVH_FORCEINLINE uint32_t tinybvh_maxdim( const bvhvec3& v ) { uint32_t r = fabs( v.x ) > fabs( v.y ) ? 0 : 1; return fabs( v.z ) > fabs( v[r] ) ? 2 : r; }
 TINYBVH_FORCEINLINE bool tinybvh_isfinite( double f )
@@ -466,6 +478,17 @@ template <typename R, typename M> inline R tinybvh_rotated_ray( const R& ray, co
 //        T R A I T S
 //
 // ============================================================================
+
+// The Build and BuildHQ overloads of the triangle layouts, on Build( const Slice&, const Index*, Index ).
+#define TINYBVH_BUILD_FORWARDERS \
+	void Build( const Vertex* vertices, const Index primCount ) { Build( Slice( vertices, primCount * 3, sizeof( Vertex ) ) ); } \
+	void Build( const Slice& vertices ) { Build( vertices, 0, 0 ); } \
+	void Build( const Vertex* vertices, const Index* indices, const Index primCount ) { Build( Slice( vertices, primCount * 3, sizeof( Vertex ) ), indices, primCount ); }
+#define TINYBVH_BUILDHQ_FORWARDERS \
+	void BuildHQ( const Vertex* vertices, const Index primCount ) { BuildHQ( Slice( vertices, primCount * 3, sizeof( Vertex ) ) ); } \
+	void BuildHQ( const Slice& vertices ) { BuildHQ( vertices, 0, 0 ); } \
+	void BuildHQ( const Vertex* vertices, const Index* indices, const Index primCount ) { BuildHQ( Slice( vertices, primCount * 3, sizeof( Vertex ) ), indices, primCount ); } \
+	void BuildHQ( const Slice& vertices, const Index* indices, const Index primCount ) { ScopedFlag hq( this->settings.useSpatialSplits, true ); Build( vertices, indices, primCount ); }
 
 // bvh_traits maps the scalar type of a BVH instantiation to its vector types.
 // Application code may specialize this for other vector libraries.
@@ -863,6 +886,11 @@ protected:
 	void* AlignedAlloc( size_t size ) const;
 	void AlignedFree( void* ptr ) const;
 	// Single-object allocation - used for the atomic build counters.
+	// buffer holds at least 'needed' elements; a buffer that grows loses its contents.
+	template <class P, class N, class M> void Reserve( P*& buffer, N& allocated, const M needed ) const
+	{
+		if (allocated < (N)needed) AlignedFree( buffer ), buffer = (P*)AlignedAlloc( (size_t)needed * sizeof( P ) ), allocated = (N)needed;
+	}
 	template <class T, class V> T* ContextNew( const V& init )
 	{
 		void* mem = AlignedAlloc( sizeof( T ) );
@@ -1012,7 +1040,7 @@ public:
 	BVH( const Slice& vertices ) { layout = LAYOUT_BVH; Build( vertices ); }
 	BVH( const BVH& ) = delete; // owns its allocations, so it cannot be copied.
 	BVH( BVH&& ) noexcept;
-	BVH& operator=( BVH&& ) noexcept;
+	BVH& operator=( BVH&& other ) noexcept { return tinybvh_move_assign( *this, other ); }
 	~BVH();
 	// point this at another's data without taking ownership of it
 	void ReferenceFrom( const BVH& other ) { *this = other; }
@@ -1029,9 +1057,7 @@ public:
 	void FreeGeometry();
 	void BuildQuick( const Vertex* vertices, const Index primCount );
 	void BuildQuick( const Slice& vertices );
-	void Build( const Vertex* vertices, const Index primCount );
-	void Build( const Slice& vertices );
-	void Build( const Vertex* vertices, const Index* indices, const Index primCount );
+	TINYBVH_BUILD_FORWARDERS
 	void Build( const Slice& vertices, const Index* indices, const Index primCount );
 	void Build( BLASInstance* instances, const Index instCount, BVHBase<Float, Index>** blasses, const Index blasCount );
 	void Build( BLASInstance* instances, const Index instCount, BVH** blasses, const Index blasCount );
@@ -1039,10 +1065,7 @@ public:
 	void BuildAABB( const Vertex* aabbs, const Index primCount );
 	// Leaves of one triangle pair or one triangle, for layouts that store pairs.
 	void BuildPairs( const Slice& vertices, const Index* indices, const Index primCount, const Float maxGrowth = 2 );
-	void BuildHQ( const Vertex* vertices, const Index primCount );
-	void BuildHQ( const Slice& vertices );
-	void BuildHQ( const Vertex* vertices, const Index* indices, const Index primCount );
-	void BuildHQ( const Slice& vertices, const Index* indices, const Index primCount );
+	TINYBVH_BUILDHQ_FORWARDERS
 	// SIMD builder. Uses AVX or NEON, whichever the platform headers provide for this
 	// instantiation. BVHSIMDBuilders<Float, Index>::available tells whether there is one.
 	void BuildSIMD( const Vertex* vertices, const Index primCount );
@@ -1148,6 +1171,20 @@ private:
 	template <typename F> void SweepBins( const BinBox* box, const Index* cntL, const Index* cntR, const uint32_t binCount, const Float rSAV, const F& accept ) const;
 	Index ForcedSplit( const BVHNode& node, Vec3& lMin, Vec3& lMax, Vec3& rMin, Vec3& rMax );
 	void FinalizeLeaf( const BVHNode& node ) { for (Index i = node.leftFirst; i < node.leftFirst + node.triCount; i++) primIdx[i] = fragment[primIdx[i]].primIdx; }
+	// end of a depth-first build: nodes [0, nodes) in one contiguous list.
+	void FinishBuild( const Index nodes, const bool canRefit )
+	{
+		usedNodes = nodes, aabbMin = bvhNode[0].aabbMin, aabbMax = bvhNode[0].aabbMax;
+		refittable = canRefit, hasHoles = false, orderedNodes = true;
+	}
+	void FinishFragmentBuild();
+	// node becomes interior over the pair n.
+	void SetChildren( BVHNode& node, const Index n, const Index leftFirst, const Index leftCount, const Index rightFirst, const Index rightCount )
+	{
+		bvhNode[n].leftFirst = leftFirst, bvhNode[n].triCount = leftCount;
+		bvhNode[n + 1].leftFirst = rightFirst, bvhNode[n + 1].triCount = rightCount;
+		node.leftFirst = n, node.triCount = 0;
+	}
 	void BuildSIMDSubtree( Index nodeIdx = 0, uint32_t depth = 0, bool allowTasks = true, bool allowSlices = true );
 	void BuildBonsai();
 	void BuildBonsaiTrees( const Index cells );
@@ -1376,7 +1413,7 @@ public:
 	BVH_Verbose( const BVH& original ) { /* DEPRECATED */ layout = LAYOUT_BVH_VERBOSE; ConvertFrom( original ); }
 	BVH_Verbose( const BVH_Verbose& ) = delete; // owns its allocations, so it cannot be copied
 	BVH_Verbose( BVH_Verbose&& ) noexcept;
-	BVH_Verbose& operator=( BVH_Verbose&& ) noexcept;
+	BVH_Verbose& operator=( BVH_Verbose&& other ) noexcept { return tinybvh_move_assign( *this, other ); }
 	~BVH_Verbose();
 	void ConvertFrom( const BVH& original, bool compact = true );
 	Float SAHCost( const Index nodeIdx = 0 ) const;
@@ -1447,7 +1484,7 @@ public:
 	MBVH( BVH& original ) { /* DEPRECATED */ layout = LAYOUT_MBVH; ConvertFrom( original ); }
 	MBVH( const MBVH& ) = delete; // owns its allocations, so it cannot be copied
 	MBVH( MBVH&& ) noexcept;
-	MBVH& operator=( MBVH&& ) noexcept;
+	MBVH& operator=( MBVH&& other ) noexcept { return tinybvh_move_assign( *this, other ); }
 	~MBVH();
 	// point this at another's data without taking ownership of it
 	void ReferenceFrom( const MBVH& other ) { *this = other; }
@@ -1464,14 +1501,9 @@ public:
 	template <typename, typename> friend class BVH8_CPU;
 	template <typename, typename> friend class BVH8_CWBVH;
 	template <typename, typename> friend class BVH_DOBB;
-	void Build( const Vertex* vertices, const Index primCount );
-	void Build( const Slice& vertices );
-	void Build( const Vertex* vertices, const Index* indices, const Index primCount );
+	TINYBVH_BUILD_FORWARDERS
 	void Build( const Slice& vertices, const Index* indices, const Index primCount );
-	void BuildHQ( const Vertex* vertices, const Index primCount );
-	void BuildHQ( const Slice& vertices );
-	void BuildHQ( const Vertex* vertices, const Index* indices, const Index primCount );
-	void BuildHQ( const Slice& vertices, const Index* indices, const Index primCount );
+	TINYBVH_BUILDHQ_FORWARDERS
 	void Optimize( const uint32_t iterations = 25, uint32_t mu = 8 );
 	void Refit( const Index nodeIdx = 0 );
 	Index LeafCount( const Index nodeIdx = 0 ) const;
@@ -1557,18 +1589,13 @@ public:
 	BVH4_CPU( BVHContext ctx = {} ) { layout = LAYOUT_BVH4_CPU; context = ctx; lQuads = true; }
 	BVH4_CPU( const BVH4_CPU& ) = delete; // owns its allocations, so it cannot be copied
 	BVH4_CPU( BVH4_CPU&& ) noexcept;
-	BVH4_CPU& operator=( BVH4_CPU&& ) noexcept;
+	BVH4_CPU& operator=( BVH4_CPU&& other ) noexcept { return tinybvh_move_assign( *this, other ); }
 	~BVH4_CPU();
 	bool Save( const char* fileName );
 	bool Load( const char* fileName, const Index expectedTris );
-	void Build( const Vertex* vertices, const Index primCount );
-	void Build( const Slice& vertices );
-	void Build( const Vertex* vertices, const Index* indices, const Index prims );
-	void Build( const Slice& vertices, const Index* indices, Index prims );
-	void BuildHQ( const Vertex* vertices, const Index primCount );
-	void BuildHQ( const Slice& vertices );
-	void BuildHQ( const Vertex* vertices, const Index* indices, const Index prims );
-	void BuildHQ( const Slice& vertices, const Index* indices, Index prims );
+	TINYBVH_BUILD_FORWARDERS
+	void Build( const Slice& vertices, const Index* indices, const Index primCount );
+	TINYBVH_BUILDHQ_FORWARDERS
 	void Optimize( const uint32_t iterations, uint32_t mu );
 	void Refit();
 	static BVH4_CPU Load( const char* fileName, BVHContext ctx = {} );
@@ -1719,18 +1746,13 @@ public:
 	BVH8_CPU( BVHContext ctx = {} ) { layout = LAYOUT_BVH8_SIMD; context = ctx; lQuads = true; }
 	BVH8_CPU( const BVH8_CPU& ) = delete; // owns its allocations, so it cannot be copied
 	BVH8_CPU( BVH8_CPU&& ) noexcept;
-	BVH8_CPU& operator=( BVH8_CPU&& ) noexcept;
+	BVH8_CPU& operator=( BVH8_CPU&& other ) noexcept { return tinybvh_move_assign( *this, other ); }
 	~BVH8_CPU();
 	bool Save( const char* fileName );
 	bool Load( const char* fileName, const Index expectedTris );
-	void Build( const Vertex* vertices, const Index primCount );
-	void Build( const Slice& vertices );
-	void Build( const Vertex* vertices, const Index* indices, const Index prims );
-	void Build( const Slice& vertices, const Index* indices, Index prims );
-	void BuildHQ( const Vertex* vertices, const Index primCount );
-	void BuildHQ( const Slice& vertices );
-	void BuildHQ( const Vertex* vertices, const Index* indices, const Index prims );
-	void BuildHQ( const Slice& vertices, const Index* indices, Index prims );
+	TINYBVH_BUILD_FORWARDERS
+	void Build( const Slice& vertices, const Index* indices, const Index primCount );
+	TINYBVH_BUILDHQ_FORWARDERS
 	void Optimize( const uint32_t iterations, uint32_t mu );
 	void Refit();
 	static BVH8_CPU Load( const char* fileName, BVHContext ctx = {} );
@@ -1912,11 +1934,9 @@ public:
 	BVH_DOBB( BVHContext ctx = {} ) { layout = LAYOUT_DOBB; context = ctx; }
 	BVH_DOBB( const BVH_DOBB& ) = delete; // owns its allocations, so it cannot be copied
 	BVH_DOBB( BVH_DOBB&& ) noexcept;
-	BVH_DOBB& operator=( BVH_DOBB&& ) noexcept;
+	BVH_DOBB& operator=( BVH_DOBB&& other ) noexcept { return tinybvh_move_assign( *this, other ); }
 	~BVH_DOBB();
-	void Build( const Vertex* vertices, const Index primCount );
-	void Build( const Slice& vertices );
-	void Build( const Vertex* vertices, const Index* indices, const Index primCount );
+	TINYBVH_BUILD_FORWARDERS
 	void Build( const Slice& vertices, const Index* indices, const Index primCount );
 	void Refit();
 	bool Save( const char* fileName );
@@ -2004,7 +2024,7 @@ public:
 	BVH_Motion( BVHContext ctx = {} ) { layout = LAYOUT_BVH_MOTION; context = ctx; }
 	BVH_Motion( const BVH_Motion& ) = delete; // owns its allocations, so it cannot be copied
 	BVH_Motion( BVH_Motion&& ) noexcept;
-	BVH_Motion& operator=( BVH_Motion&& ) noexcept;
+	BVH_Motion& operator=( BVH_Motion&& other ) noexcept { return tinybvh_move_assign( *this, other ); }
 	~BVH_Motion();
 	// Build over triangles at t = 0 (vertices0) and t = 1 (vertices1): three vertices per triangle,
 	// or indexed, in which case both keys share the indices. The vertex data is not copied.
@@ -2249,7 +2269,7 @@ public:
 	BVH_Hair( const BVH_Hair& ) = delete; // owns its allocations
 	BVH_Hair& operator=( const BVH_Hair& ) = delete;
 	BVH_Hair( BVH_Hair&& ) noexcept;
-	BVH_Hair& operator=( BVH_Hair&& ) noexcept;
+	BVH_Hair& operator=( BVH_Hair&& other ) noexcept { return tinybvh_move_assign( *this, other ); }
 	// 4 Bezier control points per curve, radius in .w (the TBHR / pbrt layout). The curves are copied. A
 	// curve with a non-finite value or a radius <= 0 at a control point gets no pieces. Pieces are limited
 	// to MAX_PIECES, and to PRIM_IDX_MASK + 1 (hit.prim holds the piece).
@@ -2420,9 +2440,12 @@ public:
 	// and D = (DA + i DEi) + j DEj; children (up) 0 1 3, 1 2 4, 3 4 5, 1 3 4 or (down) 0 3 4, 3 1 5, 4 5 2, 3 4 5 of
 	// those points; child c's box is the min and max of P + hl D and P + hh D over its three points, minus and plus
 	// eps, [hl, hh] its height range.
-	// GetGPURanges(): per face f and node m >= 1, the bytes (qlo, qhi) at 2 (f (GPUSubCount() - 1) + m - 1): relative to
-	// the parent's range [plo, phi] (the root's: [hlo, hhi]), step = (phi - plo) / 255, hl = plo + qlo step,
-	// hh = plo + qhi step, then clamped to [hlo, hhi]; each range holds the heights of the node's micro-vertices.
+	// GetGPURanges(): per face f and node m >= 1, the bytes (qlo, qhi) at 2 (f (GPUSubCount() - 1) + m - 1). A node's
+	// range is an integer interval [Pl, Ph] on a 16-bit grid of [hlo, hhi], the root's [0, 65535]; a child's is
+	// relative to its parent's, in integer arithmetic: w = Ph - Pl, Cl = Pl + ((qlo w) >> 8), Ch = Pl + (((qhi + 1) w + 255) >> 8).
+	// A grid position's height: h(P) = P == 65535 ? hhi : hlo + (float)P * s, s = (hhi - hlo) * (1.0f / 65535.0f);
+	// [h(Pl), h(Ph)] holds the heights of the node's micro-vertices. The intervals are exact on every device; h may
+	// differ by an ulp (contraction), which eps covers.
 	// GetGPUNodes(): a tree over whole faces in Node's format, each slot's box the union of its faces' root boxes; a leaf's
 	// faces are GetGPUFaceList()[first .. first + count - 1], base triangle indices.
 	// GPUOptions(): the kernel's build options for this data.
@@ -2450,9 +2473,9 @@ private:
 	void SetHitBary( const uint32_t f, const uint32_t local, Ray& ray ) const;
 	void EmitNodes( BVH& tree, Node*& outNode, uint32_t& outCount );
 	void BuildTree();
-	void BuildTreeFace( const uint32_t f, float* hUp, float* dUp );
+	void BuildTreeFace( const uint32_t f, float* hUp, uint32_t* dUp );
 	// traversal: a face node visit tests its 16 grandchildren's boxes at once; a node of side 2 or 4 tests micro-triangles
-	struct WalkEntry { uint32_t a, m, sub; float t, plo, phi; }; // a base node: m = ~0u; a face node: a = face, m = heap index
+	struct WalkEntry { uint32_t a, m, sub; float t; uint32_t P; }; // a base node: m = ~0u; a face node: a = face, m = heap index, P its range interval
 	static constexpr uint32_t WALK_STACK = 512;
 	template <bool ANY> bool Walk( Ray& ray, uint32_t& face, uint32_t& local, int32_t& visits ) const;
 	bool TestBlock( Ray& ray, const bool anyHit, const uint32_t f, const uint32_t i0, const uint32_t j0, const uint32_t S, const uint32_t down, uint32_t mask, uint32_t& local ) const;
@@ -2552,17 +2575,6 @@ void tinybvh_fatal_error( const char* file, const int line, const char* message 
 #endif
 	exit( 1 );
 }
-
-// ScopedFlag: sets a flag for the lifetime of the object and restores it afterwards.
-struct ScopedFlag
-{
-	ScopedFlag( bool& f, const bool value ) : flag( f ), saved( f ) { flag = value; }
-	~ScopedFlag() { flag = saved; }
-	ScopedFlag( const ScopedFlag& ) = delete;
-	ScopedFlag& operator=( const ScopedFlag& ) = delete;
-	bool& flag;
-	const bool saved;
-};
 
 // Batches: body( first, last ) over [0, count), by lazy binary splitting (Tzannes et al., PPoPP 2010): each task
 // starts on an even share and takes it in steps of 'grain' items, at most half of what is left; a task whose share runs
@@ -2895,13 +2907,6 @@ TEMPLATED BVH<Float, Index>::BVH( BVH&& other ) noexcept
 	other.ReleaseOwnership();
 }
 
-// move assignment: release what we hold, then take over 'other'.
-TEMPLATED BVH<Float, Index>& BVH<Float, Index>::operator=( BVH&& other ) noexcept
-{
-	if (this != &other) this->~BVH(), new (this) BVH( tinybvh_move( other ) );
-	return *this;
-}
-
 TEMPLATED void BVH<Float, Index>::ReleaseOwnership()
 {
 	bvhNode = 0, primIdx = 0, fragment = 0;
@@ -3057,9 +3062,6 @@ TEMPLATED bool BVH<Float, Index>::Load( const char* fileName, const Slice& verti
 }
 
 // BVH builder for triangle geometry.
-TEMPLATED void BVH<Float, Index>::Build( const Slice& v ) { Build( v, 0, 0 ); }
-TEMPLATED void BVH<Float, Index>::Build( const Vertex* v, const Index* i, const Index p ) { Build( Slice( v, p * 3, sizeof( Vertex ) ), i, p ); }
-TEMPLATED void BVH<Float, Index>::Build( const Vertex* v, const Index p ) { Build( Slice( v, p * 3, sizeof( Vertex ) ) ); }
 TEMPLATED void BVH<Float, Index>::Build( const Slice& vertices, const Index* indices, Index prims )
 {
 	// A rebuild from the geometry we loaded is legal, so only release what is being replaced.
@@ -3602,14 +3604,8 @@ TEMPLATED void BVH<Float, Index>::BuildQuick( const Slice& vertices )
 	idxCount = triCount = primCount, newNodePtr = 2;
 	// assign all triangles to the root node
 	BVHNode& root = bvhNode[0];
-	root.leftFirst = 0, root.triCount = triCount, root.aabbMin = Vec3( bvh_far<Float> ), root.aabbMax = Vec3( -bvh_far<Float> );
-	// initialize fragments and initialize root node bounds
-	for (Index i = 0; i < triCount; i++)
-		fragment[i].bmin = tinybvh_xyz( tinybvh_min( tinybvh_min( verts[i * 3], verts[i * 3 + 1] ), verts[i * 3 + 2] ) ),
-		fragment[i].bmax = tinybvh_xyz( tinybvh_max( tinybvh_max( verts[i * 3], verts[i * 3 + 1] ), verts[i * 3 + 2] ) ),
-		fragment[i].primIdx = i, fragment[i].clipped = 0,
-		root.aabbMin = tinybvh_min( root.aabbMin, fragment[i].bmin ),
-		root.aabbMax = tinybvh_max( root.aabbMax, fragment[i].bmax ), primIdx[i] = i;
+	root.leftFirst = 0, root.triCount = triCount;
+	InitFragments( 0, triCount, root.aabbMin, root.aabbMax );
 	// subdivide recursively
 	Index task[TINYBVH_STACK_SIZE], taskCount = 0, nodeIdx = 0;
 	while (1)
@@ -3643,21 +3639,16 @@ TEMPLATED void BVH<Float, Index>::BuildQuick( const Slice& vertices )
 				leftCount = ForcedSplit( node, lbmin, lbmax, rbmin, rbmax ),
 				rightCount = node.triCount - leftCount, right = node.leftFirst + leftCount;
 			if (leftCount == 0 || rightCount == 0 || taskCount == BVH_NUM_ELEMS( task )) break; // split did not work out.
-			const Index lci = newNodePtr++, rci = newNodePtr++;
-			bvhNode[lci].aabbMin = lbmin, bvhNode[lci].aabbMax = lbmax;
-			bvhNode[lci].leftFirst = node.leftFirst, bvhNode[lci].triCount = leftCount;
-			bvhNode[rci].aabbMin = rbmin, bvhNode[rci].aabbMax = rbmax;
-			bvhNode[rci].leftFirst = right, bvhNode[rci].triCount = rightCount;
-			node.leftFirst = lci, node.triCount = 0;
-			task[taskCount++] = rci, nodeIdx = lci;
+			const Index n = newNodePtr;
+			newNodePtr += 2;
+			bvhNode[n].aabbMin = lbmin, bvhNode[n].aabbMax = lbmax, bvhNode[n + 1].aabbMin = rbmin, bvhNode[n + 1].aabbMax = rbmax;
+			SetChildren( node, n, node.leftFirst, leftCount, right, rightCount );
+			task[taskCount++] = n + 1, nodeIdx = n;
 		}
 		// fetch subdivision task from stack
 		if (taskCount == 0) break; else nodeIdx = task[--taskCount];
 	}
-	// all done.
-	aabbMin = bvhNode[0].aabbMin, aabbMax = bvhNode[0].aabbMax, usedNodes = newNodePtr;
-	refittable = true; // not using spatial splits: can refit this BVH
-	hasHoles = false, orderedNodes = true; // the reference builder produces a continuous list of nodes
+	FinishBuild( newNodePtr, true ); // no spatial splits: refittable
 	leafsSplit = settings.keepSplitting ? 1 : 0;
 }
 
@@ -3710,6 +3701,17 @@ TEMPLATED void BVHBuildSubtree( void* payload )
 {
 	BVHBuildSubtreeArgs<Float, Index>* a = (BVHBuildSubtreeArgs<Float, Index>*)payload;
 	a->bvh->Build( a->node, a->depth );
+}
+
+// Hand the larger child of the pair n to the pool if it pays for the task; nodeIdx becomes the other child.
+template <typename Args, typename Owner, typename Index> TINYBVH_FORCEINLINE bool tinybvh_spawn_larger( Owner* owner, const BVHContext& ctx, void (*task)( void* ),
+	const bool threaded, const uint32_t depth, const Index n, const Index leftCount, const Index rightCount, Index& nodeIdx )
+{
+	if (!threaded || depth >= MT_SPAWN_DEPTH || tinybvh_max( leftCount, rightCount ) <= MT_SPAWN_MIN_PRIMS) return false;
+	const Args a = { owner, leftCount > rightCount ? n : (Index)(n + 1), depth + 1 };
+	tinybvh_spawn( ctx, task, &a, sizeof( a ) );
+	nodeIdx = leftCount > rightCount ? (Index)(n + 1) : n;
+	return true;
 }
 
 // ForcedSplit: Fallback for settings.keepSplitting.
@@ -3859,7 +3861,7 @@ TEMPLATED void BVH<Float, Index>::Build( Index nodeIdx, uint32_t depth )
 				for (Index i = 0; i < node.triCount; i++)
 				{
 					const Index fi = primIdx[src];
-					int32_t bi = (uint32_t)(((fragment[fi].bmin[bestAxis] + fragment[fi].bmax[bestAxis]) * 0.5f - nmin) * rpd);
+					int32_t bi = (int32_t)(((fragment[fi].bmin[bestAxis] + fragment[fi].bmax[bestAxis]) * 0.5f - nmin) * rpd);
 					bi = tinybvh_clamp( bi, 0, BVHBINS - 1 );
 					if ((uint32_t)bi <= bestPos) src++; else tinybvh_swap( primIdx[src], primIdx[--j] );
 				}
@@ -3909,6 +3911,18 @@ TEMPLATED void BVH<Float, Index>::Build( Index nodeIdx, uint32_t depth )
 			for (Index i = 0; i < triCount; i++) primIdx[i] = fragment[primIdx[i]].primIdx;
 			if (settings.presplitPostPass) PresplitPostPass();
 		}
+	}
+}
+
+// Shared end of the reference and full-sweep builders; presplit leaves get their primitive indices back.
+TEMPLATED void BVH<Float, Index>::FinishFragmentBuild()
+{
+	FinishBuild( newNodePtr, !settings.usePresplitting ); // presplit fragments are clipped boxes: no refit
+	bvhOverAabbs = (verts == 0); // bvh over aabbs is suitable as TLAS
+	if (settings.usePresplitting)
+	{
+		for (Index i = 0; i < triCount; i++) primIdx[i] = fragment[primIdx[i]].primIdx;
+		if (settings.presplitPostPass) PresplitPostPass();
 	}
 }
 
@@ -3979,13 +3993,7 @@ TEMPLATED void BVH<Float, Index>::BuildFullSweep( Index nodeIdx, uint32_t depth 
 				root.aabbMin = tinybvh_min( root.aabbMin, fragment[primIdx[i]].bmin ),
 				root.aabbMax = tinybvh_max( root.aabbMax, fragment[primIdx[i]].bmax );
 			root.leftFirst = 0, root.triCount = triCount;
-			aabbMin = root.aabbMin, aabbMax = root.aabbMax, usedNodes = newNodePtr;
-			refittable = !settings.usePresplitting, hasHoles = false, orderedNodes = true, bvhOverAabbs = (verts == 0);
-			if (settings.usePresplitting)
-			{
-				for (Index i = 0; i < triCount; i++) primIdx[i] = fragment[primIdx[i]].primIdx;
-				if (settings.presplitPostPass) PresplitPostPass();
-			}
+			FinishFragmentBuild();
 			return;
 		}
 		// prepare threading
@@ -4155,26 +4163,12 @@ TEMPLATED void BVH<Float, Index>::BuildFullSweep( Index nodeIdx, uint32_t depth 
 		AlignedFree( tmpBnds ), tmpBnds = 0;
 		AlignedFree( SARs ), SARs = 0;
 		AlignedFree( flag ), flag = 0;
-		aabbMin = bvhNode[0].aabbMin, aabbMax = bvhNode[0].aabbMax;
-		refittable = !settings.usePresplitting; // presplit fragments are clipped boxes: no refit, as in Build
-		hasHoles = false, orderedNodes = true; // this builder produces a continuous list of nodes
-		bvhOverAabbs = (verts == 0); // bvh over aabbs is suitable as TLAS
-		usedNodes = newNodePtr;
-		if (settings.usePresplitting)
-		{
-			// finalize indices in index array
-			for (Index i = 0; i < triCount; i++) primIdx[i] = fragment[primIdx[i]].primIdx;
-			if (settings.presplitPostPass) PresplitPostPass();
-		}
+		FinishFragmentBuild();
 	}
 }
 
 // SBVH builder. This builder introduces spatial splits during construction,
 // improving tree quality at the expense of construction time.
-TEMPLATED void BVH<Float, Index>::BuildHQ( const Vertex* v, const Index p ) { BuildHQ( Slice( v, p * 3, sizeof( Vertex ) ) ); }
-TEMPLATED void BVH<Float, Index>::BuildHQ( const Vertex* v, const Index* i, const Index p ) { BuildHQ( Slice( v, p * 3, sizeof( Vertex ) ), i, p ); }
-TEMPLATED void BVH<Float, Index>::BuildHQ( const Slice& v ) { BuildHQ( v, 0, 0 ); }
-TEMPLATED void BVH<Float, Index>::BuildHQ( const Slice& v, const Index* i, Index p ) { ScopedFlag hq( settings.useSpatialSplits, true ); Build( v, i, p ); }
 // Parallel fragment setup for the SBVH builder.
 // Bounds of one slice of a threaded pass, a cache line each so that slices share none.
 template <typename V> struct ALIGNED( 64 ) BVHSliceBounds { V bmin, bmax; };
@@ -4239,15 +4233,12 @@ TEMPLATED void BVH<Float, Index>::BuildHQ()
 	BuildHQTask( nodeIdx, depth, sliceStart, sliceEnd, idxTmp );
 	// all done.
 	AlignedFree( idxTmp );
-	aabbMin = bvhNode[0].aabbMin, aabbMax = bvhNode[0].aabbMax;
-	refittable = false; // can't refit an SBVH
-	hasHoles = false, orderedNodes = true; // holes in the index list, and between the tasks' node blocks; Compact removes them
 	StopNodeCounter( false ); // BuildHQTask waited for the spawned tasks
 #ifdef ENABLE_THREADED_BUILDS
 	if (threadedBuild) nextFrag = atomicNextFrag->load(), ContextDelete( atomicNextFrag );
 #endif
-	usedNodes = newNodePtr;
-	Compact();
+	FinishBuild( newNodePtr, false ); // no refit for an SBVH
+	Compact(); // holes in the index list, and between the tasks' node blocks
 }
 
 // Helper function to build a subtree via the thread pool
@@ -4791,13 +4782,10 @@ TEMPLATED void BVH<Float, Index>::BuildHQTask( Index nodeIdx, uint32_t depth, In
 				node.aabbMax = tinybvh_max( bestLMax, bestRMax );
 				break;
 			}
-			const Index leftChildIdx = AllocPair();
-			const Index rightChildIdx = leftChildIdx + 1;
+			const Index leftChildIdx = AllocPair(), rightChildIdx = leftChildIdx + 1;
 			bvhNode[leftChildIdx].aabbMin = bestLMin, bvhNode[leftChildIdx].aabbMax = bestLMax;
-			bvhNode[leftChildIdx].leftFirst = sliceStart, bvhNode[leftChildIdx].triCount = leftCount;
 			bvhNode[rightChildIdx].aabbMin = bestRMin, bvhNode[rightChildIdx].aabbMax = bestRMax;
-			bvhNode[rightChildIdx].leftFirst = B, bvhNode[rightChildIdx].triCount = rightCount;
-			node.leftFirst = leftChildIdx, node.triCount = 0;
+			SetChildren( node, leftChildIdx, sliceStart, leftCount, B, rightCount );
 			// recurse
 			const Index mid = (A + B) >> 1;
 		#ifdef ENABLE_THREADED_BUILDS
@@ -4913,8 +4901,6 @@ template <typename Float, typename Node, typename Index, typename Area> Float ti
 TEMPLATED Float BVH<Float, Index>::SAHCost( const Index nodeIdx, uint32_t ) const
 {
 	BVH_FATAL_ERROR_IF( bvhNode == 0, "BVH::SAHCost( .. ), bvhNode == 0." );
-	const BVHNode& root = bvhNode[nodeIdx];
-	if (root.isLeaf()) return c_int * root.SurfaceArea() * root.triCount;
 	return tinybvh_sah_cost<Float>( bvhNode, nodeIdx, c_int, c_trav, []( const BVHNode& n ) { return n.SurfaceArea(); }, "BVH::SAHCost, tree too deep." );
 }
 
@@ -6974,13 +6960,6 @@ TEMPLATED BVH_Verbose<Float, Index>::BVH_Verbose( BVH_Verbose&& other ) noexcept
 	other.allocatedNodes = other.usedNodes = 0;
 }
 
-// move assignment: release what we hold, then take over 'other'.
-TEMPLATED BVH_Verbose<Float, Index>& BVH_Verbose<Float, Index>::operator=( BVH_Verbose&& other ) noexcept
-{
-	if (this != &other) this->~BVH_Verbose(), new (this) BVH_Verbose( tinybvh_move( other ) );
-	return *this;
-}
-
 TEMPLATED BVH_Verbose<Float, Index>::~BVH_Verbose()
 {
 	AlignedFree( bvhNode );
@@ -7047,9 +7026,8 @@ TEMPLATED Float BVH_Verbose<Float, Index>::SAHCost( const Index nodeIdx ) const
 {
 	const BVHNode& n = bvhNode[nodeIdx];
 	const Float SAn = SA( n.aabbMin, n.aabbMax );
-	if (n.isLeaf()) return c_int * SAn * n.triCount;
-	Float cost = c_trav * SAn + SAHCost( n.left ) + SAHCost( n.right );
-	return nodeIdx == 0 ? (cost / SAn) : cost;
+	const Float cost = n.isLeaf() ? c_int * SAn * n.triCount : c_trav * SAn + SAHCost( n.left ) + SAHCost( n.right );
+	return nodeIdx != 0 ? cost : SAn > 0 ? cost / SAn : Float( 0 ); // a whole tree, a leaf root included, per root area
 }
 
 TEMPLATED void BVH_Verbose<Float, Index>::Refit( const Index nodeIdx, bool skipLeafs )
@@ -7565,13 +7543,6 @@ TEMPLATED_M MBVH<M, Float, Index>::MBVH( MBVH<M, Float, Index>&& other ) noexcep
 	other.ReleaseOwnership();
 }
 
-// move assignment: release what we hold, then take over 'other'.
-TEMPLATED_M MBVH<M, Float, Index>& MBVH<M, Float, Index>::operator=( MBVH&& other ) noexcept
-{
-	if (this != &other) this->~MBVH(), new (this) MBVH( tinybvh_move( other ) );
-	return *this;
-}
-
 TEMPLATED_M void MBVH<M, Float, Index>::ReleaseOwnership()
 {
 	mbvhNode = 0;
@@ -7593,13 +7564,6 @@ TEMPLATED_M MBVH<M, Float, Index>::~MBVH()
 }
 
 // forwarders
-TEMPLATED_M void MBVH<M, Float, Index>::Build( const Vertex* v, const Index p ) { Build( Slice( v, p * 3, sizeof( Vertex ) ) ); }
-TEMPLATED_M void MBVH<M, Float, Index>::Build( const Vertex* v, const Index* i, const Index p ) { Build( Slice( v, p * 3, sizeof( Vertex ) ), i, p ); }
-TEMPLATED_M void MBVH<M, Float, Index>::Build( const Slice& v ) { Build( v, 0, 0 ); }
-TEMPLATED_M void MBVH<M, Float, Index>::BuildHQ( const Vertex* v, const Index p ) { BuildHQ( Slice( v, p * 3, sizeof( Vertex ) ) ); }
-TEMPLATED_M void MBVH<M, Float, Index>::BuildHQ( const Vertex* v, const Index* indices, const Index p ) { BuildHQ( Slice( v, p * 3, sizeof( Vertex ) ), indices, p ); }
-TEMPLATED_M void MBVH<M, Float, Index>::BuildHQ( const Slice& v ) { BuildHQ( v, 0, 0 ); }
-TEMPLATED_M void MBVH<M, Float, Index>::BuildHQ( const Slice& v, const Index* i, Index p ) { ScopedFlag hq( settings.useSpatialSplits, true ); Build( v, i, p ); }
 
 TEMPLATED_M void MBVH<M, Float, Index>::Build( const Slice& vertices, const Index* indices, Index prims )
 {
@@ -7806,12 +7770,7 @@ TEMPLATED_M void MBVH<M, Float, Index>::ConvertFrom( BVH& original, bool compact
 	if (original.bvhNode[0].isLeaf())
 	{
 		const Index spaceNeeded = exact ? 2 : spaceBound;
-		if (allocatedNodes < spaceNeeded)
-		{
-			AlignedFree( mbvhNode );
-			mbvhNode = (MBVHNode*)AlignedAlloc( spaceNeeded * sizeof( MBVHNode ) );
-			allocatedNodes = spaceNeeded;
-		}
+		this->Reserve( mbvhNode, allocatedNodes, spaceNeeded );
 		MBVHNode& root = this->mbvhNode[0], & leaf = this->mbvhNode[1];
 		memset( &root, 0, sizeof( MBVHNode ) ), memset( &leaf, 0, sizeof( MBVHNode ) );
 		root.aabbMin = leaf.aabbMin = original.bvhNode[0].aabbMin;
@@ -7985,12 +7944,7 @@ TEMPLATED_M void MBVH<M, Float, Index>::ConvertFrom( BVH& original, bool compact
 	// the exact node count: the root, and what its split into M slots produces.
 	const Index spaceNeeded = exact ? 1 + outNodes[M - 1] : spaceBound;
 	if (outNodes) AlignedFree( outNodes );
-	if (allocatedNodes < spaceNeeded)
-	{
-		AlignedFree( mbvhNode );
-		mbvhNode = (MBVHNode*)AlignedAlloc( spaceNeeded * sizeof( MBVHNode ) );
-		allocatedNodes = spaceNeeded;
-	}
+	this->Reserve( mbvhNode, allocatedNodes, spaceNeeded );
 	// pass 3: decode, breadth-first, so the children end up in consecutive entries of the node pool.
 	Index* srcNode = (Index*)AlignedAlloc( (size_t)spaceNeeded * sizeof( Index ) );
 	Index* first = (Index*)AlignedAlloc( (size_t)spaceNeeded * sizeof( Index ) );
@@ -8048,29 +8002,14 @@ TEMPLATED BVH4_CPU<Float, Index>::BVH4_CPU( BVH4_CPU&& other ) noexcept
 	other.bvh4Data = 0;
 }
 
-// move assignment: release what we hold, then take over 'other'.
-TEMPLATED BVH4_CPU<Float, Index>& BVH4_CPU<Float, Index>::operator=( BVH4_CPU&& other ) noexcept
-{
-	if (this != &other) this->~BVH4_CPU(), new (this) BVH4_CPU( tinybvh_move( other ) );
-	return *this;
-}
-
 TEMPLATED BVH4_CPU<Float, Index>::~BVH4_CPU()
 {
 	if (!ownBVH4) bvh4.ReleaseOwnership(); // clear out pointers we don't own.
 	AlignedFree( bvh4Data );
 }
 
-// forwarders
-TEMPLATED void BVH4_CPU<Float, Index>::Build( const Vertex* v, const Index* i, const Index p ) { Build( Slice( v, p * 3, sizeof( Vertex ) ), i, p ); }
-TEMPLATED void BVH4_CPU<Float, Index>::Build( const Vertex* v, const Index p ) { Build( Slice( v, p * 3, sizeof( Vertex ) ) ); }
-TEMPLATED void BVH4_CPU<Float, Index>::Build( const Slice& v ) { Build( v, 0, 0 ); }
-TEMPLATED void BVH4_CPU<Float, Index>::BuildHQ( const Vertex* v, const Index p ) { BuildHQ( Slice( v, p * 3, sizeof( Vertex ) ) ); }
-TEMPLATED void BVH4_CPU<Float, Index>::BuildHQ( const Vertex* v, const Index* i, const Index p ) { BuildHQ( Slice( v, p * 3, sizeof( Vertex ) ), i, p ); }
-TEMPLATED void BVH4_CPU<Float, Index>::BuildHQ( const Slice& v ) { BuildHQ( v, 0, 0 ); }
-TEMPLATED void BVH4_CPU<Float, Index>::BuildHQ( const Slice& v, const Index* i, Index p ) { ScopedFlag hq( settings.useSpatialSplits, true ); Build( v, i, p ); }
 
-TEMPLATED void BVH4_CPU<Float, Index>::Build( const Slice& vertices, const Index* indices, Index prims )
+TEMPLATED void BVH4_CPU<Float, Index>::Build( const Slice& vertices, const Index* indices, const Index prims )
 {
 	// a tree received through ConvertFrom is not ours to rebuild: drop the reference, start afresh.
 	if (!ownBVH4) bvh4.DropReference( context ), ownBVH4 = true;
@@ -8375,12 +8314,7 @@ TEMPLATED void BVH4_CPU<Float, Index>::ConvertFrom( MBVH<4, Float, Index>& origi
 	const uint32_t blocksNeeded = blocks[0];
 	// Child slots store the block index in 29 bits; refuse to build beyond that.
 	BVH_FATAL_ERROR_IF( blocksNeeded > 0x1fffffff, "BVH4_CPU::ConvertFrom, BVH does not fit in 29-bit block indices." );
-	if (allocatedBlocks < blocksNeeded)
-	{
-		AlignedFree( bvh4Data );
-		bvh4Data = (CacheLine*)AlignedAlloc( (size_t)blocksNeeded * 64 );
-		allocatedBlocks = (uint32_t)blocksNeeded;
-	}
+	this->Reserve( bvh4Data, allocatedBlocks, blocksNeeded );
 	CopyBasePropertiesFrom( bvh4 );
 	// sweep 3: every node's address and its children's addresses are now known, so the nodes no
 	// longer depend on each other. They are written in block order, so each task writes one
@@ -8408,29 +8342,14 @@ TEMPLATED BVH8_CPU<Float, Index>::BVH8_CPU( BVH8_CPU&& other ) noexcept
 	other.bvh8Data = 0;
 }
 
-// move assignment: release what we hold, then take over 'other'.
-TEMPLATED BVH8_CPU<Float, Index>& BVH8_CPU<Float, Index>::operator=( BVH8_CPU&& other ) noexcept
-{
-	if (this != &other) this->~BVH8_CPU(), new (this) BVH8_CPU( tinybvh_move( other ) );
-	return *this;
-}
-
 TEMPLATED BVH8_CPU<Float, Index>::~BVH8_CPU()
 {
 	if (!ownBVH8) bvh8.ReleaseOwnership(); // clear out pointers we don't own.
 	AlignedFree( bvh8Data );
 }
 
-// forwarders
-TEMPLATED void BVH8_CPU<Float, Index>::Build( const Vertex* v, const Index p ) { Build( Slice( v, p * 3, sizeof( Vertex ) ) ); }
-TEMPLATED void BVH8_CPU<Float, Index>::Build( const Slice& vertices ) { Build( vertices, 0, 0 ); }
-TEMPLATED void BVH8_CPU<Float, Index>::Build( const Vertex* v, const Index* i, const Index p ) { Build( Slice( v, p * 3, sizeof( Vertex ) ), i, p ); }
-TEMPLATED void BVH8_CPU<Float, Index>::BuildHQ( const Vertex* v, const Index p ) { BuildHQ( Slice( v, p * 3, sizeof( Vertex ) ) ); }
-TEMPLATED void BVH8_CPU<Float, Index>::BuildHQ( const Slice& vertices ) { BuildHQ( vertices, 0, 0 ); }
-TEMPLATED void BVH8_CPU<Float, Index>::BuildHQ( const Vertex* v, const Index* i, const Index p ) { BuildHQ( Slice( v, p * 3, sizeof( Vertex ) ), i, p ); }
-TEMPLATED void BVH8_CPU<Float, Index>::BuildHQ( const Slice& v, const Index* i, Index p ) { ScopedFlag hq( settings.useSpatialSplits, true ); Build( v, i, p ); }
 
-TEMPLATED void BVH8_CPU<Float, Index>::Build( const Slice& vertices, const Index* indices, Index prims )
+TEMPLATED void BVH8_CPU<Float, Index>::Build( const Slice& vertices, const Index* indices, const Index prims )
 {
 	// a tree received through ConvertFrom is not ours to rebuild: drop the reference, start afresh.
 	if (!ownBVH8) bvh8.DropReference( context ), ownBVH8 = true;
@@ -8524,12 +8443,7 @@ TEMPLATED void BVH8_CPU<Float, Index>::ConvertFrom( MBVH<8, Float, Index>& origi
 	const uint32_t nullLeafBlock = blocks[0], blocksNeeded = nullLeafBlock + LEAF_BLOCKS;
 	// Child slots store the block index in 29 bits; refuse to build beyond that.
 	BVH_FATAL_ERROR_IF( blocksNeeded > 0x1fffffff, "BVH8_CPU::ConvertFrom, BVH does not fit in 29-bit block indices." );
-	if (allocatedBlocks < blocksNeeded)
-	{
-		AlignedFree( bvh8Data );
-		bvh8Data = (CacheLine*)AlignedAlloc( (size_t)blocksNeeded * 64 );
-		allocatedBlocks = blocksNeeded;
-	}
+	this->Reserve( bvh8Data, allocatedBlocks, blocksNeeded );
 	CopyBasePropertiesFrom( bvh8 );
 	memset( bvh8Data + nullLeafBlock, 0, sizeof( BVHTriLeaf ) );
 	// sweep 3: every node's address and its children's addresses are now known, so the nodes no
@@ -8893,17 +8807,7 @@ TEMPLATED BVH_DOBB<Float, Index>::BVH_DOBB( BVH_DOBB&& other ) noexcept
 	other.dobbTris = 0;
 }
 
-// move assignment: release what we hold, then take over 'other'.
-TEMPLATED BVH_DOBB<Float, Index>& BVH_DOBB<Float, Index>::operator=( BVH_DOBB&& other ) noexcept
-{
-	if (this != &other) this->~BVH_DOBB(), new (this) BVH_DOBB( tinybvh_move( other ) );
-	return *this;
-}
-
 // forwarders
-TEMPLATED void BVH_DOBB<Float, Index>::Build( const Vertex* vertices, const Index primCount ) { Build( Slice( vertices, primCount * 3, sizeof( Vertex ) ), 0, 0 ); }
-TEMPLATED void BVH_DOBB<Float, Index>::Build( const Slice& vertices ) { Build( vertices, 0, 0 ); }
-TEMPLATED void BVH_DOBB<Float, Index>::Build( const Vertex* vertices, const Index* indices, const Index primCount ) { Build( Slice( vertices, primCount * 3, sizeof( Vertex ) ), indices, primCount ); }
 
 TEMPLATED void BVH_DOBB<Float, Index>::Build( const Slice& vertices, const Index* indices, const Index primCount )
 {
@@ -9158,12 +9062,7 @@ TEMPLATED void BVH_DOBB<Float, Index>::ConvertFrom( const MBVH8& original )
 	// the encoding addresses BVHNode::CHILD_INDEX_BITS worth of nodes
 	BVH_FATAL_ERROR_IF( nodesNeeded > BVHNode::CHILD_INDEX_MASK, "BVH_DOBB::ConvertFrom( .. ), too many nodes for the child index field." );
 	// allocate nodes
-	if (allocatedNodes < nodesNeeded)
-	{
-		AlignedFree( dobbNode );
-		dobbNode = (BVHNode*)AlignedAlloc( nodesNeeded * sizeof( BVHNode ) );
-		allocatedNodes = nodesNeeded;
-	}
+	this->Reserve( dobbNode, allocatedNodes, nodesNeeded );
 	// allocate temporary triangle index array
 	Index* triPrim = (Index*)AlignedAlloc( idxCount * sizeof( Index ) );
 	// pass 2: top-down. Interior children get consecutive output indices when their
@@ -10213,8 +10112,8 @@ TEMPLATED void BVH<Float, Index>::BuildHPLOC()
 		stack[stackPtr + 2] = newNodePtr, stack[stackPtr + 3] = tree[src].leftFirst; // left child, first
 		stackPtr += 4, newNodePtr += 2;
 	}
-	usedNodes = newNodePtr, aabbMin = bvhNode[0].aabbMin, aabbMax = bvhNode[0].aabbMax;
-	refittable = !settings.usePresplitting, hasHoles = false, orderedNodes = true, bvhOverAabbs = false, threadedBuild = false;
+	FinishBuild( newNodePtr, !settings.usePresplitting );
+	bvhOverAabbs = false, threadedBuild = false;
 	AlignedFree( tree ), AlignedFree( key ), AlignedFree( delta ), AlignedFree( cluster );
 }
 
@@ -10427,13 +10326,6 @@ TEMPLATED BVH_Motion<Float, Index>::BVH_Motion( BVH_Motion&& other ) noexcept
 	other.verts0 = other.verts1 = Slice( nullptr, 0, 0 ), other.vertIdx = 0, other.triCount = other.idxCount = 0;
 }
 
-// move assignment: release what we hold, then take over 'other'.
-TEMPLATED BVH_Motion<Float, Index>& BVH_Motion<Float, Index>::operator=( BVH_Motion&& other ) noexcept
-{
-	if (this != &other) this->~BVH_Motion(), new (this) BVH_Motion( tinybvh_move( other ) );
-	return *this;
-}
-
 TEMPLATED BVH_Motion<Float, Index>::~BVH_Motion()
 {
 	AlignedFree( bvhNode );
@@ -10616,14 +10508,8 @@ TEMPLATED void BVH_Motion<Float, Index>::BuildSubtree( Index nodeIdx, uint32_t d
 			bvhNode[n + 1].leftFirst = first + leftCount, bvhNode[n + 1].triCount = rightCount, SetBox( bvhNode[n + 1], rbox );
 			node.leftFirst = n, node.triCount = 0;
 		#ifdef ENABLE_THREADED_BUILDS
-			if (threadedBuild && depth < MT_SPAWN_DEPTH && tinybvh_max( leftCount, rightCount ) > MT_SPAWN_MIN_PRIMS)
-			{
 				// the larger subtree goes to the pool, as in BVH::Build; Build waits for all of them.
-				const SubtreeArgs a = { this, leftCount > rightCount ? n : n + 1, depth + 1 };
-				tinybvh_spawn( context, &BuildSubtreeTask, &a, sizeof( a ) );
-				nodeIdx = leftCount > rightCount ? n + 1 : n;
-				continue;
-			}
+			if (tinybvh_spawn_larger<SubtreeArgs>( this, context, &BuildSubtreeTask, threadedBuild, depth, n, leftCount, rightCount, nodeIdx )) continue;
 		#else
 			(void)depth;
 		#endif
@@ -11780,12 +11666,6 @@ BVH_Hair::BVH_Hair( BVH_Hair&& other ) noexcept
 	other.hairNode = 0, other.pieceTable = 0, other.capsule = 0, other.curveData = 0, other.pieceCount = 0;
 }
 
-BVH_Hair& BVH_Hair::operator=( BVH_Hair&& other ) noexcept
-{
-	if (this != &other) this->~BVH_Hair(), new (this) BVH_Hair( tinybvh_move( other ) );
-	return *this;
-}
-
 // Out of line on purpose: one compiled copy serves the build (explicit capsules) and compact traversal, so the
 // two storage forms stay bit-identical also under -ffast-math, where inlined copies may contract differently.
 #if defined _MSC_VER
@@ -12594,12 +12474,15 @@ static inline float DispEnter( const bvhvec3& lo, const bvhvec3& hi, const bvhve
 	return tmin <= tfar && tmin < tmax ? tmin : 1e30f;
 }
 
-// A node's height range: its bytes (qlo, qhi) relative to its parent's range [plo, phi], clamped to the face's [flo, fhi].
-static inline void DispRange( const uint8_t* q, const float plo, const float phi, const float flo, const float fhi, float& lo, float& hi )
+// A node's range interval (Pl | Ph << 16) from its bytes (qlo, qhi) and its parent's interval P (GetGPURanges), and a grid
+// position's height (s = (hhi - hlo) * (1.0f / 65535.0f))
+static inline uint32_t DispChild( const uint8_t* q, const uint32_t P )
 {
-	const float step = (phi - plo) * (1.0f / 255.0f);
-	lo = tinybvh_max( plo + (float)q[0] * step, flo ), hi = tinybvh_min( plo + (float)q[1] * step, fhi );
+	const uint32_t lo = P & 0xffff, w = (P >> 16) - lo;
+	return (lo + (((uint32_t)q[0] * w) >> 8)) | (lo + ((((uint32_t)q[1] + 1) * w + 255) >> 8)) << 16;
 }
+static inline float DispH( const uint32_t P, const float hlo, const float hhi, const float s ) { return P == 65535 ? hhi : hlo + (float)P * s; }
+static constexpr uint32_t DISP_ROOT_P = 0xffff0000u; // the root's interval, [0, 65535]
 
 // The walk: base nodes nearest first, a face entered by its root box, then per face node visit the
 // 16 grandchildren's boxes at once (the box function above, over the grandchildren's 2-byte ranges, relative to their
@@ -12610,7 +12493,7 @@ template <bool ANY> bool BVH_Displaced::Walk( Ray& ray, uint32_t& face, uint32_t
 	WalkEntry stack[WALK_STACK];
 	uint32_t sp = 0;
 	bool hit = false;
-	stack[sp++] = { 0, ~0u, 0, 0, 0, 0 };
+	stack[sp++] = { 0, ~0u, 0, 0, 0 };
 	const uint32_t L = gridLevel, n = gridN;
 	const uint64_t heap1 = ((1ull << (2 * L + 2)) - 1) / 3 - 1; // range entries per face
 	const bvhvec3 O = ray.O, rD = ray.rD;
@@ -12668,12 +12551,12 @@ template <bool ANY> bool BVH_Displaced::Walk( Ray& ray, uint32_t& face, uint32_t
 			{
 				const uint32_t c = nd.child[k];
 				if (!((mask >> k) & 1) || !c) continue;
-				if (!(c & LEAF_BIT)) { hits[nh++] = { c, ~0u, 0, tn[k], 0, 0 }; continue; }
+				if (!(c & LEAF_BIT)) { hits[nh++] = { c, ~0u, 0, tn[k], 0 }; continue; }
 				for (uint32_t x = c & (MAX_FACES - 1), end = x + ((c >> 27) & 15) + 1; x < end; x++)
 				{
 					const GPUFace& r = gpuFace[gpuFaceList[x]];
 					const float t = DispEnter( r.bmin, r.bmax, O, rD, ray.hit.t );
-					if (t < 1e30f) hits[nh++] = { gpuFaceList[x], 0, 0, t, r.hlo, r.hhi }; // the root: the face's range
+					if (t < 1e30f) hits[nh++] = { gpuFaceList[x], 0, 0, t, DISP_ROOT_P };
 				}
 			}
 			push( hits, nh );
@@ -12688,7 +12571,7 @@ template <bool ANY> bool BVH_Displaced::Walk( Ray& ray, uint32_t& face, uint32_t
 		}
 		// the children's ranges, then the grandchildren's (nodes 16 m + 5 + g: range entries 16 m + 4 + g)
 		const GPUFace& rec = gpuFace[f];
-		const float eps = rec.eps, flo = rec.hlo, fhi = rec.hhi;
+		const float eps = rec.eps, flo = rec.hlo, fhi = rec.hhi, hs = (fhi - flo) * (1.0f / 65535.0f);
 		if (f != lf) // the ray in the face's frame: R (O - origin), R D
 		{
 			const bvhvec3 d = O - rec.origin, D = ray.D;
@@ -12699,12 +12582,31 @@ template <bool ANY> bool BVH_Displaced::Walk( Ray& ray, uint32_t& face, uint32_t
 		// in the frame: P = i PEi + j PEj (the origin is the first corner), D = (DA + i DEi) + j DEj
 		const float PEi[3] = { rec.PEi.x, rec.PEi.y, rec.PEi.z }, PEj[3] = { rec.PEj.x, rec.PEj.y, rec.PEj.z };
 		const float DA[3] = { rec.DA.x, rec.DA.y, rec.DA.z }, DEi[3] = { rec.DEi.x, rec.DEi.y, rec.DEi.z }, DEj[3] = { rec.DEj.x, rec.DEj.y, rec.DEj.z };
-		const float plo = m ? e.plo : flo, phi = m ? e.phi : fhi;
 		const uint8_t* q = gpuRange + ((size_t)f * heap1 + 4 * (uint64_t)m) * 2, *gq = gpuRange + ((size_t)f * heap1 + 16 * (uint64_t)m + 4) * 2;
-		float cl[4], ch[4];
+		uint32_t cP[4];
+		ALIGNED( 16 ) uint32_t gP[16];
 		ALIGNED( 32 ) float gl[16], gh[16], tt[16];
-		for (uint32_t k = 0; k < 4; k++) DispRange( q + 2 * k, plo, phi, flo, fhi, cl[k], ch[k] );
-		for (uint32_t g = 0; g < 16; g++) DispRange( gq + 2 * g, cl[g >> 2], ch[g >> 2], flo, fhi, gl[g], gh[g] );
+		for (uint32_t k = 0; k < 4; k++) cP[k] = DispChild( q + 2 * k, e.P );
+	#ifdef BVH_USESSE
+		{
+			const __m128i one4 = _mm_set1_epi32( 1 ), c255 = _mm_set1_epi32( 255 ), top4 = _mm_set1_epi32( 65535 );
+			const __m128i qlo = _mm_setr_epi8( 0, -1, -1, -1, 2, -1, -1, -1, 4, -1, -1, -1, 6, -1, -1, -1 ), qhi = _mm_setr_epi8( 1, -1, -1, -1, 3, -1, -1, -1, 5, -1, -1, -1, 7, -1, -1, -1 );
+			const __m128 hs4 = _mm_set1_ps( hs ), flo4 = _mm_set1_ps( flo ), fhi4 = _mm_set1_ps( fhi );
+			for (uint32_t k = 0; k < 4; k++) // the grandchildren 4k .. 4k + 3, below child k (DispChild and DispH, 4 at once)
+			{
+				const __m128i raw = _mm_loadl_epi64( (const __m128i*)(gq + 8 * k) );
+				const __m128i lo = _mm_set1_epi32( (int)(cP[k] & 0xffff) ), w = _mm_set1_epi32( (int)((cP[k] >> 16) - (cP[k] & 0xffff)) );
+				const __m128i Cl = _mm_add_epi32( lo, _mm_srli_epi32( _mm_mullo_epi32( _mm_shuffle_epi8( raw, qlo ), w ), 8 ) );
+				const __m128i Ch = _mm_add_epi32( lo, _mm_srli_epi32( _mm_add_epi32( _mm_mullo_epi32( _mm_add_epi32( _mm_shuffle_epi8( raw, qhi ), one4 ), w ), c255 ), 8 ) );
+				_mm_storeu_si128( (__m128i*)(gP + 4 * k), _mm_or_si128( Cl, _mm_slli_epi32( Ch, 16 ) ) );
+				_mm_store_ps( gl + 4 * k, _mm_blendv_ps( _mm_add_ps( flo4, _mm_mul_ps( _mm_cvtepi32_ps( Cl ), hs4 ) ), fhi4, _mm_castsi128_ps( _mm_cmpeq_epi32( Cl, top4 ) ) ) );
+				_mm_store_ps( gh + 4 * k, _mm_blendv_ps( _mm_add_ps( flo4, _mm_mul_ps( _mm_cvtepi32_ps( Ch ), hs4 ) ), fhi4, _mm_castsi128_ps( _mm_cmpeq_epi32( Ch, top4 ) ) ) );
+			}
+		}
+	#else
+		for (uint32_t g = 0; g < 16; g++)
+			gP[g] = DispChild( gq + 2 * g, cP[g >> 2] ), gl[g] = DispH( gP[g] & 0xffff, flo, fhi, hs ), gh[g] = DispH( gP[g] >> 16, flo, fhi, hs );
+	#endif
 		// the 16 boxes: per grandchild the min and max of P + hl D and P + hh D over its three corners, then +- eps
 		const float fi0 = (float)i0, fj0 = (float)j0, qs = (float)(S >> 2);
 		uint32_t mask = 0;
@@ -12768,7 +12670,7 @@ template <bool ANY> bool BVH_Displaced::Walk( Ray& ray, uint32_t& face, uint32_t
 		for (uint32_t g = 16; g-- > 0; ) if ((mask >> g) & 1)
 		{
 			const uint32_t gs = lv2 | ((j0 + dispB4T[down][g][1] * qn) << 14) | ((i0 + dispB4T[down][g][0] * qn) << 1) | dispB4T[down][g][2];
-			hits[nh++] = { f, 16 * m + 5 + g, gs, tt[g], gl[g], gh[g] };
+			hits[nh++] = { f, 16 * m + 5 + g, gs, tt[g], gP[g] };
 		}
 		push( hits, nh );
 	}
@@ -12946,14 +12848,14 @@ uint64_t BVH_Displaced::Bytes() const
 static inline float DispMin( const float a, const float b ) { return b < a ? b : a; }
 static inline float DispMax( const float a, const float b ) { return a < b ? b : a; }
 static inline uint32_t DispMax( const uint32_t a, const uint32_t b ) { return a < b ? b : a; }
-static inline int DispClampI( const int x, const int a, const int b ) { return x < a ? a : (b < x ? b : x); }
+static inline uint32_t DispMinU( const uint32_t a, const uint32_t b ) { return b < a ? b : a; }
 static inline bool DispSubHolds( const uint32_t s, const uint32_t S, const uint32_t i, const uint32_t j )
 {
 	const uint32_t i0 = (s >> 1) & 0x1fff, j0 = (s >> 14) & 0x1fff;
 	return (s & 1) ? (i0 + S - i) + (j0 + S - j) <= S : (i - i0) + (j - j0) <= S; // (i, j) in the node's square
 }
 
-void BVH_Displaced::BuildTreeFace( const uint32_t f, float* hUp, float* dUp )
+void BVH_Displaced::BuildTreeFace( const uint32_t f, float* hUp, uint32_t* dUp )
 {
 	const uint32_t L = gridLevel, n = gridN, B = L < 3 ? L : 3, lb = L - B, S8 = 1u << B;
 	const uint64_t up = ((1ull << (2 * lb + 2)) - 1) / 3, firstBlock = ((1ull << (2 * lb)) - 1) / 3, heap1 = GPUSubCount() - 1;
@@ -13043,33 +12945,36 @@ void BVH_Displaced::BuildTreeFace( const uint32_t f, float* hUp, float* dUp )
 	g.PEi = lEi, g.eps = eps, g.PEj = lEj, g.hlo = hmin, g.DA = lDA, g.hhi = hmax, g.DEi = lDi, g.DEj = lDj;
 	g.bmin = bvhvec3( rl[0] - pad, rl[1] - pad, rl[2] - pad ), g.bmax = bvhvec3( rh[0] + pad, rh[1] + pad, rh[2] + pad );
 	g.origin = P0, g.R0 = R0, g.R1 = R1, g.R2 = R2;
-	// ranges, top down: the largest qlo and the smallest qhi whose decoded range (these float operations) holds the
-	// node's heights, relative to the parent's decoded and clamped range
+	// ranges, top down: a node's grid interval [El, Eh] (the largest position whose height is at most its lowest
+	// micro-vertex height, the smallest whose height is at least its highest; within the parent's interval), then the
+	// largest qlo and the smallest qhi whose decoded interval (DispChild) holds it
 	uint8_t* q = gpuRange + (size_t)f * heap1 * 2;
-	auto encode = [&]( const uint64_t m, const float plo, const float phi, const float tl, const float th, float& dl, float& dh )
+	const float hs = (hmax - hmin) * (1.0f / 65535.0f);
+	auto encode = [&]( const uint64_t m, const uint32_t P, const float tl, const float th ) -> uint32_t
 	{
-		const float step = (phi - plo) * (1.0f / 255.0f);
-		int ql = 0, qh = 0;
-		if (step > 0)
+		const uint32_t lo = P & 0xffff, hi = P >> 16, w = hi - lo;
+		uint32_t El = lo, Eh = lo;
+		if (hs > 0)
 		{
-			ql = DispClampI( (int)floorf( (tl - plo) / step ), 0, 255 ), qh = DispClampI( (int)ceilf( (th - plo) / step ), 0, 255 );
-			while (ql > 0 && plo + (float)ql * step > tl) ql--;
-			while (ql < 255 && plo + (float)(ql + 1) * step <= tl) ql++;
-			while (qh < 255 && plo + (float)qh * step < th) qh++;
-			while (qh > 0 && plo + (float)(qh - 1) * step >= th) qh--;
+			const float el = (tl - hmin) / hs, eh = (th - hmin) / hs;
+			El = el <= (float)lo ? lo : (el >= (float)hi ? hi : (uint32_t)el);
+			while (El > lo && DispH( El, hmin, hmax, hs ) > tl) El--;
+			while (El < hi && DispH( El + 1, hmin, hmax, hs ) <= tl) El++;
+			Eh = eh <= (float)El ? El : (eh >= (float)hi ? hi : (uint32_t)ceilf( eh ));
+			while (Eh < hi && DispH( Eh, hmin, hmax, hs ) < th) Eh++;
+			while (Eh > El && DispH( Eh - 1, hmin, hmax, hs ) >= th) Eh--;
 		}
-		dl = DispMax( plo + (float)ql * step, hmin ), dh = DispMin( plo + (float)qh * step, hmax );
+		const uint32_t d = El - lo, e = Eh - lo;
+		uint32_t ql = 0, qh = 0;
+		if (w) ql = DispMinU( 255, (256 * (d + 1) - 1) / w ), qh = 256 * e > 255 ? DispMinU( 255, (256 * e - 255 + w - 1) / w - 1 ) : 0;
 		q[(m - 1) * 2] = (uint8_t)ql, q[(m - 1) * 2 + 1] = (uint8_t)qh;
+		return DispChild( q + (m - 1) * 2, P );
 	};
-	dUp[0] = hmin, dUp[1] = hmax;
-	for (uint64_t m = 1; m < up; m++)
-	{
-		const uint64_t p = (m - 1) / 4;
-		encode( m, dUp[p * 2], dUp[p * 2 + 1], hUp[m * 2], hUp[m * 2 + 1], dUp[m * 2], dUp[m * 2 + 1] );
-	}
+	dUp[0] = DISP_ROOT_P;
+	for (uint64_t m = 1; m < up; m++) dUp[m] = encode( m, dUp[(m - 1) / 4], hUp[m * 2], hUp[m * 2 + 1] );
 	// the bottom levels, per block: its micro-vertex heights, then its subtree depth first
 	float hb[9 * 9];
-	struct Item { uint64_t m; float lo, hi; };
+	struct Item { uint64_t m; uint32_t P; };
 	Item stack[3 * 3 + 1];
 	for (uint64_t b = firstBlock; b < up; b++)
 	{
@@ -13077,7 +12982,7 @@ void BVH_Displaced::BuildTreeFace( const uint32_t f, float* hUp, float* dUp )
 		for (uint32_t i = bi; i <= bi + S8; i++) for (uint32_t j = bj; j <= bj + S8; j++)
 			if (i + j <= n && DispSubHolds( s, S8, i, j )) MicroVertex( f, i, j, &hb[(i - bi) * 9 + (j - bj)] );
 		int sp = 0;
-		stack[sp++] = { b, dUp[b * 2], dUp[b * 2 + 1] };
+		stack[sp++] = { b, dUp[b] };
 		while (sp)
 		{
 			const Item it = stack[--sp];
@@ -13088,9 +12993,8 @@ void BVH_Displaced::BuildTreeFace( const uint32_t f, float* hUp, float* dUp )
 				float lo = 1e30f, hi = -1e30f;
 				for (uint32_t i = ci; i <= ci + h; i++) for (uint32_t j = cj; j <= cj + h; j++)
 					if (i + j <= n && DispSubHolds( cs, h, i, j )) lo = DispMin( lo, hb[(i - bi) * 9 + (j - bj)] ), hi = DispMax( hi, hb[(i - bi) * 9 + (j - bj)] );
-				float dl, dh;
-				encode( c, it.lo, it.hi, lo, hi, dl, dh );
-				if (h > 1) stack[sp++] = { c, dl, dh };
+				const uint32_t cP = encode( c, it.P, lo, hi );
+				if (h > 1) stack[sp++] = { c, cP };
 			}
 		}
 	}
@@ -13123,7 +13027,8 @@ void BVH_Displaced::BuildTree()
 	const uint32_t slices = TaskCount( PoolAvailable(), triCount, perTask, MT_PREP_MAX_TASKS );
 	ParallelFor( PoolAvailable(), slices, [&]( uint32_t sl )
 	{
-		float* hUp = (float*)AlignedAlloc( (size_t)up * 2 * sizeof( float ) ), *dUp = (float*)AlignedAlloc( (size_t)up * 2 * sizeof( float ) );
+		float* hUp = (float*)AlignedAlloc( (size_t)up * 2 * sizeof( float ) );
+		uint32_t* dUp = (uint32_t*)AlignedAlloc( (size_t)up * sizeof( uint32_t ) );
 		for (uint32_t f = SliceStart( triCount, sl, slices ); f < SliceStart( triCount, sl + 1, slices ); f++) BuildTreeFace( f, hUp, dUp );
 		AlignedFree( hUp ), AlignedFree( dUp );
 	} );
