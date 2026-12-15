@@ -146,13 +146,8 @@ static void RenderLines( uint32_t* buf, const bvhvec3 toLight, const float c, co
 		// Light: the normal of the micro-triangle that was hit, and a shadow ray from the hit towards the light.
 		const bvhvec3 N = bvh.GetNormal( ray ), hit = ray.O + ray.hit.t * ray.D;
 		// The displaced surface follows the flat base triangles, which shows them on a coarse mesh. For smooth light,
-		// tilt the normal by the difference between the interpolated vertex normal and the base triangle's normal.
-		const uint32_t* tri = &indices[ray.hit.prim * 3];
-		const bvhvec3 A = tinybvh_xyz( positions[tri[0]] ), B = tinybvh_xyz( positions[tri[1]] );
-		const bvhvec3 C = tinybvh_xyz( positions[tri[2]] );
-		const bvhvec3 smooth = tinybvh_normalize( (1 - ray.hit.u - ray.hit.v) * normals[tri[0]]
-			+ ray.hit.u * normals[tri[1]] + ray.hit.v * normals[tri[2]] );
-		const bvhvec3 Ns = tinybvh_normalize( N + smooth - tinybvh_normalize( tinybvh_cross( B - A, C - A ) ) );
+		// GetShadingNormal tilts that normal by the interpolated vertex normal minus the base triangle's normal.
+		const bvhvec3 Ns = bvh.GetShadingNormal( ray );
 		float light = tinybvh_max( 0.0f, tinybvh_dot( Ns, toLight ) ), highlight = 0;
 		if (light > 0 && bvh.IsOccluded( Ray( hit + 0.0001f * N, toLight ) )) light = 0;
 		// Blinn-Phong highlights: bright where the normal is close to halfway between the light and the eye.

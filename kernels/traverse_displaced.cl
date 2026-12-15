@@ -3,10 +3,11 @@
 // traversal (the zero tree). Nothing is stored per tree node except a 2-byte height range. A tree leaf is one micro-triangle, tested with the class's vertices and triangle test, so the hits are
 // the CPU's (BVH_Displaced::Intersect / IsOccluded), up to ties at shared edges.
 //
-// Build options: BVH_Displaced::GPUOptions() (-DDISP_TREE_L, -DDISP_TREE_STACK, -DDISP_BAKED), and
+// Build options: BVH_Displaced::GPUOptions() (-DDISP_TREE_L, -DDISP_TREE_STACK, -DDISP_FACES, -DDISP_BAKED), and
 // for the CPU's floats -cl-fp32-correctly-rounded-divide-sqrt, without -cl-fast-relaxed-math.
 // - DISP_TREE_L: Level(), the levels of the per-face trees.
 // - DISP_TREE_STACK: the stack entries a ray may need (GPUStackSize()).
+// - DISP_FACES: the base triangle count; it sizes the packed stack reference (DISP_PACK_REF below).
 // - DISP_BAKED=<MapFloats()>u: the micro-vertex heights are read from the baked table after the map (GetMicroHeights());
 //   without it they are filtered from the map.
 //
@@ -50,13 +51,67 @@
 #define DISP_N ((uint)1 << DISP_TREE_L) // micro-triangles per base triangle edge
 #define DISP_TREE_R ((((uint)1 << (2 * DISP_TREE_L)) - 1) / 3) // internal nodes per face
 #define DISP_TREE_HEAP ((((uint)1 << (2 * DISP_TREE_L + 2)) - 1) / 3) // all nodes per face (GPUSubCount())
-// a stack entry: kind in bits 62..63; a base node or a base leaf (Node's child reference) in bits 0..31; or a face in
-// bits 32..61 and a heap index in bits 0..31
+// The stack entry switches (tom-041, timed on the R9700 in board/articles/tom-041.md; same hits either way):
+// - DISP_STACK12 (default 0): 12-byte stack entries, a packed uint reference (below; it needs -DDISP_FACES=<base
+//   triangles>, and a mesh that does not fit keeps the ulong), the entry distance and the range interval as one uint.
+//   Filled primary rays (scanline): head L7 1.045x, grid 1.03x, glove 0.98x; grid zoom 1 1.16-1.21x; sphere zoom 1 0.85-0.94x.
+// - DISP_LOCAL_TOP=<entries> (default 0, off): the bottom entries of each lane's stack in local memory, the rest in
+//   private (scratch on AMD); the kernels then need work-groups of DISP_LOCAL_LANES (default 64). 16 entries: 0.42-0.91x
+//   except glove zoom 1 tiles (1.10x); with DISP_STACK12 0.61-1.35x.
+// - DISP_PACK_REF (default 1): the packed uint reference with the interval as two floats, a 16-byte entry; a mesh
+//   that does not fit, or a build without DISP_FACES, keeps the ulong (20 bytes). Faster in all 40 timed cells: filled
+//   primary rays (scanline) head L7 1.075x, grid 1.071x, glove 1.067x, sphere-1k 1.03-1.09x in every cell.
+// - DISP_PACK_RANGE (default DISP_STACK12): the packed interval alone. It costs more than its 4 bytes save (16 bytes
+//   with the ulong: 0.86-1.07x); it is what makes DISP_STACK12 lose on the sphere.
+#ifndef DISP_STACK12
+#define DISP_STACK12 0
+#endif
+#ifndef DISP_PACK_REF
+#define DISP_PACK_REF 1
+#endif
+#ifndef DISP_PACK_RANGE
+#define DISP_PACK_RANGE DISP_STACK12
+#endif
+#ifndef DISP_LOCAL_TOP
+#define DISP_LOCAL_TOP 0
+#endif
+#ifndef DISP_LOCAL_LANES
+#define DISP_LOCAL_LANES 64
+#endif
+// A reference (cur, the stack): a kind; a base node or a base leaf (Node's child reference); or a face and a heap index.
 #define DISP_K_BASE 0u
 #define DISP_K_LEAF 1u
 #define DISP_K_NODE 2u
 #define DISP_K_MICRO 3u
+#if DISP_PACK_REF && defined DISP_FACES && DISP_FACES <= (1 << (29 - 2 * DISP_TREE_L)) && DISP_FACES <= (1 << 26)
+// uint: kind in bits 30..31; a base node's index, or a base leaf's first face in bits 0..25 and count - 1 in bits
+// 26..29; or a face in bits DISP_HB..29 and a heap index (below 2^DISP_HB) in bits 0..DISP_HB - 1. DISP_LO is bits
+// 0..29; a face kind's heap index is DISP_HEAP( DISP_LO( r ) ), masked only where the kind is known.
+#define DISP_REF32 1
+typedef uint disp_ref;
+#define DISP_HB (2 * DISP_TREE_L + 1)
+#define DISP_REF( kind, hi, lo ) (((uint)(kind) << 30) | ((uint)(hi) << DISP_HB) | (uint)(lo))
+#define DISP_KIND( r ) ((uint)(r) >> 30)
+#define DISP_HI( r ) (((uint)(r) & 0x3fffffffu) >> DISP_HB)
+#define DISP_LO( r ) ((uint)(r) & 0x3fffffffu)
+#define DISP_HEAP( lo ) ((lo) & ((1u << DISP_HB) - 1))
+#define DISP_BASE_REF( c ) (((c) & DISP_LEAF) ? (DISP_K_LEAF << 30) | ((c) & 0x3ffffffu) | (((c) >> 1) & 0x3c000000u) : (c))
+#define DISP_LEAF_FIRST( lo ) ((lo) & 0x3ffffffu)
+#define DISP_LEAF_COUNT( lo ) ((((lo) >> 26) & 15) + 1)
+#else
+// ulong: kind in bits 62..63; a base node or a base leaf (Node's child reference) in bits 0..31; or a face in bits
+// 32..61 and a heap index in bits 0..31
+#define DISP_REF32 0
+typedef ulong disp_ref;
 #define DISP_REF( kind, hi, lo ) (((ulong)(kind) << 62) | ((ulong)(hi) << 32) | (ulong)(lo))
+#define DISP_KIND( r ) ((uint)((r) >> 62))
+#define DISP_HI( r ) ((uint)((r) >> 32) & 0x3fffffffu)
+#define DISP_LO( r ) ((uint)(r))
+#define DISP_HEAP( lo ) (lo)
+#define DISP_BASE_REF( c ) DISP_REF( ((c) & DISP_LEAF) ? DISP_K_LEAF : DISP_K_BASE, 0, (c) )
+#define DISP_LEAF_FIRST( lo ) ((lo) & 0x7ffffffu)
+#define DISP_LEAF_COUNT( lo ) ((((lo) >> 27) & 15) + 1)
+#endif
 
 typedef struct
 {
@@ -300,11 +355,9 @@ void disp_face_ray( const DispMesh* m, const uint f, const float3 O, const float
 	*lO = (float3)( disp_dot( R0, d ), disp_dot( R1, d ), disp_dot( R2, d ) );
 	*lrD = (float3)( disp_rcp( disp_dot( R0, D ) ), disp_rcp( disp_dot( R1, D ) ), disp_rcp( disp_dot( R2, D ) ) );
 }
-// A base node's child reference (Node.child) as a stack entry: a base leaf or a base node
-#define DISP_BASE_REF( c ) DISP_REF( ((c) & DISP_LEAF) ? DISP_K_LEAF : DISP_K_BASE, 0, (c) )
 // Sorting networks for four children, nearest first: refs and distances, and for face nodes the range intervals too
-#define DISP_SWAP_TR( a, b ) if (t##b < t##a) { const float t_ = t##a; t##a = t##b, t##b = t_; const ulong r_ = r##a; r##a = r##b, r##b = r_; }
-#define DISP_SWAP_TRG( a, b ) if (t##b < t##a) { const float t_ = t##a; t##a = t##b, t##b = t_; const ulong r_ = r##a; r##a = r##b, r##b = r_; const float2 g_ = g##a; g##a = g##b, g##b = g_; }
+#define DISP_SWAP_TR( a, b ) if (t##b < t##a) { const float t_ = t##a; t##a = t##b, t##b = t_; const disp_ref r_ = r##a; r##a = r##b, r##b = r_; }
+#define DISP_SWAP_TRG( a, b ) if (t##b < t##a) { const float t_ = t##a; t##a = t##b, t##b = t_; const disp_ref r_ = r##a; r##a = r##b, r##b = r_; const disp_hst g_ = g##a; g##a = g##b, g##b = g_; }
 #define DISP_SORT4( S ) S( 0, 1 ) S( 2, 3 ) S( 0, 2 ) S( 1, 3 ) S( 1, 2 )
 
 // The base-node step: a stored node in, its four children out as stack refs (r0..r3) with their entry distances
@@ -326,20 +379,60 @@ void disp_face_ray( const DispMesh* m, const uint f, const float3 O, const float
 	DISP_SORT4( DISP_SWAP_TR ) }
 #endif
 
-// The stack: per entry a reference, its entry distance and, for a face node, its range interval [Pl, Ph] as two exact
-// floats (decoded by its parent; 0 for base entries).
-// A vendor path may define all four macros before including this file.
+// The stack: per entry a reference, its entry distance and, for a face node, its range interval [Pl, Ph] (decoded by
+// its parent; 0 for base entries) as a disp_hst: two exact floats, or with DISP_PACK_RANGE one uint Pl | Ph << 16, kept
+// so in the sort and in curH and decoded once per face node.
+// A vendor path may define all four macros before including this file (g is a disp_hst).
+#if DISP_PACK_RANGE
+typedef uint disp_hst;
+#define DISP_H0 0u
+#define DISP_HROOT 0xffff0000u
+#define DISP_HMAKE( pl, ph ) ((uint)(pl) | ((uint)(ph) << 16))
+#define DISP_HUNPACK( u ) ((float2)( (float)((u) & 0xffffu), (float)((u) >> 16) ))
+#define DISP_HFROM4( cl, ch, g0, g1, g2, g3 ) { const uint4 q_ = convert_uint4( cl ) | (convert_uint4( ch ) << 16); g0 = q_.x, g1 = q_.y, g2 = q_.z, g3 = q_.w; }
+#else
+typedef float2 disp_hst;
+#define DISP_H0 ((float2)( 0 ))
+#define DISP_HROOT ((float2)( 0, 65535 ))
+#define DISP_HMAKE( pl, ph ) ((float2)( (float)(pl), (float)(ph) ))
+#define DISP_HUNPACK( u ) (u)
+#define DISP_HFROM4( cl, ch, g0, g1, g2, g3 ) { g0 = (float2)( cl.x, ch.x ), g1 = (float2)( cl.y, ch.y ), g2 = (float2)( cl.z, ch.z ), g3 = (float2)( cl.w, ch.w ); }
+#endif
+#if DISP_LOCAL_TOP
+// entry k of a lane at lR[k * DISP_LOCAL_LANES] (lR already offset by the lane), k < DISP_LOCAL_TOP; then private
+#define DISP_TRACE_PARAM , local disp_ref* lR, local float* lT, local disp_hst* lH
+#define DISP_TRACE_ARG , lR, lT, lH
+#define DISP_LOCAL_DECL local disp_ref lRm[DISP_LOCAL_TOP * DISP_LOCAL_LANES]; local float lTm[DISP_LOCAL_TOP * DISP_LOCAL_LANES]; \
+	local disp_hst lHm[DISP_LOCAL_TOP * DISP_LOCAL_LANES]; const uint lane_ = get_local_id( 0 ); \
+	local disp_ref* lR = lRm + lane_; local float* lT = lTm + lane_; local disp_hst* lH = lHm + lane_;
+#define DISP_KERNEL_ATTR __attribute__(( reqd_work_group_size( DISP_LOCAL_LANES, 1, 1 ) ))
+#define DISP_PRIVATE_N (DISP_TREE_STACK > DISP_LOCAL_TOP ? DISP_TREE_STACK - DISP_LOCAL_TOP : 1)
+#else
+#define DISP_TRACE_PARAM
+#define DISP_TRACE_ARG
+#define DISP_LOCAL_DECL
+#define DISP_KERNEL_ATTR
+#endif
 #ifndef DISP_PUSH
-#define DISP_STACK_DECL ulong stackR[DISP_TREE_STACK]; float stackT[DISP_TREE_STACK]; float2 stackH[DISP_TREE_STACK]; uint sp = 0;
+#if DISP_LOCAL_TOP
+#define DISP_STACK_DECL disp_ref stackR[DISP_PRIVATE_N]; float stackT[DISP_PRIVATE_N]; disp_hst stackH[DISP_PRIVATE_N]; uint sp = 0;
+#define DISP_STACK_EMPTY (sp == 0)
+#define DISP_PUSH( r, t, g ) { if (sp < DISP_LOCAL_TOP) lR[sp * DISP_LOCAL_LANES] = (r), lT[sp * DISP_LOCAL_LANES] = (t), lH[sp * DISP_LOCAL_LANES] = (g), sp++; \
+	else if (sp < DISP_TREE_STACK) stackR[sp - DISP_LOCAL_TOP] = (r), stackT[sp - DISP_LOCAL_TOP] = (t), stackH[sp - DISP_LOCAL_TOP] = (g), sp++; }
+#define DISP_POP( r, t, g ) { sp--; if (sp < DISP_LOCAL_TOP) r = lR[sp * DISP_LOCAL_LANES], t = lT[sp * DISP_LOCAL_LANES], g = lH[sp * DISP_LOCAL_LANES]; \
+	else r = stackR[sp - DISP_LOCAL_TOP], t = stackT[sp - DISP_LOCAL_TOP], g = stackH[sp - DISP_LOCAL_TOP]; }
+#else
+#define DISP_STACK_DECL disp_ref stackR[DISP_TREE_STACK]; float stackT[DISP_TREE_STACK]; disp_hst stackH[DISP_TREE_STACK]; uint sp = 0;
 #define DISP_STACK_EMPTY (sp == 0)
 #define DISP_PUSH( r, t, g ) { if (sp < DISP_TREE_STACK) stackR[sp] = (r), stackT[sp] = (t), stackH[sp] = (g), sp++; }
 #define DISP_POP( r, t, g ) { sp--; r = stackR[sp], t = stackT[sp], g = stackH[sp]; }
+#endif
 #endif
 
 // A base leaf's faces as face roots on the stack (lo: the leaf's child reference, t: its entry distance). One face:
 // the leaf's box is its root box; several: those whose root boxes the ray enters before the nearest hit so far.
 #define DISP_LEAF_FACES( lo, t ) { \
-	const uint first_ = (lo) & 0x7ffffffu, cnt_ = (((lo) >> 27) & 15) + 1; \
+	const uint first_ = DISP_LEAF_FIRST( lo ), cnt_ = DISP_LEAF_COUNT( lo ); \
 	for (uint p_ = first_; p_ < first_ + cnt_; p_++) \
 	{ \
 		const uint f_ = m->faceList[p_]; \
@@ -351,7 +444,7 @@ void disp_face_ray( const DispMesh* m, const uint f, const float3 O, const float
 			tf_ = disp_box( (float4)( b4_.z, b4_.w, b5_.x, 0 ), (float4)( b5_.yzw, 0 ), O, rD, h.x ); \
 			if (tf_ >= DISP_BIG) continue; \
 		} \
-		DISP_PUSH( DISP_REF( DISP_K_NODE, f_, 0 ), tf_, (float2)( 0, 65535 ) ) /* level >= 1: the root is a node, interval [0, 65535] */ \
+		DISP_PUSH( DISP_REF( DISP_K_NODE, f_, 0 ), tf_, DISP_HROOT ) /* level >= 1: the root is a node, interval [0, 65535] */ \
 	} }
 
 // Switches (tom-039, timed on the R9700 in board/articles/tom-039.md):
@@ -386,16 +479,16 @@ uint disp_ballot( const uint m, const bool p ) { uint b; asm volatile ( "{ .reg 
 // Nearest hit (anyHit false) or any hit closer than tmax. Returns (t, u, v, base triangle). Children whose boxes the
 // ray enters before the nearest hit so far go on the stack farthest first; the nearest is visited next. A base leaf
 // puts its faces' roots on the stack; a face's tree node computes its children's boxes; a micro-triangle is tested.
-float4 disp_trace( const DispMesh* m, const float3 O, const float3 D, const float tmax, const bool anyHit )
+float4 disp_trace( const DispMesh* m, const float3 O, const float3 D, const float tmax, const bool anyHit DISP_TRACE_PARAM )
 {
 	float4 h = (float4)( tmax, 0, 0, 0 ); // the nearest micro hit so far: (t, micro u, micro v, micro id)
 	uint hf = ~0u; // and its face
 	const float3 rD = (float3)( disp_rcp( D.x ), disp_rcp( D.y ), disp_rcp( D.z ) );
 	DISP_STACK_DECL
-	float2 curH = (float2)( 0 ); // the current tree node's range interval
+	disp_hst curH = DISP_H0; // the current tree node's range interval
 	uint lf = ~0u; // the face whose frame lO, lrD hold
 	float3 lO = (float3)( 0 ), lrD = (float3)( 0 );
-	ulong cur = DISP_REF( DISP_K_BASE, 0, 0 ); // the root of the base tree
+	disp_ref cur = DISP_REF( DISP_K_BASE, 0, 0 ); // the root of the base tree
 	float curT = 0;
 	bool haveCur = true; // cur is a step to take
 #if DISP_POSTPONE
@@ -405,24 +498,24 @@ float4 disp_trace( const DispMesh* m, const float3 O, const float3 D, const floa
 	{
 #if DISP_POSTPONE
 		// micro-triangles go to the pending list while there is room and they belong to its face
-		while (haveCur && (uint)(cur >> 62) == DISP_K_MICRO && pendN < 4 && (pendN == 0 || pendF == ((uint)(cur >> 32) & 0x3fffffffu)))
+		while (haveCur && DISP_KIND( cur ) == DISP_K_MICRO && pendN < 4 && (pendN == 0 || pendF == DISP_HI( cur )))
 		{
-			const uint hm = (uint)cur;
-			pendF = (uint)(cur >> 32) & 0x3fffffffu;
+			const uint hm = DISP_HEAP( DISP_LO( cur ) );
+			pendF = DISP_HI( cur );
 			pend3 = pendN == 3 ? hm : pend3, pend2 = pendN == 2 ? hm : pend2, pend1 = pendN == 1 ? hm : pend1, pend0 = pendN == 0 ? hm : pend0;
 			pendN++;
 			haveCur = false;
-			while (!DISP_STACK_EMPTY) { float2 g; float t; ulong r; DISP_POP( r, t, g ); if (t < h.x) { cur = r, curH = g, curT = t, haveCur = true; break; } }
+			while (!DISP_STACK_EMPTY) { disp_hst g; float t; disp_ref r; DISP_POP( r, t, g ); if (t < h.x) { cur = r, curH = g, curT = t, haveCur = true; break; } }
 		}
 		const bool live = haveCur || pendN != 0;
 	#if DISP_WAVE
 		if (!DISP_WAVE_ANY( live )) break; // the whole wave is done (wave operations need every ray in the loop)
 		const uint nPend = DISP_WAVE_COUNT( pendN != 0 ), nLive = DISP_WAVE_COUNT( live );
 		if (!live) continue;
-		const bool flush = pendN != 0 && (!haveCur || (uint)(cur >> 62) == DISP_K_MICRO || nPend * 100 >= (uint)(DISP_POSTPONE) * nLive);
+		const bool flush = pendN != 0 && (!haveCur || DISP_KIND( cur ) == DISP_K_MICRO || nPend * 100 >= (uint)(DISP_POSTPONE) * nLive);
 	#else
 		if (!live) break;
-		const bool flush = pendN != 0 && (!haveCur || (uint)(cur >> 62) == DISP_K_MICRO);
+		const bool flush = pendN != 0 && (!haveCur || DISP_KIND( cur ) == DISP_K_MICRO);
 	#endif
 		if (flush) // test the oldest pending micro-triangle
 			{
@@ -438,13 +531,13 @@ float4 disp_trace( const DispMesh* m, const float3 O, const float3 D, const floa
 			continue;
 		}
 #endif
-		const uint kind = (uint)(cur >> 62), lo = (uint)cur, hi = (uint)(cur >> 32) & 0x3fffffffu;
+		const uint kind = DISP_KIND( cur ), lo = DISP_LO( cur ), hi = DISP_HI( cur );
 		bool next = false; // a child became cur
 		if (kind == DISP_K_LEAF) DISP_LEAF_FACES( lo, curT ) // a base leaf: its faces' roots
 #if !DISP_POSTPONE
 		else if (kind == DISP_K_MICRO) // a micro-triangle: heap index lo of face hi
 		{
-			const uint s = m->subs[lo], id = 2 * (((s >> 1) & 0x1fffu) * DISP_N + ((s >> 14) & 0x1fffu)) + (s & 1);
+			const uint s = m->subs[DISP_HEAP( lo )], id = 2 * (((s >> 1) & 0x1fffu) * DISP_N + ((s >> 14) & 0x1fffu)) + (s & 1);
 			float3 p0, p1, p2;
 			disp_micro_triangle( m, hi, id, &p0, &p1, &p2 );
 			if (disp_test_tri( p0, p1, p2, id, O, D, &h ))
@@ -457,17 +550,17 @@ float4 disp_trace( const DispMesh* m, const float3 O, const float3 D, const floa
 #if DISP_BASE_NODE_OWN
 		else if (kind == DISP_K_BASE) // a node of the base tree
 		{
-			ulong r0, r1, r2, r3;
+			disp_ref r0, r1, r2, r3;
 			float t0, t1, t2, t3;
 			DISP_BASE_NODE( m, lo, O, rD, h.x, r0, r1, r2, r3, t0, t1, t2, t3 )
-			const float2 g0 = (float2)( 0 );
+			const disp_hst g0 = DISP_H0;
 #if DISP_FOLD_LEAVES
 			// leaf children push their faces' roots here, farthest first; the nearest child becomes cur if it is a node
-#define DISP_FOLD( r, t ) if (t < DISP_BIG) { if ((uint)(r >> 62) == DISP_K_LEAF) DISP_LEAF_FACES( (uint)(r), t ) else DISP_PUSH( r, t, g0 ) }
+#define DISP_FOLD( r, t ) if (t < DISP_BIG) { if (DISP_KIND( r ) == DISP_K_LEAF) DISP_LEAF_FACES( DISP_LO( r ), t ) else DISP_PUSH( r, t, g0 ) }
 			DISP_FOLD( r3, t3 ) DISP_FOLD( r2, t2 ) DISP_FOLD( r1, t1 )
 			if (t0 < DISP_BIG)
 			{
-				if ((uint)(r0 >> 62) == DISP_K_LEAF) DISP_LEAF_FACES( (uint)r0, t0 )
+				if (DISP_KIND( r0 ) == DISP_K_LEAF) DISP_LEAF_FACES( DISP_LO( r0 ), t0 )
 				else cur = r0, curH = g0, curT = t0, next = true;
 			}
 #undef DISP_FOLD
@@ -480,15 +573,16 @@ float4 disp_trace( const DispMesh* m, const float3 O, const float3 D, const floa
 		}
 		else // a node of a face's tree: its four children's boxes, in the face's frame
 		{
-			const uint sub = m->subs[lo];
+			const uint hm = DISP_HEAP( lo ), sub = m->subs[hm];
 			float4 hl, hh, b[6];
 			float4 cl, ch;
-			disp_zero_ranges( m, hi, lo, curH, &hl, &hh, &cl, &ch );
-			float2 g0 = (float2)( cl.x, ch.x ), g1 = (float2)( cl.y, ch.y ), g2 = (float2)( cl.z, ch.z ), g3 = (float2)( cl.w, ch.w );
+			disp_zero_ranges( m, hi, hm, DISP_HUNPACK( curH ), &hl, &hh, &cl, &ch );
+			disp_hst g0, g1, g2, g3;
+			DISP_HFROM4( cl, ch, g0, g1, g2, g3 )
 			disp_zero_boxes( m, hi, sub, hl, hh, b );
 			if (hi != lf) disp_face_ray( m, hi, O, D, &lO, &lrD ), lf = hi;
-			const uint c0 = 4 * lo + 1, kind1 = c0 >= DISP_TREE_R ? DISP_K_MICRO : DISP_K_NODE;
-			ulong r0 = DISP_REF( kind1, hi, c0 ), r1 = DISP_REF( kind1, hi, c0 + 1 ), r2 = DISP_REF( kind1, hi, c0 + 2 ), r3 = DISP_REF( kind1, hi, c0 + 3 );
+			const uint c0 = 4 * hm + 1, kind1 = c0 >= DISP_TREE_R ? DISP_K_MICRO : DISP_K_NODE;
+			disp_ref r0 = DISP_REF( kind1, hi, c0 ), r1 = DISP_REF( kind1, hi, c0 + 1 ), r2 = DISP_REF( kind1, hi, c0 + 2 ), r3 = DISP_REF( kind1, hi, c0 + 3 );
 			const float4 t4 = disp_box4( b, lO, lrD, (int4)( -1 ), h.x );
 			float t0 = t4.x, t1 = t4.y, t2 = t4.z, t3 = t4.w;
 			DISP_SORT4( DISP_SWAP_TRG )
@@ -501,8 +595,8 @@ float4 disp_trace( const DispMesh* m, const float3 O, const float3 D, const floa
 		else // a node of the base tree or of a face's tree: its four children's boxes (a face's in its frame)
 		{
 			float4 b[6];
-			ulong r0, r1, r2, r3;
-			float2 g0 = (float2)( 0 ), g1 = g0, g2 = g0, g3 = g0;
+			disp_ref r0, r1, r2, r3;
+			disp_hst g0 = DISP_H0, g1 = g0, g2 = g0, g3 = g0;
 			int4 valid = (int4)( -1 );
 			float3 bO = O, brD = rD;
 			if (kind == DISP_K_BASE)
@@ -515,15 +609,15 @@ float4 disp_trace( const DispMesh* m, const float3 O, const float3 D, const floa
 			}
 			else
 			{
-				const uint sub = m->subs[lo];
+				const uint hm = DISP_HEAP( lo ), sub = m->subs[hm];
 				float4 hl, hh;
 				float4 cl, ch;
-				disp_zero_ranges( m, hi, lo, curH, &hl, &hh, &cl, &ch );
-				g0 = (float2)( cl.x, ch.x ), g1 = (float2)( cl.y, ch.y ), g2 = (float2)( cl.z, ch.z ), g3 = (float2)( cl.w, ch.w );
+				disp_zero_ranges( m, hi, hm, DISP_HUNPACK( curH ), &hl, &hh, &cl, &ch );
+				DISP_HFROM4( cl, ch, g0, g1, g2, g3 )
 				disp_zero_boxes( m, hi, sub, hl, hh, b );
 				if (hi != lf) disp_face_ray( m, hi, O, D, &lO, &lrD ), lf = hi;
 				bO = lO, brD = lrD;
-				const uint c0 = 4 * lo + 1, kind1 = c0 >= DISP_TREE_R ? DISP_K_MICRO : DISP_K_NODE;
+				const uint c0 = 4 * hm + 1, kind1 = c0 >= DISP_TREE_R ? DISP_K_MICRO : DISP_K_NODE;
 				r0 = DISP_REF( kind1, hi, c0 ), r1 = DISP_REF( kind1, hi, c0 + 1 ), r2 = DISP_REF( kind1, hi, c0 + 2 ), r3 = DISP_REF( kind1, hi, c0 + 3 );
 			}
 			const float4 t4 = disp_box4( b, bO, brD, valid, h.x );
@@ -535,9 +629,9 @@ float4 disp_trace( const DispMesh* m, const float3 O, const float3 D, const floa
 				for (int k = 3; k >= 0; k--)
 				{
 					const float t = k == 3 ? t3 : k == 2 ? t2 : k == 1 ? t1 : t0;
-					const ulong r = k == 3 ? r3 : k == 2 ? r2 : k == 1 ? r1 : r0;
+					const disp_ref r = k == 3 ? r3 : k == 2 ? r2 : k == 1 ? r1 : r0;
 					if (t >= DISP_BIG) continue;
-					if ((uint)(r >> 62) == DISP_K_LEAF) DISP_LEAF_FACES( (uint)r, t )
+					if (DISP_KIND( r ) == DISP_K_LEAF) DISP_LEAF_FACES( DISP_LO( r ), t )
 					else if (k > 0) DISP_PUSH( r, t, g0 )
 					else cur = r, curH = g0, curT = t, next = true;
 				}
@@ -555,7 +649,7 @@ float4 disp_trace( const DispMesh* m, const float3 O, const float3 D, const floa
 		if (next) continue;
 		// pop the nearest waiting entry that starts before the nearest hit so far
 		haveCur = false;
-		while (!DISP_STACK_EMPTY) { float2 g; float t; ulong r; DISP_POP( r, t, g ); if (t < h.x) { cur = r, curH = g, curT = t, haveCur = true; break; } }
+		while (!DISP_STACK_EMPTY) { disp_hst g; float t; disp_ref r; DISP_POP( r, t, g ); if (t < h.x) { cur = r, curH = g, curT = t, haveCur = true; break; } }
 #if !DISP_POSTPONE
 		if (!haveCur) break;
 #endif
@@ -581,23 +675,25 @@ float3 disp_normal( const DispMesh* m, const float4 hit, const float3 D )
 
 // Batch entry points, packed rays: rays[2 i] = (O, tmax), rays[2 i + 1] = (D, 0).
 // Nearest: hits[i] = (t, u, v, base triangle as uint; ~0 on a miss). Any hit: occluded[i] = 1 or 0.
-void kernel batch_displaced( global const float4* nodes, global const uint* faceList, global const float4* corners, global const float4* faces,
+DISP_KERNEL_ATTR void kernel batch_displaced( global const float4* nodes, global const uint* faceList, global const float4* corners, global const float4* faces,
 	global const uint* subs, global const uchar* ranges, global const float* map, global const uint* meta, global const float4* rays, global float4* hits, const uint count )
 {
 	const uint i = get_global_id( 0 );
 	if (i >= count) return;
+	DISP_LOCAL_DECL
 	const DispMesh m = disp_mesh( nodes, faceList, corners, faces, subs, ranges, map, meta );
 	const float4 O4 = rays[2 * i], D4 = rays[2 * i + 1];
-	hits[i] = disp_trace( &m, O4.xyz, D4.xyz, O4.w, false );
+	hits[i] = disp_trace( &m, O4.xyz, D4.xyz, O4.w, false DISP_TRACE_ARG );
 }
-void kernel batch_displaced_any( global const float4* nodes, global const uint* faceList, global const float4* corners, global const float4* faces,
+DISP_KERNEL_ATTR void kernel batch_displaced_any( global const float4* nodes, global const uint* faceList, global const float4* corners, global const float4* faces,
 	global const uint* subs, global const uchar* ranges, global const float* map, global const uint* meta, global const float4* rays, global uint* occluded, const uint count )
 {
 	const uint i = get_global_id( 0 );
 	if (i >= count) return;
+	DISP_LOCAL_DECL
 	const DispMesh m = disp_mesh( nodes, faceList, corners, faces, subs, ranges, map, meta );
 	const float4 O4 = rays[2 * i], D4 = rays[2 * i + 1];
-	occluded[i] = as_uint( disp_trace( &m, O4.xyz, D4.xyz, O4.w, true ).w ) != ~0u ? 1 : 0;
+	occluded[i] = as_uint( disp_trace( &m, O4.xyz, D4.xyz, O4.w, true DISP_TRACE_ARG ).w ) != ~0u ? 1 : 0;
 }
 
 #pragma OPENCL FP_CONTRACT ON

@@ -1,7 +1,8 @@
 // BVH_Displaced: hit for hit against the tessellated surface (a BVH over MicroTriangle, and brute force where they
 // differ), on a grid, a sphere with smooth normals and a cube with bent corner normals (folded faces); rays at random
 // and aimed exactly at micro-vertices and micro-edges; Intersect against IsOccluded on shadow rays; GetNormal; move;
-// a TLAS with two instances; the zero tree's data (ruben-043, ruben-045). Synthetic meshes and height maps only.
+// a TLAS with two instances; the zero tree's data (ruben-043, ruben-045); GetShadingNormal (albert-051). Synthetic meshes
+// and height maps only.
 
 #define TINYBVH_IMPLEMENTATION
 #include "tiny_bvh.h"
@@ -641,8 +642,8 @@ static void TestGPU( const char* name, const Mesh& m, const std::vector<float>& 
 	char expect[64];
 	snprintf( expect, sizeof( expect ), "-DDISP_TREE_L=%u ", L );
 	const std::string opt = d.GPUOptions(), optU = u.GPUOptions();
-	Check( opt.rfind( expect, 0 ) == 0 && opt.find( "-DDISP_TREE_STACK=" ) != std::string::npos && opt.find( "-DDISP_BAKED=" ) != std::string::npos
-		&& optU.find( "-DDISP_BAKED" ) == std::string::npos && d.GPUStackSize() > 3 * L, "GPUOptions: level, stack, baked" );
+	Check( opt.rfind( expect, 0 ) == 0 && opt.find( "-DDISP_TREE_STACK=" ) != std::string::npos && opt.find( "-DDISP_FACES=" ) != std::string::npos && opt.find( "-DDISP_BAKED=" ) != std::string::npos
+		&& optU.find( "-DDISP_BAKED" ) == std::string::npos && d.GPUStackSize() > 3 * L, "GPUOptions: level, stack, faces, baked" );
 	const uint64_t mapFloats = (uint64_t)d.MapWidth() * d.MapHeight();
 	const uint64_t treeBytes = (uint64_t)d.GPUNodeCount() * sizeof( BVH_Displaced::Node ) + (uint64_t)triCount * (4 + 144) + heap * 4 + d.GPURangeBytes();
 	Check( d.Bytes() == (uint64_t)triCount * (3 * 32 + (uint64_t)d.MicroHeightsPerFace() * 4) + mapFloats * 4 + treeBytes, "Bytes(): corners, map, baked heights, the tree" );
@@ -655,6 +656,49 @@ static void TestGPU( const char* name, const Mesh& m, const std::vector<float>& 
 	const std::vector<uint8_t> faces( (const uint8_t*)moved.GetGPUFaces(), (const uint8_t*)moved.GetGPUFaces() + (size_t)triCount * 144 );
 	moved.Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), triCount, map.data(), w, h );
 	Check( moved.GetGPUFaces() != 0 && !memcmp( faces.data(), moved.GetGPUFaces(), faces.size() ) && std::string( moved.GPUOptions() ) == opt, "Build again: the same tree data" );
+}
+
+// GetShadingNormal: with all heights zero exactly the normalized blend of the corner normals (the directions of D_k),
+// negated on hits from behind;
+// with the corner normals equal to the face normal (the grid) GetNormal's normal; unit length on displaced meshes.
+static void TestShading( const char* name, const Mesh& m, const std::vector<float>& map, const uint32_t w, const float scale, const uint32_t level, const bool flatNormals )
+{
+	const std::vector<float> zero( map.size(), 0.0f );
+	BVH_Displaced flat, disp;
+	flat.displacementSettings.level = disp.displacementSettings.level = level, flat.displacementSettings.heightScale = disp.displacementSettings.heightScale = scale;
+	flat.Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), (uint32_t)(m.idx.size() / 3), zero.data(), w, w );
+	disp.Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), (uint32_t)(m.idx.size() / 3), map.data(), w, w );
+	const bvhvec4* corner = flat.GetGPUCorners();
+	uint32_t flatHits = 0, flatBad = 0, dispHits = 0, dispBad = 0;
+	for (uint32_t k = 0; k < 4000; k++)
+	{
+		// from outside: a point on a sphere of radius 4 towards a point near the centre
+		const float a = Rand() * 6.2831853f, z = Rand() * 2 - 1, r = sqrtf( 1 - z * z );
+		const bvhvec3 O = bvhvec3( r * cosf( a ), z, r * sinf( a ) ) * 4.0f, T( Rand() - 0.5f, Rand() - 0.5f, Rand() - 0.5f );
+		Ray rf( O, tinybvh_normalize( T - O ) ), rd = rf;
+		flat.Intersect( rf ), disp.Intersect( rd );
+		if (rf.hit.t < 1e30f)
+		{
+			flatHits++;
+			const uint32_t c = (rf.hit.prim & PRIM_IDX_MASK) * 3;
+			const float b1 = rf.hit.u, b2 = rf.hit.v, b0 = 1 - b1 - b2;
+			const bvhvec3 Ni = tinybvh_normalize( tinybvh_xyz( corner[2 * c + 1] ) ) * b0 + tinybvh_normalize( tinybvh_xyz( corner[2 * c + 3] ) ) * b1 + tinybvh_normalize( tinybvh_xyz( corner[2 * c + 5] ) ) * b2;
+			bvhvec3 want = tinybvh_normalize( Ni );
+			if (tinybvh_dot( flat.GetNormal( rf ), want ) < 0) want = want * -1.0f; // hit from behind (the grid from below): negated
+			const bvhvec3 got = flat.GetShadingNormal( rf );
+			flatBad += !(want.x == got.x && want.y == got.y && want.z == got.z);
+		}
+		if (rd.hit.t < 1e30f)
+		{
+			dispHits++;
+			const bvhvec3 ns = disp.GetShadingNormal( rd ), ng = disp.GetNormal( rd );
+			const bool unit = fabsf( tinybvh_length( ns ) - 1 ) < 1e-5f;
+			dispBad += !unit || (flatNormals && tinybvh_length( ns - ng ) > 1e-5f);
+		}
+	}
+	printf( "%s: %u hits with zero heights (%u differ), %u displaced (%u bad)\n", name, flatHits, flatBad, dispHits, dispBad );
+	Check( flatHits > 1000 && (flatBad == 0 || ContractsAcrossStatements()), "GetShadingNormal, zero heights: the blended corner normal exactly" );
+	Check( dispHits > 1000 && dispBad == 0, flatNormals ? "GetShadingNormal, face normals at the corners: GetNormal's" : "GetShadingNormal, displaced: unit length" );
 }
 
 int main()
@@ -682,6 +726,10 @@ int main()
 	TestGPU( "grid 2 x 2, 128 x 128 map, level 2", Grid( 2 ), map128, 128, 128, 0.2f, 2 );
 	TestGPU( "sphere 16 x 8, 64 x 64 map, level 5", Sphere( 16, 8 ), map64, 64, 64, 0.1f, 5 );
 	TestGPU( "cube with bent normals, 64 x 64 map, level 6", Cube(), map64, 64, 64, 1.5f, 6 );
+	// the smoothed shading normal (albert-051)
+	TestShading( "shading, sphere 16 x 8, level 3", Sphere( 16, 8 ), map64, 64, 0.1f, 3, false );
+	TestShading( "shading, cube with bent normals, level 4", Cube(), map64, 64, 1.5f, 4, false );
+	TestShading( "shading, grid 2 x 2, level 5", Grid( 2 ), map128, 128, 0.2f, 5, true );
 	// automatic level: about one texel per micro-triangle
 	{
 		BVH_Displaced d;

@@ -7,6 +7,33 @@
 // The ball spins around the y axis: the rays turn the other way, into the ball's space (c, s: of minus the angle).
 float3 Turn( float3 p, float c, float s ) { return (float3)( c * p.x + s * p.z, p.y, c * p.z - s * p.x ); }
 
+// BVH_Displaced::GetShadingNormal on the GPU: the micro-triangle's normal n_m with the base face's normal n_0 (the same
+// micro-triangle with zero heights) swapped for the blend N_i of the corner normals, normalize( N_i + |N_i| (n_m - n_0) ).
+// With all heights zero it is normalize( N_i ); negated on a hit from behind. Uses traverse_displaced.cl's helpers.
+float3 disp_shading_normal( const DispMesh* m, const float4 hit, const float3 D )
+{
+	const int n = (int)DISP_N;
+	const float x = hit.y * n, y = hit.z * n; // the micro-triangle, as disp_normal finds it
+	int i = max( min( (int)floor( x ), n - 1 ), 0 ), j = max( min( (int)floor( y ), n - 1 ), 0 );
+	while (i + j > n - 1) { if (i > j) i--; else j--; }
+	const bool down = (x - i) + (y - j) > 1 && i + j + 1 < n;
+	const uint f = as_uint( hit.w ), c = f * 3, id = 2 * (uint)(i * n + j) + (down ? 1 : 0);
+	uint g[6];
+	disp_micro_grid( m, id, g );
+	float3 v0, v1, v2, p0, p1, p2, d;
+	float2 uv;
+	disp_micro_triangle( m, f, id, &v0, &v1, &v2 );
+	disp_frame( m, f, g[0], g[1], &p0, &d, &uv ), disp_frame( m, f, g[2], g[3], &p1, &d, &uv ), disp_frame( m, f, g[4], g[5], &p2, &d, &uv );
+	float3 Nm = disp_normalize( disp_cross( v1 - v0, v2 - v0 ) ), N0 = disp_normalize( disp_cross( p1 - p0, p2 - p0 ) );
+	const float b0 = 1 - hit.y - hit.z;
+	const float3 Ni = disp_normalize( disp_dir( m, c ) ) * b0 + disp_normalize( disp_dir( m, c + 1 ) ) * hit.y + disp_normalize( disp_dir( m, c + 2 ) ) * hit.z;
+	const float li = sqrt( disp_dot( Ni, Ni ) );
+	if (li == 0) return disp_dot( Nm, D ) > 0 ? Nm * -1.0f : Nm; // opposing corner normals: the micro-triangle's
+	if (disp_dot( Ni, N0 ) < 0) Nm = Nm * -1.0f, N0 = N0 * -1.0f; // the corner normals' side of the face
+	const float3 Ns = disp_normalize( Ni + (Nm - N0) * li );
+	return disp_dot( Nm, D ) > 0 ? Ns * -1.0f : Ns;
+}
+
 // One thread per pixel: a primary ray, a shadow ray, Blinn-Phong with the colour texture; as minimal_displaced.cpp.
 kernel void render( global const float4* nodes, global const uint* faceList, global const float4* corners, global const float4* faces,
 	global const uint* subs, global const uchar* ranges, global const float* map, global const uint* meta, global const uint* texels,
@@ -21,13 +48,10 @@ kernel void render( global const float4* nodes, global const uint* faceList, glo
 	const float4 hit = disp_trace( m, O, D, 1e30f, false ); // (t, u, v, base triangle)
 	if (hit.x == 1e30f) { pixels[x + y * width] = 0; return; } // the black background
 	const float3 Nm = disp_normal( m, hit, D ), P = O + hit.x * D, L = toLight.xyz;
-	// smooth light: tilt the micro-triangle normal by the interpolated vertex normal minus the base triangle's normal
+	// smooth light: the micro-triangle normal with the base triangle's normal swapped for the interpolated vertex normal
+	const float3 Ns = disp_shading_normal( m, hit, D );
 	const uint c = as_uint( hit.w ) * 3;
 	const float b0 = 1 - hit.y - hit.z;
-	const float3 N0 = disp_normalize( disp_dir( m, c ) ), N1 = disp_normalize( disp_dir( m, c + 1 ) ), N2 = disp_normalize( disp_dir( m, c + 2 ) );
-	const float3 smooth = disp_normalize( b0 * N0 + hit.y * N1 + hit.z * N2 ); // the corner normals: their directions
-	const float3 flat = disp_normalize( disp_cross( disp_P( m, c + 1 ) - disp_P( m, c ), disp_P( m, c + 2 ) - disp_P( m, c ) ) );
-	const float3 Ns = disp_normalize( Nm + smooth - flat );
 	float light = fmax( 0.0f, disp_dot( Ns, L ) ), highlight = 0;
 	if (light > 0 && as_uint( disp_trace( m, P + 0.0001f * Nm, L, 1e30f, true ).w ) != ~0u) light = 0;
 	if (light > 0) highlight = pow( fmax( 0.0f, disp_dot( Ns, disp_normalize( L - D ) ) ), 60.0f );
