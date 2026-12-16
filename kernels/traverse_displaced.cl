@@ -11,9 +11,11 @@
 // - DISP_TREE_STACK: the stack entries a ray may need (GPUStackSize()).
 // - DISP_FACES: the base triangle count; it sizes the packed stack reference (DISP_PACK_REF below).
 // - DISP_CURVED=<offset>u (displacementSettings.curvedBase): the curved base's 8 floats per face (GetCurve()) in the map
-//   buffer at that offset, after the map and the baked heights; added to heights from the map (baked ones hold it).
-// - DISP_BAKED=<MapFloats()>u: the micro-vertex heights are read from the baked table after the map (GetMicroHeights());
-//   without it they are filtered from the map.
+//   buffer at that offset, after the baked heights or the map; added to heights from the map (baked ones hold it).
+// - DISP_BAKED=0u: the micro-vertex heights are read from the baked table (GetMicroHeights()), which then fills the map
+//   buffer from offset 0 (albert-054: no map in front of it); without it they are filtered from the map.
+// - DISP_BAKED16=<step>f, DISP_BAKED16_LO=<lo>f (displacementSettings.bake16, albert-054): the baked table holds 16-bit
+//   codes (two per float slot), h = lo + code x step (step a power of two: exact, the CPU's float).
 // - DISP_ITEMS=k (displacementSettings.gpuItemLevel = k > 0): the base tree is over each face's tree nodes of level k
 //   (items) instead of whole faces: nodes is then GetGPUItemNodes() and faceList is GetGPUItems() (below).
 //
@@ -29,8 +31,8 @@
 //   world space, the rest in the face's sheared frame. A face-node visit reads float4 0..3, face entry float4 6..8.
 // - ranges: GetGPURanges(), per face and cell of level >= 1 its absolute range interval (Pl, Ph) as two ushorts
 //   (tom-045), grouped by parent: a cell's 4 children's ranges in one 16-byte group (don-034, disp_zero_ranges).
-// - map: GetHeightMap(), MapFloats() = MapWidth() x MapHeight() texels, then with DISP_BAKED the baked heights
-//   (GetMicroHeights(), triCount x MicroHeightsPerFace() floats).
+// - map: GetGPUHeights(): with DISP_BAKED the baked heights (GetMicroHeights(), triCount x MicroHeightsPerFace() floats),
+//   else the map (GetHeightMap(), MapFloats() = MapWidth() x MapHeight() texels); then the curved base if on.
 // - meta: GetGPUMeta(), 8 uints: [0] MapWidth(), [1] MapHeight(), [4] and [5] as_uint of heightScale and heightOffset
 //   (the rest is not read here; n is 1 << DISP_TREE_L).
 // Hit: (t, u, v, base triangle as uint), u and v on the base triangle (as BVH_Displaced::Intersect); a miss leaves t
@@ -199,7 +201,12 @@ float disp_vh( const DispMesh* m, const uint f, const uint i, const uint j, cons
 {
 #ifdef DISP_BAKED
 	const uint n = DISP_N;
-	return m->map[(size_t)(DISP_BAKED) + (size_t)f * ((n + 1) * (n + 2) / 2) + i * (2 * n + 3 - i) / 2 + j];
+	const size_t k = (size_t)f * ((n + 1) * (n + 2) / 2) + i * (2 * n + 3 - i) / 2 + j;
+#ifdef DISP_BAKED16
+	return DISP_BAKED16_LO + (float)((global const ushort*)m->map)[2 * (size_t)(DISP_BAKED) + k] * DISP_BAKED16;
+#else
+	return m->map[(size_t)(DISP_BAKED) + k];
+#endif
 #else
 	return disp_height( m, uv );
 #endif

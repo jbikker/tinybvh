@@ -172,7 +172,7 @@ struct GpuDisplaced
 {
 	Buffer* buf[7] = {};
 	cl_program prog = 0;
-	std::vector<float> heights; // the map, then the baked heights (baked: as the demo uploads them)
+	std::vector<float> heights; // baked: GetGPUHeights() (the baked table, no map), as the demo uploads them; else the map
 	GpuDisplaced( const BVH_Displaced& bvh, const cl_program p, const bool baked ) : prog( p )
 	{
 		// with items (gpuItemLevel > 0, -DDISP_ITEMS) the kernel walks the tree over the items and reads them in place of the face list
@@ -181,9 +181,12 @@ struct GpuDisplaced
 		buf[2] = Upload( bvh.GetGPUCorners(), (size_t)bvh.triCount * 3 * 2 * sizeof( bvhvec4 ) );
 		buf[3] = Upload( bvh.GetGPUFaces(), bvh.triCount * BVH_Displaced::GPU_FACE_FLOAT4 * sizeof( bvhvec4 ) );
 		buf[4] = Upload( bvh.GetGPURanges(), (size_t)bvh.GPURangeBytes() );
-		heights.assign( bvh.GetHeightMap(), bvh.GetHeightMap() + bvh.MapFloats() );
-		if (baked) heights.insert( heights.end(), bvh.GetMicroHeights(), bvh.GetMicroHeights() + (size_t)bvh.triCount * bvh.MicroHeightsPerFace() );
-		if (bvh.GetCurve()) heights.insert( heights.end(), bvh.GetCurve(), bvh.GetCurve() + bvh.CurveFloats() ); // the curved base after them (DISP_CURVED)
+		if (baked) heights.resize( (size_t)bvh.GPUHeightFloats() ), bvh.GetGPUHeights( heights.data() );
+		else
+		{
+			heights.assign( bvh.GetHeightMap(), bvh.GetHeightMap() + bvh.MapFloats() );
+			if (bvh.GetCurve()) heights.insert( heights.end(), bvh.GetCurve(), bvh.GetCurve() + bvh.CurveFloats() ); // the curved base after it (DISP_CURVED)
+		}
 		buf[5] = Upload( heights.data(), heights.size() * 4 );
 		buf[6] = Upload( bvh.GetGPUMeta(), 8 * 4 );
 	}
@@ -217,10 +220,11 @@ struct GpuDisplaced
 // ---- one scene: nearest hits on the primary rays, occlusion on the shadow rays ----------------------------------------
 static void ScenePass( const char* name, const BVH_Displaced& bvh, GpuDisplaced& gpu, const Rays& prim, const Rays& shadow, const std::vector<bool>& oc,
 	const uint32_t occluded, const int fixedRay, const uint32_t fixedPrim );
-static void Scene( const char* name, const Mesh& m, const float heightScale, const bvhvec3 eyeDir, const bvhvec3 light, const int fixedRay = -1, const uint32_t fixedPrim = 0, const uint32_t items = 1, const bool curved = false )
+static void Scene( const char* name, const Mesh& m, const float heightScale, const bvhvec3 eyeDir, const bvhvec3 light, const int fixedRay = -1, const uint32_t fixedPrim = 0, const uint32_t items = 1, const bool curved = false, const bool bake16 = false )
 {
 	BVH_Displaced bvh;
 	bvh.displacementSettings.heightScale = heightScale, bvh.displacementSettings.creaseCos = 0.08715574f, bvh.displacementSettings.gpuItemLevel = items, bvh.displacementSettings.curvedBase = curved;
+	bvh.displacementSettings.bake16 = bake16; // albert-054: 16-bit baked heights (the CPU reads the same codes)
 	std::vector<uint32_t> idx( m.F * 3 );
 	for (uint32_t i = 0; i < m.F * 3; i++) idx[i] = i;
 	bvh.Build( m.P.data(), m.N.data(), m.UV.data(), m.F * 3, idx.data(), m.F, m.hm.data(), (uint32_t)m.size, (uint32_t)m.size );
@@ -236,7 +240,7 @@ static void Scene( const char* name, const Mesh& m, const float heightScale, con
 	// the GPU: heights from the baked table when Build stored one (as GPUOptions() and the demo do), and from the map
 	{
 		const std::string options = bvh.GPUOptions();
-		for (int pass = 0; pass < (bvh.GetMicroHeights() ? 2 : 1); pass++)
+		for (int pass = 0; pass < (bvh.GetMicroHeights() && !bake16 ? 2 : 1); pass++) // bake16: the CPU's heights are the codes, so no map pass
 		{
 			std::string opts = options; // pass 1: without DISP_BAKED, heights from the map
 			const size_t at = opts.find( " -DDISP_BAKED=" );
@@ -335,6 +339,8 @@ int main()
 		Scene( "sphere, 1K map", m, 0.05f, bvhvec3( 0.4f, -0.3f, 0.85f ), bvhvec3( 6, -1, 0.5f ) );
 		Scene( "sphere, 1K map, the tree over whole faces (gpuItemLevel 0)", m, 0.05f, bvhvec3( 0.4f, -0.3f, 0.85f ), bvhvec3( 6, -1, 0.5f ), -1, 0, 0 );
 		Scene( "sphere, 1K map, curved base", m, 0.05f, bvhvec3( 0.4f, -0.3f, 0.85f ), bvhvec3( 6, -1, 0.5f ), -1, 0, 1, true );
+		Scene( "sphere, 1K map, 16-bit baked heights", m, 0.05f, bvhvec3( 0.4f, -0.3f, 0.85f ), bvhvec3( 6, -1, 0.5f ), -1, 0, 1, false, true );
+		Scene( "sphere, 1K map, curved base, 16-bit baked heights", m, 0.05f, bvhvec3( 0.4f, -0.3f, 0.85f ), bvhvec3( 6, -1, 0.5f ), -1, 0, 1, true, true );
 	}
 	{
 		// a coarse sphere (24 faces) on the curved base (ruben-059): baked heights, then heights from the map plus the curve

@@ -136,7 +136,8 @@ static void InitGPU()
 		// BVH_Displaced's GPU data, read-only on the GPU: the 4-wide tree over the base triangles and the triangle list its
 		// leaves index, per triangle the box and frame its tree's boxes are computed from and its cells' 4-byte height
 		// ranges, the corners (two float4 per corner: position and u,
-		// displacement direction and v), the height map (and the baked heights), and the sizes and settings.
+		// displacement direction and v), the heights (the baked table when Build stored one, else the map), and the sizes
+		// and settings.
 		// (with displacementSettings.gpuItemLevel > 0 the kernel walks the tree over the items, GetGPUItemNodes(), and reads
 		// the items, GetGPUItems(), in place of the triangle list)
 		if (bvh.GPUItemCount())
@@ -152,10 +153,9 @@ static void InitGPU()
 		gpuData[2] = new tinyocl::Buffer( bvh.triCount * 3 * 2 * (unsigned)sizeof( bvhvec4 ), (void*)bvh.GetGPUCorners(), ro );
 		gpuData[3] = new tinyocl::Buffer( bvh.triCount * BVH_Displaced::GPU_FACE_FLOAT4 * (unsigned)sizeof( bvhvec4 ), (void*)bvh.GetGPUFaces(), ro );
 		gpuData[4] = new tinyocl::Buffer( (unsigned)bvh.GPURangeBytes(), (void*)bvh.GetGPURanges(), ro );
-		std::vector<float> mapData( bvh.GetHeightMap(), bvh.GetHeightMap() + bvh.MapFloats() ); // the map, then the baked heights
-		if (bvh.GetMicroHeights()) mapData.insert( mapData.end(), bvh.GetMicroHeights(), bvh.GetMicroHeights() + (size_t)bvh.triCount * bvh.MicroHeightsPerFace() );
-		if (bvh.GetCurve()) mapData.insert( mapData.end(), bvh.GetCurve(), bvh.GetCurve() + bvh.CurveFloats() ); // curvedBase: after them (DISP_CURVED)
-		gpuData[5] = new tinyocl::Buffer( (unsigned)(mapData.size() * 4), mapData.data(), ro );
+		std::vector<float> gpuHeights( (size_t)bvh.GPUHeightFloats() ); // baked heights or the map, then the curved base
+		bvh.GetGPUHeights( gpuHeights.data() );
+		gpuData[5] = new tinyocl::Buffer( (unsigned)(gpuHeights.size() * 4), gpuHeights.data(), ro );
 		gpuData[6] = new tinyocl::Buffer( 8 * 4, (void*)bvh.GetGPUMeta(), ro );
 	}
 	gpuTexels = new tinyocl::Buffer( (unsigned)texels.size() * 4, texels.data(), ro );
