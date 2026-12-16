@@ -247,11 +247,11 @@ static std::vector<Ray> MakeRays( const BVH_Displaced& d, const Reference& ref, 
 	return rays;
 }
 
-static void TestScene( const char* name, const Mesh& m, const std::vector<float>& map, const uint32_t w, const float scale, const uint32_t level )
+static void TestScene( const char* name, const Mesh& m, const std::vector<float>& map, const uint32_t w, const float scale, const uint32_t level, const bool curved = false )
 {
-	printf( "%s\n", name );
+	printf( "%s%s\n", name, curved ? ", curved base" : "" );
 	BVH_Displaced d;
-	d.displacementSettings.level = level, d.displacementSettings.heightScale = scale;
+	d.displacementSettings.level = level, d.displacementSettings.heightScale = scale, d.displacementSettings.curvedBase = curved;
 	d.Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), (uint32_t)(m.idx.size() / 3), map.data(), w, w );
 	const Reference ref( d );
 	printf( "  %u base triangles, level %u, %zu micro-triangles\n", d.triCount, d.Level(), ref.face.size() );
@@ -455,67 +455,57 @@ static void TestAccessors( const char* name, const Mesh& m, const std::vector<fl
 	Check( moved.GetHeightMap() == heights && d.GetHeightMap() == 0 && d.GetGPUFaces() == 0 && d.GetGPUNodes() == 0 && moved.GetGPUFaces() != 0, "accessors after a move" );
 }
 
-// The zero tree's data (ruben-043; Build makes it since ruben-045), which Intersect and the GPU kernel walk. Layout
-// (sub-triangles, face records, base tree, options), and the proof both walks rely on: walking each face's tree top
-// down with the agreed box function and the 2-byte ranges, every child box holds the micro-vertices below it.
-struct ZeroSub { uint32_t down, i0, j0, S; };
-static ZeroSub UnpackSub( const uint32_t s, const uint32_t n ) { return ZeroSub{ s & 1, (s >> 1) & 0x1fff, (s >> 14) & 0x1fff, n >> (s >> 27) }; }
-static bool SubHolds( const ZeroSub& s, const uint32_t i, const uint32_t j )
+// The zero tree's data (ruben-043; Build makes it since ruben-045; squares since don-033), which Intersect and the GPU
+// kernel walk. Layout (cells, face records, base tree, options), and the proof both walks rely on: walking each face's
+// tree top down with the agreed box function and the absolute ranges, every child box holds the micro-vertices below it.
+struct ZeroCell { uint32_t l, a, b; };
+static bool CellHolds( const uint32_t n, const ZeroCell& c, const uint32_t i, const uint32_t j ) // micro-vertex (i, j) in cell c
 {
-	if (i < s.i0 || j < s.j0 || i > s.i0 + s.S || j > s.j0 + s.S) return false;
-	return s.down ? (s.i0 + s.S - i) + (s.j0 + s.S - j) <= s.S : (i - s.i0) + (j - s.j0) <= s.S;
+	const uint32_t S = n >> c.l, i0 = c.a * S, j0 = c.b * S;
+	if (i < i0 || j < j0 || i > i0 + S || j > j0 + S) return false;
+	return c.a + c.b + 1 < (1u << c.l) || (i - i0) + (j - j0) <= S; // a square, or the diagonal cell's lower triangle
 }
-// the agreed box function (albert-041 section 3, these float operations): node p's children's boxes for ranges [hl, hh]
-static void ZeroBoxes( const float* zf, const float eps, const ZeroSub& p, const float hl[4], const float hh[4], float lo[4][3], float hi[4][3] )
+// the agreed box function (GetGPUFaces): cell c's box for the range [hl, hh], over its four corners
+// (i, j, 0) + h (DA + i DEi + j DEj), minus and plus (epsU, epsV, epsW)
+static void CellBox( const BVH_Displaced::GPUFace& g, const uint32_t n, const ZeroCell& c, const float hl, const float hh, float lo[3], float hi[3] )
 {
-	static const uint32_t upI[6] = { 0, 1, 2, 0, 1, 0 }, upJ[6] = { 0, 0, 0, 1, 1, 2 }, dnI[6] = { 2, 0, 2, 1, 2, 1 }, dnJ[6] = { 0, 2, 2, 1, 1, 2 };
-	static const int corners[2][4][3] = { { { 0, 1, 3 }, { 1, 2, 4 }, { 3, 4, 5 }, { 1, 3, 4 } }, { { 0, 3, 4 }, { 3, 1, 5 }, { 4, 5, 2 }, { 3, 4, 5 } } };
-	const uint32_t s = p.S / 2;
-	float P[6][3], D[6][3];
-	for (int x = 0; x < 6; x++)
+	const uint32_t S = n >> c.l;
+	const float DA[3] = { g.DA.x, g.DA.y, g.DA.z }, DEi[3] = { g.DEi.x, g.DEi.y, g.DEi.z }, DEj[3] = { g.DEj.x, g.DEj.y, g.DEj.z }, ep[3] = { g.epsU, g.epsV, g.epsW };
+	for (int a = 0; a < 3; a++) lo[a] = 1e30f, hi[a] = -1e30f;
+	for (uint32_t x = 0; x < 2; x++) for (uint32_t y = 0; y < 2; y++)
 	{
-		const float fi = (float)(p.i0 + (p.down ? dnI[x] : upI[x]) * s), fj = (float)(p.j0 + (p.down ? dnJ[x] : upJ[x]) * s);
-		for (int a = 0; a < 3; a++) P[x][a] = (zf[a] + fi * zf[4 + a]) + fj * zf[8 + a], D[x][a] = (zf[12 + a] + fi * zf[16 + a]) + fj * zf[20 + a];
-	}
-	for (int c = 0; c < 4; c++) for (int a = 0; a < 3; a++)
-	{
-		float mn = 1e30f, mx = -1e30f;
-		for (int q = 0; q < 3; q++)
+		const float fi = (float)((c.a + x) * S), fj = (float)((c.b + y) * S);
+		for (int a = 0; a < 3; a++)
 		{
-			const int k = corners[p.down][c][q];
-			const float v0 = P[k][a] + hl[c] * D[k][a], v1 = P[k][a] + hh[c] * D[k][a];
-			mn = std::min( mn, std::min( v0, v1 ) ), mx = std::max( mx, std::max( v0, v1 ) );
+			const float P = a == 0 ? fi : (a == 1 ? fj : 0.0f), D = (DA[a] + fi * DEi[a]) + fj * DEj[a];
+			const float v0 = P + hl * D, v1 = P + hh * D;
+			lo[a] = std::min( lo[a], std::min( v0, v1 ) ), hi[a] = std::max( hi[a], std::max( v0, v1 ) );
 		}
-		lo[c][a] = mn - eps, hi[c][a] = mx + eps;
 	}
+	for (int a = 0; a < 3; a++) lo[a] -= ep[a], hi[a] += ep[a];
 }
-static void TestGPU( const char* name, const Mesh& m, const std::vector<float>& map, const uint32_t w, const uint32_t h, const float scale, const uint32_t level )
+static void TestGPU( const char* name, const Mesh& m, const std::vector<float>& map, const uint32_t w, const uint32_t h, const float scale, const uint32_t level, const bool curved = false )
 {
-	printf( "zero tree: %s\n", name );
+	printf( "zero tree: %s%s\n", name, curved ? ", curved base" : "" );
 	BVH_Displaced d, u;
 	d.displacementSettings.level = level, d.displacementSettings.heightScale = scale, d.displacementSettings.bakeLimit = 1e30f;
+	d.displacementSettings.curvedBase = curved;
 	d.displacementSettings.gpuItemLevel = 0; // the tree over whole faces (TestItems checks k > 0)
 	u.displacementSettings = d.displacementSettings, u.displacementSettings.bakeLimit = 0;
 	const uint32_t triCount = (uint32_t)(m.idx.size() / 3);
 	for (BVH_Displaced* x : { &d, &u }) x->Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), triCount, map.data(), w, h );
 	const uint32_t L = d.Level(), n = 1u << L;
-	const uint64_t heap = ((1ull << (2 * L + 2)) - 1) / 3, inner = ((1ull << (2 * L)) - 1) / 3;
-	// sub-triangles: the root, the child rule, the micro-triangles at level L
-	bool subs = d.GPUSubCount() == heap && d.GetGPUSubs()[0] == 0;
-	for (uint64_t k = 0; subs && k < inner; k++)
+	const uint64_t perFace = d.GPURangesPerFace();
+	// cells: per level the non-empty cells in rows of a, levels one after another (QIndex), the node reference packing
+	// (side hoisted: with a < (1u << l) in the loop conditions MSVC 18 /O2 ran only half the rows here, don-033)
+	bool cells = perFace > 0 && BVH_Displaced::QOff( 1 ) == 0 && BVH_Displaced::QOff( L + 1 ) == perFace;
+	for (uint32_t l = 1; l <= L; l++)
 	{
-		const ZeroSub p = UnpackSub( d.GetGPUSubs()[k], n );
-		const uint32_t hs = p.S / 2, a = p.i0, b = p.j0;
-		const ZeroSub e[4] = { !p.down ? ZeroSub{ 0, a, b, hs } : ZeroSub{ 1, a + hs, b, hs }, !p.down ? ZeroSub{ 0, a + hs, b, hs } : ZeroSub{ 1, a, b + hs, hs },
-			!p.down ? ZeroSub{ 0, a, b + hs, hs } : ZeroSub{ 1, a + hs, b + hs, hs }, !p.down ? ZeroSub{ 1, a, b, hs } : ZeroSub{ 0, a + hs, b + hs, hs } };
-		for (uint32_t c = 0; c < 4; c++)
-		{
-			const ZeroSub q = UnpackSub( d.GetGPUSubs()[4 * k + 1 + c], n );
-			subs &= q.down == e[c].down && q.i0 == e[c].i0 && q.j0 == e[c].j0 && q.S == e[c].S;
-		}
+		uint64_t next = BVH_Displaced::QOff( l );
+		for (uint32_t a = 0, side = 1u << l; a < side; a++) for (uint32_t b = 0; a + b < side; b++) cells &= BVH_Displaced::QIndex( l, a, b ) == next++;
+		cells &= next == BVH_Displaced::QOff( l + 1 );
 	}
-	for (uint64_t k = inner; subs && k < heap; k++) subs = (d.GetGPUSubs()[k] >> 27) == L;
-	Check( subs, "sub-triangles: heap order, child rule, micro-triangles at the last level" );
+	Check( cells, "cells: QIndex numbers the non-empty cells of levels 1 .. L in order" );
 	// micro-vertices and heights (baked)
 	const uint32_t V = (n + 1) * (n + 2) / 2;
 	std::vector<bvhvec3> grid( (size_t)(n + 1) * (n + 1) );
@@ -536,12 +526,8 @@ static void TestGPU( const char* name, const Mesh& m, const std::vector<float>& 
 	{
 		Load( f );
 		const BVH_Displaced::GPUFace& g = d.GetGPUFaces()[f];
-		const float eps = g.eps, hlo = g.hlo, hhi = g.hhi;
-		// the face's frame (albert-045): origin, rotation rows R0, R1, R2, and the frame vectors in it, laid out as
-		// ZeroBoxes reads them (the first corner is 0)
-		const float zf[24] = { 0, 0, 0, 0, g.PEi.x, g.PEi.y, g.PEi.z, 0, g.PEj.x, g.PEj.y, g.PEj.z, 0, g.DA.x, g.DA.y, g.DA.z, 0,
-			g.DEi.x, g.DEi.y, g.DEi.z, 0, g.DEj.x, g.DEj.y, g.DEj.z, 0 };
-		const bvhvec3 R0 = g.R0, R1 = g.R1, R2 = g.R2, origin = g.origin;
+		const float hlo = g.hlo, hhi = g.hhi;
+		const bvhvec3 origin = g.origin;
 		float hmin = 1e30f, hmax = -1e30f;
 		for (uint32_t i = 0; i <= n; i++) for (uint32_t j = 0; i + j <= n; j++)
 		{
@@ -549,62 +535,56 @@ static void TestGPU( const char* name, const Mesh& m, const std::vector<float>& 
 			records &= p.x >= g.bmin.x && p.y >= g.bmin.y && p.z >= g.bmin.z && p.x <= g.bmax.x && p.y <= g.bmax.y && p.z <= g.bmax.z;
 			hmin = std::min( hmin, hgt[i * (n + 1) + j] ), hmax = std::max( hmax, hgt[i * (n + 1) + j] );
 		}
-		records &= eps > 0 && hlo == hmin && hhi == hmax;
-		const bvhvec3 P0 = tinybvh_xyz( d.GetGPUCorners()[f * 6] );
+		records &= g.epsU > 0 && g.epsV > 0 && g.epsW > 0 && hlo == hmin && hhi == hmax;
+		const bvhvec3 P0 = tinybvh_xyz( d.GetGPUCorners()[f * 6] ), P1 = tinybvh_xyz( d.GetGPUCorners()[f * 6 + 2] ), P2 = tinybvh_xyz( d.GetGPUCorners()[f * 6 + 4] );
 		records &= origin.x == P0.x && origin.y == P0.y && origin.z == P0.z;
-		const float dots[6] = { tinybvh_dot( R0, R0 ) - 1, tinybvh_dot( R1, R1 ) - 1, tinybvh_dot( R2, R2 ) - 1, tinybvh_dot( R0, R1 ), tinybvh_dot( R1, R2 ), tinybvh_dot( R2, R0 ) };
-		for (const float x : dots) records &= fabsf( x ) < 1e-5f; // a rotation
+		auto frame = [&]( const bvhvec3& v ) { // G (v - origin), as the walks transform the ray
+			const bvhvec3 q = v - origin;
+			return bvhvec3( g.G[0] * q.x + g.G[1] * q.y + g.G[2] * q.z, g.G[3] * q.x + g.G[4] * q.y + g.G[5] * q.z, g.G[6] * q.x + g.G[7] * q.y + g.G[8] * q.z );
+		};
+		const bvhvec3 q1 = frame( P1 ), q2 = frame( P2 ); // the sheared frame: the corners at (n, 0, 0) and (0, n, 0)
+		records &= fabsf( q1.x - n ) <= g.epsU && fabsf( q1.y ) <= g.epsV && fabsf( q1.z ) <= g.epsW && fabsf( q2.x ) <= g.epsU && fabsf( q2.y - n ) <= g.epsV && fabsf( q2.z ) <= g.epsW;
 		// the micro-vertices in the face's frame, where the computed boxes are
-		for (uint32_t i = 0; i <= n; i++) for (uint32_t j = 0; i + j <= n; j++)
+		for (uint32_t i = 0; i <= n; i++) for (uint32_t j = 0; i + j <= n; j++) grid[i * (n + 1) + j] = frame( grid[i * (n + 1) + j] );
 		{
-			const bvhvec3 q = grid[i * (n + 1) + j] - origin;
-			grid[i * (n + 1) + j] = bvhvec3( tinybvh_dot( R0, q ), tinybvh_dot( R1, q ), tinybvh_dot( R2, q ) );
-		}
-		{
-			// ranges: integer intervals on a 16-bit grid of [hlo, hhi], children relative to their parent (GetGPURanges)
-			struct Item { uint64_t m; uint32_t Pl, Ph; };
-			std::vector<Item> stack = { { 0, 0, 65535 } };
+			// ranges: absolute integer intervals on a 16-bit grid of [hlo, hhi] (GetGPURanges, tom-045), within the parent's
+			struct Item { ZeroCell c; uint32_t Pl, Ph; };
+			std::vector<Item> stack = { { { 0, 0, 0 }, 0, 65535 } };
 			const float hs = (hhi - hlo) * (1.0f / 65535.0f);
 			auto hP = [&]( const uint32_t P ) { return P == 65535 ? hhi : hlo + (float)P * hs; };
 			while (!stack.empty())
 			{
 				const Item it = stack.back();
 				stack.pop_back();
-				if (it.m >= inner) continue;
-				const ZeroSub p = UnpackSub( d.GetGPUSubs()[it.m], n );
-				float hl[4], hh[4], lo[4][3], hi[4][3];
-				uint32_t cl[4], ch[4];
-				for (int c = 0; c < 4; c++)
+				if (it.c.l == L) continue;
+				for (uint32_t x = 0; x < 2; x++) for (uint32_t y = 0; y < 2; y++)
 				{
-					const uint64_t cm = 4 * it.m + 1 + c;
-					const uint8_t* q = d.GetGPURanges() + 2 * ((size_t)f * (heap - 1) + cm - 1);
-					const uint32_t pw = it.Ph - it.Pl;
-					cl[c] = it.Pl + (((uint32_t)q[0] * pw) >> 8), ch[c] = it.Pl + ((((uint32_t)q[1] + 1) * pw + 255) >> 8);
-					hl[c] = hP( cl[c] ), hh[c] = hP( ch[c] );
-				}
-				ZeroBoxes( zf, eps, p, hl, hh, lo, hi );
-				for (int c = 0; c < 4; c++)
-				{
-					const ZeroSub cs = UnpackSub( d.GetGPUSubs()[4 * it.m + 1 + c], n );
+					const ZeroCell cs = { it.c.l + 1, 2 * it.c.a + x, 2 * it.c.b + y };
+					if (cs.a + cs.b >= (1u << cs.l)) continue; // empty
+					const uint16_t* q = d.GetGPURanges() + 2 * ((size_t)f * perFace + BVH_Displaced::QIndex( cs.l, cs.a, cs.b ));
+					const uint32_t cl = q[0], ch = q[1];
+					const float hl = hP( cl ), hh = hP( ch );
+					float lo[3], hi[3];
+					CellBox( g, n, cs, hl, hh, lo, hi );
 					bool in = true, held = true;
-					for (uint32_t i = cs.i0; i <= cs.i0 + cs.S; i++) for (uint32_t j = cs.j0; j <= cs.j0 + cs.S; j++)
+					for (uint32_t i = cs.a * (n >> cs.l); i <= (cs.a + 1) * (n >> cs.l); i++) for (uint32_t j = cs.b * (n >> cs.l); j <= (cs.b + 1) * (n >> cs.l); j++)
 					{
-						if (i + j > n || !SubHolds( cs, i, j )) continue;
+						if (i + j > n || !CellHolds( n, cs, i, j )) continue;
 						const bvhvec3& v = grid[i * (n + 1) + j];
-						in &= v.x >= lo[c][0] && v.y >= lo[c][1] && v.z >= lo[c][2] && v.x <= hi[c][0] && v.y <= hi[c][1] && v.z <= hi[c][2];
-						held &= hgt[i * (n + 1) + j] >= hl[c] && hgt[i * (n + 1) + j] <= hh[c];
+						in &= v.x >= lo[0] && v.y >= lo[1] && v.z >= lo[2] && v.x <= hi[0] && v.y <= hi[1] && v.z <= hi[2];
+						held &= hgt[i * (n + 1) + j] >= hl && hgt[i * (n + 1) + j] <= hh;
 					}
-					uncovered += !in, children++, short16 += !held, ranges &= hl[c] >= hlo && hh[c] <= hhi && cl[c] <= ch[c] && cl[c] >= it.Pl && ch[c] <= it.Ph;
-					stack.push_back( { 4 * it.m + 1 + c, cl[c], ch[c] } );
+					uncovered += !in, children++, short16 += !held, ranges &= hl >= hlo && hh <= hhi && cl <= ch && cl >= it.Pl && ch <= it.Ph;
+					stack.push_back( { cs, cl, ch } );
 				}
 			}
 		}
 	}
-	Check( records, "face records: root box holds the micro-vertices, eps, frame, heights" );
-	printf( "  %llu child boxes; uncovered %llu; 2-byte ranges short of their heights (eps covers): %llu\n",
+	Check( records, "face records: root box holds the micro-vertices, eps, sheared frame, heights" );
+	printf( "  %llu child boxes; uncovered %llu; ranges short of their heights (eps covers): %llu\n",
 		(unsigned long long)children, (unsigned long long)uncovered, (unsigned long long)short16 );
-	Check( uncovered == 0 && children == (uint64_t)triCount * (heap - 1), "every computed child box holds its micro-vertices" );
-	Check( ranges && d.GPURangeBytes() == 2ull * triCount * (heap - 1), "2-byte ranges: within the face's range, one pair per node" );
+	Check( uncovered == 0 && children == (uint64_t)triCount * perFace, "every computed child box holds its micro-vertices" );
+	Check( ranges && d.GPURangeBytes() == 4ull * triCount * perFace, "absolute ranges: within the face's range and the parent's, one pair per cell" );
 	// base tree: every face once; leaf slot boxes hold their faces' root boxes; inner slots hold their child's slots
 	bool base = d.GPUNodeCount() > 0;
 	std::vector<uint32_t> seen( triCount, 0 );
@@ -646,11 +626,11 @@ static void TestGPU( const char* name, const Mesh& m, const std::vector<float>& 
 	Check( opt.rfind( expect, 0 ) == 0 && opt.find( "-DDISP_TREE_STACK=" ) != std::string::npos && opt.find( "-DDISP_FACES=" ) != std::string::npos && opt.find( "-DDISP_BAKED=" ) != std::string::npos
 		&& optU.find( "-DDISP_BAKED" ) == std::string::npos && d.GPUStackSize() > 3 * L, "GPUOptions: level, stack, faces, baked" );
 	const uint64_t mapFloats = (uint64_t)d.MapWidth() * d.MapHeight();
-	const uint64_t treeBytes = (uint64_t)d.GPUNodeCount() * sizeof( BVH_Displaced::Node ) + (uint64_t)triCount * (4 + 144) + heap * 4 + d.GPURangeBytes();
+	const uint64_t treeBytes = (uint64_t)d.GPUNodeCount() * sizeof( BVH_Displaced::Node ) + (uint64_t)triCount * (4 + 144) + d.GPURangeBytes() + (uint64_t)d.CurveFloats() * 4;
 	Check( d.Bytes() == (uint64_t)triCount * (3 * 32 + (uint64_t)d.MicroHeightsPerFace() * 4) + mapFloats * 4 + treeBytes, "Bytes(): corners, map, baked heights, the tree" );
 	bool same = u.GPURangeBytes() == d.GPURangeBytes() && u.GPUNodeCount() == d.GPUNodeCount();
 	same = same && !memcmp( u.GetGPUFaces(), d.GetGPUFaces(), (size_t)triCount * 144 ) && !memcmp( u.GetGPURanges(), d.GetGPURanges(), d.GPURangeBytes() );
-	same = same && !memcmp( u.GetGPUNodes(), d.GetGPUNodes(), d.GPUNodeCount() * sizeof( BVH_Displaced::Node ) ) && !memcmp( u.GetGPUSubs(), d.GetGPUSubs(), heap * 4 );
+	same = same && !memcmp( u.GetGPUNodes(), d.GetGPUNodes(), d.GPUNodeCount() * sizeof( BVH_Displaced::Node ) );
 	Check( same, "baked and unbaked heights: the same tree data, bit for bit" );
 	BVH_Displaced moved( std::move( d ) );
 	Check( d.GetGPUFaces() == 0 && d.GetGPUNodes() == 0 && moved.GetGPUFaces() != 0 && std::string( moved.GPUOptions() ) == opt, "tree data after a move" );
@@ -660,7 +640,7 @@ static void TestGPU( const char* name, const Mesh& m, const std::vector<float>& 
 }
 
 // The GPU items (displacementSettings.gpuItemLevel = k): the face data and the CPU's tree as with k = 0, bit for bit;
-// per face its 4^k level-k nodes once, each box holding the node's micro-vertices, each interval the decoded one; the
+// per face its level-k cells once, each box holding the cell's micro-vertices, each interval its range; the
 // tree over the items as the base tree over faces; options, stack, memory, the clamp to Level() - 1, a move
 static void TestItems( const char* name, const Mesh& m, const std::vector<float>& map, const uint32_t w, const uint32_t h, const float scale, const uint32_t level, const uint32_t k )
 {
@@ -670,8 +650,8 @@ static void TestItems( const char* name, const Mesh& m, const std::vector<float>
 	d.displacementSettings = z.displacementSettings, d.displacementSettings.gpuItemLevel = k;
 	const uint32_t triCount = (uint32_t)(m.idx.size() / 3);
 	for (BVH_Displaced* x : { &d, &z }) x->Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), triCount, map.data(), w, h );
-	const uint32_t L = d.Level(), n = 1u << L, per = 1u << (2 * k);
-	const uint64_t heap = d.GPUSubCount(), firstK = ((1ull << (2 * k)) - 1) / 3;
+	const uint32_t L = d.Level(), n = 1u << L, per = ((1u << (2 * k)) + (1u << k)) / 2; // the cells of level k
+	const uint64_t perFace = d.GPURangesPerFace(), firstK = BVH_Displaced::QOff( k );
 	bool same = d.GPUItemLevel() == k && z.GPUItemLevel() == 0 && z.GetGPUItems() == 0 && z.GPUItemNodeCount() == 0;
 	same = same && d.GPURangeBytes() == z.GPURangeBytes() && d.GPUNodeCount() == z.GPUNodeCount();
 	same = same && !memcmp( d.GetGPUFaces(), z.GetGPUFaces(), (size_t)triCount * sizeof( BVH_Displaced::GPUFace ) ) && !memcmp( d.GetGPURanges(), z.GetGPURanges(), d.GPURangeBytes() );
@@ -685,9 +665,14 @@ static void TestItems( const char* name, const Mesh& m, const std::vector<float>
 	for (uint32_t x = 0; items && x < d.GPUItemCount(); x++)
 	{
 		const BVH_Displaced::GPUItem& it = d.GetGPUItems()[x];
-		items &= it.face < triCount && it.node >= firstK && it.node < firstK + per;
+		// the node reference: 1 << 2l | a << l | b
+		uint32_t l = 0;
+		while (l < 15 && (it.node >> (2 * l + 2)) != 0) l++;
+		const ZeroCell q = { l, (it.node >> l) & ((1u << l) - 1), it.node & ((1u << l) - 1) };
+		items &= it.face < triCount && l == k && (it.node >> (2 * l)) == 1 && q.a + q.b < (1u << k);
 		if (!items) break;
-		seen[(size_t)it.face * per + (it.node - firstK)]++;
+		const uint64_t qi = BVH_Displaced::QIndex( k, q.a, q.b );
+		seen[(size_t)it.face * per + (qi - firstK)]++;
 		if (it.face != loaded)
 		{
 			for (uint32_t i = 0; i < n; i++) for (uint32_t j = 0; i + j < n; j++)
@@ -698,28 +683,17 @@ static void TestItems( const char* name, const Mesh& m, const std::vector<float>
 			}
 			loaded = it.face;
 		}
-		const ZeroSub q = UnpackSub( d.GetGPUSubs()[it.node], n );
-		items &= q.S == (n >> k);
 		for (uint32_t i = 0; i <= n; i++) for (uint32_t j = 0; i + j <= n; j++)
 		{
-			if (!SubHolds( q, i, j )) continue;
+			if (!CellHolds( n, q, i, j )) continue;
 			const bvhvec3& v = grid[i * (n + 1) + j];
 			items &= v.x >= it.bmin.x && v.y >= it.bmin.y && v.z >= it.bmin.z && v.x <= it.bmax.x && v.y <= it.bmax.y && v.z <= it.bmax.z;
 		}
-		uint64_t path[BVH_Displaced::MAX_LEVEL + 1];
-		int dp = 0;
-		for (uint64_t a = it.node; a > 0; a = (a - 1) / 4) path[dp++] = a;
-		uint32_t Pl = 0, Ph = 65535;
-		for (int e = dp - 1; e >= 0; e--)
-		{
-			const uint8_t* qq = d.GetGPURanges() + ((size_t)it.face * (heap - 1) + (path[e] - 1)) * 2;
-			const uint32_t wd = Ph - Pl, cl = Pl + ((qq[0] * wd) >> 8), ch = Pl + (((qq[1] + 1) * wd + 255) >> 8);
-			Pl = cl, Ph = ch;
-		}
-		items &= it.Pl == (float)Pl && it.Ph == (float)Ph;
+		const uint16_t* qq = d.GetGPURanges() + ((size_t)it.face * perFace + qi) * 2;
+		items &= it.Pl == (float)qq[0] && it.Ph == (float)qq[1];
 	}
 	for (size_t x = 0; items && x < seen.size(); x++) items = seen[x] == 1;
-	Check( items, "items: each level-k node once, its box holds its micro-vertices, its interval is the decoded one" );
+	Check( items, "items: each level-k node once, its box holds its micro-vertices, its interval is its node's range" );
 	// the tree over the items: each item once, slot boxes hold their items and children
 	bool tree = d.GPUItemNodeCount() > 0;
 	std::vector<uint32_t> once( d.GPUItemCount(), 0 );
@@ -761,7 +735,7 @@ static void TestItems( const char* name, const Mesh& m, const std::vector<float>
 	BVH_Displaced c;
 	c.displacementSettings = d.displacementSettings, c.displacementSettings.gpuItemLevel = 99;
 	c.Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), triCount, map.data(), w, h );
-	Check( c.GPUItemLevel() == L - 1 && c.GPUItemCount() == triCount << (2 * (L - 1)), "gpuItemLevel above Level() - 1 is clamped" );
+	Check( c.GPUItemLevel() == L - 1 && c.GPUItemCount() == triCount * (((1u << (2 * (L - 1))) + (1u << (L - 1))) / 2), "gpuItemLevel above Level() - 1 is clamped" );
 	Check( BVH_Displaced().displacementSettings.gpuItemLevel == 1, "gpuItemLevel defaults to 1" );
 	const uint32_t count = d.GPUItemCount();
 	BVH_Displaced moved( std::move( d ) );
@@ -811,6 +785,84 @@ static void TestShading( const char* name, const Mesh& m, const std::vector<floa
 	Check( dispHits > 1000 && dispBad == 0, flatNormals ? "GetShadingNormal, face normals at the corners: GetNormal's" : "GetShadingNormal, displaced: unit length" );
 }
 
+// The curved base (displacementSettings.curvedBase, ruben-059), on a closed mesh with zero heights, so the micro-vertices
+// are the curved base itself: off leaves no curve data and no DISP_CURVED; on, faces that share an edge put its
+// micro-vertices at the same floats (no cracks), the surface is rounder than the flat triangles (a sphere's micro-vertices
+// nearer its radius), and the options carry DISP_CURVED, the offset after the map and the baked heights.
+static void TestCurved( const char* name, const Mesh& m, const uint32_t level, const bool sphere )
+{
+	printf( "curved base: %s\n", name );
+	const std::vector<float> zero( 64 * 64, 0.0f );
+	const uint32_t triCount = (uint32_t)(m.idx.size() / 3);
+	BVH_Displaced flat, cur, unbaked;
+	flat.displacementSettings.level = cur.displacementSettings.level = level;
+	cur.displacementSettings.curvedBase = true;
+	unbaked.displacementSettings = cur.displacementSettings, unbaked.displacementSettings.bakeLimit = 0;
+	for (BVH_Displaced* x : { &flat, &cur, &unbaked }) x->Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), triCount, zero.data(), 64, 64 );
+	char baked[64], mapOnly[64];
+	snprintf( baked, sizeof( baked ), " -DDISP_CURVED=%uu", (uint32_t)(cur.MapFloats() + (uint64_t)triCount * cur.MicroHeightsPerFace()) );
+	snprintf( mapOnly, sizeof( mapOnly ), " -DDISP_CURVED=%uu", unbaked.MapFloats() );
+	Check( !flat.GetCurve() && flat.CurveFloats() == 0 && std::string( flat.GPUOptions() ).find( "DISP_CURVED" ) == std::string::npos && cur.CurveFloats() == 8 * triCount
+		&& cur.GetMicroHeights() && std::string( cur.GPUOptions() ).find( baked ) != std::string::npos && std::string( unbaked.GPUOptions() ).find( mapOnly ) != std::string::npos,
+		"curved base: data and DISP_CURVED (after the map and the baked heights) only when on" );
+	const uint32_t n = 1u << cur.Level();
+	// every face's micro-vertices along its three edges, from corner k to corner k + 1, by MicroTriangle
+	auto edgePoints = [&]( const BVH_Displaced& d, const uint32_t f, const uint32_t e, std::vector<bvhvec3>& out ) {
+		out.resize( n + 1 );
+		for (uint32_t s = 0; s <= n; s++)
+		{
+			const uint32_t i = e == 0 ? s : (e == 1 ? n - s : 0), j = e == 0 ? 0 : (e == 1 ? s : n - s); // 0 -> 1, 1 -> 2, 2 -> 0
+			// a micro-triangle that has (i, j) as a corner: up triangle (i, j) if i + j < n, else (i - 1, j) or (i, j - 1)
+			bvhvec4 v[3];
+			if (i + j < n) d.MicroTriangle( f, 2 * (i * n + j), v[0], v[1], v[2] ), out[s] = tinybvh_xyz( v[0] );
+			else if (i > 0) d.MicroTriangle( f, 2 * ((i - 1) * n + j), v[0], v[1], v[2] ), out[s] = tinybvh_xyz( v[1] );
+			else d.MicroTriangle( f, 2 * (i * n + j - 1), v[0], v[1], v[2] ), out[s] = tinybvh_xyz( v[2] );
+		}
+	};
+	uint32_t shared = 0, cracks = 0;
+	std::vector<bvhvec3> a, b;
+	for (uint32_t f = 0; f < triCount; f++) for (uint32_t e = 0; e < 3; e++)
+	{
+		const bvhvec4 A = m.P[m.idx[3 * f + e]], B = m.P[m.idx[3 * f + (e + 1) % 3]];
+		for (uint32_t g = f + 1; g < triCount; g++) for (uint32_t h = 0; h < 3; h++)
+		{
+			const bvhvec4 C = m.P[m.idx[3 * g + h]], D = m.P[m.idx[3 * g + (h + 1) % 3]];
+			const bool same = A.x == D.x && A.y == D.y && A.z == D.z && B.x == C.x && B.y == C.y && B.z == C.z; // the other face walks it b -> a
+			if (!same) continue;
+			shared++;
+			edgePoints( cur, f, e, a ), edgePoints( cur, g, h, b );
+			for (uint32_t s = 0; s <= n; s++) cracks += a[s].x != b[n - s].x || a[s].y != b[n - s].y || a[s].z != b[n - s].z;
+		}
+	}
+	printf( "  %u shared edges, %u micro-vertices differ\n", shared, cracks );
+	Check( shared > 0 && cracks == 0, "curved base: no cracks (shared edges' micro-vertices bit for bit)" );
+	// the baked and the evaluated curve agree (MicroVertex adds h_s where heights are not baked)
+	bool same = true;
+	for (uint32_t f = 0; f < triCount && same; f++) for (uint32_t t = 0; t < n * n && same; t++)
+	{
+		const uint32_t i = t / n, j = t % n;
+		if (i + j >= n) continue;
+		bvhvec4 p[3], q[3];
+		cur.MicroTriangle( f, 2 * (i * n + j), p[0], p[1], p[2] ), unbaked.MicroTriangle( f, 2 * (i * n + j), q[0], q[1], q[2] );
+		for (int k = 0; k < 3; k++) same = same && p[k].x == q[k].x && p[k].y == q[k].y && p[k].z == q[k].z;
+	}
+	Check( same, "curved base: baked and unbaked micro-vertices bit for bit" );
+	if (sphere) // a unit sphere: the curved base's micro-vertices are nearer radius 1 than the flat triangles'
+	{
+		double errFlat = 0, errCur = 0;
+		for (uint32_t f = 0; f < triCount; f++) for (uint32_t t = 0; t < n * n; t++)
+		{
+			const uint32_t i = t / n, j = t % n;
+			if (i + j >= n) continue;
+			bvhvec4 p[3], q[3];
+			flat.MicroTriangle( f, 2 * (i * n + j), p[0], p[1], p[2] ), cur.MicroTriangle( f, 2 * (i * n + j), q[0], q[1], q[2] );
+			errFlat = std::max( errFlat, (double)fabsf( tinybvh_length( tinybvh_xyz( p[0] ) ) - 1 ) ), errCur = std::max( errCur, (double)fabsf( tinybvh_length( tinybvh_xyz( q[0] ) ) - 1 ) );
+		}
+		printf( "  largest |radius - 1|: flat %.4f, curved %.4f\n", errFlat, errCur );
+		Check( errCur < 0.25 * errFlat, "curved base: a coarse sphere is rounder (micro-vertices within a quarter of the flat error of radius 1)" );
+	}
+}
+
 int main()
 {
 	const std::vector<float> map64 = Noise( 64, 4 ), map128 = Noise( 128, 5 );
@@ -845,6 +897,13 @@ int main()
 	TestShading( "shading, sphere 16 x 8, level 3", Sphere( 16, 8 ), map64, 64, 0.1f, 3, false );
 	TestShading( "shading, cube with bent normals, level 4", Cube(), map64, 64, 1.5f, 4, false );
 	TestShading( "shading, grid 2 x 2, level 5", Grid( 2 ), map128, 128, 0.2f, 5, true );
+	// the curved base (ruben-059): coarse closed meshes, zero heights; then the scene and tree tests with it on
+	TestCurved( "sphere 8 x 4, level 4", Sphere( 8, 4 ), 4, true );
+	TestCurved( "cube with bent normals, level 3", Cube(), 3, false );
+	TestScene( "sphere 16 x 8, 64 x 64 map, level 3", Sphere( 16, 8 ), map64, 64, 0.1f, 3, true );
+	TestScene( "cube with bent normals, 64 x 64 map, level 4", Cube(), map64, 64, 1.5f, 4, true );
+	TestGPU( "sphere 16 x 8, 64 x 64 map, level 5", Sphere( 16, 8 ), map64, 64, 64, 0.1f, 5, true );
+	TestGPU( "cube with bent normals, 64 x 64 map, level 6", Cube(), map64, 64, 64, 1.5f, 6, true );
 	// automatic level: about one texel per micro-triangle
 	{
 		BVH_Displaced d;
