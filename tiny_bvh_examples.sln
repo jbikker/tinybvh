@@ -91,6 +91,8 @@ Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "minimal_displaced", "exampl
 EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "minimal_displaced_gpu", "examples_new\vs_projects\minimal_displaced_gpu.vcxproj", "{AE5D3242-1132-4BFD-AA41-E3D7BF62CF7E}"
 EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "minimal_mesh", "examples_new\vs_projects\minimal_mesh.vcxproj", "{EBD6758E-4D6A-4D82-B08B-0627F7457BE9}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|x64 = Debug|x64
@@ -433,6 +435,14 @@ Global
 		{AE5D3242-1132-4BFD-AA41-E3D7BF62CF7E}.Release|x64.Build.0 = Release|x64
 		{AE5D3242-1132-4BFD-AA41-E3D7BF62CF7E}.Release|x86.ActiveCfg = Release|Win32
 		{AE5D3242-1132-4BFD-AA41-E3D7BF62CF7E}.Release|x86.Build.0 = Release|Win32
+		{EBD6758E-4D6A-4D82-B08B-0627F7457BE9}.Debug|x64.ActiveCfg = Debug|x64
+		{EBD6758E-4D6A-4D82-B08B-0627F7457BE9}.Debug|x64.Build.0 = Debug|x64
+		{EBD6758E-4D6A-4D82-B08B-0627F7457BE9}.Debug|x86.ActiveCfg = Debug|Win32
+		{EBD6758E-4D6A-4D82-B08B-0627F7457BE9}.Debug|x86.Build.0 = Debug|Win32
+		{EBD6758E-4D6A-4D82-B08B-0627F7457BE9}.Release|x64.ActiveCfg = Release|x64
+		{EBD6758E-4D6A-4D82-B08B-0627F7457BE9}.Release|x64.Build.0 = Release|x64
+		{EBD6758E-4D6A-4D82-B08B-0627F7457BE9}.Release|x86.ActiveCfg = Release|Win32
+		{EBD6758E-4D6A-4D82-B08B-0627F7457BE9}.Release|x86.Build.0 = Release|Win32
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
@@ -477,6 +487,7 @@ Global
 		{F24066A2-03DF-47C7-9CE5-51CE9FCAB636} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
 		{F438EA32-CD00-40F1-B343-84E71D219B91} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
 		{AE5D3242-1132-4BFD-AA41-E3D7BF62CF7E} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
+		{EBD6758E-4D6A-4D82-B08B-0627F7457BE9} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
 	EndGlobalSection
 	GlobalSection(ExtensibilityGlobals) = postSolution
 		SolutionGuid = {B8CD9F5E-E80D-4869-8EAF-4CB3274EB183}

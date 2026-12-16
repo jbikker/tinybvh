@@ -27,6 +27,9 @@
     <ClInclude Include="..\..\tiny_bvh_x86_float.h">
       <Filter>tinybvh</Filter>
     </ClInclude>
+    <ClInclude Include="..\..\tiny_bvh_experimental.h">
+      <Filter>tinybvh</Filter>
+    </ClInclude>
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="..\minimal_motion.cpp" />

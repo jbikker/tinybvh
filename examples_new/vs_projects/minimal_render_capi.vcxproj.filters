@@ -32,5 +32,8 @@
       <Filter>tinybvh</Filter>
     </ClInclude>
     <ClInclude Include="..\..\tiny_bvh_c.h" />
+    <ClInclude Include="..\..\tiny_bvh_experimental.h">
+      <Filter>tinybvh</Filter>
+    </ClInclude>
   </ItemGroup>
 </Project>
