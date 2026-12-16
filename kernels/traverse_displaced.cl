@@ -28,7 +28,7 @@
 //   (hlo, hhi, 0, 0), (bmin, 0), (bmax, 0), origin and G (floats 24..35, G row-major). The root box (bmin, bmax) is in
 //   world space, the rest in the face's sheared frame. A face-node visit reads float4 0..3, face entry float4 6..8.
 // - ranges: GetGPURanges(), per face and cell of level >= 1 its absolute range interval (Pl, Ph) as two ushorts
-//   (tom-045), at the cell's QIndex (disp_qindex).
+//   (tom-045), grouped by parent: a cell's 4 children's ranges in one 16-byte group (don-034, disp_zero_ranges).
 // - map: GetHeightMap(), MapFloats() = MapWidth() x MapHeight() texels, then with DISP_BAKED the baked heights
 //   (GetMicroHeights(), triCount x MicroHeightsPerFace() floats).
 // - meta: GetGPUMeta(), 8 uints: [0] MapWidth(), [1] MapHeight(), [4] and [5] as_uint of heightScale and heightOffset
@@ -80,9 +80,10 @@
 #define DISP_LEAF 0x80000000u
 #define DISP_FACE_FLOAT4 9 // BVH_Displaced::GPU_FACE_FLOAT4
 #define DISP_N ((uint)1 << DISP_TREE_L) // micro-triangles per base triangle edge
-// Cells (don-033): the range entries before level l (l >= 1), and per face (GPURangesPerFace())
+// Cells (don-033): the non-empty cells before level l (l >= 1); range entries per face (GPURangesPerFace(), don-034:
+// 4 per cell of levels 0 .. DISP_TREE_L - 1)
 #define DISP_QOFF( l ) (((((uint)1 << (2 * (l))) - 4) / 3 + ((uint)1 << (l)) - 2) / 2)
-#define DISP_TREE_E DISP_QOFF( DISP_TREE_L + 1 )
+#define DISP_TREE_E (4 * (DISP_QOFF( DISP_TREE_L ) + 1))
 // The stack entry (tom-041, tom-045): a reference and its entry distance; node ranges are absolute (ranges), so no
 // interval rides along.
 // - DISP_PACK_REF (default 1): the reference as a packed uint, an 8-byte entry; a mesh that does not fit, or a build
@@ -366,18 +367,18 @@ void disp_zero_boxes( const DispMesh* m, const uint f, const uint l, const uint 
 	}
 }
 // The children of cell (l, a, b): their heights [hl, hh] from their absolute range intervals [Pl, Ph] (GetGPURanges),
-// rows 2a and 2a + 1 of level l + 1, two entries each; integer positions on a 16-bit grid of the face's height range
-// [hlo, hhi] (GPUFace float4 3), position P at height hlo + P (hhi - hlo) / 65535. The heights may differ from the CPU's by
-// an ulp (the CPU takes hhi itself at 65535, and compilers contract differently), which the boxes' eps covers. A diagonal
-// cell's (1, 1) child is empty; its slot reads another cell's range (or the padding after the last face).
+// stored together (don-034): one aligned 16-byte load at the cell's group (0 for the root, its QIndex + 1 otherwise);
+// integer positions on a 16-bit grid of the face's height range [hlo, hhi] (GPUFace float4 3), position P at height
+// hlo + P (hhi - hlo) / 65535. The heights may differ from the CPU's by an ulp (the CPU takes hhi itself at 65535, and
+// compilers contract differently), which the boxes' eps covers. A diagonal cell's (1, 1) child is empty (its slot is 0, 0).
 void disp_zero_ranges( const DispMesh* m, const uint f, const uint l, const uint a, const uint b, float4* hl, float4* hh )
 {
-	const size_t q0 = (size_t)f * DISP_TREE_E + disp_qindex( l + 1, 2 * a, 2 * b ), q1 = q0 + ((uint)2 << l) - 2 * a;
-	const float4 r0 = convert_float4( vload4( 0, m->ranges + q0 * 2 ) ), r1 = convert_float4( vload4( 0, m->ranges + q1 * 2 ) );
+	const size_t g = (size_t)f * (DISP_TREE_E / 4) + (l ? disp_qindex( l, a, b ) + 1 : 0);
+	const float8 q = convert_float8( vload8( g, m->ranges ) );
 	const float2 fh = DISP_FACE( m, f )[3].xy;
 	const float flo = fh.x, s = (fh.y - flo) * (1.0f / 65535.0f);
-	*hl = fma( (float4)( r0.x, r0.z, r1.x, r1.z ), (float4)( s ), (float4)( flo ) );
-	*hh = fma( (float4)( r0.y, r0.w, r1.y, r1.w ), (float4)( s ), (float4)( flo ) );
+	*hl = fma( q.even, (float4)( s ), (float4)( flo ) );
+	*hh = fma( q.odd, (float4)( s ), (float4)( flo ) );
 }
 // A face cell step: the children's boxes, refs and validity (a diagonal cell's (1, 1) child is empty)
 #define DISP_FACE_CELL( hi_, lo_, b_, r0, r1, r2, r3, valid ) { \

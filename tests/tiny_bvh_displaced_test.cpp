@@ -498,7 +498,7 @@ static void TestGPU( const char* name, const Mesh& m, const std::vector<float>& 
 	const uint64_t perFace = d.GPURangesPerFace();
 	// cells: per level the non-empty cells in rows of a, levels one after another (QIndex), the node reference packing
 	// (side hoisted: with a < (1u << l) in the loop conditions MSVC 18 /O2 ran only half the rows here, don-033)
-	bool cells = perFace > 0 && BVH_Displaced::QOff( 1 ) == 0 && BVH_Displaced::QOff( L + 1 ) == perFace;
+	bool cells = perFace > 0 && BVH_Displaced::QOff( 1 ) == 0 && 4 * (BVH_Displaced::QOff( L ) + 1) == perFace;
 	for (uint32_t l = 1; l <= L; l++)
 	{
 		uint64_t next = BVH_Displaced::QOff( l );
@@ -506,6 +506,19 @@ static void TestGPU( const char* name, const Mesh& m, const std::vector<float>& 
 		cells &= next == BVH_Displaced::QOff( l + 1 );
 	}
 	Check( cells, "cells: QIndex numbers the non-empty cells of levels 1 .. L in order" );
+	// ranges grouped by parent (don-034): each cell of levels 1 .. L one slot, 4 per cell of levels 0 .. L - 1, the
+	// diagonal cells' empty children's slots (2^L - 1 of them) 0, 0
+	{
+		std::vector<uint8_t> slot( perFace, 0 );
+		bool grouped = BVH_Displaced::QOff( L + 1 ) + (1ull << L) - 1 == perFace;
+		for (uint32_t l = 1; l <= L; l++) for (uint32_t a = 0, side = 1u << l; a < side; a++) for (uint32_t b = 0; a + b < side; b++)
+		{
+			const uint64_t r = BVH_Displaced::RangeIndex( l, a, b );
+			grouped &= r < perFace && r / 4 == BVH_Displaced::Group( l - 1, a >> 1, b >> 1 ) && slot[r < perFace ? r : 0]++ == 0;
+		}
+		for (uint64_t r = 0; r < perFace; r++) if (!slot[r]) for (uint32_t f = 0; f < triCount; f++) grouped &= d.GetGPURanges()[2 * (f * perFace + r)] == 0 && d.GetGPURanges()[2 * (f * perFace + r) + 1] == 0;
+		Check( grouped, "ranges grouped by parent, empty children's slots 0" );
+	}
 	// micro-vertices and heights (baked)
 	const uint32_t V = (n + 1) * (n + 2) / 2;
 	std::vector<bvhvec3> grid( (size_t)(n + 1) * (n + 1) );
@@ -561,7 +574,7 @@ static void TestGPU( const char* name, const Mesh& m, const std::vector<float>& 
 				{
 					const ZeroCell cs = { it.c.l + 1, 2 * it.c.a + x, 2 * it.c.b + y };
 					if (cs.a + cs.b >= (1u << cs.l)) continue; // empty
-					const uint16_t* q = d.GetGPURanges() + 2 * ((size_t)f * perFace + BVH_Displaced::QIndex( cs.l, cs.a, cs.b ));
+					const uint16_t* q = d.GetGPURanges() + 2 * ((size_t)f * perFace + BVH_Displaced::RangeIndex( cs.l, cs.a, cs.b ));
 					const uint32_t cl = q[0], ch = q[1];
 					const float hl = hP( cl ), hh = hP( ch );
 					float lo[3], hi[3];
@@ -583,8 +596,8 @@ static void TestGPU( const char* name, const Mesh& m, const std::vector<float>& 
 	Check( records, "face records: root box holds the micro-vertices, eps, sheared frame, heights" );
 	printf( "  %llu child boxes; uncovered %llu; ranges short of their heights (eps covers): %llu\n",
 		(unsigned long long)children, (unsigned long long)uncovered, (unsigned long long)short16 );
-	Check( uncovered == 0 && children == (uint64_t)triCount * perFace, "every computed child box holds its micro-vertices" );
-	Check( ranges && d.GPURangeBytes() == 4ull * triCount * perFace, "absolute ranges: within the face's range and the parent's, one pair per cell" );
+	Check( uncovered == 0 && children == (uint64_t)triCount * BVH_Displaced::QOff( L + 1 ), "every computed child box holds its micro-vertices" );
+	Check( ranges && d.GPURangeBytes() == 4ull * triCount * perFace, "absolute ranges: within the face's range and the parent's, 4 pairs per parent" );
 	// base tree: every face once; leaf slot boxes hold their faces' root boxes; inner slots hold their child's slots
 	bool base = d.GPUNodeCount() > 0;
 	std::vector<uint32_t> seen( triCount, 0 );
@@ -689,7 +702,7 @@ static void TestItems( const char* name, const Mesh& m, const std::vector<float>
 			const bvhvec3& v = grid[i * (n + 1) + j];
 			items &= v.x >= it.bmin.x && v.y >= it.bmin.y && v.z >= it.bmin.z && v.x <= it.bmax.x && v.y <= it.bmax.y && v.z <= it.bmax.z;
 		}
-		const uint16_t* qq = d.GetGPURanges() + ((size_t)it.face * perFace + qi) * 2;
+		const uint16_t* qq = d.GetGPURanges() + ((size_t)it.face * perFace + BVH_Displaced::RangeIndex( k, q.a, q.b )) * 2;
 		items &= it.Pl == (float)qq[0] && it.Ph == (float)qq[1];
 	}
 	for (size_t x = 0; items && x < seen.size(); x++) items = seen[x] == 1;
