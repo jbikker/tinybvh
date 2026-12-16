@@ -876,6 +876,220 @@ static void TestCurved( const char* name, const Mesh& m, const uint32_t level, c
 	}
 }
 
+// Subdivision surfaces (ruben-060): cages written here, checked against direct B-spline evaluation, against more
+// refinement, and V1 (BVH_Displaced::Build( SubdivMesh )) against its own tessellation.
+struct Cage
+{
+	std::vector<bvhvec4> P; std::vector<uint32_t> sizes, idx, creases, corners; std::vector<float> cs, vsh; std::vector<bvhvec2> uv;
+	SubdivMesh Get( const SubdivMesh::Scheme scheme ) const
+	{
+		SubdivMesh m;
+		m.positions = P.data(), m.vertexCount = (uint32_t)P.size(), m.faceSizes = sizes.data(), m.faceCount = (uint32_t)sizes.size(), m.indices = idx.data();
+		m.creaseEdges = creases.data(), m.creaseSharpness = cs.data(), m.creaseCount = (uint32_t)cs.size();
+		m.corners = corners.data(), m.cornerSharpness = vsh.data(), m.cornerCount = (uint32_t)vsh.size();
+		m.uvs = uv.empty() ? 0 : uv.data(), m.scheme = scheme;
+		return m;
+	}
+};
+static Cage TorusCage( const int N, const int M ) // R 2, r 0.7, quads, uvs per face corner
+{
+	Cage c;
+	for (int i = 0; i < N; i++) for (int j = 0; j < M; j++)
+	{
+		const float a = 6.2831853f * i / N, b = 6.2831853f * j / M;
+		c.P.push_back( bvhvec4( (2 + 0.7f * cosf( b )) * cosf( a ), 0.7f * sinf( b ), (2 + 0.7f * cosf( b )) * sinf( a ), 0 ) );
+	}
+	for (int i = 0; i < N; i++) for (int j = 0; j < M; j++)
+	{
+		const uint32_t q[4] = { (uint32_t)(i * M + j), (uint32_t)(((i + 1) % N) * M + j), (uint32_t)(((i + 1) % N) * M + (j + 1) % M), (uint32_t)(i * M + (j + 1) % M) };
+		c.sizes.push_back( 4 );
+		for (int k = 0; k < 4; k++) c.idx.push_back( q[k] ), c.uv.push_back( bvhvec2( (float)(i + (k == 1 || k == 2)) / N, (float)(j + (k >= 2)) / M ) );
+	}
+	return c;
+}
+static Cage CubeCage( const bool creased ) // quads; creased: sharp top edges, semi-sharp (2) vertical edges, a sharp corner
+{
+	Cage c;
+	for (int i = 0; i < 8; i++) c.P.push_back( bvhvec4( (i & 1) ? 1.f : -1.f, (i & 2) ? 1.f : -1.f, (i & 4) ? 1.f : -1.f, 0 ) );
+	const uint32_t f[6][4] = { { 0, 2, 3, 1 }, { 4, 5, 7, 6 }, { 0, 1, 5, 4 }, { 2, 6, 7, 3 }, { 0, 4, 6, 2 }, { 1, 3, 7, 5 } };
+	for (int i = 0; i < 6; i++) { c.sizes.push_back( 4 ); for (int k = 0; k < 4; k++) c.idx.push_back( f[i][k] ); }
+	if (!creased) return c;
+	const uint32_t top[4][2] = { { 2, 3 }, { 3, 7 }, { 7, 6 }, { 6, 2 } }, vert[4][2] = { { 0, 2 }, { 1, 3 }, { 4, 6 }, { 5, 7 } };
+	for (int i = 0; i < 4; i++) c.creases.insert( c.creases.end(), { top[i][0], top[i][1] } ), c.cs.push_back( SubdivMesh::SHARP );
+	for (int i = 0; i < 4; i++) c.creases.insert( c.creases.end(), { vert[i][0], vert[i][1] } ), c.cs.push_back( 2.0f );
+	c.corners.push_back( 0 ), c.vsh.push_back( SubdivMesh::SHARP );
+	return c;
+}
+static Cage IcosahedronCage() // triangles, valence 5
+{
+	Cage c;
+	const float t = 1.618034f, v[12][3] = { { -1, t, 0 }, { 1, t, 0 }, { -1, -t, 0 }, { 1, -t, 0 }, { 0, -1, t }, { 0, 1, t }, { 0, -1, -t }, { 0, 1, -t }, { t, 0, -1 }, { t, 0, 1 }, { -t, 0, -1 }, { -t, 0, 1 } };
+	const uint32_t f[20][3] = { { 0, 11, 5 }, { 0, 5, 1 }, { 0, 1, 7 }, { 0, 7, 10 }, { 0, 10, 11 }, { 1, 5, 9 }, { 5, 11, 4 }, { 11, 10, 2 }, { 10, 7, 6 }, { 7, 1, 8 },
+		{ 3, 9, 4 }, { 3, 4, 2 }, { 3, 2, 6 }, { 3, 6, 8 }, { 3, 8, 9 }, { 4, 9, 5 }, { 2, 4, 11 }, { 6, 2, 10 }, { 8, 6, 7 }, { 9, 8, 1 } };
+	for (int i = 0; i < 12; i++) c.P.push_back( bvhvec4( v[i][0], v[i][1], v[i][2], 0 ) );
+	for (int i = 0; i < 20; i++) { c.sizes.push_back( 3 ); for (int k = 0; k < 3; k++) c.idx.push_back( f[i][k] ); }
+	return c;
+}
+static Cage SphereCage( const uint32_t segs, const uint32_t rings ) // triangles, poles of valence segs, uvs per face corner
+{
+	Cage c;
+	const float pi = 3.14159265f;
+	c.P.push_back( bvhvec4( 0, 1, 0, 0 ) );
+	for (uint32_t r = 1; r < rings; r++) for (uint32_t s = 0; s < segs; s++)
+	{
+		const float th = pi * r / rings, ph = 2 * pi * s / segs;
+		c.P.push_back( bvhvec4( sinf( th ) * cosf( ph ), cosf( th ), sinf( th ) * sinf( ph ), 0 ) );
+	}
+	c.P.push_back( bvhvec4( 0, -1, 0, 0 ) );
+	const uint32_t south = (uint32_t)c.P.size() - 1;
+	auto at = [&]( uint32_t r, uint32_t s ) { return 1 + (r - 1) * segs + s % segs; };
+	auto tri = [&]( uint32_t a, uint32_t b, uint32_t d, bvhvec2 ua, bvhvec2 ub, bvhvec2 ud ) { c.sizes.push_back( 3 ), c.idx.insert( c.idx.end(), { a, b, d } ), c.uv.insert( c.uv.end(), { ua, ub, ud } ); };
+	auto uv = [&]( uint32_t r, uint32_t s ) { return bvhvec2( (float)s / segs, 1 - (float)r / rings ); };
+	for (uint32_t s = 0; s < segs; s++)
+	{
+		tri( 0, at( 1, s + 1 ), at( 1, s ), uv( 0, s ), uv( 1, s + 1 ), uv( 1, s ) );
+		for (uint32_t r = 1; r + 1 < rings; r++)
+			tri( at( r, s ), at( r, s + 1 ), at( r + 1, s ), uv( r, s ), uv( r, s + 1 ), uv( r + 1, s ) ),
+			tri( at( r, s + 1 ), at( r + 1, s + 1 ), at( r + 1, s ), uv( r, s + 1 ), uv( r + 1, s + 1 ), uv( r + 1, s ) );
+		tri( at( rings - 1, s ), at( rings - 1, s + 1 ), south, uv( rings - 1, s ), uv( rings - 1, s + 1 ), uv( rings, s ) );
+	}
+	return c;
+}
+// the periodic uniform bicubic B-spline over the torus cage, and its normal
+static bvhvec3 TorusBSpline( const Cage& c, const int N, const int M, const double u, const double v, bvhvec3& n )
+{
+	auto basis = []( double t, double* b, double* d ) {
+		b[0] = (1 - t) * (1 - t) * (1 - t) / 6, b[1] = (3 * t * t * t - 6 * t * t + 4) / 6, b[2] = (-3 * t * t * t + 3 * t * t + 3 * t + 1) / 6, b[3] = t * t * t / 6;
+		d[0] = -(1 - t) * (1 - t) / 2, d[1] = (9 * t * t - 12 * t) / 6, d[2] = (-9 * t * t + 6 * t + 3) / 6, d[3] = t * t / 2;
+	};
+	const int iu = (int)floor( u ), iv = (int)floor( v );
+	double bu[4], bv[4], du[4], dv[4], p[3] = {}, pu[3] = {}, pv[3] = {};
+	basis( u - iu, bu, du ), basis( v - iv, bv, dv );
+	for (int a = 0; a < 4; a++) for (int b = 0; b < 4; b++)
+	{
+		const bvhvec4 q = c.P[(((iu - 1 + a) % N + N) % N) * M + ((iv - 1 + b) % M + M) % M];
+		const double w = bu[a] * bv[b], wu = du[a] * bv[b], wv = bu[a] * dv[b];
+		p[0] += w * q.x, p[1] += w * q.y, p[2] += w * q.z, pu[0] += wu * q.x, pu[1] += wu * q.y, pu[2] += wu * q.z, pv[0] += wv * q.x, pv[1] += wv * q.y, pv[2] += wv * q.z;
+	}
+	n = tinybvh_normalize( tinybvh_cross( bvhvec3( (float)pu[0], (float)pu[1], (float)pu[2] ), bvhvec3( (float)pv[0], (float)pv[1], (float)pv[2] ) ) );
+	return bvhvec3( (float)p[0], (float)p[1], (float)p[2] );
+}
+static void TestSubdivReference()
+{
+	printf( "subdivision: the reference refiner\n" );
+	{
+		const int N = 8, M = 6, L = 2, S = 1 << L;
+		const Cage c = TorusCage( N, M );
+		SubdivSurface ss;
+		ss.Tessellate( c.Get( SubdivMesh::CATMULL_CLARK ), L );
+		std::vector<bvhvec3> E, EN;
+		for (int a = 0; a < N * S; a++) for (int b = 0; b < M * S; b++) { bvhvec3 n; E.push_back( TorusBSpline( c, N, M, (double)a / S, (double)b / S, n ) ), EN.push_back( n ); }
+		float maxd = 0, maxn = 0;
+		for (uint32_t v = 0; v < ss.vertexCount; v++)
+		{
+			float best = 1e30f;
+			uint32_t bi = 0;
+			for (uint32_t e = 0; e < E.size(); e++) { const float d = tinybvh_length( E[e] - tinybvh_xyz( ss.positions[v] ) ); if (d < best) best = d, bi = e; }
+			maxd = std::max( maxd, best ), maxn = std::max( maxn, 1 - fabsf( tinybvh_dot( EN[bi], ss.normals[v] ) ) );
+		}
+		printf( "  torus 8 x 6, level 2: largest distance to the B-spline %.2g, largest 1 - |N . N_bspline| %.2g\n", maxd, maxn );
+		Check( ss.vertexCount == (uint32_t)(N * M * S * S) && ss.triCount == 2 * ss.vertexCount && maxd < 1e-5f && maxn < 1e-5f, "torus: limit points and normals as direct B-spline evaluation" );
+		const uint32_t vc = ss.vertexCount;
+		SubdivSurface moved( std::move( ss ) ), assigned;
+		assigned = std::move( moved );
+		Check( !ss.positions && !moved.positions && assigned.vertexCount == vc && assigned.positions && assigned.normals && assigned.indices, "SubdivSurface: move construction and assignment" );
+	}
+	// limit positions against five more refinement steps (a vertex keeps its id on finer levels)
+	auto converge = [&]( const char* what, const Cage& c, const SubdivMesh::Scheme scheme, const uint32_t L ) {
+		SubdivSurface a, b;
+		a.Tessellate( c.Get( scheme ), L ), b.Tessellate( c.Get( scheme ), L + 5 );
+		float maxd = 0;
+		for (uint32_t v = 0; v < a.vertexCount; v++) maxd = std::max( maxd, tinybvh_length( tinybvh_xyz( a.positions[v] ) - tinybvh_xyz( b.positions[v] ) ) );
+		Check( maxd < 1e-5f, what );
+	};
+	converge( "cube (valence 3): limit positions as five more levels", CubeCage( false ), SubdivMesh::CATMULL_CLARK, 1 );
+	converge( "crease cube (sharp, semi-sharp 2, corner): as five more levels", CubeCage( true ), SubdivMesh::CATMULL_CLARK, 2 );
+	converge( "icosahedron, Loop (valence 5): as five more levels", IcosahedronCage(), SubdivMesh::LOOP, 1 );
+	converge( "icosahedron, Catmull-Clark (triangles): as five more levels", IcosahedronCage(), SubdivMesh::CATMULL_CLARK, 1 );
+	converge( "sphere 12 x 6, Loop (poles of valence 12): as five more levels", SphereCage( 12, 6 ), SubdivMesh::LOOP, 1 );
+	{
+		Cage open = TorusCage( 8, 6 ); // half the faces: boundary edges
+		open.sizes.resize( 24 ), open.idx.resize( 96 ), open.uv.resize( 96 );
+		converge( "open torus patch (boundaries): as five more levels", open, SubdivMesh::CATMULL_CLARK, 1 );
+	}
+	// a sharp corner keeps its cage position on every level and in the limit
+	{
+		SubdivSurface ss;
+		ss.Tessellate( CubeCage( true ).Get( SubdivMesh::CATMULL_CLARK ), 3 );
+		const bvhvec3 corner = tinybvh_xyz( ss.positions[0] ); // vertex 0 is the sharp corner (-1, -1, -1)
+		Check( corner.x == -1 && corner.y == -1 && corner.z == -1, "crease cube: the sharp corner stays put" );
+	}
+	// invalid cages are fatal errors
+	{
+		tinybvh_set_fatal_error_handler( Throw );
+		int fatal = 0;
+		SubdivSurface ss;
+		try { ss.Tessellate( CubeCage( false ).Get( SubdivMesh::LOOP ), 1 ); } catch (const std::runtime_error&) { fatal++; }
+		try { ss.Tessellate( IcosahedronCage().Get( SubdivMesh::CATMULL_CLARK ), 0 ); } catch (const std::runtime_error&) { fatal++; }
+		Cage bad = CubeCage( false );
+		bad.creases = { 0, 7 }, bad.cs = { 1.0f };
+		try { ss.Tessellate( bad.Get( SubdivMesh::CATMULL_CLARK ), 1 ); } catch (const std::runtime_error&) { fatal++; }
+		tinybvh_set_fatal_error_handler( nullptr );
+		Check( fatal == 3, "Loop on quads, Catmull-Clark level 0 on triangles, a crease off the cage: fatal errors" );
+	}
+}
+// V1: hits against a BVH over its own micro-triangles, shared edges bit for bit, the lateral error falls with k
+static void TestSubdivV1( const char* name, const Cage& c, const SubdivMesh::Scheme scheme, const uint32_t k, const uint32_t r, const std::vector<float>* map = 0 )
+{
+	BVH_Displaced d;
+	d.displacementSettings.level = r, d.displacementSettings.subdivLevels = k, d.displacementSettings.heightScale = 0.05f;
+	d.Build( c.Get( scheme ), map ? map->data() : 0, map ? 64 : 0, map ? 64 : 0 );
+	const BVH_Displaced::BuildReport rep = d.Report();
+	std::vector<bvhvec4> tris;
+	for (uint32_t f = 0; f < d.triCount; f++) for (uint32_t l = 0; l < d.MicroSlots(); l++) if (d.MicroValid( l ))
+	{
+		bvhvec4 v0, v1, v2;
+		d.MicroTriangle( f, l, v0, v1, v2 ), tris.insert( tris.end(), { v0, v1, v2 } );
+	}
+	BVH ref;
+	ref.Build( tris.data(), (uint32_t)tris.size() / 3 );
+	const bvhvec3 cen = (ref.aabbMin + ref.aabbMax) * 0.5f, ext = ref.aabbMax - ref.aabbMin;
+	uint32_t hits = 0, diff = 0;
+	for (int i = 0; i < 4000; i++)
+	{
+		const bvhvec3 O = cen + bvhvec3( Rand() - 0.5f, Rand() - 0.5f, Rand() - 0.5f ) * (3 * tinybvh_length( ext ));
+		const bvhvec3 T = cen + bvhvec3( Rand() - 0.5f, Rand() - 0.5f, Rand() - 0.5f ) * ext;
+		Ray r1( O, tinybvh_normalize( T - O ) ), r2 = r1;
+		d.Intersect( r1 ), ref.Intersect( r2 );
+		hits += r1.hit.t < 1e30f, diff += r1.hit.t != r2.hit.t;
+	}
+	// shared base edges (matched by their end points): the same micro-vertices
+	const uint32_t n = 1u << d.Level();
+	auto P = [&]( uint32_t f, uint32_t i, uint32_t j ) {
+		bvhvec4 a, b, e;
+		if (i + j < n) { d.MicroTriangle( f, 2 * (i * n + j), a, b, e ); return tinybvh_xyz( a ); }
+		if (i > 0) { d.MicroTriangle( f, 2 * ((i - 1) * n + j), a, b, e ); return tinybvh_xyz( b ); }
+		d.MicroTriangle( f, 2 * (i * n + j - 1), a, b, e ); return tinybvh_xyz( e );
+	};
+	auto edgeP = [&]( uint32_t f, uint32_t e, uint32_t s ) { return e == 0 ? P( f, s, 0 ) : (e == 1 ? P( f, n - s, s ) : P( f, 0, n - s )); };
+	auto same = []( bvhvec3 a, bvhvec3 b ) { return a.x == b.x && a.y == b.y && a.z == b.z; };
+	uint32_t shared = 0, cracks = 0;
+	for (uint32_t f = 0; f < d.triCount; f++) for (uint32_t e = 0; e < 3; e++)
+	{
+		const bvhvec3 A = edgeP( f, e, 0 ), B = edgeP( f, e, n );
+		for (uint32_t g = f + 1; g < d.triCount; g++) for (uint32_t h = 0; h < 3; h++) if (same( A, edgeP( g, h, n ) ) && same( B, edgeP( g, h, 0 ) ))
+		{
+			shared++;
+			for (uint32_t s = 0; s <= n; s++) cracks += !same( edgeP( f, e, s ), edgeP( g, h, n - s ) );
+		}
+	}
+	printf( "  %s, k %u, r %u: %u base triangles, lateral error max %.3f rms %.3f, surface error max %.4f rms %.4f micro-edges; %u of 4000 rays hit, %u differ; %u shared edges, %u micro-vertices differ\n",
+		name, k, r, d.triCount, rep.lateralMax, rep.lateralRms, rep.surfaceMax, rep.surfaceRms, hits, diff, shared, cracks );
+	char what[128];
+	snprintf( what, sizeof( what ), "V1 %s, k %u: exact against its tessellation, crack-free", name, k );
+	Check( hits > 500 && diff == 0 && shared > 0 && cracks == 0 && rep.heightsBaked, what );
+}
+
 int main()
 {
 	const std::vector<float> map64 = Noise( 64, 4 ), map128 = Noise( 128, 5 );
@@ -917,6 +1131,21 @@ int main()
 	TestScene( "cube with bent normals, 64 x 64 map, level 4", Cube(), map64, 64, 1.5f, 4, true );
 	TestGPU( "sphere 16 x 8, 64 x 64 map, level 5", Sphere( 16, 8 ), map64, 64, 64, 0.1f, 5, true );
 	TestGPU( "cube with bent normals, 64 x 64 map, level 6", Cube(), map64, 64, 64, 1.5f, 6, true );
+	// subdivision surfaces (ruben-060): the reference refiner, then V1
+	TestSubdivReference();
+	{
+		const Cage torus = TorusCage( 8, 6 ), sphere = SphereCage( 12, 6 );
+		TestSubdivV1( "torus (Catmull-Clark)", torus, SubdivMesh::CATMULL_CLARK, 1, 3 );
+		TestSubdivV1( "torus (Catmull-Clark)", torus, SubdivMesh::CATMULL_CLARK, 2, 3 );
+		TestSubdivV1( "torus, 64 x 64 map on top", torus, SubdivMesh::CATMULL_CLARK, 1, 3, &map64 );
+		TestSubdivV1( "sphere 12 x 6 (Loop)", sphere, SubdivMesh::LOOP, 1, 3 );
+		TestSubdivV1( "crease cube (Catmull-Clark)", CubeCage( true ), SubdivMesh::CATMULL_CLARK, 2, 3 );
+		BVH_Displaced a, b;
+		a.displacementSettings.level = b.displacementSettings.level = 3, b.displacementSettings.subdivLevels = 2;
+		a.Build( torus.Get( SubdivMesh::CATMULL_CLARK ) ), b.Build( torus.Get( SubdivMesh::CATMULL_CLARK ) );
+		Check( b.Report().lateralRms < 0.6f * a.Report().lateralRms, "V1: the lateral error (micro-edges) falls with k" );
+		Check( a.Report().surfaceMax < 0.05f && b.Report().surfaceMax < 0.25f * a.Report().surfaceMax, "V1: the torus within 0.05 micro-edges of its limit surface, less with k" );
+	}
 	// automatic level: about one texel per micro-triangle
 	{
 		BVH_Displaced d;

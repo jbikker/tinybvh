@@ -446,6 +446,57 @@ private:
 
 #ifdef ENABLE_DISPLACEMENT_SUPPORT
 
+// Subdivision surfaces (ruben-060; plan board/plans/subdivision.md): a polygon cage with creases, as a Catmull-Clark
+// surface (quads, triangles, n-gons) or a Loop surface (triangles). Sharpness as DeRose, Kass and Truong (1998): an edge
+// or corner of sharpness s follows the sharp rule for s refinement steps and the smooth rule after that, a fraction
+// blends the two; SHARP is infinitely sharp. Boundary edges are infinitely sharp creases (smooth boundary curves, as
+// Embree's default SMOOTH_BOUNDARY); an edge shared by more than two faces is treated as one too.
+struct SubdivMesh
+{
+	enum Scheme { CATMULL_CLARK = 0, LOOP = 1 };
+	static constexpr float SHARP = 1e30f;	// infinitely sharp: any sharpness >= SHARP counts as infinite
+	const bvhvec4* positions = 0;			// xyz of each
+	uint32_t vertexCount = 0;
+	const uint32_t* faceSizes = 0;			// vertices per face (3, 4, ...); 0: every face is a triangle
+	uint32_t faceCount = 0;
+	const uint32_t* indices = 0;			// the faces' vertices, counter-clockwise, faceSizes summed
+	const uint32_t* creaseEdges = 0;		// creaseCount pairs of vertex indices, each an edge of the cage
+	const float* creaseSharpness = 0;
+	uint32_t creaseCount = 0;
+	const uint32_t* corners = 0;			// cornerCount vertex indices
+	const float* cornerSharpness = 0;
+	uint32_t cornerCount = 0;
+	const bvhvec2* uvs = 0;					// optional, one per entry of indices; interpolated over each face
+	Scheme scheme = CATMULL_CLARK;
+};
+
+// The reference surface: the cage refined uniformly levels times, every vertex at its limit position, with its unit
+// limit normal (exact at smooth vertices; at creases, corners and boundaries the mean of the adjacent face normals).
+// Catmull-Clark quads are split into (v0, v1, v3) and (v2, v3, v1). Limit positions are exact at the dyadic parameters,
+// extraordinary vertices included, once every finite sharpness has run out (levels >= the largest finite sharpness).
+// Catmull-Clark needs levels >= 1 unless every face is a quad; Loop needs triangles (else a fatal error).
+class SubdivSurface
+{
+public:
+	SubdivSurface( BVHContext ctx = {} ) : context( ctx ) {}
+	~SubdivSurface();
+	SubdivSurface( const SubdivSurface& ) = delete; // owns its arrays
+	SubdivSurface& operator=( const SubdivSurface& ) = delete;
+	SubdivSurface( SubdivSurface&& other ) noexcept;
+	SubdivSurface& operator=( SubdivSurface&& other ) noexcept;
+	// The result arrays come from context.malloc; the refinement's scratch is std::vector on the C++ heap, which
+	// throws std::bad_alloc when memory runs out (other errors: BVH_FATAL_ERROR).
+	void Tessellate( const SubdivMesh& mesh, const uint32_t levels );
+	bvhvec4* positions = 0;		// vertexCount limit positions (w = 0)
+	bvhvec3* normals = 0;		// vertexCount unit limit normals
+	uint32_t vertexCount = 0;
+	uint32_t* indices = 0;		// 3 per triangle
+	uint32_t triCount = 0;
+	BVHContext context;			// the allocator
+private:
+	void Release();
+};
+
 // Displaced triangle meshes: every triangle of an indexed base mesh carries a height map. Each base triangle is
 // split r times 1-to-4; a micro-vertex is P + h D, with P and the texture coordinates interpolated over the base
 // triangle, h a bilinear sample of the height map (wrapping), and D the interpolated vertex direction N_i / c_i
@@ -477,6 +528,7 @@ public:
 		bool curvedBase = false;		// a smooth base surface (ruben-059): every micro-vertex height gets a cubic over the base
 										// triangle added (GetCurve), so a coarse mesh is displaced from a round surface, not
 										// from its flat triangles. Crack-free; false: the flat base triangles, as before.
+		uint32_t subdivLevels = 1;		// Build( SubdivMesh ): k, the uniform refinements of the cage that give the base mesh
 	} displacementSettings;
 	static constexpr uint32_t MAX_LEVEL = 12;
 	BVH_Displaced( BVHContext ctx = {} ) { layout = LAYOUT_DISPLACED; context = ctx; }
@@ -490,6 +542,17 @@ public:
 	// texel centres at (x + 0.5) / width; texture coordinates wrap. Everything is copied. Normals are normalized; a zero normal becomes the face normal.
 	void Build( const bvhvec4* positions, const bvhvec3* normals, const bvhvec2* uvs, const uint32_t vertexCount,
 		const uint32_t* indices, const uint32_t triangleCount, const float* heights, const uint32_t width, const uint32_t height );
+	// A subdivision surface (ruben-060, V1 of board/plans/subdivision.md): the cage refined subdivLevels = k times is
+	// the base mesh (Catmull-Clark quads split as SubdivSurface), its corners at their limit positions and limit normals.
+	// Each micro-vertex at level r = displacementSettings.level (1..12, required) gets the height that brings it nearest
+	// its limit point S along D: h = (S - P) . D / |D|^2; the rest of S - P, across D, is the lateral error, and its part
+	// along the limit normal the surface error (Report()).
+	// Heights are always baked (bakeLimit is ignored). An optional height map (with the mesh's uvs) adds displacement on
+	// top: heightOffset + heightScale x map, as with the triangle Build. curvedBase must be off. Crack-free: neighbouring
+	// faces get the same S, P and D on a shared edge. Memory: Build refines the whole cage to level k + r once, in
+	// std::vector scratch on the C++ heap, not through BVHContext::malloc (that throws std::bad_alloc when memory runs
+	// out; other errors are BVH_FATAL_ERROR); the class's own data goes through the context as usual.
+	void Build( const SubdivMesh& mesh, const float* heights = 0, const uint32_t width = 0, const uint32_t height = 0 );
 	// Traversal. A hit sets hit.t, hit.u and hit.v (barycentric coordinates b1, b2 of the hit on the base triangle,
 	// at its place in the micro-triangle) and hit.prim = the base triangle, through Ray::SetHitPrim, so a TLAS adds
 	// the instance. The micro-triangles are tested with the same triangle test as a BVH over them, so a tessellated
@@ -514,7 +577,10 @@ public:
 	// hint: one line on the main issue (a static string), or "" when there is none.
 	// Level: pick the level for silhouettes and shadows. For fine shading detail, shade with the height
 	// map's normal instead of a higher level; on the CPU a lower level saves little time.
-	struct BuildReport { uint32_t fineFaces, autoLevel; bool heightsBaked; const char* hint; };
+	// After Build( SubdivMesh ), in micro-edge lengths (the base triangle's mean edge / 2^r); 0 after the triangle Build:
+	// lateralMax, lateralRms: the distance from each micro-vertex to its limit point (mostly a slide along the surface);
+	// surfaceMax, surfaceRms: its part along the limit normal, the distance off the limit surface to first order.
+	struct BuildReport { uint32_t fineFaces, autoLevel; bool heightsBaked; const char* hint; float lateralMax = 0, lateralRms = 0, surfaceMax = 0, surfaceRms = 0; };
 	BuildReport Report() const;
 	// Unit geometric normal of the micro-triangle at the hit (after Intersect), turned to face the ray.
 	bvhvec3 GetNormal( const Ray& ray ) const;
@@ -642,6 +708,7 @@ private:
 	bvhvec3 Dir( const uint32_t c ) const { return tinybvh_xyz( corner[2 * c + 1] ); }
 	bvhvec2 UV( const uint32_t c ) const { return bvhvec2( corner[2 * c].w, corner[2 * c + 1].w ); }
 	bvhvec4 MicroVertex( const uint32_t f, const uint32_t i, const uint32_t j, float* hOut = 0 ) const;
+	void MicroFrame( const uint32_t f, const uint32_t i, const uint32_t j, bvhvec3& p, bvhvec3& d, bvhvec2* uv ) const; // P, D, uv
 	bvhvec3 BasePoint( const uint32_t f, const uint32_t i, const uint32_t j ) const; // MicroVertex's p (height 0)
 	uint32_t HitMicro( const Ray& ray ) const; // the micro-triangle (local id) GetNormal takes for a hit
 	void BakeHeights();
@@ -667,6 +734,9 @@ private:
 	uint32_t gridLevel = 0, gridN = 1;
 	float* microH = 0;						// baked micro-vertex heights, or 0
 	float* curve = 0;						// curvedBase: 8 floats per base triangle (GetCurve), or 0
+	const bvhvec3* subdivS = 0;				// during Build( SubdivMesh ): each micro-vertex's limit point (baked table layout)
+	const bvhvec3* subdivN = 0;				// and its unit limit normal
+	float lateralMax = 0, lateralRms = 0, surfaceMax = 0, surfaceRms = 0; // Build( SubdivMesh ): Report()'s errors
 	// the zero tree
 	Node* gpuNode = 0;
 	uint32_t* gpuFaceList = 0;
@@ -704,6 +774,9 @@ private:
 #pragma warning ( disable: 4324 /* structure padding */ )
 #pragma warning ( disable: 4701 /* using possibly uninitialized variable */ )
 #pragma warning ( disable: 4459 /* a name here hides a global of the including file */ )
+#endif
+#ifdef ENABLE_DISPLACEMENT_SUPPORT
+#include <vector> // the subdivision refiner (ruben-060), during Build only
 #endif
 
 namespace tinybvh {
@@ -2746,6 +2819,380 @@ bvhvec3 BVH_Hair::GetNormal( const Ray& ray ) const
 
 #ifdef ENABLE_DISPLACEMENT_SUPPORT
 
+// Subdivision surfaces (ruben-060): uniform Catmull-Clark and Loop refinement with creases, limit positions and normals
+// ----------------------------------------------------------------------------
+// A level holds a polygon mesh with its edges and vertex neighbourhoods. Refinement numbers the child vertices as
+// vertex points (the parent vertex ids), then face points (Catmull-Clark), then edge points, so a vertex keeps its id
+// on every finer level. Rules: Catmull-Clark (1978), Loop (1987), creases after DeRose, Kass and Truong (1998) with
+// the rule blend of a vertex whose classification changes between parent and child; limit masks after Halstead, Kass
+// and DeRose (1993) and Loop (1987); tangent masks as in Loop and Schaefer (2008).
+namespace subdiv {
+
+struct Level
+{
+	std::vector<bvhvec3> P;
+	std::vector<uint32_t> fStart, fv, fe;	// faces: corners and edges (edge k joins corners k and k + 1)
+	std::vector<bvhvec2> fuv;				// per face corner (optional)
+	std::vector<uint32_t> ev, ef;			// edges: 2 vertices (smaller first), the first 2 faces (~0u: none)
+	std::vector<uint8_t> many;				// an edge of more than two faces
+	std::vector<float> es, vs;				// sharpness of the edges, of the vertices (corners)
+	std::vector<uint32_t> vStart, vEdge, vfStart, vFace;	// per vertex: its edges, its faces (one entry per corner)
+	uint32_t V() const { return (uint32_t)P.size(); }
+	uint32_t F() const { return (uint32_t)fStart.size() - 1; }
+	uint32_t E() const { return (uint32_t)es.size(); }
+	uint32_t Size( const uint32_t f ) const { return fStart[f + 1] - fStart[f]; }
+	float Sharpness( const uint32_t e ) const { return ef[2 * e + 1] == ~0u || many[e] ? SubdivMesh::SHARP : es[e]; }
+	uint32_t Other( const uint32_t e, const uint32_t v ) const { return ev[2 * e] == v ? ev[2 * e + 1] : ev[2 * e]; }
+	uint32_t FindEdge( const uint32_t a, const uint32_t b ) const
+	{
+		for (uint32_t k = vStart[a]; k < vStart[a + 1]; k++) if (Other( vEdge[k], a ) == b) return vEdge[k];
+		return ~0u;
+	}
+	// edges and vertex neighbourhoods from P, fStart and fv; es and vs start at 0
+	void Connect()
+	{
+		const uint32_t C = (uint32_t)fv.size(), nV = V(), nF = F();
+		std::vector<uint64_t> key( C );
+		for (uint32_t f = 0; f < nF; f++) for (uint32_t k = fStart[f], m = Size( f ); k < fStart[f + 1]; k++)
+		{
+			const uint32_t a = fv[k], b = fv[fStart[f] + (k - fStart[f] + 1) % m], lo = a < b ? a : b, hi = a < b ? b : a;
+			key[k] = (uint64_t)lo << 32 | hi;
+		}
+		std::vector<uint32_t> order( C );
+		for (uint32_t k = 0; k < C; k++) order[k] = k;
+		std::sort( order.begin(), order.end(), [&]( uint32_t x, uint32_t y ) { return key[x] < key[y] || (key[x] == key[y] && x < y); } );
+		std::vector<uint32_t> cornerFace( C );
+		for (uint32_t f = 0; f < nF; f++) for (uint32_t k = fStart[f]; k < fStart[f + 1]; k++) cornerFace[k] = f;
+		fe.assign( C, 0 ), ev.clear(), ef.clear(), many.clear();
+		for (uint32_t s = 0; s < C; )
+		{
+			uint32_t t = s + 1;
+			while (t < C && key[order[t]] == key[order[s]]) t++;
+			const uint32_t e = (uint32_t)many.size();
+			ev.push_back( (uint32_t)(key[order[s]] >> 32) ), ev.push_back( (uint32_t)key[order[s]] );
+			ef.push_back( cornerFace[order[s]] ), ef.push_back( t - s > 1 ? cornerFace[order[s + 1]] : ~0u );
+			many.push_back( t - s > 2 ? 1 : 0 );
+			for (uint32_t k = s; k < t; k++) fe[order[k]] = e;
+			s = t;
+		}
+		es.assign( many.size(), 0.0f ), vs.assign( nV, 0.0f );
+		vStart.assign( nV + 1, 0 ), vfStart.assign( nV + 1, 0 );
+		for (uint32_t e = 0; e < E(); e++) vStart[ev[2 * e] + 1]++, vStart[ev[2 * e + 1] + 1]++;
+		for (uint32_t k = 0; k < C; k++) vfStart[fv[k] + 1]++;
+		for (uint32_t v = 0; v < nV; v++) vStart[v + 1] += vStart[v], vfStart[v + 1] += vfStart[v];
+		vEdge.resize( vStart[nV] ), vFace.resize( vfStart[nV] );
+		std::vector<uint32_t> fill( vStart.begin(), vStart.end() - 1 ), fillF( vfStart.begin(), vfStart.end() - 1 );
+		for (uint32_t e = 0; e < E(); e++) vEdge[fill[ev[2 * e]]++] = e, vEdge[fill[ev[2 * e + 1]]++] = e;
+		for (uint32_t k = 0; k < C; k++) vFace[fillF[fv[k]]++] = cornerFace[k];
+	}
+};
+
+inline float Decrement( const float s ) { return s >= SubdivMesh::SHARP ? s : (s > 1 ? s - 1 : 0.0f); }
+
+// A vertex's classification: 0 smooth (fewer than two sharp edges), 1 crease (two), 2 corner (more, or a sharp corner)
+struct VertexClass
+{
+	uint32_t rule[2] = {}, ends[2][2] = {};	// [0] the parent (current sharpness), [1] the child (decremented)
+	float w = 1;							// the parent rule's weight when the two differ
+};
+inline VertexClass Classify( const Level& L, const uint32_t v )
+{
+	VertexClass c;
+	uint32_t count[2] = {};
+	float sum = 0;
+	for (uint32_t k = L.vStart[v]; k < L.vStart[v + 1]; k++)
+	{
+		const uint32_t e = L.vEdge[k];
+		const float s = L.Sharpness( e );
+		if (s <= 0) continue;
+		if (count[0] < 2) c.ends[0][count[0]] = L.Other( e, v );
+		count[0]++, sum += s < 1 ? s : 1;
+		if (Decrement( s ) > 0) { if (count[1] < 2) c.ends[1][count[1]] = L.Other( e, v ); count[1]++; }
+	}
+	const float vs = L.vs[v], vc = Decrement( vs );
+	c.rule[0] = vs > 0 || count[0] > 2 ? 2 : (count[0] == 2 ? 1 : 0);
+	c.rule[1] = vc > 0 || count[1] > 2 ? 2 : (count[1] == 2 ? 1 : 0);
+	if (c.rule[0] != c.rule[1]) c.w = c.rule[0] == 2 && count[0] <= 2 ? (vs < 1 ? vs : 1) : (count[0] ? sum / count[0] : 1);
+	return c;
+}
+
+// One uniform refinement step.
+inline void Refine( const Level& L, Level& C, const bool loop )
+{
+	const uint32_t nV = L.V(), nF = L.F(), nE = L.E(), facePts = loop ? 0 : nF, base = nV + facePts;
+	C.P.assign( base + nE, bvhvec3( 0 ) );
+	// face points
+	if (!loop) for (uint32_t f = 0; f < nF; f++)
+	{
+		bvhvec3 s( 0 );
+		for (uint32_t k = L.fStart[f]; k < L.fStart[f + 1]; k++) s += L.P[L.fv[k]];
+		C.P[nV + f] = s * (1.0f / (float)L.Size( f ));
+	}
+	// edge points
+	for (uint32_t e = 0; e < nE; e++)
+	{
+		const uint32_t a = L.ev[2 * e], b = L.ev[2 * e + 1];
+		const bvhvec3 sharp = (L.P[a] + L.P[b]) * 0.5f;
+		const float s = L.Sharpness( e );
+		bvhvec3 p = sharp;
+		if (s < 1)
+		{
+			bvhvec3 smooth;
+			if (!loop) smooth = (L.P[a] + L.P[b] + C.P[nV + L.ef[2 * e]] + C.P[nV + L.ef[2 * e + 1]]) * 0.25f;
+			else
+			{
+				bvhvec3 opp( 0 );
+				for (uint32_t i = 0; i < 2; i++)
+				{
+					const uint32_t f = L.ef[2 * e + i];
+					for (uint32_t k = L.fStart[f]; k < L.fStart[f + 1]; k++) if (L.fv[k] != a && L.fv[k] != b) opp += L.P[L.fv[k]];
+				}
+				smooth = (L.P[a] + L.P[b]) * 0.375f + opp * 0.125f;
+			}
+			p = s <= 0 ? smooth : smooth + (sharp - smooth) * s;
+		}
+		C.P[base + e] = p;
+	}
+	// vertex points
+	for (uint32_t v = 0; v < nV; v++)
+	{
+		const VertexClass c = Classify( L, v );
+		const bvhvec3 S = L.P[v];
+		auto rule = [&]( const uint32_t r, const uint32_t* ends ) -> bvhvec3 {
+			if (r == 2) return S;
+			if (r == 1) return (L.P[ends[0]] + S * 6.0f + L.P[ends[1]]) * 0.125f;
+			const uint32_t n = L.vStart[v + 1] - L.vStart[v];
+			if (n == 0) return S;
+			bvhvec3 ring( 0 );
+			for (uint32_t k = L.vStart[v]; k < L.vStart[v + 1]; k++) ring += L.P[L.Other( L.vEdge[k], v )];
+			if (loop)
+			{
+				const double cs = 0.375 + 0.25 * cos( 6.283185307179586 / n ), beta = (0.625 - cs * cs) / n;
+				return S * (float)(1 - n * beta) + ring * (float)beta;
+			}
+			bvhvec3 Q( 0 );
+			const uint32_t m = L.vfStart[v + 1] - L.vfStart[v];
+			for (uint32_t k = L.vfStart[v]; k < L.vfStart[v + 1]; k++) Q += C.P[nV + L.vFace[k]];
+			Q = Q * (1.0f / (float)m);
+			const bvhvec3 R = (S * (float)n + ring) * (0.5f / (float)n); // the mean of the edge midpoints
+			return (Q + R * 2.0f + S * (float)(n - 3)) * (1.0f / (float)n);
+		};
+		const bvhvec3 p0 = rule( c.rule[0], c.ends[0] );
+		C.P[v] = c.rule[0] == c.rule[1] ? p0 : rule( c.rule[1], c.ends[1] ) * (1 - c.w) + p0 * c.w;
+	}
+	// child faces, in the parent's orientation
+	C.fStart.assign( 1, 0 ), C.fv.clear(), C.fuv.clear();
+	const bool uv = !L.fuv.empty();
+	for (uint32_t f = 0; f < nF; f++)
+	{
+		const uint32_t s = L.fStart[f], m = L.Size( f );
+		bvhvec2 centre( 0 );
+		if (uv) { for (uint32_t k = 0; k < m; k++) centre += L.fuv[s + k]; centre = centre * (1.0f / (float)m); }
+		if (!loop) for (uint32_t k = 0; k < m; k++)
+		{
+			const uint32_t kp = (k + m - 1) % m;
+			const uint32_t q[4] = { L.fv[s + k], base + L.fe[s + k], nV + f, base + L.fe[s + kp] };
+			for (uint32_t i = 0; i < 4; i++) C.fv.push_back( q[i] );
+			C.fStart.push_back( (uint32_t)C.fv.size() );
+			if (uv)
+			{
+				const bvhvec2 a = L.fuv[s + k], b = L.fuv[s + (k + 1) % m], z = L.fuv[s + kp];
+				C.fuv.push_back( a ), C.fuv.push_back( (a + b) * 0.5f ), C.fuv.push_back( centre ), C.fuv.push_back( (a + z) * 0.5f );
+			}
+		}
+		else
+		{
+			const uint32_t v0 = L.fv[s], v1 = L.fv[s + 1], v2 = L.fv[s + 2], m0 = base + L.fe[s], m1 = base + L.fe[s + 1], m2 = base + L.fe[s + 2];
+			const uint32_t t[12] = { v0, m0, m2, v1, m1, m0, v2, m2, m1, m0, m1, m2 };
+			for (uint32_t i = 0; i < 12; i++) { C.fv.push_back( t[i] ); if (i % 3 == 2) C.fStart.push_back( (uint32_t)C.fv.size() ); }
+			if (uv)
+			{
+				const bvhvec2 u0 = L.fuv[s], u1 = L.fuv[s + 1], u2 = L.fuv[s + 2], w0 = (u0 + u1) * 0.5f, w1 = (u1 + u2) * 0.5f, w2 = (u2 + u0) * 0.5f;
+				const bvhvec2 tu[12] = { u0, w0, w2, u1, w1, w0, u2, w2, w1, w0, w1, w2 };
+				for (uint32_t i = 0; i < 12; i++) C.fuv.push_back( tu[i] );
+			}
+		}
+	}
+	C.Connect();
+	// sharpness: the halves of a parent edge, and the vertex points, one step less sharp
+	for (uint32_t e = 0; e < C.E(); e++)
+	{
+		const uint32_t a = C.ev[2 * e], b = C.ev[2 * e + 1]; // a < b: a vertex point and an edge point
+		if (a < nV && b >= base) C.es[e] = Decrement( L.es[b - base] );
+	}
+	for (uint32_t v = 0; v < nV; v++) C.vs[v] = Decrement( L.vs[v] );
+}
+
+// The limit positions and unit normals of a level's vertices.
+inline void Limit( const Level& L, const bool loop, std::vector<bvhvec3>& pos, std::vector<bvhvec3>& nrm )
+{
+	const uint32_t nV = L.V();
+	pos.resize( nV ), nrm.assign( nV, bvhvec3( 0 ) );
+	std::vector<uint8_t> smooth( nV, 0 );
+	for (uint32_t v = 0; v < nV; v++)
+	{
+		const VertexClass c = Classify( L, v );
+		const bvhvec3 S = L.P[v];
+		const uint32_t n = L.vStart[v + 1] - L.vStart[v];
+		auto rule = [&]( const uint32_t r, const uint32_t* ends ) -> bvhvec3 {
+			if (r == 2 || n == 0) return S;
+			if (r == 1) return (L.P[ends[0]] + S * 4.0f + L.P[ends[1]]) * (1.0f / 6.0f);
+			bvhvec3 ring( 0 );
+			for (uint32_t k = L.vStart[v]; k < L.vStart[v + 1]; k++) ring += L.P[L.Other( L.vEdge[k], v )];
+			if (loop)
+			{
+				const double cs = 0.375 + 0.25 * cos( 6.283185307179586 / n ), beta = (0.625 - cs * cs) / n, g = 1 / (n + 0.375 / beta);
+				return S * (float)(1 - n * g) + ring * (float)g;
+			}
+			bvhvec3 diag( 0 );
+			for (uint32_t k = L.vfStart[v]; k < L.vfStart[v + 1]; k++)
+			{
+				const uint32_t f = L.vFace[k], s = L.fStart[f];
+				for (uint32_t i = 0; i < 4; i++) if (L.fv[s + i] == v) { diag += L.P[L.fv[s + (i + 2) % 4]]; break; }
+			}
+			return (S * (float)(n * n) + ring * 4.0f + diag) * (1.0f / (float)(n * (n + 5)));
+		};
+		const bvhvec3 p0 = rule( c.rule[0], c.ends[0] );
+		pos[v] = c.rule[0] == c.rule[1] ? p0 : rule( c.rule[1], c.ends[1] ) * (1 - c.w) + p0 * c.w;
+		smooth[v] = c.rule[0] == 0 && c.rule[1] == 0;
+	}
+	// every vertex: the area-weighted normals of its faces at the limit positions (the fallback, and the orientation)
+	for (uint32_t f = 0; f < L.F(); f++)
+	{
+		const uint32_t s = L.fStart[f], m = L.Size( f );
+		bvhvec3 nf( 0 );
+		for (uint32_t k = 0; k < m; k++) nf += tinybvh_cross( pos[L.fv[s + k]], pos[L.fv[s + (k + 1) % m]] ); // Newell
+		for (uint32_t k = 0; k < m; k++) nrm[L.fv[s + k]] += nf;
+	}
+	// smooth vertices with a closed, consistently oriented fan: the tangent masks on the control points
+	std::vector<uint32_t> ring;
+	for (uint32_t v = 0; v < nV; v++) if (smooth[v])
+	{
+		const uint32_t n = L.vStart[v + 1] - L.vStart[v], m = L.vfStart[v + 1] - L.vfStart[v];
+		if (n < 3 || m != n) continue;
+		ring.clear();
+		auto corner = [&]( const uint32_t f, uint32_t& next, uint32_t& prev, uint32_t& diag ) {
+			const uint32_t s = L.fStart[f], sz = L.Size( f );
+			for (uint32_t i = 0; i < sz; i++) if (L.fv[s + i] == v) { next = L.fv[s + (i + 1) % sz], prev = L.fv[s + (i + sz - 1) % sz], diag = L.fv[s + (i + 2) % sz]; return; }
+		};
+		uint32_t f = L.vFace[L.vfStart[v]], ok = 1;
+		for (uint32_t i = 0; i < n && ok; i++)
+		{
+			uint32_t next = 0, prev = 0, diag = 0;
+			corner( f, next, prev, diag );
+			ring.push_back( next ), ring.push_back( diag );
+			if (i + 1 == n) { ok = ring[0] == prev; break; }
+			ok = 0;
+			for (uint32_t k = L.vfStart[v]; k < L.vfStart[v + 1]; k++)
+			{
+				uint32_t nx = 0, pv = 0, dg = 0;
+				corner( L.vFace[k], nx, pv, dg );
+				if (nx == prev) { f = L.vFace[k], ok = 1; break; }
+			}
+		}
+		if (!ok) continue;
+		bvhvec3 t1( 0 ), t2( 0 );
+		const double a = 6.283185307179586 / n;
+		const double A = 1 + cos( a ) + cos( a * 0.5 ) * sqrt( 2 * (9 + cos( a )) );
+		for (uint32_t i = 0; i < n; i++)
+		{
+			const float ci = (float)cos( a * i ), si = (float)sin( a * i ), cn = (float)cos( a * (i + 1) ), sn = (float)sin( a * (i + 1) );
+			const bvhvec3 e = L.P[ring[2 * i]], d = L.P[ring[2 * i + 1]];
+			if (loop) t1 += e * ci, t2 += e * si;
+			else t1 += e * ((float)A * ci) + d * (ci + cn), t2 += e * ((float)A * si) + d * (si + sn);
+		}
+		bvhvec3 nn = tinybvh_cross( t1, t2 );
+		if (tinybvh_dot( nn, nrm[v] ) < 0) nn = nn * -1.0f;
+		if (tinybvh_length( nn ) > 0) nrm[v] = nn;
+	}
+	for (uint32_t v = 0; v < nV; v++) { const float l = tinybvh_length( nrm[v] ); nrm[v] = l > 0 ? nrm[v] * (1.0f / l) : bvhvec3( 0, 0, 1 ); }
+}
+
+// Level 0 from a SubdivMesh: faces, edges, creases and corners.
+inline void FromMesh( const SubdivMesh& m, Level& L )
+{
+	BVH_FATAL_ERROR_IF( m.faceCount > 0 && (!m.positions || !m.indices), "SubdivMesh: missing positions or indices." );
+	L.P.resize( m.vertexCount );
+	for (uint32_t v = 0; v < m.vertexCount; v++) L.P[v] = tinybvh_xyz( m.positions[v] );
+	L.fStart.assign( 1, 0 ), L.fv.clear(), L.fuv.clear();
+	for (uint32_t f = 0; f < m.faceCount; f++)
+	{
+		const uint32_t sz = m.faceSizes ? m.faceSizes[f] : 3, s = L.fStart[f];
+		BVH_FATAL_ERROR_IF( sz < 3, "SubdivMesh: a face needs three vertices or more." );
+		BVH_FATAL_ERROR_IF( m.scheme == SubdivMesh::LOOP && sz != 3, "SubdivMesh: Loop subdivision needs triangles." );
+		for (uint32_t k = 0; k < sz; k++)
+		{
+			BVH_FATAL_ERROR_IF( m.indices[s + k] >= m.vertexCount, "SubdivMesh: index out of range." );
+			L.fv.push_back( m.indices[s + k] );
+			if (m.uvs) L.fuv.push_back( m.uvs[s + k] );
+		}
+		L.fStart.push_back( s + sz );
+	}
+	L.Connect();
+	for (uint32_t i = 0; i < m.creaseCount; i++)
+	{
+		const uint32_t e = L.FindEdge( m.creaseEdges[2 * i], m.creaseEdges[2 * i + 1] );
+		BVH_FATAL_ERROR_IF( e == ~0u, "SubdivMesh: a crease edge is not an edge of the cage." );
+		L.es[e] = m.creaseSharpness[i] > 0 ? m.creaseSharpness[i] : 0.0f;
+	}
+	for (uint32_t i = 0; i < m.cornerCount; i++)
+	{
+		BVH_FATAL_ERROR_IF( m.corners[i] >= m.vertexCount, "SubdivMesh: a corner index is out of range." );
+		L.vs[m.corners[i]] = m.cornerSharpness[i] > 0 ? m.cornerSharpness[i] : 0.0f;
+	}
+}
+
+inline bool AllQuads( const Level& L ) { for (uint32_t f = 0; f < L.F(); f++) if (L.Size( f ) != 4) return false; return true; }
+
+} // namespace subdiv
+
+SubdivSurface::~SubdivSurface() { Release(); }
+
+SubdivSurface::SubdivSurface( SubdivSurface&& other ) noexcept
+{
+	positions = other.positions, normals = other.normals, indices = other.indices;
+	vertexCount = other.vertexCount, triCount = other.triCount, context = other.context;
+	other.positions = 0, other.normals = 0, other.indices = 0, other.vertexCount = other.triCount = 0;
+}
+
+SubdivSurface& SubdivSurface::operator=( SubdivSurface&& other ) noexcept
+{
+	if (this != &other) this->~SubdivSurface(), new (this) SubdivSurface( tinybvh_move( other ) );
+	return *this;
+}
+
+void SubdivSurface::Release()
+{
+	context.free( positions, context.userdata ), context.free( normals, context.userdata ), context.free( indices, context.userdata );
+	positions = 0, normals = 0, indices = 0, vertexCount = triCount = 0;
+}
+
+void SubdivSurface::Tessellate( const SubdivMesh& mesh, const uint32_t levels )
+{
+	Release();
+	const bool loop = mesh.scheme == SubdivMesh::LOOP;
+	subdiv::Level L, C;
+	subdiv::FromMesh( mesh, L );
+	BVH_FATAL_ERROR_IF( !loop && levels == 0 && !subdiv::AllQuads( L ), "SubdivSurface::Tessellate( .. ), Catmull-Clark needs levels >= 1 for faces other than quads." );
+	L.fuv.clear();
+	for (uint32_t l = 0; l < levels; l++) subdiv::Refine( L, C, loop ), std::swap( L, C );
+	std::vector<bvhvec3> pos, nrm;
+	subdiv::Limit( L, loop, pos, nrm );
+	vertexCount = L.V();
+	positions = (bvhvec4*)context.malloc( (size_t)vertexCount * sizeof( bvhvec4 ), context.userdata );
+	normals = (bvhvec3*)context.malloc( (size_t)vertexCount * sizeof( bvhvec3 ) + 4, context.userdata );
+	for (uint32_t v = 0; v < vertexCount; v++) positions[v] = bvhvec4( pos[v], 0 ), normals[v] = nrm[v];
+	triCount = loop ? L.F() : 2 * L.F();
+	indices = (uint32_t*)context.malloc( (size_t)triCount * 3 * 4 + 4, context.userdata );
+	uint32_t* t = indices;
+	for (uint32_t f = 0; f < L.F(); f++)
+	{
+		const uint32_t* q = &L.fv[L.fStart[f]];
+		if (loop) t[0] = q[0], t[1] = q[1], t[2] = q[2], t += 3;
+		else t[0] = q[0], t[1] = q[1], t[2] = q[3], t[3] = q[2], t[4] = q[3], t[5] = q[1], t += 6;
+	}
+}
+
 // BVH_Displaced implementation
 // ----------------------------------------------------------------------------
 // The surface, the zero tree and the GPU data are described with the class. Every function that rounds a hit or a
@@ -2759,7 +3206,7 @@ void BVH_Displaced::Release()
 	AlignedFree( corner ), AlignedFree( mapData ), AlignedFree( microH ), AlignedFree( curve );
 	AlignedFree( gpuNode ), AlignedFree( gpuFaceList ), AlignedFree( gpuFace ), AlignedFree( gpuRange );
 	AlignedFree( gpuItem ), AlignedFree( gpuItemNode );
-	corner = 0, mapData = 0, microH = 0, curve = 0;
+	corner = 0, mapData = 0, microH = 0, curve = 0, lateralMax = lateralRms = surfaceMax = surfaceRms = 0;
 	gpuNode = 0, gpuFaceList = 0, gpuFace = 0, gpuRange = 0, gpuNodes = gpuStack = 0, gpuOptions[0] = 0;
 	gpuItem = 0, gpuItemNode = 0, gpuItems = gpuItemNodes = itemLevel = 0;
 	memset( gpuMeta, 0, sizeof( gpuMeta ) );
@@ -2773,6 +3220,7 @@ BVH_Displaced::BVH_Displaced( BVH_Displaced&& other ) noexcept
 	displacementSettings = other.displacementSettings;
 	corner = other.corner, mapData = other.mapData, mapW = other.mapW, mapH = other.mapH, mapLogW = other.mapLogW;
 	gridLevel = other.gridLevel, gridN = other.gridN, microH = other.microH, curve = other.curve;
+	lateralMax = other.lateralMax, lateralRms = other.lateralRms, surfaceMax = other.surfaceMax, surfaceRms = other.surfaceRms;
 	gpuNode = other.gpuNode, gpuFaceList = other.gpuFaceList, gpuFace = other.gpuFace, gpuRange = other.gpuRange;
 	gpuNodes = other.gpuNodes, gpuStack = other.gpuStack, memcpy( gpuMeta, other.gpuMeta, sizeof( gpuMeta ) );
 	gpuItem = other.gpuItem, gpuItemNode = other.gpuItemNode, gpuItems = other.gpuItems, gpuItemNodes = other.gpuItemNodes, itemLevel = other.itemLevel;
@@ -2801,20 +3249,16 @@ float BVH_Displaced::Height( const bvhvec2& uv ) const
 	return displacementSettings.heightOffset + displacementSettings.heightScale * (top + (bottom - top) * ay);
 }
 
-// The surface. Out of line on purpose: one compiled copy serves Build (baked heights: hOut), traversal and
-// MicroTriangle, so a tessellated reference gets the very same floats, also under -ffast-math, with or without baked
-// heights. The micro-vertex k / n of the way along a base edge is evaluated in one canonical corner order (the corner
-// with the smaller position first), so both triangles that share the edge compute the same point.
-TINYBVH_NOINLINE bvhvec4 BVH_Displaced::MicroVertex( const uint32_t f, const uint32_t i, const uint32_t j, float* hOut ) const
+// P and D of micro-vertex (i, j) of face f, and its uv when uv != 0: corners as stored, base edges walked in canonical
+// corner order (the smaller position first), so neighbouring faces compute the same floats.
+inline void BVH_Displaced::MicroFrame( const uint32_t f, const uint32_t i, const uint32_t j, bvhvec3& p, bvhvec3& d, bvhvec2* uv ) const
 {
 	const uint32_t c = f * 3, n = gridN;
-	const float* hb = microH ? microH + ((size_t)f * ((n + 1) * (n + 2) / 2) + i * (2 * n + 3 - i) / 2 + j) : 0;
-	bvhvec3 p, d;
-	float h;
 	if (i + j == 0 || i == n || j == n) // a corner
 	{
 		const uint32_t k = c + (i == n ? 1 : (j == n ? 2 : 0));
-		p = Pos( k ), d = Dir( k ), h = hb ? *hb : Height( UV( k ) );
+		p = Pos( k ), d = Dir( k );
+		if (uv) *uv = UV( k );
 	}
 	else if (j == 0 || i == 0 || i + j == n) // a base edge
 	{
@@ -2825,16 +3269,29 @@ TINYBVH_NOINLINE bvhvec4 BVH_Displaced::MicroVertex( const uint32_t f, const uin
 		p = pa + (pb - pa) * w;
 		const bvhvec3 da = Dir( ca ), db = Dir( cb );
 		d = da + (db - da) * w;
-		const bvhvec2 ua = UV( ca ), ub = UV( cb );
-		h = hb ? *hb : Height( ua + (ub - ua) * w );
+		if (uv) { const bvhvec2 ua = UV( ca ), ub = UV( cb ); *uv = ua + (ub - ua) * w; }
 	}
 	else
 	{
 		const float invn = 1.0f / (float)n, b1 = (float)i * invn, b2 = (float)j * invn, b0 = (float)(n - i - j) * invn;
 		p = Pos( c ) * b0 + Pos( c + 1 ) * b1 + Pos( c + 2 ) * b2;
 		d = Dir( c ) * b0 + Dir( c + 1 ) * b1 + Dir( c + 2 ) * b2;
-		h = hb ? *hb : Height( UV( c ) * b0 + UV( c + 1 ) * b1 + UV( c + 2 ) * b2 );
+		if (uv) *uv = UV( c ) * b0 + UV( c + 1 ) * b1 + UV( c + 2 ) * b2;
 	}
+}
+
+// The surface. Out of line on purpose: one compiled copy serves Build (baked heights: hOut), traversal and
+// MicroTriangle, so a tessellated reference gets the very same floats, also under -ffast-math, with or without baked
+// heights. The micro-vertex k / n of the way along a base edge is evaluated in one canonical corner order (the corner
+// with the smaller position first), so both triangles that share the edge compute the same point.
+TINYBVH_NOINLINE bvhvec4 BVH_Displaced::MicroVertex( const uint32_t f, const uint32_t i, const uint32_t j, float* hOut ) const
+{
+	const uint32_t n = gridN;
+	const float* hb = microH ? microH + ((size_t)f * ((n + 1) * (n + 2) / 2) + i * (2 * n + 3 - i) / 2 + j) : 0;
+	bvhvec3 p, d;
+	bvhvec2 uv;
+	MicroFrame( f, i, j, p, d, hb ? 0 : &uv );
+	float h = hb ? *hb : Height( uv );
 	if (curve && !hb) h += CurveHeight( f, i, j ); // the curved base (baked heights hold it)
 	if (hOut) *hOut = h;
 	return bvhvec4( p + h * d, 0 );
@@ -2846,18 +3303,42 @@ void BVH_Displaced::BakeHeights()
 {
 	const uint32_t n = gridN, perFace = (n + 1) * (n + 2) / 2;
 	const double floats = (double)triCount * perFace;
-	if (!triCount || !(floats <= (double)displacementSettings.bakeLimit * mapW * mapH)) return;
+	if (!triCount || (!subdivS && !(floats <= (double)displacementSettings.bakeLimit * mapW * mapH))) return;
 	float* table = (float*)AlignedAlloc( (size_t)triCount * perFace * sizeof( float ) + 4 );
 	const uint32_t slices = TaskCount( PoolAvailable(), triCount, 256, MT_PREP_MAX_TASKS );
+	double latSum[MT_PREP_MAX_TASKS] = {}, surfSum[MT_PREP_MAX_TASKS] = {};
+	float latMax[MT_PREP_MAX_TASKS] = {}, surfMax[MT_PREP_MAX_TASKS] = {};
 	ParallelFor( PoolAvailable(), slices, [&]( uint32_t sl )
 	{
 		for (uint32_t f = SliceStart( triCount, sl, slices ); f < SliceStart( triCount, sl + 1, slices ); f++)
 		{
 			float* row = table + (size_t)f * perFace;
-			for (uint32_t i = 0; i <= n; i++) for (uint32_t j = 0; i + j <= n; j++) MicroVertex( f, i, j, row++ );
+			if (!subdivS) { for (uint32_t i = 0; i <= n; i++) for (uint32_t j = 0; i + j <= n; j++) MicroVertex( f, i, j, row++ ); continue; }
+			// Build( SubdivMesh ): the height that brings the micro-vertex nearest its limit point along D, plus the map
+			const bvhvec3* S = subdivS + (size_t)f * perFace, * N = subdivN + (size_t)f * perFace;
+			const bvhvec3 p0 = Pos( f * 3 ), p1 = Pos( f * 3 + 1 ), p2 = Pos( f * 3 + 2 );
+			const float edge = (tinybvh_length( p1 - p0 ) + tinybvh_length( p2 - p1 ) + tinybvh_length( p0 - p2 )) / (3.0f * n);
+			for (uint32_t i = 0; i <= n; i++) for (uint32_t j = 0; i + j <= n; j++)
+			{
+				bvhvec3 p, d;
+				bvhvec2 uv;
+				MicroFrame( f, i, j, p, d, &uv );
+				const bvhvec3 s = *S++;
+				const float dd = tinybvh_dot( d, d ), hs = dd > 0 ? tinybvh_dot( s - p, d ) / dd : 0.0f;
+				*row++ = Height( uv ) + hs;
+				const bvhvec3 off = s - (p + d * hs);
+				const float lat = edge > 0 ? tinybvh_length( off ) / edge : 0.0f, surf = edge > 0 ? fabsf( tinybvh_dot( off, *N++ ) ) / edge : 0.0f;
+				latSum[sl] += (double)lat * lat, latMax[sl] = tinybvh_max( latMax[sl], lat );
+				surfSum[sl] += (double)surf * surf, surfMax[sl] = tinybvh_max( surfMax[sl], surf );
+			}
 		}
 	} );
 	microH = table;
+	if (!subdivS) return;
+	double sum = 0, sumS = 0;
+	for (uint32_t sl = 0; sl < slices; sl++)
+		sum += latSum[sl], sumS += surfSum[sl], lateralMax = tinybvh_max( lateralMax, latMax[sl] ), surfaceMax = tinybvh_max( surfaceMax, surfMax[sl] );
+	lateralRms = (float)sqrt( sum / floats ), surfaceRms = (float)sqrt( sumS / floats );
 }
 
 // displacementSettings.curvedBase: per face the edge slopes and the centre value (GetCurve). Smits, Shirley and Stark,
@@ -3468,6 +3949,132 @@ void BVH_Displaced::Build( const bvhvec4* positions, const bvhvec3* normals, con
 	memcpy( gpuMeta + 4, &hs, 4 ), memcpy( gpuMeta + 5, &ho, 4 );
 }
 
+// Build( SubdivMesh ): refine the cage k times (the base mesh) and r more times, keeping per base face the vertex ids of
+// its micro-grid (vertex ids stay the same on every finer level), take the limit points of level k + r, and hand the
+// base triangles to the triangle Build with the limit points for BakeHeights.
+void BVH_Displaced::Build( const SubdivMesh& mesh, const float* heights, const uint32_t width, const uint32_t height )
+{
+	BVH_FATAL_ERROR_IF( displacementSettings.level == 0 || displacementSettings.level > MAX_LEVEL, "BVH_Displaced::Build( SubdivMesh .. ), level must be 1..12." );
+	BVH_FATAL_ERROR_IF( displacementSettings.curvedBase, "BVH_Displaced::Build( SubdivMesh .. ), curvedBase must be off (the surface is curved already)." );
+	BVH_FATAL_ERROR_IF( heights && !mesh.uvs, "BVH_Displaced::Build( SubdivMesh .. ), a height map needs the mesh's uvs." );
+	const bool loop = mesh.scheme == SubdivMesh::LOOP;
+	const uint32_t k = displacementSettings.subdivLevels, r = displacementSettings.level;
+	subdiv::Level L, C;
+	subdiv::FromMesh( mesh, L );
+	BVH_FATAL_ERROR_IF( !loop && k == 0 && !subdiv::AllQuads( L ), "BVH_Displaced::Build( SubdivMesh .. ), Catmull-Clark needs subdivLevels >= 1 for faces other than quads." );
+	if (L.fuv.empty()) L.fuv.assign( L.fv.size(), bvhvec2( 0 ) );
+	for (uint32_t l = 0; l < k; l++) subdiv::Refine( L, C, loop ), std::swap( L, C );
+	// the base triangles: corner vertex ids and uvs; a quad q0 q1 q2 q3 gives (q0, q1, q3) and (q2, q3, q1)
+	const uint32_t G = L.F(), T = loop ? G : 2 * G;
+	BVH_FATAL_ERROR_IF( (uint64_t)T > (uint64_t)PRIM_IDX_MASK + 1, "BVH_Displaced::Build( SubdivMesh .. ), too many base triangles." );
+	std::vector<uint32_t> cid( 3 * (size_t)T );
+	std::vector<bvhvec2> cuv( 3 * (size_t)T );
+	for (uint32_t g = 0; g < G; g++)
+	{
+		const uint32_t s = L.fStart[g];
+		static const uint32_t A[6] = { 0, 1, 3, 2, 3, 1 };
+		for (uint32_t c = 0; c < (loop ? 3u : 6u); c++)
+		{
+			const uint32_t q = loop ? c : A[c], t = loop ? 3 * g + c : 6 * g + c;
+			cid[t] = L.fv[s + q], cuv[t] = L.fuv[s + q];
+		}
+	}
+	// per base face the vertex ids of its grid: (u, v) at u (s + 1) + v, u along q0 -> q1, v along q0 -> q3
+	// (Catmull-Clark), or (i, j) at i (2 s + 3 - i) / 2 + j, i along v0 -> v1, j along v0 -> v2 (Loop)
+	uint32_t s = 1;
+	auto gridSize = [&]( const uint32_t m ) { return loop ? (m + 1) * (m + 2) / 2 : (m + 1) * (m + 1); };
+	auto tri = [&]( const uint32_t i, const uint32_t j, const uint32_t m ) { return i * (2 * m + 3 - i) / 2 + j; };
+	std::vector<uint32_t> grid( (size_t)G * gridSize( 1 ) ), next;
+	for (uint32_t g = 0; g < G; g++)
+	{
+		const uint32_t* q = &L.fv[L.fStart[g]];
+		uint32_t* o = &grid[(size_t)g * gridSize( 1 )];
+		if (loop) o[0] = q[0], o[1] = q[2], o[2] = q[1];
+		else o[0] = q[0], o[1] = q[3], o[2] = q[1], o[3] = q[2];
+	}
+	for (uint32_t step = 0; step < r; step++)
+	{
+		subdiv::Refine( L, C, loop );
+		const uint32_t nV = L.V(), base = nV + (loop ? 0 : L.F()), m = 2 * s, os = gridSize( s ), ns = gridSize( m );
+		auto edgePoint = [&]( const uint32_t a, const uint32_t b ) {
+			const uint32_t e = L.FindEdge( a, b );
+			BVH_FATAL_ERROR_IF( e == ~0u, "BVH_Displaced::Build( SubdivMesh .. ), internal error: a grid edge is not a mesh edge." );
+			return base + e;
+		};
+		auto facePoint = [&]( const uint32_t a, const uint32_t b, const uint32_t c, const uint32_t d ) {
+			for (uint32_t x = L.vfStart[a]; x < L.vfStart[a + 1]; x++)
+			{
+				const uint32_t f = L.vFace[x], *q = &L.fv[L.fStart[f]];
+				if (L.Size( f ) != 4) continue;
+				uint32_t hits = 0;
+				for (uint32_t y = 0; y < 4; y++) hits += q[y] == b || q[y] == c || q[y] == d;
+				if (hits == 3) return nV + f;
+			}
+			BVH_FATAL_ERROR_IF( true, "BVH_Displaced::Build( SubdivMesh .. ), internal error: a grid cell is not a mesh face." );
+			return 0u;
+		};
+		next.resize( (size_t)G * ns );
+		const uint32_t slices = TaskCount( PoolAvailable(), G, 64, MT_PREP_MAX_TASKS );
+		ParallelFor( PoolAvailable(), slices, [&]( uint32_t sl )
+		{
+			for (uint32_t g = SliceStart( G, sl, slices ); g < SliceStart( G, sl + 1, slices ); g++)
+			{
+				const uint32_t* o = &grid[(size_t)g * os];
+				uint32_t* w = &next[(size_t)g * ns];
+				if (!loop) for (uint32_t u = 0; u <= m; u++) for (uint32_t v = 0; v <= m; v++)
+				{
+					auto O = [&]( const uint32_t a, const uint32_t b ) { return o[a * (s + 1) + b]; };
+					const uint32_t hu = u >> 1, hv = v >> 1;
+					uint32_t id;
+					if (!(u & 1) && !(v & 1)) id = O( hu, hv );
+					else if (!(v & 1)) id = edgePoint( O( hu, hv ), O( hu + 1, hv ) );
+					else if (!(u & 1)) id = edgePoint( O( hu, hv ), O( hu, hv + 1 ) );
+					else id = facePoint( O( hu, hv ), O( hu + 1, hv ), O( hu + 1, hv + 1 ), O( hu, hv + 1 ) );
+					w[u * (m + 1) + v] = id;
+				}
+				else for (uint32_t i = 0; i <= m; i++) for (uint32_t j = 0; i + j <= m; j++)
+				{
+					auto O = [&]( const uint32_t a, const uint32_t b ) { return o[tri( a, b, s )]; };
+					const uint32_t hi = i >> 1, hj = j >> 1;
+					uint32_t id;
+					if (!(i & 1) && !(j & 1)) id = O( hi, hj );
+					else if (!(j & 1)) id = edgePoint( O( hi, hj ), O( hi + 1, hj ) );
+					else if (!(i & 1)) id = edgePoint( O( hi, hj ), O( hi, hj + 1 ) );
+					else id = edgePoint( O( hi + 1, hj ), O( hi, hj + 1 ) );
+					w[tri( i, j, m )] = id;
+				}
+			}
+		} );
+		std::swap( L, C ), std::swap( grid, next ), s = m;
+	}
+	// the limit points, per base triangle in the baked table's order
+	std::vector<bvhvec3> lim, nrm;
+	subdiv::Limit( L, loop, lim, nrm );
+	const uint32_t n = s, perFace = (n + 1) * (n + 2) / 2, gs = gridSize( n );
+	std::vector<bvhvec3> S( (size_t)T * perFace ), SN( (size_t)T * perFace );
+	for (uint32_t t = 0; t < T; t++)
+	{
+		const uint32_t g = loop ? t : t >> 1, half = loop ? 0 : t & 1;
+		const uint32_t* o = &grid[(size_t)g * gs];
+		bvhvec3* out = &S[(size_t)t * perFace], * outN = &SN[(size_t)t * perFace];
+		for (uint32_t i = 0; i <= n; i++) for (uint32_t j = 0; i + j <= n; j++)
+		{
+			const uint32_t v = loop ? o[tri( i, j, n )] : (half ? o[(n - i) * (n + 1) + (n - j)] : o[i * (n + 1) + j]);
+			*out++ = lim[v], *outN++ = nrm[v];
+		}
+	}
+	// the base mesh at the limit, unindexed (corners share D where they share position and normal)
+	std::vector<bvhvec4> P4( 3 * (size_t)T );
+	std::vector<bvhvec3> N3( 3 * (size_t)T );
+	std::vector<uint32_t> idx( 3 * (size_t)T );
+	for (uint32_t c = 0; c < 3 * T; c++) P4[c] = bvhvec4( lim[cid[c]], 0 ), N3[c] = nrm[cid[c]], idx[c] = c;
+	L = subdiv::Level(), C = subdiv::Level();
+	const float zero = 0;
+	subdivS = S.data(), subdivN = SN.data();
+	Build( P4.data(), N3.data(), cuv.data(), 3 * T, idx.data(), T, heights ? heights : &zero, heights ? width : 1, heights ? height : 1 );
+	subdivS = subdivN = 0;
+}
+
 // The level for level 0: micro-triangles of about one texel (mean over the base triangles, in texture space).
 uint32_t BVH_Displaced::AutoLevel() const
 {
@@ -3484,6 +4091,7 @@ uint32_t BVH_Displaced::AutoLevel() const
 BVH_Displaced::BuildReport BVH_Displaced::Report() const
 {
 	BuildReport r = { 0, AutoLevel(), microH != 0, "" };
+	r.lateralMax = lateralMax, r.lateralRms = lateralRms, r.surfaceMax = surfaceMax, r.surfaceRms = surfaceRms;
 	const double cells = (double)gridN * gridN, texelArea = 1.0 / ((double)mapW * mapH);
 	for (uint32_t f = 0; f < triCount; f++)
 	{
