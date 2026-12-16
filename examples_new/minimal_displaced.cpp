@@ -1,6 +1,9 @@
 // Displacement mapping with TinyBVH: BVH_Displaced takes a textured mesh and a height map.
-// Here: a sphere of 3072 triangles, made from a cube, with a sci-fi panel (a colour texture and a 
-// height map) on each of the six faces. Build using:
+// Here: a sphere of 3072 triangles, made from a cube, with a sci-fi panel (a colour texture and a
+// height map) on each of the six faces, shown four times: top left, textured only; top right, displaced
+// from the flat base triangles; bottom left, displaced from a curved base (curvedBase); bottom right, the
+// same untextured, so the geometry shows. Sphere 1 is a BVH_Displaced too, with heightScale 0: the base
+// mesh, traced by the same code. Build using:
 // Windows: cl /O2 /EHsc /std:c++17 /I. /I.. minimal_displaced.cpp user32.lib gdi32.lib
 // Linux:   g++ -O2 -std=c++17 -pthread -I. -I.. minimal_displaced.cpp -o minimal_displaced -lX11
 // Apple:   clang++ -O2 -std=c++17 -I. -I.. minimal_displaced.cpp -o minimal_displaced -framework Cocoa
@@ -13,12 +16,11 @@
 #include "tiny_bvh.h"
 #define STB_IMAGE_IMPLEMENTATION // stb_image loads the PNG images.
 #include "external/stb_image.h"
-#include <cmath> // sinf, cosf, atanf, powf, floorf
+#include <cmath> // sinf, cosf, atanf, powf, floorf, sqrtf
 #include <cstdio> // printf
 #include <cstdlib> // exit
 #include <string> // string, to try ../ when a file is not in ./
-#include <thread> // thread, to use all CPU cores
-#include <vector> // vector, for the mesh, the images and the threads
+#include <vector> // vector, for the mesh and the images
 
 using namespace tinybvh; // Or prepend tinybvh:: to every TinyBVH object.
 
@@ -29,7 +31,7 @@ static std::vector<bvhvec2> uvs;
 static std::vector<uint32_t> indices, texels; // three indices per triangle; texels: 0xRRGGBB, top row first
 static std::vector<float> heights; // 0..1, bottom row first
 static int textureWidth, textureHeight, mapWidth, mapHeight;
-static BVH_Displaced bvh;
+static BVH_Displaced spheres[3]; // height 0 (the base mesh), displaced flat, displaced curved
 static bvhvec3 eye, right, up, view, topLeft, topRight, bottomLeft;
 
 // A sphere of radius 1, starting from a cube, recursively subdivided.
@@ -95,19 +97,29 @@ void Init()
 		printf( "testdata/displacement/panel_color.png or panel_height.png: not found\n" );
 		exit( 1 );
 	}
-	// Each base triangle is split into 4^6 = 4096 micro-triangles, about 2 texels each; heights move the surface
-	// along the vertex normals.
-	bvh.displacementSettings.level = 6;
-	bvh.displacementSettings.heightScale = 0.03f; // the sphere has radius 1
-	bvh.Build( positions.data(), normals.data(), uvs.data(), (uint32_t)positions.size(), indices.data(),
-		(uint32_t)indices.size() / 3, heights.data(), mapWidth, mapHeight );
-	printf( "%u triangles, level %u, %.1f MB\n", bvh.triCount, bvh.Level(), bvh.Bytes() / 1e6 );
+	// Spheres 2 and 3: each base triangle is split into 4^6 = 4096 micro-triangles, about 2 texels each; heights move
+	// the surface along the vertex normals. Sphere 3 adds curvedBase: displaced from a smooth surface through the
+	// vertices, not from the flat triangles. Sphere 1: heightScale 0 keeps the micro-triangles in the base triangles,
+	// so level 1 (4 per triangle) is enough.
+	for (int i = 0; i < 3; i++)
+	{
+		BVH_Displaced& bvh = spheres[i];
+		bvh.displacementSettings.level = i == 0 ? 1 : 6;
+		bvh.displacementSettings.heightScale = i == 0 ? 0 : 0.03f; // the sphere has radius 1
+		bvh.displacementSettings.curvedBase = i == 2;
+		bvh.Build( positions.data(), normals.data(), uvs.data(), (uint32_t)positions.size(), indices.data(),
+			(uint32_t)indices.size() / 3, heights.data(), mapWidth, mapHeight );
+		printf( "sphere %d: %u triangles, level %u, %.1f MB\n", i + 1, bvh.triCount, bvh.Level(), bvh.Bytes() / 1e6 );
+	}
 	// The camera, fixed, a little above the equator, looking at the centre: the screen corners, one unit in front.
-	eye = bvhvec3( 0, 0.6f, 2.2f );
+	// The eye's distance makes the sphere (radius 1) 1.1 times as tall as its quarter, so it just reaches past the
+	// edges: seen from distance d it spans tan = 1 / sqrt( d^2 - 1 ) above the centre, the quarter 3/4 (its shape).
+	const float h = 1.1f * SCRHEIGHT / SCRWIDTH;
+	eye = sqrtf( 1 + 1 / (h * h) ) * tinybvh_normalize( bvhvec3( 0, 0.6f, 2.2f ) );
 	view = tinybvh_normalize( bvhvec3( 0, 0, 0 ) - eye );
 	right = tinybvh_normalize( tinybvh_cross( view, bvhvec3( 0, 1, 0 ) ) ); // right-handed: right = view x up
 	up = tinybvh_cross( right, view );
-	const bvhvec3 center = eye + view, screenUp = ((float)SCRHEIGHT / SCRWIDTH) * up; // the screen is 4:3
+	const bvhvec3 center = eye + view, screenUp = ((float)SCRHEIGHT / SCRWIDTH) * up; // each quarter is 4:3 too
 	topLeft = center - right + screenUp, topRight = center + right + screenUp, bottomLeft = center - right - screenUp;
 }
 
@@ -132,13 +144,16 @@ static bvhvec3 Turn( const bvhvec3 p, const float c, const float s )
 	return bvhvec3( c * p.x + s * p.z, p.y, c * p.z - s * p.x );
 }
 
-// Render every step-th line of the screen, starting at line first. Each thread renders its own lines.
-// toLight is in the ball's space already.
+// Render every step-th line of the screen, starting at line first. Each job renders its own lines.
+// toLight is in the ball's space already. Each quarter of the screen is a full view of one sphere.
 static void RenderLines( uint32_t* buf, const bvhvec3 toLight, const float c, const float s, int first, int step )
 {
+	const int w = SCRWIDTH / 2, h = SCRHEIGHT / 2; // the size of a quarter
 	for (int y = first; y < SCRHEIGHT; y += step) for (int x = 0; x < SCRWIDTH; x++)
 	{
-		const float u = (x + 0.5f) / SCRWIDTH, v = (y + 0.5f) / SCRHEIGHT; // the center of the pixel
+		const int quarter = (x >= w ? 1 : 0) + (y >= h ? 2 : 0); // 0 1 on top, 2 3 below
+		const BVH_Displaced& bvh = spheres[quarter < 3 ? quarter : 2]; // 4 is 3 again, untextured
+		const float u = (x % w + 0.5f) / w, v = (y % h + 0.5f) / h; // the center of the pixel, in its quarter
 		const bvhvec3 pixel = topLeft + u * (topRight - topLeft) + v * (bottomLeft - topLeft);
 		Ray ray( Turn( eye, c, s ), Turn( tinybvh_normalize( pixel - eye ), c, s ) );
 		bvh.Intersect( ray ); // Intersect and IsOccluded only read the BVH, so many threads can use it at once.
@@ -154,7 +169,8 @@ static void RenderLines( uint32_t* buf, const bvhvec3 toLight, const float c, co
 		const bvhvec3 halfway = tinybvh_normalize( toLight - ray.D );
 		if (light > 0) highlight = powf( tinybvh_max( 0.0f, tinybvh_dot( Ns, halfway ) ), 60 );
 		const float white = 0.8f * highlight;
-		const bvhvec3 color = (Albedo( ray ) * (0.3f + light) + bvhvec3( white, white, white )) * 255;
+		const bvhvec3 albedo = quarter < 3 ? Albedo( ray ) : bvhvec3( 1, 1, 1 );
+		const bvhvec3 color = (albedo * (0.3f + light) + bvhvec3( white, white, white )) * 255;
 		buf[x + y * SCRWIDTH] = ((int)tinybvh_min( color.x, 255.0f ) << 16)
 			+ ((int)tinybvh_min( color.y, 255.0f ) << 8) + (int)tinybvh_min( color.z, 255.0f );
 	}
@@ -167,12 +183,11 @@ void Tick( float deltaTime, fenster&, uint32_t* buf ) // deltaTime: seconds sinc
 	time += deltaTime;
 	const float angle = time * 6.2831853f / 20, c = cosf( -angle ), s = sinf( -angle );
 	const bvhvec3 toLight = Turn( tinybvh_normalize( up - right - view ), c, s ); // from the upper left
-	// One thread per CPU core; each renders every n-th line. Wait for all of them before the frame is shown.
-	const unsigned cores = std::thread::hardware_concurrency();
-	const int threadCount = cores > 0 ? (int)cores : 1;
-	std::vector<std::thread> threads;
-	for (int i = 0; i < threadCount; i++) threads.emplace_back( RenderLines, buf, toLight, c, s, i, threadCount );
-	for (std::thread& thread : threads) thread.join();
+	// tinybvh_parallel_for runs a job for i = 0..63 on TinyBVH's own thread pool; job i renders every 64th line.
+	tinybvh_parallel_for( spheres[0].context, 64, [=]( uint32_t i ) { RenderLines( buf, toLight, c, s, (int)i, 64 ); } );
+	// A black cross, 2 pixels wide, between the four images.
+	for (int i = 0; i < SCRWIDTH; i++) buf[i + (SCRHEIGHT / 2 - 1) * SCRWIDTH] = buf[i + SCRHEIGHT / 2 * SCRWIDTH] = 0;
+	for (int i = 0; i < SCRHEIGHT; i++) buf[SCRWIDTH / 2 - 1 + i * SCRWIDTH] = buf[SCRWIDTH / 2 + i * SCRWIDTH] = 0;
 }
 
 void Shutdown() {}

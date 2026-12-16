@@ -39,15 +39,19 @@ float3 disp_shading_normal( const DispMesh* m, const float4 hit, const float3 D 
 	return disp_dot( Nm, D ) > 0 ? Ns * -1.0f : Ns;
 }
 
-// One thread per pixel: a primary ray, a shadow ray, Blinn-Phong with the colour texture; as minimal_displaced.cpp.
+// One thread per pixel of a quarter of the window (quarter: its corner, width and height): a primary ray, a shadow ray,
+// Blinn-Phong with the colour texture (white when textured is 0); as minimal_displaced.cpp.
 kernel void render( global const float4* nodes, global const uint* faceList, global const float4* corners, global const float4* faces,
 	global const ushort* ranges, global const float* map, global const uint* meta, global const uint* texels,
-	global uint* pixels, uint2 texSize, float4 eye, float4 topLeft, float4 topRight, float4 bottomLeft, float4 toLight, float2 cs )
+	global uint* pixels, uint2 texSize, uint4 quarter, uint textured, float4 eye, float4 topLeft, float4 topRight,
+	float4 bottomLeft, float4 toLight, float2 cs )
 {
+	const uint qx = get_global_id( 0 ), qy = get_global_id( 1 );
+	if (qx >= quarter.z || qy >= quarter.w) return; // the work-groups may reach past the quarter
 	const DispMesh mesh = disp_mesh( nodes, faceList, corners, faces, ranges, map, meta );
 	const DispMesh* m = &mesh;
-	const uint x = get_global_id( 0 ), y = get_global_id( 1 ), width = get_global_size( 0 );
-	const float u = (x + 0.5f) / width, v = (y + 0.5f) / get_global_size( 1 );
+	const uint x = quarter.x + qx, y = quarter.y + qy, width = 2 * quarter.z; // the window is two quarters wide
+	const float u = (qx + 0.5f) / quarter.z, v = (qy + 0.5f) / quarter.w;
 	const float3 pixel = topLeft.xyz + u * (topRight.xyz - topLeft.xyz) + v * (bottomLeft.xyz - topLeft.xyz);
 	const float3 O = Turn( eye.xyz, cs.x, cs.y ), D = Turn( disp_normalize( pixel - eye.xyz ), cs.x, cs.y );
 	const float4 hit = disp_trace( m, O, D, 1e30f, false ); // (t, u, v, base triangle)
@@ -65,7 +69,7 @@ kernel void render( global const float4* nodes, global const uint* faceList, glo
 	uv -= floor( uv );
 	const uint tx = min( (uint)(uv.x * texSize.x), texSize.x - 1 ), ty = min( (uint)((1 - uv.y) * texSize.y), texSize.y - 1 );
 	const uint t = texels[tx + ty * texSize.x];
-	const float3 albedo = (float3)( (t >> 16) & 255, (t >> 8) & 255, t & 255 ) * (1 / 255.0f);
+	const float3 albedo = textured ? (float3)( (t >> 16) & 255, (t >> 8) & 255, t & 255 ) * (1 / 255.0f) : (float3)( 1 );
 	const float3 color = (albedo * (0.3f + light) + (float3)( 0.8f * highlight )) * 255;
 	pixels[x + y * width] = ((uint)fmin( color.x, 255.0f ) << 16) + ((uint)fmin( color.y, 255.0f ) << 8) + (uint)fmin( color.z, 255.0f );
 }
