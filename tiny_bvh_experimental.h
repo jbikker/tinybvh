@@ -519,6 +519,9 @@ public:
 		float creaseCos = 0.08715574f;	// cos 85 degrees: N_i . N_g is clamped to at least this (0.01 .. 1)
 		float bakeLimit = 2;			// Build stores every micro-vertex's height (GetMicroHeights) when that table holds at most
 										// bakeLimit x the map's texel count floats; 0: never. Same hits, faster vertices.
+		bool bake16 = true;				// albert-054 (default on, lead): baked heights as 16-bit codes on one power-of-two step
+										// for the whole mesh (GetMicroHeights16); the CPU walk and the kernel read the codes.
+										// Half the baked table, heights within 1e-5 of their range; false: float heights.
 		uint32_t gpuItemLevel = 1;		// k: the GPU kernel's base tree is over each face's level-k tree nodes (GetGPUItems),
 										// so a ray skips the levels above k; 0: over whole faces (GetGPUNodes). At most
 										// Level() - 1 (larger values are clamped). The CPU walks the tree over whole faces.
@@ -610,6 +613,22 @@ public:
 	uint32_t MapHeight() const { return mapH; }
 	uint32_t MapFloats() const { return mapW * mapH; }
 	const uint32_t* GetGPUMeta() const { return gpuMeta; }
+	// The kernel's height buffer (albert-054): with baked heights, the baked table (GetMicroHeights(), it starts at 0:
+	// the kernel does not read the map then), else the map; then the curved base (GetCurve()) if on. GPUHeightFloats()
+	// floats; GetGPUHeights( dst ) writes them. GPUOptions()'s DISP_BAKED and DISP_CURVED offsets index this buffer.
+	// With bake16 the baked part is the 16-bit codes, two per float slot (rounded up).
+	uint64_t GPUHeightFloats() const
+	{
+		const uint64_t b = (uint64_t)triCount * MicroHeightsPerFace();
+		return (microH16 ? (b + 1) / 2 : microH ? b : (uint64_t)MapFloats()) + CurveFloats();
+	}
+	void GetGPUHeights( float* dst ) const
+	{
+		const uint64_t b = (uint64_t)triCount * MicroHeightsPerFace(), h = microH16 ? (b + 1) / 2 : microH ? b : (uint64_t)MapFloats();
+		if (microH16) dst[h - 1] = 0, memcpy( dst, microH16, (size_t)b * 2 );
+		else memcpy( dst, microH ? microH : mapData, (size_t)h * 4 );
+		if (curve) memcpy( dst + h, curve, (size_t)CurveFloats() * 4 );
+	}
 	// Baked heights (displacementSettings.bakeLimit), 0 when Build did not store them: per base triangle f,
 	// MicroHeightsPerFace() = (n + 1)(n + 2) / 2 floats (n = 2^Level()), micro-vertex (i, j), i + j <= n, at
 	// f * MicroHeightsPerFace() + i (2n + 3 - i) / 2 + j (64-bit index). Each holds the height h (after heightScale and
@@ -617,6 +636,11 @@ public:
 	// edge in the edge's canonical corner order: the corner with the smaller position first). Faces that share an
 	// edge hold equal values for it.
 	const float* GetMicroHeights() const { return microH; }
+	// bake16 (albert-054): the same heights as 16-bit codes, h = H16Lo() + code x H16Step() (a power of two, so the product
+	// is exact and the CPU and the kernel get the same float); GetMicroHeights() then holds the decoded values.
+	const uint16_t* GetMicroHeights16() const { return microH16; }
+	float H16Lo() const { return h16Lo; }
+	float H16Step() const { return h16Step; }
 	uint32_t MicroHeightsPerFace() const { return microH ? (gridN + 1) * (gridN + 2) / 2 : 0; }
 	// The curved base (displacementSettings.curvedBase), 0 when off: per base triangle f, 8 floats at 8 f, the end slopes
 	// (g0, g1) of its edges 0 -> 1, 1 -> 2 and 2 -> 0, each walked in its canonical corner order a -> b (the smaller
@@ -630,7 +654,7 @@ public:
 	// g0 = c_a (P_a - P_b) . N_a, g1 = c_b (P_a - P_b) . N_b with N_k = D_k / |D_k|, c_k = 1 / |D_k|, so the surface has
 	// normal N_k at corner k. The guard: an edge's slopes are clamped to +-0.5 x its length, and an edge whose end normals
 	// oppose (N_a . N_b < 0) stays flat. c makes h_s at the centroid equal Smits' blended lofts there (same guard).
-	// On the GPU: after the map and the baked heights (if any), at DISP_CURVED in GPUOptions().
+	// On the GPU: after the baked heights, or after the map without them (GetGPUHeights()), at DISP_CURVED in GPUOptions().
 	const float* GetCurve() const { return curve; }
 	uint32_t CurveFloats() const { return curve ? 8 * triCount : 0; }
 	// The zero tree, which Intersect walks and kernels/traverse_displaced.cl walks on the GPU (don-033: squares).
@@ -712,6 +736,7 @@ private:
 	bvhvec3 BasePoint( const uint32_t f, const uint32_t i, const uint32_t j ) const; // MicroVertex's p (height 0)
 	uint32_t HitMicro( const Ray& ray ) const; // the micro-triangle (local id) GetNormal takes for a hit
 	void BakeHeights();
+	void BakeHeights16();
 	void BuildCurve(); // displacementSettings.curvedBase: the 8 floats per face (GetCurve)
 	float CurveHeight( const uint32_t f, const uint32_t i, const uint32_t j ) const; // h_s of micro-vertex (i, j)
 	uint32_t AutoLevel() const;
@@ -733,6 +758,8 @@ private:
 	uint32_t mapW = 0, mapH = 0, mapLogW = 0;	// mapLogW: log2( mapW )
 	uint32_t gridLevel = 0, gridN = 1;
 	float* microH = 0;						// baked micro-vertex heights, or 0
+	uint16_t* microH16 = 0;					// bake16: the codes (h = h16Lo + code x h16Step), or 0
+	float h16Lo = 0, h16Step = 0;
 	float* curve = 0;						// curvedBase: 8 floats per base triangle (GetCurve), or 0
 	const bvhvec3* subdivS = 0;				// during Build( SubdivMesh ): each micro-vertex's limit point (baked table layout)
 	const bvhvec3* subdivN = 0;				// and its unit limit normal
@@ -746,7 +773,7 @@ private:
 	GPUItem* gpuItem = 0;				// gpuItemLevel > 0: the level-k nodes and the tree over them
 	Node* gpuItemNode = 0;
 	uint32_t gpuItems = 0, gpuItemNodes = 0, itemLevel = 0;
-	char gpuOptions[160] = {};
+	char gpuOptions[256] = {}; // albert-054: room for bake16's two hex floats
 };
 
 #endif
@@ -3203,10 +3230,10 @@ BVH_Displaced::~BVH_Displaced() { Release(); }
 
 void BVH_Displaced::Release()
 {
-	AlignedFree( corner ), AlignedFree( mapData ), AlignedFree( microH ), AlignedFree( curve );
+	AlignedFree( corner ), AlignedFree( mapData ), AlignedFree( microH ), AlignedFree( microH16 ), AlignedFree( curve );
 	AlignedFree( gpuNode ), AlignedFree( gpuFaceList ), AlignedFree( gpuFace ), AlignedFree( gpuRange );
 	AlignedFree( gpuItem ), AlignedFree( gpuItemNode );
-	corner = 0, mapData = 0, microH = 0, curve = 0, lateralMax = lateralRms = surfaceMax = surfaceRms = 0;
+	corner = 0, mapData = 0, microH = 0, microH16 = 0, curve = 0, h16Lo = h16Step = 0, lateralMax = lateralRms = surfaceMax = surfaceRms = 0;
 	gpuNode = 0, gpuFaceList = 0, gpuFace = 0, gpuRange = 0, gpuNodes = gpuStack = 0, gpuOptions[0] = 0;
 	gpuItem = 0, gpuItemNode = 0, gpuItems = gpuItemNodes = itemLevel = 0;
 	memset( gpuMeta, 0, sizeof( gpuMeta ) );
@@ -3220,12 +3247,13 @@ BVH_Displaced::BVH_Displaced( BVH_Displaced&& other ) noexcept
 	displacementSettings = other.displacementSettings;
 	corner = other.corner, mapData = other.mapData, mapW = other.mapW, mapH = other.mapH, mapLogW = other.mapLogW;
 	gridLevel = other.gridLevel, gridN = other.gridN, microH = other.microH, curve = other.curve;
+	microH16 = other.microH16, h16Lo = other.h16Lo, h16Step = other.h16Step;
 	lateralMax = other.lateralMax, lateralRms = other.lateralRms, surfaceMax = other.surfaceMax, surfaceRms = other.surfaceRms;
 	gpuNode = other.gpuNode, gpuFaceList = other.gpuFaceList, gpuFace = other.gpuFace, gpuRange = other.gpuRange;
 	gpuNodes = other.gpuNodes, gpuStack = other.gpuStack, memcpy( gpuMeta, other.gpuMeta, sizeof( gpuMeta ) );
 	gpuItem = other.gpuItem, gpuItemNode = other.gpuItemNode, gpuItems = other.gpuItems, gpuItemNodes = other.gpuItemNodes, itemLevel = other.itemLevel;
 	memcpy( gpuOptions, other.gpuOptions, sizeof( gpuOptions ) );
-	other.corner = 0, other.mapData = 0, other.microH = 0, other.curve = 0;
+	other.corner = 0, other.mapData = 0, other.microH = 0, other.microH16 = 0, other.curve = 0;
 	other.gpuNode = 0, other.gpuFaceList = 0, other.gpuFace = 0, other.gpuRange = 0, other.gpuItem = 0, other.gpuItemNode = 0;
 	other.Release();
 }
@@ -3287,11 +3315,12 @@ inline void BVH_Displaced::MicroFrame( const uint32_t f, const uint32_t i, const
 TINYBVH_NOINLINE bvhvec4 BVH_Displaced::MicroVertex( const uint32_t f, const uint32_t i, const uint32_t j, float* hOut ) const
 {
 	const uint32_t n = gridN;
-	const float* hb = microH ? microH + ((size_t)f * ((n + 1) * (n + 2) / 2) + i * (2 * n + 3 - i) / 2 + j) : 0;
+	const size_t hi = (size_t)f * ((n + 1) * (n + 2) / 2) + i * (2 * n + 3 - i) / 2 + j;
+	const float* hb = microH ? microH + hi : 0;
 	bvhvec3 p, d;
 	bvhvec2 uv;
 	MicroFrame( f, i, j, p, d, hb ? 0 : &uv );
-	float h = hb ? *hb : Height( uv );
+	float h = hb ? (microH16 ? h16Lo + (float)microH16[hi] * h16Step : *hb) : Height( uv ); // bake16: the code, decoded exactly
 	if (curve && !hb) h += CurveHeight( f, i, j ); // the curved base (baked heights hold it)
 	if (hOut) *hOut = h;
 	return bvhvec4( p + h * d, 0 );
@@ -3339,6 +3368,30 @@ void BVH_Displaced::BakeHeights()
 	for (uint32_t sl = 0; sl < slices; sl++)
 		sum += latSum[sl], sumS += surfSum[sl], lateralMax = tinybvh_max( lateralMax, latMax[sl] ), surfaceMax = tinybvh_max( surfaceMax, surfMax[sl] );
 	lateralRms = (float)sqrt( sum / floats ), surfaceRms = (float)sqrt( sumS / floats );
+}
+
+// displacementSettings.bake16 (albert-054): the baked heights as 16-bit codes on one step for the whole mesh, so a
+// micro-vertex that faces share gets one code. The step is the smallest power of two that spans the heights in 65535
+// steps: code x step is then exact and lo + code x step rounds once, with or without a fused multiply-add, so the CPU
+// and the kernel decode the same float. The float table keeps the decoded heights; the tree (BuildTree) is built from
+// them, so its ranges bound the surface the codes describe.
+void BVH_Displaced::BakeHeights16()
+{
+	if (!microH || !displacementSettings.bake16) return;
+	const size_t count = (size_t)triCount * MicroHeightsPerFace();
+	float lo = 1e30f, hi = -1e30f;
+	for (size_t k = 0; k < count; k++) lo = microH[k] < lo ? microH[k] : lo, hi = microH[k] > hi ? microH[k] : hi;
+	float step = 1.0f;
+	const float need = (hi - lo) / 65535.0f;
+	if (need > 0) { while (step < need) step *= 2; while (step * 0.5f >= need) step *= 0.5f; }
+	microH16 = (uint16_t*)AlignedAlloc( count * 2 + 4 );
+	h16Lo = lo, h16Step = step;
+	for (size_t k = 0; k < count; k++)
+	{
+		const float c = need > 0 ? floorf( (microH[k] - lo) / step + 0.5f ) : 0;
+		microH16[k] = (uint16_t)(c < 0 ? 0 : (c > 65535 ? 65535 : c));
+		microH[k] = lo + (float)microH16[k] * step;
+	}
 }
 
 // displacementSettings.curvedBase: per face the edge slopes and the centre value (GetCurve). Smits, Shirley and Stark,
@@ -3943,6 +3996,7 @@ void BVH_Displaced::Build( const bvhvec4* positions, const bvhvec3* normals, con
 	AlignedFree( cornerN );
 	if (displacementSettings.curvedBase) BuildCurve();
 	BakeHeights();
+	BakeHeights16();
 	BuildTree();
 	const float hs = displacementSettings.heightScale, ho = displacementSettings.heightOffset;
 	gpuMeta[0] = mapW, gpuMeta[1] = mapH, gpuMeta[3] = gridN;
@@ -4198,7 +4252,8 @@ uint64_t BVH_Displaced::Bytes() const
 {
 	return (uint64_t)triCount * (3 * 2 * sizeof( bvhvec4 ) + 4 + sizeof( GPUFace ))
 		+ (uint64_t)mapW * mapH * 4 + (uint64_t)triCount * MicroHeightsPerFace() * 4 + (uint64_t)gpuNodes * sizeof( Node ) + GPURangeBytes()
-		+ (uint64_t)gpuItems * sizeof( GPUItem ) + (uint64_t)gpuItemNodes * sizeof( Node ) + (uint64_t)CurveFloats() * 4;
+		+ (uint64_t)gpuItems * sizeof( GPUItem ) + (uint64_t)gpuItemNodes * sizeof( Node ) + (uint64_t)CurveFloats() * 4
+		+ (microH16 ? (uint64_t)triCount * MicroHeightsPerFace() * 2 : 0);
 }
 
 // The zero tree's data. Per face the bottom (up to) three tree levels are handled in blocks of side 8 micro-cells, so
@@ -4492,8 +4547,9 @@ void BVH_Displaced::BuildTree()
 	BVH_FATAL_ERROR_IF( most + 15 * (L > 1 ? (L - 1) / 2 : 0) > WALK_STACK, "BVH_Displaced::Build( .. ), traversal stack too small." );
 	int w = snprintf( gpuOptions, sizeof( gpuOptions ), "-DDISP_TREE_L=%u -DDISP_TREE_STACK=%u -DDISP_FACES=%u", L, gpuStack, triCount );
 	if (itemLevel) w += snprintf( gpuOptions + w, sizeof( gpuOptions ) - w, " -DDISP_ITEMS=%u", itemLevel );
-	if (microH) w += snprintf( gpuOptions + w, sizeof( gpuOptions ) - w, " -DDISP_BAKED=%uu", MapFloats() );
-	if (curve) snprintf( gpuOptions + w, sizeof( gpuOptions ) - w, " -DDISP_CURVED=%uu", (uint32_t)(MapFloats() + (uint64_t)triCount * MicroHeightsPerFace()) );
+	if (microH) w += snprintf( gpuOptions + w, sizeof( gpuOptions ) - w, " -DDISP_BAKED=0u" ); // albert-054: no map in front (GetGPUHeights())
+	if (microH16) w += snprintf( gpuOptions + w, sizeof( gpuOptions ) - w, " -DDISP_BAKED16=%af -DDISP_BAKED16_LO=%af", (double)h16Step, (double)h16Lo );
+	if (curve) snprintf( gpuOptions + w, sizeof( gpuOptions ) - w, " -DDISP_CURVED=%uu", (uint32_t)(GPUHeightFloats() - CurveFloats()) );
 }
 
 #endif
