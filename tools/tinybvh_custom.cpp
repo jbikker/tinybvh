@@ -1813,7 +1813,11 @@ static const Rewrite kRewrites[] = {
 	{ "-motion", "if (blas->layout == LAYOUT_BVH_MOTION) return tinybvh_experimental_occluded( blas, ray );", 0, false },
 	// the SIMD detection's notes, for the platforms that are left
 	{ "-x86&-arm", "// SSE/AVX/AVX2/NEON support.", 0, true },
-	{ "-motion&-bvh_hair&-bvh_displaced", "// Experimental layouts: BVH_Motion, BVH_Hair and BVH_Displaced (NO_HAIR_SUPPORT, NO_DISPLACEMENT_SUPPORT: left out).", 0, false },
+	{ "-motion&-bvh_hair&-bvh_displaced&-hploc&-bvh_dobb", "// Experimental layouts: BVH_Motion, BVH_Hair and BVH_Displaced (NO_HAIR_SUPPORT, NO_DISPLACEMENT_SUPPORT: left out).", 0, false },
+	{ "-hploc", "// It also holds the H-PLOC builder, BVH::BuildHPLOC.", 0, false },
+	{ "-bvh_dobb", "// It also holds BVH_DOBB, the 8-wide BVH with oriented child boxes.", 0, false },
+	{ "-bvh_dobb", "if (blas->layout == LAYOUT_DOBB) return tinybvh_experimental_intersect( blas, ray );", 0, false },
+	{ "-bvh_dobb", "if (blas->layout == LAYOUT_DOBB) return tinybvh_experimental_occluded( blas, ray );", 0, false },
 	{ "-x86", "// SSE/AVX/AVX2/NEON support.", "// NEON support.", true },
 	{ "-arm", "// SSE/AVX/AVX2/NEON support.", "// SSE/AVX/AVX2 support.", true },
 	{ "-x86", "// SSE4.2 availability: Since Nehalem (2008)", 0, true },
@@ -1828,6 +1832,7 @@ static const Rewrite kRewrites[] = {
 	{ "+reduced", "//   tiny_bvh_arm_double.h  ARM kernels for the double precision layouts", 0, true },
 	{ "+reduced", "//   tiny_bvh_gpu.h         GPU layouts and layouts for ray tracing hardware (TINYBVH_NO_GPU: left out)", 0, true },
 	{ "+reduced", "//   tiny_bvh_experimental.h  BVH_Motion, BVH_Hair and BVH_Displaced (NO_HAIR_SUPPORT, NO_DISPLACEMENT_SUPPORT: left out)", 0, true },
+	{ "+reduced", "//                            plus the H-PLOC builder and BVH_DOBB", 0, true },
 	{ "+reduced", "// Keep them together; only tiny_bvh.h is included by application code.", 0, true },
 };
 
@@ -1841,6 +1846,7 @@ static const Phrase kPhrases[] = {
 	{ "-motion", "BVH_Motion, BVH_Hair and BVH_Displaced", "BVH_Hair and BVH_Displaced" },
 	{ "-motion", "(BVH_Motion, BVH_Hair, BVH_Displaced)", "(BVH_Hair, BVH_Displaced)" },
 	{ "-motion", "BVH_Motion (motion blur), ", "" },
+	{ "-bvh_dobb", "BVH_Displaced) and BVH_DOBB;", "BVH_Displaced);" },
 };
 
 // 'active': the excluded classes, plus "-<id>" for every toggle that is off. A rule that is not
@@ -2393,7 +2399,7 @@ static GenResult Generate( const SourceSet& src, Options o )
 	try
 	{
 		for (const char* h : kHeaders) if (!src.files.count( h )) throw ScanError{ std::string( "missing " ) + h };
-		const bool experimental = o.on[T_MOTION] || o.on[T_BVH_HAIR] || o.on[T_BVH_DISPLACED];
+		const bool experimental = o.on[T_MOTION] || o.on[T_BVH_HAIR] || o.on[T_BVH_DISPLACED] || o.on[T_HPLOC] || o.on[T_BVH_DOBB]; // H-PLOC and BVH_DOBB live there too
 		std::string t = Merge( src, res.log, experimental ? 0 : "tiny_bvh_experimental.h" );
 		const std::string merged = t;
 		RewritePreamble( t, o.on[T_X86], o.on[T_ARM], o.on[T_TEMPLATES], o.on[T_VOXELSET], o.on[T_BVH_HAIR], o.on[T_BVH_DISPLACED], o.on[T_THREADING], res.log );
@@ -2421,7 +2427,7 @@ static GenResult Generate( const SourceSet& src, Options o )
 		std::set<std::string> active = plan.classes;
 		for (int i = 0; i < T_COUNT; i++) if (!o.on[i]) active.insert( std::string( "-" ) + kToggles[i].id ), active.insert( "+reduced" );
 		if (!o.on[T_X86] && !o.on[T_ARM]) active.insert( "-x86&-arm" );
-		if (!experimental) active.insert( "-motion&-bvh_hair&-bvh_displaced" );
+		if (!experimental) active.insert( "-motion&-bvh_hair&-bvh_displaced&-hploc&-bvh_dobb" );
 		if (!o.on[T_PRESPLITTING]) FoldFalse( t, { "settings.usePresplitting", "SIMDPresplit()" }, res.log );
 		if (!o.on[T_MOTION])
 		{

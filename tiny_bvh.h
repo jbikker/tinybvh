@@ -35,6 +35,7 @@ THE SOFTWARE.
 //   tiny_bvh_arm_double.h  ARM kernels for the double precision layouts
 //   tiny_bvh_gpu.h         GPU layouts and layouts for ray tracing hardware (TINYBVH_NO_GPU: left out)
 //   tiny_bvh_experimental.h  BVH_Motion, BVH_Hair and BVH_Displaced (NO_HAIR_SUPPORT, NO_DISPLACEMENT_SUPPORT: left out)
+//                            plus the H-PLOC builder and BVH_DOBB
 // Keep them together; only tiny_bvh.h is included by application code.
 // Instantiate a BVH and build it for a list of triangles:
 //   tinybvh::BVH bvh;
@@ -416,6 +417,8 @@ WARNING( "NEON not enabled in compilation." )
 #endif
 
 // Experimental layouts: BVH_Motion, BVH_Hair and BVH_Displaced (NO_HAIR_SUPPORT, NO_DISPLACEMENT_SUPPORT: left out).
+// It also holds the H-PLOC builder, BVH::BuildHPLOC.
+// It also holds BVH_DOBB, the 8-wide BVH with oriented child boxes.
 #include "tiny_bvh_experimental.h"
 
 #ifdef TINYBVH_IMPLEMENTATION

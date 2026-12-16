@@ -7,6 +7,12 @@ Overview of changes to TinyBVH on the `main` branch.
 ## Unreleased
 
 ### Changed
+- `BVH_DOBB` (with `DOBB_LUT`) moved from `tiny_bvh_base.h` to
+  `tiny_bvh_experimental.h`. `tiny_bvh.h` includes it, so existing code is
+  unaffected; a DOBB BLAS in a TLAS works as before.
+- The H-PLOC builder (`BVH::BuildHPLOC`) moved from `tiny_bvh_base.h` to
+  `tiny_bvh_experimental.h`. `settings.useHPLOC` and `BONSAI_TOP_HPLOC` work as
+  before; `tiny_bvh.h` includes the header, so existing code is unaffected.
 - `BVH_Motion` (and `BVH_Motion_Double`) moved from `tiny_bvh_base.h` to
   `tiny_bvh_experimental.h`. `tiny_bvh.h` includes it, so existing code is
   unaffected. Moving instances, `Ray::time` and the TLAS motion path stay in
