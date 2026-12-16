@@ -1,12 +1,13 @@
 // BVH_Displaced on the GPU (kernels/traverse_displaced.cl, batch_displaced and batch_displaced_any, on the zero tree's data
 // and GPUOptions()) against BVH_Displaced::Intersect / IsOccluded on the CPU: primary rays and shadow rays on three
 // scenes, a 16 x 16 grid with a 4096 x 4096 height map, a two-triangle grid (a base tree that is one leaf) and a
-// sphere; each with heights from the map and (when Build baked them) from the baked table. The kernel tests the CPU's micro-triangles with the CPU's
-// floats, so the hits should be the CPU's up to ties; the limits are the error budget of board/plans/displacement-gpu.md:
-// at most 1 in 10,000 rays a hit on one side only (or occluded on one side only), and the relative error of t at most
-// 1e-5 at the 99.9th percentile (the shadow rays: 5-95% occluded, so both answers are tested). One ray of the grid is
-// a fixed case: a hit an earlier prism clip of the march kernel (main's GPU path until albert-042) rejected. Skipped
-// when no OpenCL device is found.
+// sphere; each with heights from the map and (when Build baked them) from the baked table. The kernel tests the CPU's
+// micro-triangles in the GPU's floats (contraction, built-in vector math, default division; tom-044), so the hits are
+// the CPU's up to float rounding; the limits are the error budget of board/plans/displacement-gpu.md:
+// at most 2 in 10,000 primary rays a hit on one side only, 1 in 10,000 shadow rays occluded on one side only, and the
+// relative error of t at most 1e-5 at the 99.9th percentile (the shadow rays: 5-95% occluded, so both answers are
+// tested). One ray of the grid is a fixed case: a hit an earlier prism clip of the march kernel (main's GPU path until
+// albert-042) rejected. Skipped when no OpenCL device is found.
 
 #define TINYBVH_IMPLEMENTATION
 #include "tiny_bvh.h"
@@ -152,9 +153,8 @@ static cl_program BuildProgram( const std::string& options )
 {
 	const char* s = kernelSource.c_str();
 	cl_program prog = clCreateProgramWithSource( Kernel::GetContext(), 1, &s, 0, 0 );
-	// the CPU's floats: correctly rounded division and square roots, no fast-math options (as the demo builds it)
-	const std::string opts = "-cl-fp32-correctly-rounded-divide-sqrt " + options;
-	if (clBuildProgram( prog, 0, 0, opts.c_str(), 0, 0 ) == CL_SUCCESS) return prog;
+	// GPUOptions() alone, as the demo builds it (no float options)
+	if (clBuildProgram( prog, 0, 0, options.c_str(), 0, 0 ) == CL_SUCCESS) return prog;
 	static char log[32768];
 	clGetProgramBuildInfo( prog, Kernel::GetDevice(), CL_PROGRAM_BUILD_LOG, sizeof( log ), log, 0 );
 	printf( "%s\n", log );
@@ -170,7 +170,7 @@ static Buffer* Upload( const void* data, const size_t bytes )
 }
 struct GpuDisplaced
 {
-	Buffer* buf[8] = {};
+	Buffer* buf[7] = {};
 	cl_program prog = 0;
 	std::vector<float> heights; // the map, then the baked heights (baked: as the demo uploads them)
 	GpuDisplaced( const BVH_Displaced& bvh, const cl_program p, const bool baked ) : prog( p )
@@ -180,12 +180,12 @@ struct GpuDisplaced
 		else buf[0] = Upload( bvh.GetGPUNodes(), bvh.GPUNodeCount() * sizeof( BVH_Displaced::Node ) ), buf[1] = Upload( bvh.GetGPUFaceList(), bvh.triCount * 4 );
 		buf[2] = Upload( bvh.GetGPUCorners(), (size_t)bvh.triCount * 3 * 2 * sizeof( bvhvec4 ) );
 		buf[3] = Upload( bvh.GetGPUFaces(), bvh.triCount * BVH_Displaced::GPU_FACE_FLOAT4 * sizeof( bvhvec4 ) );
-		buf[4] = Upload( bvh.GetGPUSubs(), (size_t)bvh.GPUSubCount() * 4 );
-		buf[5] = Upload( bvh.GetGPURanges(), (size_t)bvh.GPURangeBytes() );
+		buf[4] = Upload( bvh.GetGPURanges(), (size_t)bvh.GPURangeBytes() );
 		heights.assign( bvh.GetHeightMap(), bvh.GetHeightMap() + bvh.MapFloats() );
 		if (baked) heights.insert( heights.end(), bvh.GetMicroHeights(), bvh.GetMicroHeights() + (size_t)bvh.triCount * bvh.MicroHeightsPerFace() );
-		buf[6] = Upload( heights.data(), heights.size() * 4 );
-		buf[7] = Upload( bvh.GetGPUMeta(), 8 * 4 );
+		if (bvh.GetCurve()) heights.insert( heights.end(), bvh.GetCurve(), bvh.GetCurve() + bvh.CurveFloats() ); // the curved base after them (DISP_CURVED)
+		buf[5] = Upload( heights.data(), heights.size() * 4 );
+		buf[6] = Upload( bvh.GetGPUMeta(), 8 * 4 );
 	}
 	~GpuDisplaced() { for (Buffer* b : buf) delete b; }
 	std::vector<bvhvec4> Intersect( const Rays& rs )
@@ -193,7 +193,7 @@ struct GpuDisplaced
 		const uint32_t n = (uint32_t)rs.r.size();
 		Buffer* rays = Upload( rs.packed.data(), rs.packed.size() * 16 ), * hits = new Buffer( n * 16 );
 		Kernel k( prog, (char*)"batch_displaced" );
-		k.SetArguments( buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7], rays, hits, n );
+		k.SetArguments( buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], rays, hits, n );
 		k.Run( (size_t)((n + 63) / 64 * 64), 64 );
 		hits->CopyFromDevice();
 		std::vector<bvhvec4> out( (bvhvec4*)hits->GetHostPtr(), (bvhvec4*)hits->GetHostPtr() + n );
@@ -205,7 +205,7 @@ struct GpuDisplaced
 		const uint32_t n = (uint32_t)rs.r.size();
 		Buffer* rays = Upload( rs.packed.data(), rs.packed.size() * 16 ), * occ = new Buffer( std::max( n, 4u ) * 4 );
 		Kernel k( prog, (char*)"batch_displaced_any" );
-		k.SetArguments( buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7], rays, occ, n );
+		k.SetArguments( buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], rays, occ, n );
 		k.Run( (size_t)((n + 63) / 64 * 64), 64 );
 		occ->CopyFromDevice();
 		std::vector<uint32_t> out( occ->GetHostPtr(), occ->GetHostPtr() + n );
@@ -217,10 +217,10 @@ struct GpuDisplaced
 // ---- one scene: nearest hits on the primary rays, occlusion on the shadow rays ----------------------------------------
 static void ScenePass( const char* name, const BVH_Displaced& bvh, GpuDisplaced& gpu, const Rays& prim, const Rays& shadow, const std::vector<bool>& oc,
 	const uint32_t occluded, const int fixedRay, const uint32_t fixedPrim );
-static void Scene( const char* name, const Mesh& m, const float heightScale, const bvhvec3 eyeDir, const bvhvec3 light, const int fixedRay = -1, const uint32_t fixedPrim = 0, const uint32_t items = 1 )
+static void Scene( const char* name, const Mesh& m, const float heightScale, const bvhvec3 eyeDir, const bvhvec3 light, const int fixedRay = -1, const uint32_t fixedPrim = 0, const uint32_t items = 1, const bool curved = false )
 {
 	BVH_Displaced bvh;
-	bvh.displacementSettings.heightScale = heightScale, bvh.displacementSettings.creaseCos = 0.08715574f, bvh.displacementSettings.gpuItemLevel = items;
+	bvh.displacementSettings.heightScale = heightScale, bvh.displacementSettings.creaseCos = 0.08715574f, bvh.displacementSettings.gpuItemLevel = items, bvh.displacementSettings.curvedBase = curved;
 	std::vector<uint32_t> idx( m.F * 3 );
 	for (uint32_t i = 0; i < m.F * 3; i++) idx[i] = i;
 	bvh.Build( m.P.data(), m.N.data(), m.UV.data(), m.F * 3, idx.data(), m.F, m.hm.data(), (uint32_t)m.size, (uint32_t)m.size );
@@ -241,6 +241,8 @@ static void Scene( const char* name, const Mesh& m, const float heightScale, con
 			std::string opts = options; // pass 1: without DISP_BAKED, heights from the map
 			const size_t at = opts.find( " -DDISP_BAKED=" );
 			if (pass == 1 && at != std::string::npos) opts.erase( at, opts.find( ' ', at + 1 ) - at );
+			const size_t cu = opts.find( " -DDISP_CURVED=" ); // pass 1 with the curved base: its data right after the map
+			if (pass == 1 && cu != std::string::npos) opts.erase( cu, opts.find( ' ', cu + 1 ) - cu ), opts += " -DDISP_CURVED=" + std::to_string( bvh.MapFloats() ) + "u";
 			const bool baked = opts.find( "-DDISP_BAKED=" ) != std::string::npos;
 			char name2[128];
 			snprintf( name2, sizeof( name2 ), "%s, %s heights", name, baked ? "baked" : "map" );
@@ -276,7 +278,9 @@ static void ScenePass( const char* name, const BVH_Displaced& bvh, GpuDisplaced&
 	printf( "%s: %u faces, level %u, %u of %zu primary rays hit; GPU: %u hit/miss flips, %u other base triangle, t error p99.9 %.2e, max %.2e\n",
 		name, bvh.triCount, bvh.Level(), hits, prim.r.size(), flips, otherPrim, p999, mx );
 	snprintf( what, sizeof( what ), "%s: nearest hits on 256 x 256 primary rays", name );
-	Check( hits > prim.r.size() / 10 && (uint64_t)flips * 10000 <= prim.r.size() && p999 <= 1e-5f, what );
+	// 2 in 10,000 flips: the fused micro-triangle test leaks at micro-edges more often than the CPU's (tom-044; the R9700
+	// gave 7 on the 16 x 16 grid against 1 in 10,000's 6); the lead accepted that and raised the limit ("A, raise the limit").
+	Check( hits > prim.r.size() / 10 && (uint64_t)flips * 10000 <= 2 * prim.r.size() && p999 <= 1e-5f, what );
 	if (fixedRay >= 0)
 	{
 		const Ray& r = prim.r[fixedRay];
@@ -330,6 +334,13 @@ int main()
 		Sphere( m, 24, 12 ), Fbm( m, 1024, 2 );
 		Scene( "sphere, 1K map", m, 0.05f, bvhvec3( 0.4f, -0.3f, 0.85f ), bvhvec3( 6, -1, 0.5f ) );
 		Scene( "sphere, 1K map, the tree over whole faces (gpuItemLevel 0)", m, 0.05f, bvhvec3( 0.4f, -0.3f, 0.85f ), bvhvec3( 6, -1, 0.5f ), -1, 0, 0 );
+		Scene( "sphere, 1K map, curved base", m, 0.05f, bvhvec3( 0.4f, -0.3f, 0.85f ), bvhvec3( 6, -1, 0.5f ), -1, 0, 1, true );
+	}
+	{
+		// a coarse sphere (24 faces) on the curved base (ruben-059): baked heights, then heights from the map plus the curve
+		Mesh m;
+		Sphere( m, 6, 3 ), Fbm( m, 1024, 2 );
+		Scene( "sphere 6x3 (coarse), 1K map, curved base", m, 0.05f, bvhvec3( 0.4f, -0.3f, 0.85f ), bvhvec3( 6, -1, 0.5f ), -1, 0, 1, true );
 	}
 	if (failures) printf( "%i tests FAILED\n", failures ); else printf( "all tests passed\n" );
 	return failures ? 1 : 0;

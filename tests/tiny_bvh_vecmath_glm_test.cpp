@@ -44,11 +44,13 @@ using bvhmat4 = Mat4;
 #undef TINY_BVH_ARM_FLOAT_H_
 #undef TINY_BVH_ARM_DOUBLE_H_
 #undef TINY_BVH_GPU_H_
+#undef TINY_BVH_EXPERIMENTAL_H_
 #undef TINY_BVH_X86_FLOAT_H_IMPL
 #undef TINY_BVH_X86_DOUBLE_H_IMPL
 #undef TINY_BVH_ARM_FLOAT_H_IMPL
 #undef TINY_BVH_ARM_DOUBLE_H_IMPL
 #undef TINY_BVH_GPU_H_IMPL
+#undef TINY_BVH_EXPERIMENTAL_H_IMPL
 #undef TINYBVH_SORT8 // tiny_bvh_x86_float.h leaves this one defined
 #define tinybvh tinybvh_ref
 #include "tiny_bvh.h"
