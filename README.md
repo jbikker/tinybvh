@@ -25,7 +25,7 @@ On the GPU, (multicore) CPU performance is dwarfed: TinyBVH traces up to _5 bill
 
 # Getting started
 
-The library is `tiny_bvh.h` plus six headers next to it: `tiny_bvh_base.h` (platform-neutral code), the SIMD kernels for x86 (`tiny_bvh_x86_float.h`, `tiny_bvh_x86_double.h`) and ARM (`tiny_bvh_arm_float.h`, `tiny_bvh_arm_double.h`), and `tiny_bvh_gpu.h` (the GPU layouts and the layouts for ray tracing hardware, with their CPU traversal). Keep them together, include only `tiny_bvh.h`, and define `TINYBVH_IMPLEMENTATION` in exactly one translation unit. Define `TINYBVH_NO_GPU` before including `tiny_bvh.h` to leave the GPU layouts out.
+The library is `tiny_bvh.h` plus seven headers next to it: `tiny_bvh_base.h` (platform-neutral code), the SIMD kernels for x86 (`tiny_bvh_x86_float.h`, `tiny_bvh_x86_double.h`) and ARM (`tiny_bvh_arm_float.h`, `tiny_bvh_arm_double.h`), `tiny_bvh_gpu.h` (the GPU layouts and the layouts for ray tracing hardware, with their CPU traversal), and `tiny_bvh_experimental.h` (the experimental layouts `BVH_Motion`, `BVH_Hair` and `BVH_Displaced`). Keep them together, include only `tiny_bvh.h`, and define `TINYBVH_IMPLEMENTATION` in exactly one translation unit. Define `TINYBVH_NO_GPU` before including `tiny_bvh.h` to leave the GPU layouts out.
 
 For a single header with only the parts you use, see the [online customizer](https://jbikker.github.io/tinybvh/).
 
@@ -151,7 +151,7 @@ bvhopt <file.bvh> [options]                    optimize a binary BVH saved with 
 bvhopt <mesh.bin> --target <list> [options]    build optimized BVHs from a mesh
 ```
 
-The first form writes `<file>_opt.bvh`. The second takes a mesh (a `uint32` triangle count, then three `float4` per triangle) and writes one BVH per target: `bvh`, `bvhgpu`, `bvh4cpu`, `bvh8cpu`, `bvh4gpu`, `bvh8cwbvh`, `bvh4amdhw`, `cwbvh8amdhw`, or `all`; each loads with its layout's static `Load`. It builds SBVH and spatial-split Bonsai candidates, optimizes them, collapses them with and without ray-visit weighting, and keeps the variant with the fewest box tests. Optimization rounds combine reinsertion, exact treelet restructuring, subtree rebuilds and reference unsplitting, followed by exact leaf formation for small subtrees.
+The first form writes `<file>_opt.bvh`. The second takes a mesh (a `uint32` triangle count, then three `float4` per triangle) and writes one BVH per target: `bvh`, `bvhgpu`, `bvh4cpu`, `bvh8cpu`, `bvh4gpu`, `bvh8cwbvh`, `bvh4amdhw`, `cwbvh8amdhw`, or `all`; each loads with its layout's static `Load`. It builds SBVH and spatial-split Bonsai candidates (outside `-profile fast` also a full sweep over presplit triangles, finished with `Optimize`), optimizes them, collapses them with and without ray-visit weighting, and keeps the variant with the fewest box tests. Optimization rounds combine reinsertion, exact treelet restructuring, subtree rebuilds and reference unsplitting, followed by exact leaf formation for small subtrees.
 
 `-profile fast|hq|extreme` sets how hard to look (a higher profile never returns a worse tree); `-metric sah|epo|raycost` sets what to minimize. `-advanced` lists the rest, such as a spatial-split prepass, geometry audit and repair, a measured round gate and fitting `c_trav`/`c_int` to timings.
 
@@ -217,7 +217,7 @@ The switches below leave features out, which mostly shortens the compile of the 
 | `TINYBVH_NO_SIMD` | the SSE, AVX and NEON kernels; the wide layouts use their scalar fallback | 17% | 18% | 13% |
 | `TINYBVH_NO_BUILTIN_POOL` | the built-in `std::thread` pool; builds are threaded only through your own `BVHContext` hooks | 13% | 4% | 4% |
 | `TINYBVH_NO_GPU` | the GPU layouts and the layouts for ray tracing hardware (`tiny_bvh_gpu.h`) | 8% | 7% | 8% |
-| `NO_HAIR_SUPPORT` | `BVH_Hair` | 5% | 2% | 2% |
+| `NO_HAIR_SUPPORT` | `BVH_Hair` (`tiny_bvh_experimental.h`) | 5% | 2% | 2% |
 | `NO_VOXEL_SUPPORT` | `VoxelSet` | 2% | 1% | 1% |
 | `NO_INDEXED_GEOMETRY` | builds from indexed vertices | 1% | 1% | 1% |
 | `NO_CUSTOM_GEOMETRY` | custom primitives (the callback interface) | <1% | 1% | <1% |
@@ -250,6 +250,7 @@ GPU traversal examples are provided for OpenCL, OpenGL compute, DirectX12 and Vu
 
 TinyBVH builds with any C++17 compiler (C++14 without threading), including g++, clang, Visual Studio and Emscripten / WASM. Without AVX2 or NEON, every layout still builds and traverses on scalar code. Specifically supported:
 * **x86-64 Windows/Linux:** optimized SSE / AVX / AVX2 build and traversal kernels.
+* **WebAssembly (Emscripten):** WebAssembly SIMD is 128-bit, but Emscripten accepts AVX and AVX2 intrinsics and splits each 256-bit operation into two 128-bit ones. Compile with `-msimd128 -mavx` for the SIMD builder (`BuildSIMD`), or `-msimd128 -mavx2 -mfma` for the AVX2 kernels as well. Without `-mavx`, `Build` uses the scalar binned builder.
 * **ARM NEON**, including Android and Apple: NEON builder (by [wuyakuma](https://github.com/wuyakuma)) and traversal kernels, aligned allocation on Android, and dedicated Apple paths.
 * **AMD RDNA3 / RDNA4:** `BVH4_AMD_HW` and `CWBVH8_AMD_HW` are traversed from OpenCL using AMD's BVH intersection intrinsics.
 

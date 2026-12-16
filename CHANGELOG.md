@@ -4,6 +4,34 @@ Overview of changes to TinyBVH on the `main` branch.
 
 ---
 
+## Unreleased
+
+### Changed
+- `BVH_Motion` (and `BVH_Motion_Double`) moved from `tiny_bvh_base.h` to
+  `tiny_bvh_experimental.h`. `tiny_bvh.h` includes it, so existing code is
+  unaffected. Moving instances, `Ray::time` and the TLAS motion path stay in
+  `tiny_bvh_base.h`.
+- `BVH_Hair` and `BVH_Displaced` moved from `tiny_bvh_base.h` to a new header,
+  `tiny_bvh_experimental.h`: their interfaces and file formats may still change.
+  `tiny_bvh.h` includes it, so existing code is unaffected; `NO_HAIR_SUPPORT` and
+  `NO_DISPLACEMENT_SUPPORT` leave them out as before.
+- The GPU layouts (`BVH_GPU`, `BVH4_GPU`, `BVH8_CWBVH`) and the layouts for ray
+  tracing hardware (`BVH4_AMD_HW`, `CWBVH8_AMD_HW`, `BVH6_INTEL_HW`), with their
+  CPU traversal, moved from `tiny_bvh_base.h` to a new header, `tiny_bvh_gpu.h`.
+  `tiny_bvh.h` includes it, so existing code is unaffected; define
+  `TINYBVH_NO_GPU` to leave these layouts out.
+- The header customizer (`tools/tinybvh_custom.cpp` and the web page) can leave
+  out `BVH6_INTEL_HW`, and works again for builds without
+  motion blur (SRT motion keys), the optimizer, presplitting, or any layout.
+- `kernels/tlasblas.cl` reads 64-byte instance records instead of the 192-byte
+  `BLASInstance`: rows 0-2 of the (affine) inverse transform, BLAS index, mask
+  and instance index, one per TLAS leaf slot in leaf order. The kernels no
+  longer take the TLAS index array. `BLASInstance` is unchanged; hosts pack the
+  records on upload (see `GPUTLAS` in `examples/tiny_bvh_tlas_gpu.cpp`). With
+  many instances this keeps the TLAS walk in cache (tom-036, tom-037).
+
+---
+
 ## 1.9.2 — 2026-11-14
 
 _New in 1.9.2.: A C API, the AMD RDNA4 BVH8 layout, an experimental DOBB layout, a
