@@ -1,6 +1,6 @@
-// tinybvh_custom.cpp: builds a custom single-header TinyBVH from tiny_bvh.h and the six headers
+// tinybvh_custom.cpp: builds a custom single-header TinyBVH from tiny_bvh.h and the seven headers
 // it includes (tiny_bvh_base.h, tiny_bvh_x86_float.h, tiny_bvh_x86_double.h, tiny_bvh_arm_float.h,
-// tiny_bvh_arm_double.h, tiny_bvh_gpu.h).
+// tiny_bvh_arm_double.h, tiny_bvh_gpu.h, tiny_bvh_experimental.h).
 //
 // On Windows this is a small window with a checkbox per part; given arguments, it runs as a
 // command-line tool instead (run it with --help). Elsewhere it is the command-line tool only.
@@ -14,7 +14,7 @@
 // non-templated classes. Helpers, macros and comments that only served left-out code go with
 // it. Asking a reduced build for a builder or feature it lacks is a fatal error. MBVH and
 // BVH_Verbose are intermediate layouts: they are included whenever something needs them.
-// With everything included, the result is the seven headers merged, code unchanged.
+// With everything included, the result is the eight headers merged, code unchanged.
 //
 // Build:
 //   Visual Studio (Developer Command Prompt):  cl /std:c++17 /O2 /EHsc tinybvh_custom.cpp
@@ -740,7 +740,7 @@ static std::string Directive( const std::string& line, std::string* rest = 0 )
 static bool IsIfLike( const std::string& d ) { return d == "if" || d == "ifdef" || d == "ifndef"; }
 
 // ----------------------------------------------------------------------------
-// Merging the seven headers into one text
+// Merging the eight headers into one text
 // ----------------------------------------------------------------------------
 
 struct SourceSet
@@ -749,7 +749,7 @@ struct SourceSet
 	bool crlf = false;
 };
 
-static const char* kHeaders[7] = { "tiny_bvh.h", "tiny_bvh_base.h", "tiny_bvh_x86_float.h", "tiny_bvh_x86_double.h", "tiny_bvh_arm_float.h", "tiny_bvh_arm_double.h", "tiny_bvh_gpu.h" };
+static const char* kHeaders[8] = { "tiny_bvh.h", "tiny_bvh_base.h", "tiny_bvh_x86_float.h", "tiny_bvh_x86_double.h", "tiny_bvh_arm_float.h", "tiny_bvh_arm_double.h", "tiny_bvh_gpu.h", "tiny_bvh_experimental.h" };
 
 static std::string StripIncludeCheck( const std::string& t, const std::string& file )
 {
@@ -768,22 +768,24 @@ static std::string StripIncludeCheck( const std::string& t, const std::string& f
 	return t;
 }
 
-static std::string Merge( const SourceSet& src, std::string& log )
+// 'skip': a header left out whole (its include line goes).
+static std::string Merge( const SourceSet& src, std::string& log, const char* skip = 0 )
 {
 	std::string t = src.files.at( "tiny_bvh.h" );
-	for (int h = 1; h < 7; h++)
+	for (int h = 1; h < 8; h++)
 	{
 		const std::string inc = std::string( "#include \"" ) + kHeaders[h] + "\"";
 		const size_t p = t.find( inc );
 		if (p == std::string::npos || t.find( inc, p + 1 ) != std::string::npos)
 			throw ScanError{ std::string( "tiny_bvh.h: expected exactly one '" ) + inc + "'" };
 		const size_t ls = LineStart( t, p ), le = LineEnd( t, p );
+		if (skip && !strcmp( skip, kHeaders[h] )) { t.erase( ls, le - ls ); continue; }
 		std::string body = StripIncludeCheck( src.files.at( kHeaders[h] ), kHeaders[h] );
 		std::string banner = std::string( "// ---- begin " ) + kHeaders[h] + " ----\n";
 		std::string footer = std::string( "// ---- end " ) + kHeaders[h] + " ----\n";
 		t = t.substr( 0, ls ) + banner + body + footer + t.substr( le );
 	}
-	log += "merged the seven headers: " + std::to_string( SplitLines( t ).size() ) + " lines\n";
+	log += "merged the eight headers: " + std::to_string( SplitLines( t ).size() ) + " lines\n";
 	return t;
 }
 
@@ -1807,14 +1809,17 @@ static const Rewrite kRewrites[] = {
 	{ "-motion", "const Vec3 t1 = tinybvh_transform_point( p, *transform1 );", 0, false },
 	{ "-motion", "aabbMin = tinybvh_min( aabbMin, t1 ), aabbMax = tinybvh_max( aabbMax, t1 );", 0, false },
 	{ "-motion", "// #define MOTIONBVHBINS 16 - the number of bins to use in BVH_Motion construction. Default is 16.", 0, true },
+	{ "-motion", "if (blas->layout == LAYOUT_BVH_MOTION) return tinybvh_experimental_intersect( blas, ray );", 0, false },
+	{ "-motion", "if (blas->layout == LAYOUT_BVH_MOTION) return tinybvh_experimental_occluded( blas, ray );", 0, false },
 	// the SIMD detection's notes, for the platforms that are left
 	{ "-x86&-arm", "// SSE/AVX/AVX2/NEON support.", 0, true },
+	{ "-motion&-bvh_hair&-bvh_displaced", "// Experimental layouts: BVH_Motion, BVH_Hair and BVH_Displaced (NO_HAIR_SUPPORT, NO_DISPLACEMENT_SUPPORT: left out).", 0, false },
 	{ "-x86", "// SSE/AVX/AVX2/NEON support.", "// NEON support.", true },
 	{ "-arm", "// SSE/AVX/AVX2/NEON support.", "// SSE/AVX/AVX2 support.", true },
 	{ "-x86", "// SSE4.2 availability: Since Nehalem (2008)", 0, true },
 	{ "-x86", "// AVX1 availability: Since Sandy Bridge (2011)", 0, true },
 	{ "-x86", "// AVX2 availability: Since Haswell (2013)", 0, true },
-	// a reduced build: the seven-file layout described at the top no longer applies
+	// a reduced build: the eight-file layout described at the top no longer applies
 	{ "+reduced", "// The library consists of this file plus the headers it includes:", "// This is a single-header build of TinyBVH; the configuration it holds is listed at the top.", true },
 	{ "+reduced", "//   tiny_bvh_base.h        platform-neutral code: types, builders and traversal", 0, true },
 	{ "+reduced", "//   tiny_bvh_x86_float.h   SSE / AVX / AVX2 kernels for the single precision layouts", 0, true },
@@ -1822,6 +1827,7 @@ static const Rewrite kRewrites[] = {
 	{ "+reduced", "//   tiny_bvh_arm_float.h   NEON kernels for the single precision layouts", 0, true },
 	{ "+reduced", "//   tiny_bvh_arm_double.h  ARM kernels for the double precision layouts", 0, true },
 	{ "+reduced", "//   tiny_bvh_gpu.h         GPU layouts and layouts for ray tracing hardware (TINYBVH_NO_GPU: left out)", 0, true },
+	{ "+reduced", "//   tiny_bvh_experimental.h  BVH_Motion, BVH_Hair and BVH_Displaced (NO_HAIR_SUPPORT, NO_DISPLACEMENT_SUPPORT: left out)", 0, true },
 	{ "+reduced", "// Keep them together; only tiny_bvh.h is included by application code.", 0, true },
 };
 
@@ -1832,6 +1838,9 @@ static const Phrase kPhrases[] = {
 	{ "-threading", ", optionally sliced over the thread pool", "" },
 	{ "-threading", ", scheduled via the threading hooks;", ";" },
 	{ "-motion", "; BVH_Motion interpolates them first.", "." },
+	{ "-motion", "BVH_Motion, BVH_Hair and BVH_Displaced", "BVH_Hair and BVH_Displaced" },
+	{ "-motion", "(BVH_Motion, BVH_Hair, BVH_Displaced)", "(BVH_Hair, BVH_Displaced)" },
+	{ "-motion", "BVH_Motion (motion blur), ", "" },
 };
 
 // 'active': the excluded classes, plus "-<id>" for every toggle that is off. A rule that is not
@@ -2057,6 +2066,13 @@ static void Tidy( std::string& t )
 					if (IsIfLike( d )) { i = j, changed = true; continue; }			// #if ... #endif with nothing inside
 					if (d == "else") { i = j - 1, changed = true; continue; }	// an empty #else branch: keep the #endif
 				}
+			}
+			const std::string tl = Trim( lines[i] );
+			if (StartsWith( tl, "namespace " ) && tl.size() > 12 && tl.compare( tl.size() - 2, 2, " {" ) == 0) // a namespace with nothing left inside
+			{
+				size_t j = i + 1;
+				while (j < lines.size() && BlankLine( lines[j], 0, lines[j].size() )) j++;
+				if (j < lines.size() && Trim( lines[j] ) == "} // " + tl.substr( 0, tl.size() - 2 )) { i = j, changed = true; continue; }
 			}
 			out.push_back( lines[i] );
 		}
@@ -2377,11 +2393,15 @@ static GenResult Generate( const SourceSet& src, Options o )
 	try
 	{
 		for (const char* h : kHeaders) if (!src.files.count( h )) throw ScanError{ std::string( "missing " ) + h };
-		std::string t = Merge( src, res.log );
+		const bool experimental = o.on[T_MOTION] || o.on[T_BVH_HAIR] || o.on[T_BVH_DISPLACED];
+		std::string t = Merge( src, res.log, experimental ? 0 : "tiny_bvh_experimental.h" );
 		const std::string merged = t;
 		RewritePreamble( t, o.on[T_X86], o.on[T_ARM], o.on[T_TEMPLATES], o.on[T_VOXELSET], o.on[T_BVH_HAIR], o.on[T_BVH_DISPLACED], o.on[T_THREADING], res.log );
 		RemovalPlan plan = PlanFor( o, res.log );
-		if (!o.on[T_MOTION]) plan.classes.insert( "tinybvh_motion_lerp" ); // a free function: goes like a class, not listed
+		if (!o.on[T_MOTION]) // free functions: go like a class, not listed (tinybvh_spawn_larger: only BVH_Motion uses it)
+			plan.classes.insert( "tinybvh_motion_lerp" ), plan.classes.insert( "tinybvh_spawn_larger" );
+		if (!experimental) // the TLAS dispatch into tiny_bvh_experimental.h, likewise
+			plan.classes.insert( "tinybvh_experimental_intersect" ), plan.classes.insert( "tinybvh_experimental_occluded" );
 		// the hand-written edits come first, while the code of every platform is still there: a
 		// rule that does not match then means that the source changed, not that a platform's code
 		// (the x86 ray bundles, for one) was left out
@@ -2401,6 +2421,7 @@ static GenResult Generate( const SourceSet& src, Options o )
 		std::set<std::string> active = plan.classes;
 		for (int i = 0; i < T_COUNT; i++) if (!o.on[i]) active.insert( std::string( "-" ) + kToggles[i].id ), active.insert( "+reduced" );
 		if (!o.on[T_X86] && !o.on[T_ARM]) active.insert( "-x86&-arm" );
+		if (!experimental) active.insert( "-motion&-bvh_hair&-bvh_displaced" );
 		if (!o.on[T_PRESPLITTING]) FoldFalse( t, { "settings.usePresplitting", "SIMDPresplit()" }, res.log );
 		if (!o.on[T_MOTION])
 		{
@@ -2600,7 +2621,7 @@ static bool HasHeadersIn( const std::string& dir )
 	return std::filesystem::exists( std::filesystem::u8path( JoinPath( dir, "tiny_bvh.h" ) ), ec );
 }
 
-// Would writing 'file' overwrite one of the seven headers in 'dir'?
+// Would writing 'file' overwrite one of the eight headers in 'dir'?
 static bool IsSourceFile( const std::string& dir, const std::string& file )
 {
 	namespace fs = std::filesystem;
@@ -2619,7 +2640,7 @@ static bool IsSourceFile( const std::string& dir, const std::string& file )
 
 static void PrintUsage( FILE* f )
 {
-	fprintf( f, "usage: tinybvh_custom [--in <folder with the seven headers>] [--out <header>] [options]\n"
+	fprintf( f, "usage: tinybvh_custom [--in <folder with the eight headers>] [--out <header>] [options]\n"
 		"  without --in, the headers are read from the current folder, or from the one above it.\n"
 		"  --no-<id> leaves a part out, --with-<id> puts it in; everything is in by default,\n"
 		"  except mbvh and bvh_verbose, which are in only when something needs them.\n"
@@ -2693,7 +2714,7 @@ static int RunCommandLine( const std::vector<std::string>& args, FILE* out, FILE
 	SourceSet src;
 	std::string log;
 	if (!LoadSources( in, src, log )) { fputs( log.c_str(), err ); return 1; }
-	if (IsSourceFile( in, file )) { fprintf( err, "refusing to overwrite %s, one of the seven source headers\n", file.c_str() ); return 1; }
+	if (IsSourceFile( in, file )) { fprintf( err, "refusing to overwrite %s, one of the eight source headers\n", file.c_str() ); return 1; }
 	GenResult r = Generate( src, o );
 	fputs( r.log.c_str(), out );
 	if (!r.ok) return 1;
@@ -2704,7 +2725,7 @@ static int RunCommandLine( const std::vector<std::string>& args, FILE* out, FILE
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
-// The web page's entry: the command line's arguments, one per line. The page puts the seven headers
+// The web page's entry: the command line's arguments, one per line. The page puts the eight headers
 // into the module's file system first, and reads the result from it afterwards.
 extern "C" EMSCRIPTEN_KEEPALIVE int tinybvh_custom_run( const char* argLines )
 {
@@ -2864,7 +2885,7 @@ static void GenerateHeader()
 	gen::SourceSet src;
 	std::string log;
 	if (!gen::LoadSources( Utf8( srcDir ), src, log )) { Log( log + "\nPick the folder that holds tiny_bvh.h and its six other headers.\n" ); return; }
-	if (gen::IsSourceFile( Utf8( srcDir ), Utf8( outFile ) )) { Log( "The output would overwrite one of the seven source headers; choose another name.\n" ); return; }
+	if (gen::IsSourceFile( Utf8( srcDir ), Utf8( outFile ) )) { Log( "The output would overwrite one of the eight source headers; choose another name.\n" ); return; }
 	SetWindowTextW( g_status, L"Generating..." );
 	UpdateWindow( g_status );
 	gen::GenResult r = gen::Generate( src, CurrentOptions() );
@@ -2949,7 +2970,7 @@ static void CreateControls()
 	SetWindowTextW( g_src, dir.c_str() );
 	UpdateDependencies();
 	Log( "Untick what you do not need and press Generate. With everything ticked, the result holds\n"
-		"all the code of the seven headers. MBVH and BVH_Verbose are included whenever a ticked layout\n"
+		"all the code of the eight headers. MBVH and BVH_Verbose are included whenever a ticked layout\n"
 		"or feature needs them; tick them to keep them regardless.\n" );
 }
 

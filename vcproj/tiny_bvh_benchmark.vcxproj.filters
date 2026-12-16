@@ -59,6 +59,9 @@
     <ClInclude Include="..\tiny_bvh_base.h">
       <Filter>tinybvh</Filter>
     </ClInclude>
+    <ClInclude Include="..\tiny_bvh_experimental.h">
+      <Filter>tinybvh</Filter>
+    </ClInclude>
     <ClInclude Include="..\tiny_bvh_gpu.h">
       <Filter>tinybvh</Filter>
     </ClInclude>

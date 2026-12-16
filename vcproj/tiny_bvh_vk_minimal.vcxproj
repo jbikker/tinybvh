@@ -23,6 +23,7 @@
     <ClInclude Include="..\tiny_bvh_arm_double.h" />
     <ClInclude Include="..\tiny_bvh_arm_float.h" />
     <ClInclude Include="..\tiny_bvh_base.h" />
+    <ClInclude Include="..\tiny_bvh_experimental.h" />
     <ClInclude Include="..\tiny_bvh_gpu.h" />
     <ClInclude Include="..\tiny_bvh_vk.h" />
     <ClInclude Include="..\tiny_bvh_vk_min.h" />
