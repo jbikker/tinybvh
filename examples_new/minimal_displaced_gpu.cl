@@ -2,7 +2,6 @@
 // BVH_Displaced and shades the pixel as minimal_displaced.cpp does. The traversal is kernels/traverse_displaced.cl
 // (disp_trace, disp_normal and the DispMesh with the class's GPU data); the host compiles that file first and this one
 // after it, as one program, with BVH_Displaced::GPUOptions().
-#pragma OPENCL FP_CONTRACT OFF // the shading in the CPU's floats too (traverse_displaced.cl turns it back on at its end)
 
 // The ball spins around the y axis: the rays turn the other way, into the ball's space (c, s: of minus the angle).
 float3 Turn( float3 p, float c, float s ) { return (float3)( c * p.x + s * p.z, p.y, c * p.z - s * p.x ); }
@@ -23,7 +22,13 @@ float3 disp_shading_normal( const DispMesh* m, const float4 hit, const float3 D 
 	float3 v0, v1, v2, p0, p1, p2, d;
 	float2 uv;
 	disp_micro_triangle( m, f, id, &v0, &v1, &v2 );
+#ifdef DISP_CURVED // the curved base (BVH_Displaced::BasePoint): the base points lifted by h_s
+	disp_frame( m, f, g[0], g[1], &p0, &d, &uv ), p0 += disp_curve( m, f, g[0], g[1] ) * d;
+	disp_frame( m, f, g[2], g[3], &p1, &d, &uv ), p1 += disp_curve( m, f, g[2], g[3] ) * d;
+	disp_frame( m, f, g[4], g[5], &p2, &d, &uv ), p2 += disp_curve( m, f, g[4], g[5] ) * d;
+#else
 	disp_frame( m, f, g[0], g[1], &p0, &d, &uv ), disp_frame( m, f, g[2], g[3], &p1, &d, &uv ), disp_frame( m, f, g[4], g[5], &p2, &d, &uv );
+#endif
 	float3 Nm = disp_normalize( disp_cross( v1 - v0, v2 - v0 ) ), N0 = disp_normalize( disp_cross( p1 - p0, p2 - p0 ) );
 	const float b0 = 1 - hit.y - hit.z;
 	const float3 Ni = disp_normalize( disp_dir( m, c ) ) * b0 + disp_normalize( disp_dir( m, c + 1 ) ) * hit.y + disp_normalize( disp_dir( m, c + 2 ) ) * hit.z;
@@ -36,10 +41,10 @@ float3 disp_shading_normal( const DispMesh* m, const float4 hit, const float3 D 
 
 // One thread per pixel: a primary ray, a shadow ray, Blinn-Phong with the colour texture; as minimal_displaced.cpp.
 kernel void render( global const float4* nodes, global const uint* faceList, global const float4* corners, global const float4* faces,
-	global const uint* subs, global const uchar* ranges, global const float* map, global const uint* meta, global const uint* texels,
+	global const ushort* ranges, global const float* map, global const uint* meta, global const uint* texels,
 	global uint* pixels, uint2 texSize, float4 eye, float4 topLeft, float4 topRight, float4 bottomLeft, float4 toLight, float2 cs )
 {
-	const DispMesh mesh = disp_mesh( nodes, faceList, corners, faces, subs, ranges, map, meta );
+	const DispMesh mesh = disp_mesh( nodes, faceList, corners, faces, ranges, map, meta );
 	const DispMesh* m = &mesh;
 	const uint x = get_global_id( 0 ), y = get_global_id( 1 ), width = get_global_size( 0 );
 	const float u = (x + 0.5f) / width, v = (y + 0.5f) / get_global_size( 1 );

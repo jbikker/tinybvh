@@ -94,14 +94,13 @@ static bool LoadData( const char* colorFile, const char* heightFile )
 
 // The GPU side: the kernel, and buffers with BVH_Displaced's data, the colour texture and the image.
 static tinyocl::Kernel* render = 0;
-static tinyocl::Buffer* gpuData[9], * gpuImage = 0;
+static tinyocl::Buffer* gpuData[8], * gpuImage = 0;
 static std::vector<uint32_t> image( SCRWIDTH * SCRHEIGHT );
 struct Size { uint32_t x, y; }; // an OpenCL uint2 argument
 
 static void InitGPU()
 {
-	// Pick the GPU (NVIDIA, then AMD, then any other) and compile the traversal and the kernel as one program. 
-	// For the CPU's floats: correctly rounded division and square roots, and no fast-math options.
+	// Pick the GPU (NVIDIA, then AMD, then any other) and compile the traversal and the kernel as one program.
 	if (!tinyocl::Kernel::InitCL()) { printf( "no OpenCL GPU found\n" ); exit( 1 ); }
 	std::stringstream source;
 	for (const char* file : { "kernels/traverse_displaced.cl", "examples_new/minimal_displaced_gpu.cl" })
@@ -116,8 +115,8 @@ static void InitGPU()
 	cl_program program = clCreateProgramWithSource( tinyocl::Kernel::GetContext(), 1, &src, 0, 0 );
 	// GPUOptions() tells the kernel the data's sizes and variant: the levels of the per-triangle trees, its stack size,
 	// where the baked heights start (when Build stored every micro-vertex's height, displacementSettings.bakeLimit) and
-	// where the height ranges of the tree nodes come from (2 bytes per node).
-	const std::string options = std::string( "-cl-fp32-correctly-rounded-divide-sqrt " ) + bvh.GPUOptions();
+	// where the height ranges of the tree nodes come from (4 bytes per node).
+	const std::string options = bvh.GPUOptions();
 	if (clBuildProgram( program, 0, 0, options.c_str(), 0, 0 ) != CL_SUCCESS) // on an error, print the log and stop
 	{
 		static char log[16384];
@@ -127,8 +126,8 @@ static void InitGPU()
 	}
 	render = new tinyocl::Kernel( program, (char*)"render" );
 	// BVH_Displaced's GPU data, read-only on the GPU: the 4-wide tree over the base triangles and the triangle list its
-	// leaves index, per triangle the box and frame its tree's boxes are computed from, the tree's sub-triangles (the
-	// same for every triangle) and the nodes' 2-byte height ranges, the corners (two float4 per corner: position and u,
+	// leaves index, per triangle the box and frame its tree's boxes are computed from and its cells' 4-byte height
+	// ranges, the corners (two float4 per corner: position and u,
 	// displacement direction and v), the height map (and the baked heights), and the sizes and settings.
 	const unsigned ro = tinyocl::Buffer::READONLY | tinyocl::Buffer::DEVICEONLY; // copied to the GPU here, once
 	// (with displacementSettings.gpuItemLevel > 0 the kernel walks the tree over the items, GetGPUItemNodes(), and reads
@@ -145,13 +144,13 @@ static void InitGPU()
 	}
 	gpuData[2] = new tinyocl::Buffer( bvh.triCount * 3 * 2 * (unsigned)sizeof( bvhvec4 ), (void*)bvh.GetGPUCorners(), ro );
 	gpuData[3] = new tinyocl::Buffer( bvh.triCount * BVH_Displaced::GPU_FACE_FLOAT4 * (unsigned)sizeof( bvhvec4 ), (void*)bvh.GetGPUFaces(), ro );
-	gpuData[4] = new tinyocl::Buffer( (unsigned)bvh.GPUSubCount() * 4, (void*)bvh.GetGPUSubs(), ro );
-	gpuData[5] = new tinyocl::Buffer( (unsigned)bvh.GPURangeBytes(), (void*)bvh.GetGPURanges(), ro );
+	gpuData[4] = new tinyocl::Buffer( (unsigned)bvh.GPURangeBytes(), (void*)bvh.GetGPURanges(), ro );
 	std::vector<float> mapData( bvh.GetHeightMap(), bvh.GetHeightMap() + bvh.MapFloats() ); // the map, then the baked heights
 	if (bvh.GetMicroHeights()) mapData.insert( mapData.end(), bvh.GetMicroHeights(), bvh.GetMicroHeights() + (size_t)bvh.triCount * bvh.MicroHeightsPerFace() );
-	gpuData[6] = new tinyocl::Buffer( (unsigned)(mapData.size() * 4), mapData.data(), ro );
-	gpuData[7] = new tinyocl::Buffer( 8 * 4, (void*)bvh.GetGPUMeta(), ro );
-	gpuData[8] = new tinyocl::Buffer( (unsigned)texels.size() * 4, texels.data(), ro );
+	if (bvh.GetCurve()) mapData.insert( mapData.end(), bvh.GetCurve(), bvh.GetCurve() + bvh.CurveFloats() ); // curvedBase: after them (DISP_CURVED)
+	gpuData[5] = new tinyocl::Buffer( (unsigned)(mapData.size() * 4), mapData.data(), ro );
+	gpuData[6] = new tinyocl::Buffer( 8 * 4, (void*)bvh.GetGPUMeta(), ro );
+	gpuData[7] = new tinyocl::Buffer( (unsigned)texels.size() * 4, texels.data(), ro );
 	gpuImage = new tinyocl::Buffer( SCRWIDTH * SCRHEIGHT * 4, image.data() );
 }
 
@@ -191,7 +190,7 @@ void Tick( float deltaTime, fenster&, uint32_t* buf ) // deltaTime: seconds sinc
 	const bvhvec3 toLight = Turn( tinybvh_normalize( up - side - view ), c, s ); // from the upper left
 	// One GPU thread per pixel. The kernel gets the data, the texture size, the camera and the light.
 	const Size texSize = { (uint32_t)textureWidth, (uint32_t)textureHeight };
-	render->SetArguments( gpuData[0], gpuData[1], gpuData[2], gpuData[3], gpuData[4], gpuData[5], gpuData[6], gpuData[7], gpuData[8], gpuImage,
+	render->SetArguments( gpuData[0], gpuData[1], gpuData[2], gpuData[3], gpuData[4], gpuData[5], gpuData[6], gpuData[7], gpuImage,
 		texSize, bvhvec4( eye, 0 ), bvhvec4( topLeft, 0 ), bvhvec4( topRight, 0 ), bvhvec4( bottomLeft, 0 ),
 		bvhvec4( toLight, 0 ), bvhvec2( c, s ) );
 	// Work-groups of 8 x 8 pixels. A group's threads go to waves (warps) in order, x first, so each wave of 32 threads
