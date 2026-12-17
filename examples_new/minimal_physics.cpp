@@ -25,7 +25,8 @@
 using namespace tinybvh; // Or prepend tinybvh:: to every TinyBVH object.
 
 static std::vector<bvhvec4> scene; // Sponza: three vertices per triangle; the BVH points into it, so keep it alive.
-static BVH bvh;
+static BVH bvh; // for the collision queries
+static BVH4_CPU fast; // for the rays: a 4-wide BVH with SIMD traversal, about twice as fast here
 static bvhvec3 eye, topLeft, topRight, bottomLeft; // the camera, fixed: the eye and three corners of the screen
 // 16 fixed directions for ambient occlusion, around the z axis; they are turned to each hit's normal.
 static const bvhvec3 aoDirections[16] = {
@@ -38,7 +39,7 @@ static const bvhvec3 aoDirections[16] = {
 // so p - old is the velocity (Verlet). The 51st object replaces the oldest, so there are never more than 50.
 struct Body { bvhvec3 p[2], old[2]; bool capsule; };
 static const int MAX_BODIES = 50;
-static const float STEP = 1.0f / 120, BALL_R = 0.8f, CAPSULE_R = 0.5f, CAPSULE_LENGTH = 2.0f; // Sponza: 100 units long
+static const float STEP = 1.0f / 120, BALL_R = 0.8f, CAPSULE_R = 0.5f, CAPSULE_LENGTH = 1.0f; // Sponza: 100 units long
 static Body bodies[MAX_BODIES];
 static int thrown = 0; // bodies thrown so far: body thrown % MAX_BODIES is next
 static uint32_t seed = 1; // the same throws every run
@@ -66,6 +67,7 @@ void Init()
 	scene = Load( "testdata/cryteksponza.bin" );
 	if (scene.empty()) printf( "testdata/cryteksponza.bin not found\n" ), exit( 1 );
 	bvh.Build( scene.data(), (uint32_t)scene.size() / 3 ); // Overlap* is exact on a Build tree (no spatial splits)
+	fast.Build( scene.data(), (uint32_t)scene.size() / 3 );
 	// The camera at the end of the nave, looking down at the courtyard: the screen corners, one unit in front of the eye.
 	eye = bvhvec3( -32, 7, -1 );
 	const bvhvec3 view = tinybvh_normalize( bvhvec3( 5, 3, -1 ) - eye );
@@ -221,7 +223,7 @@ static float AmbientOcclusion( const Ray& ray, int block )
 	for (int ring = 0; ring < 4; ring++)
 	{
 		const bvhvec3& d = aoDirections[ring * 4 + ((block + ring) & 3)];
-		if (!bvh.IsOccluded( Ray( I, d.x * T + d.y * B + d.z * N, 2 ) )) open++; // 2: the length of the ray
+		if (!fast.IsOccluded( Ray( I, d.x * T + d.y * B + d.z * N, 2 ) )) open++; // 2: the length of the ray
 	}
 	return open * 0.25f;
 }
@@ -255,7 +257,7 @@ static void RenderLines( uint32_t* buf, int first, int step )
 		float u = (x + 0.5f) / SCRWIDTH, v = (y + 0.5f) / SCRHEIGHT; // the center of the pixel
 		bvhvec3 pixel = topLeft + u * (topRight - topLeft) + v * (bottomLeft - topLeft);
 		Ray ray( eye, pixel - eye );
-		bvh.Intersect( ray ); // Intersect and IsOccluded only read the BVH, so many threads can use it at once.
+		fast.Intersect( ray ); // Intersect and IsOccluded only read the BVH, so many threads can use it at once.
 		int nearest = -1; // the nearest object in front of the scene, if any
 		for (int i = 0; i < count; i++)
 		{
