@@ -9,8 +9,8 @@
 // - DISP_BAKED=0u, DISP_BAKED16=<step>f, DISP_BAKED16_LO=<lo>f: heights from the baked table of 16-bit codes,
 //   h = lo + code * step. Without DISP_BAKED, heights are filtered from the map.
 // - DISP_CURVED=<offset>u: the curved base's 8 floats per face (GetCurve()) in the map buffer at that offset.
-// - DISP_EXACT_BOXES (displacementSettings.exactBoxes): the cells' child boxes as floats (6 float4 per cell), else 8-bit
-//   (3 float4 per cell).
+// - DISP_EXACT_BOXES (displacementSettings.exactBoxes): the cells' child boxes as floats (96 bytes per cell), else 8-bit
+//   (40 bytes per cell, 8-byte aligned).
 //
 // Buffers:
 // - nodes: GetGPUNodes() (or GetGPUItemNodes()), 7 float4 per BVH_Displaced::Node; child 0: empty, bit 31: a leaf
@@ -18,7 +18,7 @@
 // - faceList: GetGPUFaceList(), or with DISP_ITEMS GetGPUItems(): 3 float4 per item, (bmin, face), (bmax, cell), ...
 // - corners: GetGPUCorners(), 2 float4 per corner: (P, u), (D, v).
 // - faces: GetGPUFaces(), one GPUFace (9 float4) per base triangle.
-// - boxes: GetGPUBoxes(), per face and cell of levels 0 .. Level() - 1 its children's boxes (GPUBoxFloat4() float4).
+// - boxes: GetGPUBoxes(), per face and cell of levels 0 .. Level() - 1 its children's boxes (GPUBoxRecordBytes() each).
 // - map: GetGPUHeights(), the baked heights or the height map, then the curved base.
 // - meta: GetGPUMeta(): [0] map width, [1] map height, [4] heightScale, [5] heightOffset (as uint).
 // Hit: (t, u, v, base triangle as uint), u and v on the base triangle; a miss leaves t at tmax and the triangle at ~0.
@@ -81,7 +81,7 @@ typedef struct
 	global const uint* faceList;
 	global const float4* corners;
 	global const float4* faces;
-	global const float4* boxes;
+	global const uint* boxes;
 	global const float* map;
 	global const uint* meta;
 	uint mapW, mapH;
@@ -89,7 +89,7 @@ typedef struct
 } DispMesh;
 
 DispMesh disp_mesh( global const float4* nodes, global const uint* faceList, global const float4* corners, global const float4* faces,
-	global const float4* boxes, global const float* map, global const uint* meta )
+	global const uint* boxes, global const float* map, global const uint* meta )
 {
 	DispMesh m;
 	m.nodes = nodes, m.faceList = faceList, m.corners = corners, m.faces = faces, m.boxes = boxes, m.map = map, m.meta = meta;
@@ -257,13 +257,13 @@ void disp_cell_boxes( const DispMesh* m, const uint f, const uint l, const uint 
 {
 	const size_t r = (size_t)f * DISP_BOXES_PER_FACE + (l ? disp_qindex( l, a, b ) + 1 : 0);
 #ifdef DISP_EXACT_BOXES
-	const global float4* p = m->boxes + r * 6;
+	const global float4* p = (const global float4*)m->boxes + r * 6;
 	bx[0] = p[0], bx[1] = p[1], bx[2] = p[2], bx[3] = p[3], bx[4] = p[4], bx[5] = p[5];
 #else
-	const global float4* p = m->boxes + r * 3;
-	const float4 o = p[0];
-	const uint4 u = as_uint4( p[1] );
-	const uint2 v = as_uint2( p[2].xy );
+	const global uint2* p = (const global uint2*)(m->boxes + r * 10); // 40 bytes: five 8-byte loads (merged by the compiler)
+	const uint2 p0 = p[0], p1 = p[1], p2 = p[2], p3 = p[3], v = p[4];
+	const float4 o = as_float4( (uint4)( p0, p1 ) );
+	const uint4 u = (uint4)( p2, p3 );
 	const uint e = as_uint( o.w );
 	const float4 sx = (float4)( as_float( (e & 255u) << 23 ) ), sy = (float4)( as_float( ((e >> 8) & 255u) << 23 ) );
 	const float4 sz = (float4)( as_float( ((e >> 16) & 255u) << 23 ) );
@@ -494,7 +494,7 @@ float3 disp_shading_normal( const DispMesh* m, const float4 hit, const float3 D 
 // Batch entry points, packed rays: rays[2 i] = (O, tmax), rays[2 i + 1] = (D, 0).
 // Nearest: hits[i] = (t, u, v, base triangle as uint; ~0 on a miss). Any hit: occluded[i] = 1 or 0.
 void kernel batch_displaced( global const float4* nodes, global const uint* faceList, global const float4* corners, global const float4* faces,
-	global const float4* boxes, global const float* map, global const uint* meta, global const float4* rays, global float4* hits, const uint count )
+	global const uint* boxes, global const float* map, global const uint* meta, global const float4* rays, global float4* hits, const uint count )
 {
 	const uint i = get_global_id( 0 );
 	if (i >= count) return;
@@ -503,7 +503,7 @@ void kernel batch_displaced( global const float4* nodes, global const uint* face
 	hits[i] = disp_trace( &m, O4.xyz, D4.xyz, O4.w, false );
 }
 void kernel batch_displaced_any( global const float4* nodes, global const uint* faceList, global const float4* corners, global const float4* faces,
-	global const float4* boxes, global const float* map, global const uint* meta, global const float4* rays, global uint* occluded, const uint count )
+	global const uint* boxes, global const float* map, global const uint* meta, global const float4* rays, global uint* occluded, const uint count )
 {
 	const uint i = get_global_id( 0 );
 	if (i >= count) return;

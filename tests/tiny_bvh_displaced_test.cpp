@@ -501,7 +501,7 @@ static bool CellHolds( const uint32_t n, const ZeroCell& c, const uint32_t i, co
 // Child k's box of cell record grp of face f (GetGPUBoxes): exact floats, or 8-bit origin + byte x 2^e per plane
 static void RecordBox( const BVH_Displaced& d, const uint32_t f, const uint64_t grp, const uint32_t k, float lo[3], float hi[3] )
 {
-	const uint32_t U = d.GPUBoxFloat4() * 4;
+	const uint32_t U = d.GPUBoxRecordBytes() / 4;
 	const uint32_t* r = d.GetGPUBoxes() + ((size_t)f * d.GPUBoxesPerFace() + grp) * U;
 	for (uint32_t a = 0; a < 3; a++)
 	{
@@ -539,14 +539,14 @@ static void TestGPU( const char* name, const Mesh& m, const std::vector<float>& 
 	// records: one per cell of levels 0 .. L - 1, at its Group
 	{
 		std::vector<uint8_t> slot( perFace, 0 );
-		bool grouped = d.GPUBoxFloat4() == 6 && x8.GPUBoxFloat4() == 3;
+		bool grouped = d.GPUBoxRecordBytes() == 96 && x8.GPUBoxRecordBytes() == 40;
 		for (uint32_t l = 0; l < L; l++) for (uint32_t a = 0, side = 1u << l; a < side; a++) for (uint32_t b = 0; a + b < side; b++)
 		{
 			const uint64_t r = BVH_Displaced::Group( l, a, b );
 			grouped &= r < perFace && slot[r < perFace ? r : 0]++ == 0;
 		}
 		for (uint64_t r = 0; r < perFace; r++) grouped &= slot[r] == 1;
-		Check( grouped, "records: one per cell of levels 0 .. L - 1 (Group), 6 float4 exact, 3 float4 8-bit" );
+		Check( grouped, "records: one per cell of levels 0 .. L - 1 (Group), 96 bytes exact, 40 bytes 8-bit" );
 	}
 	// micro-vertices and heights (baked)
 	const uint32_t V = (n + 1) * (n + 2) / 2;
@@ -617,7 +617,7 @@ static void TestGPU( const char* name, const Mesh& m, const std::vector<float>& 
 		(unsigned long long)uncovered, (unsigned long long)uncovered8, children ? growth / (double)children : 0.0, growthMax );
 	Check( uncovered == 0 && uncovered8 == 0 && children == (uint64_t)triCount * BVH_Displaced::QOff( L + 1 ), "every stored child box holds its micro-vertices (exact and 8-bit)" );
 	Check( held8, "every 8-bit box holds the exact box" );
-	Check( d.GPUBoxBytes() == 96ull * triCount * perFace && x8.GPUBoxBytes() == 48ull * triCount * perFace, "box memory: 96 bytes per cell exact, 48 bytes 8-bit" );
+	Check( d.GPUBoxBytes() == 96ull * triCount * perFace && x8.GPUBoxBytes() == 40ull * triCount * perFace, "box memory: 96 bytes per cell exact, 40 bytes 8-bit" );
 	// base tree: every face once; leaf slot boxes hold their faces' root boxes; inner slots hold their child's slots
 	bool base = d.GPUNodeCount() > 0;
 	std::vector<uint32_t> seen( triCount, 0 );

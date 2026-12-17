@@ -527,7 +527,7 @@ public:
 										// base triangle added (GetCurve), so a coarse mesh looks round. Crack-free.
 		uint32_t subdivLevels = 1;		// Build( SubdivMesh ): k, the uniform refinements of the cage that give the base mesh
 		bool exactBoxes = false;		// the zero tree's stored child boxes (GetGPUBoxes) as floats, 96 bytes per cell (about
-										// 19 B per micro-triangle), instead of 8-bit (48 bytes per cell, about 10 B); exact
+										// 19 B per micro-triangle), instead of 8-bit (40 bytes per cell, about 7 B); exact
 										// boxes cull a little more (R9700, tom-047: 1.08x on a sphere of 528 faces at level 5)
 	} displacementSettings;
 	static constexpr uint32_t MAX_LEVEL = 12;
@@ -660,12 +660,12 @@ public:
 	// hlo) * (1.0f / 65535.0f), Pl the largest position at or below the cell's lowest micro-vertex height (eps covers the
 	// rounding), Ph the smallest at or above its highest.
 	// GetGPUBoxes(): per face f and cell (l, a, b) of levels 0 .. Level() - 1 a record of its four children's boxes, child
-	// k = 2x + y the cell (l + 1, 2a + x, 2b + y), at record f GPUBoxesPerFace() + Group( l, a, b ), GPUBoxFloat4() float4
-	// each. exactBoxes: 6 float4, the children's xmin, xmax, ymin, ymax, zmin, zmax (one float per child). Else 8-bit, 3
-	// float4 as uints: origin xyz as floats, then e = per axis an exponent + 127 in bits 0..7 (x), 8..15 (y), 16..23 (z);
-	// then xlo, xhi, ylo, yhi, zlo, zhi, a byte per child (child k in bits 8k .. 8k + 7), and two zero uints: a plane is
-	// origin + byte x 2^e (exact in float, so a fused multiply-add gives the same value), rounded outward from the exact
-	// box. A diagonal cell's empty child (1, 1) has an unused box. The CPU walk reads the same records.
+	// k = 2x + y the cell (l + 1, 2a + x, 2b + y), at record f GPUBoxesPerFace() + Group( l, a, b ), GPUBoxRecordBytes()
+	// each. exactBoxes: 96 bytes, 24 floats, the children's xmin, xmax, ymin, ymax, zmin, zmax (one float per child). Else
+	// 8-bit, 40 bytes (records 8-byte aligned), 10 uints: origin xyz as floats, then e = per axis an exponent + 127 in bits
+	// 0..7 (x), 8..15 (y), 16..23 (z); then xlo, xhi, ylo, yhi, zlo, zhi, a byte per child (child k in bits 8k .. 8k + 7):
+	// a plane is origin + byte x 2^e (exact in float, so a fused multiply-add gives the same value), rounded outward from
+	// the exact box. A diagonal cell's empty child (1, 1) has an unused box. The CPU walk reads the same records.
 	// GetGPUNodes(): a tree over whole faces in Node's format; a leaf's faces are GetGPUFaceList()[first .. first + count - 1].
 	// GetGPUItems() (gpuItemLevel = k > 0, else 0): per face its cells of level k as GPUItems (world box padded as a root
 	// box, face, node reference), in the leaf order of GetGPUItemNodes(), a tree over them as GetGPUNodes() is over faces.
@@ -681,7 +681,7 @@ public:
 	const uint32_t* GetGPUFaceList() const { return gpuFaceList; } // triCount entries
 	const GPUFace* GetGPUFaces() const { return gpuFace; }
 	const uint32_t* GetGPUBoxes() const { return gpuBox; }
-	uint32_t GPUBoxFloat4() const { return boxU / 4; } // 6 (exactBoxes) or 3, 0 before Build
+	uint32_t GPUBoxRecordBytes() const { return 4 * boxU; } // 96 (exactBoxes) or 40, 0 before Build
 	uint64_t GPUBoxesPerFace() const { return gpuBox ? QOff( gridLevel ) + 1 : 0; } // records per face: cells of levels 0 .. Level() - 1
 	uint64_t GPUBoxBytes() const { return 4ull * boxU * triCount * GPUBoxesPerFace(); }
 	static uint64_t QOff( const uint32_t l ) { return l ? (((1ull << (2 * l)) - 4) / 3 + (1ull << l) - 2) / 2 : 0; }
@@ -4507,7 +4507,7 @@ void BVH_Displaced::BuildTree()
 	// the next one, which for the last face's last cells is past its records)
 	static_assert( sizeof( GPUFace ) == GPU_FACE_FLOAT4 * 16, "GPUFace: 9 float4" );
 	gpuFace = (GPUFace*)AlignedAlloc( (size_t)triCount * sizeof( GPUFace ) );
-	boxU = displacementSettings.exactBoxes ? 24 : 12;
+	boxU = displacementSettings.exactBoxes ? 24 : 10;
 	const uint64_t groups = QOff( L ) + 1, boxWords = (uint64_t)triCount * groups * boxU + boxU; // GPUBoxesPerFace()
 	gpuBox = (uint32_t*)AlignedAlloc( (size_t)boxWords * 4 );
 	memset( gpuBox, 0, (size_t)boxWords * 4 );
