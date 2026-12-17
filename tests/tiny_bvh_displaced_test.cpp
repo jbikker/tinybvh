@@ -1,4 +1,4 @@
-// BVH_Displaced: hit for hit against the tessellated surface (a BVH over MicroTriangle, and brute force where they
+// BVH_Displaced: hits within tolerance of the tessellated surface (a BVH over MicroTriangle, and brute force where they
 // differ), on a grid, a sphere with smooth normals and a cube with bent corner normals (folded faces); rays at random
 // and aimed exactly at micro-vertices and micro-edges; Intersect against IsOccluded on shadow rays; GetNormal; move;
 // a TLAS with two instances; the zero tree's data; GetShadingNormal; the curved base; subdivision surfaces. Synthetic
@@ -303,10 +303,9 @@ static void TestScene( const char* name, const Mesh& m, const std::vector<float>
 		const float span = tinybvh_length( d.aabbMax - d.aabbMin );
 		for (size_t i = 0; i < rays.size(); i++) Classify( bg, d, ref, rays[i], span * (0.5f + 1.5f * (float)fmod( i * 0.6180339887, 1.0 )), (i & 1) != 0 );
 		bg.Print( "" );
-		Check( bg.Pass(), "error budget against the tessellated surface" );
-		// bit for bit unless the compiler fuses multiply-adds across statements (-ffp-contract=fast, -Ofast): then the
-		// class's and the reference's copies of the triangle test round differently, and only the budget below applies
-		Check( (wrong == 0 || LooseFloats()) && hits > 1000, "Intersect = tessellated surface" );
+		// the walk tests micro-triangles in the face's frame, the reference in world space: equal up to rounding, so the
+		// budget is the check ("wrong" above counts rays whose t is not bit for bit the reference's)
+		Check( bg.Pass() && hits > 1000, "error budget against the tessellated surface" );
 		Check( occWrong == 0, "IsOccluded agrees with Intersect" );
 		Check( normalBad == 0, "GetNormal: unit length, facing the ray" );
 	}
@@ -1060,7 +1059,7 @@ static void TestSubdivReference()
 		Check( fatal == 3, "Loop on quads, Catmull-Clark level 0 on triangles, a crease off the cage: fatal errors" );
 	}
 }
-// V1: hits against a BVH over its own micro-triangles, shared edges bit for bit, the lateral error falls with k
+// V1: hits against a BVH over its own micro-triangles within tolerance, shared edges bit for bit, the lateral error falls with k
 static void TestSubdivV1( const char* name, const Cage& c, const SubdivMesh::Scheme scheme, const uint32_t k, const uint32_t r, const std::vector<float>* map = 0 )
 {
 	BVH_Displaced d;
@@ -1083,7 +1082,7 @@ static void TestSubdivV1( const char* name, const Cage& c, const SubdivMesh::Sch
 		const bvhvec3 T = cen + bvhvec3( Rand() - 0.5f, Rand() - 0.5f, Rand() - 0.5f ) * ext;
 		Ray r1( O, tinybvh_normalize( T - O ) ), r2 = r1;
 		d.Intersect( r1 ), ref.Intersect( r2 );
-		hits += r1.hit.t < 1e30f, diff += LooseFloats() ? fabsf( r1.hit.t - r2.hit.t ) > 1e-4f * r2.hit.t : r1.hit.t != r2.hit.t;
+		hits += r1.hit.t < 1e30f, diff += fabsf( r1.hit.t - r2.hit.t ) > 1e-4f * r2.hit.t; // the walk's face frame: equal up to rounding
 	}
 	// shared base edges (matched by their end points): the same micro-vertices
 	const uint32_t n = 1u << d.Level();
@@ -1108,8 +1107,8 @@ static void TestSubdivV1( const char* name, const Cage& c, const SubdivMesh::Sch
 	printf( "  %s, k %u, r %u: %u base triangles, lateral error max %.3f rms %.3f, surface error max %.4f rms %.4f micro-edges; %u of 4000 rays hit, %u differ; %u shared edges, %u micro-vertices differ\n",
 		name, k, r, d.triCount, rep.lateralMax, rep.lateralRms, rep.surfaceMax, rep.surfaceRms, hits, diff, shared, cracks );
 	char what[128];
-	snprintf( what, sizeof( what ), "V1 %s, k %u: exact against its tessellation, crack-free", name, k );
-	Check( hits > 500 && diff <= (LooseFloats() ? hits / 1000 : 0) && shared > 0 && cracks == 0 && rep.heightsBaked, what ); // fast math: a rare grazing ray may flip
+	snprintf( what, sizeof( what ), "V1 %s, k %u: its tessellation within tolerance, crack-free", name, k );
+	Check( hits > 500 && diff <= hits / 1000 && shared > 0 && cracks == 0 && rep.heightsBaked, what ); // a rare grazing ray may flip
 }
 
 int main()

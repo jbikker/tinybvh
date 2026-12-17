@@ -24,8 +24,9 @@
 // Hit: (t, u, v, base triangle as uint), u and v on the base triangle; a miss leaves t at tmax and the triangle at ~0.
 // disp_normal and disp_shading_normal: GetNormal and GetShadingNormal at a hit.
 //
-// Box and triangle arithmetic is fused; the box eps covers the difference. A vertex on a shared edge is computed from
-// the edge's smaller corner, so neighbouring faces agree on it. Map sides are powers of two: texel addressing wraps.
+// Box and triangle arithmetic is fused; the box eps covers the difference. Leaf squares are tested in their face's frame,
+// as the cell boxes are: cheaper than world space, but a vertex on a shared base edge is no longer the same float in both
+// faces (world-space vertices, for the normals, still are). Map sides are powers of two: texel addressing wraps.
 
 #if !defined DISP_TREE_L || !defined DISP_TREE_STACK || !defined DISP_FACES
 #error "traverse_displaced.cl: build with BVH_Displaced::GPUOptions()"
@@ -313,6 +314,33 @@ void disp_face_ray( const DispMesh* m, const uint f, const float3 O, const float
 	*lO = (float3)( disp_dot( R0, d ), disp_dot( R1, d ), disp_dot( R2, d ) );
 	*lrD = (float3)( disp_rcp( disp_dot( R0, D ) ), disp_rcp( disp_dot( R1, D ) ), disp_rcp( disp_dot( R2, D ) ) );
 }
+// The ray's direction in face f's frame: R D. Recomputed per leaf square rather than kept live (fewer registers).
+float3 disp_face_dir( const DispMesh* m, const uint f, const float3 D )
+{
+	const global float4* fr = DISP_FACE( m, f );
+	const float4 g6 = fr[6], g7 = fr[7], g8 = fr[8];
+	return (float3)( disp_dot( (float3)( g6.w, g7.x, g7.y ), D ), disp_dot( (float3)( g7.z, g7.w, g8.x ), D ), disp_dot( g8.yzw, D ) );
+}
+// Micro-vertex (i, j) of face f in the face's frame: (i, j, 0) + h (DA + i DEi + j DEj) (GPUFace float4 0..2), with the
+// fused multiply-adds Build uses for the cell boxes. Cheaper than disp_micro_vertex: no corner loads, one path.
+float3 disp_leaf_vertex( const DispMesh* m, const uint f, const uint i, const uint j, const float3 DA, const float3 DEi, const float3 DEj )
+{
+	const float fi = (float)i, fj = (float)j;
+	const float3 Dv = fma( (float3)( fj ), DEj, fma( (float3)( fi ), DEi, DA ) );
+#ifdef DISP_BAKED
+	const float h = disp_vh( m, f, i, j, (float2)( 0 ) ); // baked heights hold the curved base
+#else
+	float3 p, d;
+	float2 uv;
+	disp_frame( m, f, i, j, &p, &d, &uv );
+#ifdef DISP_CURVED
+	const float h = disp_vh( m, f, i, j, uv ) + disp_curve( m, f, i, j );
+#else
+	const float h = disp_vh( m, f, i, j, uv );
+#endif
+#endif
+	return fma( (float3)( h ), Dv, (float3)( fi, fj, 0 ) );
+}
 // Sorting network for four children, nearest first: refs and distances
 #define DISP_SWAP_TR( a, b ) if (t##b < t##a) { const float t_ = t##a; t##a = t##b, t##b = t_; const disp_ref r_ = r##a; r##a = r##b, r##b = r_; }
 #define DISP_SORT4( S ) S( 0, 1 ) S( 2, 3 ) S( 0, 2 ) S( 1, 3 ) S( 1, 2 )
@@ -378,15 +406,19 @@ float4 disp_trace( const DispMesh* m, const float3 O, const float3 D, const floa
 		bool next = false; // a child became cur
 		if (kind == DISP_K_LEAF) DISP_LEAF_FACES( lo, curT ) // a base leaf: its faces' roots
 		else if (kind == DISP_K_MICRO) // a leaf square (i, j) of face hi: its lower micro-triangle, then the upper one off the diagonal
-		{
+		{ // tested in the face's frame, where the cell steps put the ray (t is the same there)
 			const uint code = DISP_HEAP( lo ), i = (code >> DISP_TREE_L) & (DISP_N - 1), j = code & (DISP_N - 1), id = 2 * (i * DISP_N + j);
-			const float3 p00 = disp_micro_vertex( m, hi, i, j ), p10 = disp_micro_vertex( m, hi, i + 1, j ), p01 = disp_micro_vertex( m, hi, i, j + 1 );
-			if (disp_test_tri( p00, p10, p01, id, O, D, &h ))
+			if (hi != lf) disp_face_ray( m, hi, O, D, &lO, &lrD ), lf = hi;
+			const global float4* fr = DISP_FACE( m, hi );
+			const float3 DA = fr[0].xyz, DEi = fr[1].xyz, DEj = fr[2].xyz, fD = disp_face_dir( m, hi, D );
+			const float3 p00 = disp_leaf_vertex( m, hi, i, j, DA, DEi, DEj ), p10 = disp_leaf_vertex( m, hi, i + 1, j, DA, DEi, DEj );
+			const float3 p01 = disp_leaf_vertex( m, hi, i, j + 1, DA, DEi, DEj );
+			if (disp_test_tri( p00, p10, p01, id, lO, fD, &h ))
 			{
 				hf = hi;
 				if (anyHit) break;
 			}
-			if (i + j + 2 <= DISP_N && disp_test_tri( p10, disp_micro_vertex( m, hi, i + 1, j + 1 ), p01, id + 1, O, D, &h ))
+			if (i + j + 2 <= DISP_N && disp_test_tri( p10, disp_leaf_vertex( m, hi, i + 1, j + 1, DA, DEi, DEj ), p01, id + 1, lO, fD, &h ))
 			{
 				hf = hi;
 				if (anyHit) break;

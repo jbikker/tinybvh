@@ -555,8 +555,8 @@ public:
 	void Build( const SubdivMesh& mesh, const float* heights = 0, const uint32_t width = 0, const uint32_t height = 0 );
 	// Traversal. A hit sets hit.t, hit.u and hit.v (barycentric coordinates b1, b2 of the hit on the base triangle,
 	// at its place in the micro-triangle) and hit.prim = the base triangle, through Ray::SetHitPrim, so a TLAS adds
-	// the instance. The micro-triangles are tested with the same triangle test as a BVH over them, so a tessellated
-	// reference (MicroTriangle) gives the same t, up to ties at shared edges. Returns the number of nodes visited.
+	// the instance. The micro-triangles are tested in their face's sheared frame (as the GPU kernel does), so a
+	// tessellated reference (MicroTriangle) gives the same hits up to float rounding. Returns the number of nodes visited.
 	int32_t Intersect( Ray& ray ) const;
 	bool IsOccluded( const Ray& ray ) const;
 	// Intersect / IsOccluded for every ray of an array, over the BVHContext's parallel_for; maxThreads 0: all threads.
@@ -721,7 +721,8 @@ private:
 	struct WalkEntry { uint32_t a, m, cell; float t; }; // a base node: m = ~0u; a face node: a = face, m = level, cell = ca | cb << 16
 	static constexpr uint32_t WALK_STACK = 512;
 	template <bool ANY> bool Walk( Ray& ray, uint32_t& face, uint32_t& local, int32_t& visits ) const;
-	bool TestBlock( Ray& ray, const bool anyHit, const uint32_t f, const uint32_t i0, const uint32_t j0, const uint32_t S, uint32_t mask, uint32_t& local ) const;
+	bool TestBlock( Ray& ray, const bvhvec3& lO, const bvhvec3& lD, const bool anyHit, const uint32_t f, const uint32_t i0, const uint32_t j0, const uint32_t S,
+		uint32_t mask, uint32_t& local ) const;
 	void Release();
 	static constexpr uint32_t LEAF_BIT = 1u << 31, MAX_FACES = 1u << 27;
 	bvhvec4* corner = 0;				// per corner of the base triangles: (P, u), (D, v)
@@ -3282,9 +3283,8 @@ inline void BVH_Displaced::MicroFrame( const uint32_t f, const uint32_t i, const
 	}
 }
 
-// The surface. Out of line on purpose: one compiled copy serves Build (baked heights: hOut), traversal and
-// MicroTriangle, so a tessellated reference gets the very same floats, also under -ffast-math, with or without baked
-// heights. The micro-vertex k / n of the way along a base edge is evaluated in one canonical corner order (the corner
+// The surface. Out of line on purpose: one compiled copy serves Build (baked heights: hOut), the leaf test's heights
+// without baked heights, and MicroTriangle, so a tessellation gets the very same floats, also under -ffast-math. The micro-vertex k / n of the way along a base edge is evaluated in one canonical corner order (the corner
 // with the smaller position first), so both triangles that share the edge compute the same point.
 TINYBVH_NOINLINE bvhvec4 BVH_Displaced::MicroVertex( const uint32_t f, const uint32_t i, const uint32_t j, float* hOut ) const
 {
@@ -3568,112 +3568,57 @@ ALIGNED( 32 ) static const float dispGC[16] = { 0, 1, 0, 1, 2, 3, 2, 3, 0, 1, 0,
 static const uint8_t dispGB[16] = { 0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15 };
 
 // The micro-triangles of the leaf squares (i0 + r, j0 + c) whose bit 4r + c is set in mask, under a cell of side S (2 or
-// 4) at (i0, j0): per leaf the lower one, then the upper one unless the leaf is on the diagonal, by MicroVertex and the
-// triangle test a BVH over them uses (TriHit), so the hits are a tessellated reference's. The lattice points
-// (i0 + x, j0 + y), x, y in 0 .. S, on the face (i + j <= n) are computed once per call.
-TINYBVH_NOINLINE bool BVH_Displaced::TestBlock( Ray& ray, const bool anyHit, const uint32_t f, const uint32_t i0, const uint32_t j0, const uint32_t S,
-	uint32_t mask, uint32_t& local ) const
+// 4) at (i0, j0): per leaf the lower one, then the upper one unless the leaf is on the diagonal, tested with TriHit in
+// the face's sheared frame (GetGPUFaces()), as the GPU kernel does: lattice point (i, j) at height h is (i, j, 0) +
+// h (DA + i DEi + j DEj), and the ray is lO = G (O - origin), lD = G D (the walk's), so t, u and v are the world ones up
+// to rounding. Cheaper
+// than world vertices (MicroVertex), but not the same floats: hits match a tessellation (MicroTriangle) within
+// tolerance, and a point on a shared base edge differs slightly per face. The lattice points (i0 + x, j0 + y), x, y in
+// 0 .. S, on the face (i + j <= n) are computed once per call.
+TINYBVH_NOINLINE bool BVH_Displaced::TestBlock( Ray& ray, const bvhvec3& lO, const bvhvec3& lD, const bool anyHit, const uint32_t f, const uint32_t i0,
+	const uint32_t j0, const uint32_t S, uint32_t mask, uint32_t& local ) const
 {
 	float t, u, v;
 	const uint32_t n = gridN, W = S + 1, points = W * W;
-	bool hit = false;
-#ifdef BVH_USESSE
-	// With baked heights the points 8 (AVX) or 4 at a time, with MicroVertex's operations per lane; points on the face's
-	// edges, and every point without baked heights, by MicroVertex.
+	const GPUFace& g = gpuFace[f];
+	Ray lr = ray; // the ray in the face's frame
+	lr.O = lO, lr.D = lD, lr.rD = tinybvh_safercp( lD );
 	ALIGNED( 32 ) float X[32], Y[32], Z[32];
-	if (microH)
-	{
-		const uint32_t c = f * 3, padded = (points + 7) & ~7u;
-		const float* hb = microH + (size_t)f * ((n + 1) * (n + 2) / 2);
-		ALIGNED( 32 ) float fi[32], fj[32], fk[32], hv[32];
-		bool edge = false;
-		for (uint32_t k = 0; k < padded; k++)
+	const float* hb = microH ? microH + (size_t)f * ((n + 1) * (n + 2) / 2) : 0;
+	for (uint32_t k = 0; k < points; k++)
 		{
 			const uint32_t i = i0 + k / W, j = j0 + k % W;
-			if (k >= points || i + j > n) { fi[k] = fj[k] = fk[k] = hv[k] = 0; continue; }
-			fi[k] = (float)i, fj[k] = (float)j, fk[k] = (float)(n - i - j), hv[k] = hb[i * (2 * n + 3 - i) / 2 + j];
-			edge |= i == 0 || j == 0 || i + j == n;
-		}
-		const float invn = 1.0f / (float)n;
-		const bvhvec3 P0 = Pos( c ), P1 = Pos( c + 1 ), P2 = Pos( c + 2 ), D0 = Dir( c ), D1 = Dir( c + 1 ), D2 = Dir( c + 2 );
-#ifdef BVH_USEAVX
-		const __m256 vn = _mm256_set1_ps( invn );
-		for (uint32_t k = 0; k < points; k += 8)
+		if (i + j > n) continue;
+		float h;
+		if (hb) h = hb[i * (2 * n + 3 - i) / 2 + j];
+		else // MicroVertex's height: the map at the vertex's uv, plus the curved base
 		{
-			const __m256 b1 = _mm256_mul_ps( _mm256_load_ps( fi + k ), vn ), b2 = _mm256_mul_ps( _mm256_load_ps( fj + k ), vn );
-			const __m256 b0 = _mm256_mul_ps( _mm256_load_ps( fk + k ), vn ), h = _mm256_load_ps( hv + k );
-#define DISP_AXIS( a, OUT ) { \
-				const __m256 pp = _mm256_add_ps( _mm256_add_ps( _mm256_mul_ps( _mm256_set1_ps( P0.a ), b0 ), _mm256_mul_ps( _mm256_set1_ps( P1.a ), b1 ) ), _mm256_mul_ps( _mm256_set1_ps( P2.a ), b2 ) ); \
-				const __m256 dd = _mm256_add_ps( _mm256_add_ps( _mm256_mul_ps( _mm256_set1_ps( D0.a ), b0 ), _mm256_mul_ps( _mm256_set1_ps( D1.a ), b1 ) ), _mm256_mul_ps( _mm256_set1_ps( D2.a ), b2 ) ); \
-				_mm256_store_ps( OUT + k, _mm256_add_ps( pp, _mm256_mul_ps( h, dd ) ) ); }
-			DISP_AXIS( x, X ) DISP_AXIS( y, Y ) DISP_AXIS( z, Z )
-#undef DISP_AXIS
+			bvhvec3 p, dv;
+			bvhvec2 uv;
+			MicroFrame( f, i, j, p, dv, &uv );
+			h = Height( uv );
+			if (curve) h += CurveHeight( f, i, j );
 		}
-#else
-		const __m128 vn = _mm_set1_ps( invn );
-		for (uint32_t k = 0; k < points; k += 4)
-		{
-			const __m128 b1 = _mm_mul_ps( _mm_load_ps( fi + k ), vn ), b2 = _mm_mul_ps( _mm_load_ps( fj + k ), vn );
-			const __m128 b0 = _mm_mul_ps( _mm_load_ps( fk + k ), vn ), h = _mm_load_ps( hv + k );
-#define DISP_AXIS( a, OUT ) { \
-				const __m128 pp = _mm_add_ps( _mm_add_ps( _mm_mul_ps( _mm_set1_ps( P0.a ), b0 ), _mm_mul_ps( _mm_set1_ps( P1.a ), b1 ) ), _mm_mul_ps( _mm_set1_ps( P2.a ), b2 ) ); \
-				const __m128 dd = _mm_add_ps( _mm_add_ps( _mm_mul_ps( _mm_set1_ps( D0.a ), b0 ), _mm_mul_ps( _mm_set1_ps( D1.a ), b1 ) ), _mm_mul_ps( _mm_set1_ps( D2.a ), b2 ) ); \
-				_mm_store_ps( OUT + k, _mm_add_ps( pp, _mm_mul_ps( h, dd ) ) ); }
-			DISP_AXIS( x, X ) DISP_AXIS( y, Y ) DISP_AXIS( z, Z )
-#undef DISP_AXIS
+		const float fi = (float)i, fj = (float)j;
+		const float dx = g.DA.x + fi * g.DEi.x + fj * g.DEj.x, dy = g.DA.y + fi * g.DEi.y + fj * g.DEj.y, dz = g.DA.z + fi * g.DEi.z + fj * g.DEj.z;
+		X[k] = fi + h * dx, Y[k] = fj + h * dy, Z[k] = h * dz;
 		}
-#endif
-		if (edge) for (uint32_t k = 0; k < points; k++)
-		{
-			const uint32_t i = i0 + k / W, j = j0 + k % W;
-			if (i + j <= n && (i == 0 || j == 0 || i + j == n)) { const bvhvec4 w = MicroVertex( f, i, j ); X[k] = w.x, Y[k] = w.y, Z[k] = w.z; }
-		}
-	}
-	else for (uint32_t k = 0; k < points; k++)
-	{
-		const uint32_t i = i0 + k / W, j = j0 + k % W;
-		if (i + j <= n) { const bvhvec4 w = MicroVertex( f, i, j ); X[k] = w.x, Y[k] = w.y, Z[k] = w.z; }
-	}
-	// The micro-triangles of the leaves whose bit is set, in order, with the triangle test a BVH over them uses (TriHit):
-	// the same code as the tessellated reference's, so the hits are its hits also where the compiler fuses multiply-adds.
-	for (uint32_t g = 0; mask; g++, mask >>= 1)
+	bool hit = false;
+	for (uint32_t q = 0; mask; q++, mask >>= 1)
 	{
 		if (!(mask & 1)) continue;
-		const uint32_t i = i0 + (g >> 2), j = j0 + (g & 3), k = (g >> 2) * W + (g & 3);
+		const uint32_t i = i0 + (q >> 2), j = j0 + (q & 3), k = (q >> 2) * W + (q & 3);
 		const uint32_t tri[2][3] = { { k, k + W, k + 1 }, { k + W, k + W + 1, k + 1 } }; // MicroTriangle's vertex order
 		for (uint32_t s = 0, ns = i + j + 2 <= n ? 2 : 1; s < ns; s++)
 		{
 			const uint32_t* w = tri[s];
 			const bvhvec3 va( X[w[0]], Y[w[0]], Z[w[0]] ), vb( X[w[1]], Y[w[1]], Z[w[1]] ), vc( X[w[2]], Y[w[2]], Z[w[2]] );
-			if (!TriHit( ray, va, vb, vc, t, u, v )) continue;
+			if (!TriHit( lr, va, vb, vc, t, u, v )) continue;
 			if (anyHit) return true;
-			ray.hit.t = t, ray.hit.u = u, ray.hit.v = v, hit = true;
+			ray.hit.t = lr.hit.t = t, ray.hit.u = u, ray.hit.v = v, hit = true;
 			local = 2 * (i * n + j) + s;
 		}
 	}
-#else
-	bvhvec4 vert[25];
-	uint32_t have = 0;
-	for (uint32_t g = 0; mask; g++, mask >>= 1)
-	{
-		if (!(mask & 1)) continue;
-		const uint32_t i = i0 + (g >> 2), j = j0 + (g & 3), k = (g >> 2) * W + (g & 3);
-		const uint32_t tri[2][3] = { { k, k + W, k + 1 }, { k + W, k + W + 1, k + 1 } };
-		for (uint32_t s = 0, ns = i + j + 2 <= n ? 2 : 1; s < ns; s++)
-		{
-			for (uint32_t c = 0; c < 3; c++)
-			{
-				const uint32_t p = tri[s][c];
-				if (!((have >> p) & 1)) vert[p] = MicroVertex( f, i0 + p / W, j0 + p % W ), have |= 1u << p;
-			}
-			if (!TriHit( ray, vert[tri[s][0]], vert[tri[s][1]], vert[tri[s][2]], t, u, v )) continue;
-			if (anyHit) return true;
-			ray.hit.t = t, ray.hit.u = u, ray.hit.v = v, hit = true;
-			local = 2 * (i * n + j) + s;
-		}
-	}
-	(void)points;
-#endif
 	return hit;
 }
 
@@ -3712,9 +3657,19 @@ template <bool ANY> bool BVH_Displaced::Walk( Ray& ray, uint32_t& face, uint32_t
 #ifdef BVH_USEAVX
 	const __m256 zero8 = _mm256_setzero_ps();
 #endif
-	// the ray in the frame of face lf: lO = G (O - origin), lrD = 1 / (G D); t is the world t
+	// the ray in the frame of face lf: lO = G (O - origin), lD = G D, lrD = 1 / lD; t is the world t
 	uint32_t lf = ~0u;
-	bvhvec3 lO( 0 ), lrD( 0 );
+	bvhvec3 lO( 0 ), lD( 0 ), lrD( 0 );
+	auto faceRay = [&]( const uint32_t f )
+	{
+		const GPUFace& rec = gpuFace[f];
+		const bvhvec3 d = O - rec.origin, D = ray.D;
+		const float* G = rec.G;
+		lO = bvhvec3( G[0] * d.x + G[1] * d.y + G[2] * d.z, G[3] * d.x + G[4] * d.y + G[5] * d.z, G[6] * d.x + G[7] * d.y + G[8] * d.z );
+		lD = bvhvec3( G[0] * D.x + G[1] * D.y + G[2] * D.z, G[3] * D.x + G[4] * D.y + G[5] * D.z, G[6] * D.x + G[7] * D.y + G[8] * D.z );
+		lrD = tinybvh_safercp( lD );
+		lf = f;
+	};
 	// entries onto the stack, farthest first, so the nearest ends on top (of equal ones, the later)
 	auto push = [&]( WalkEntry* c, const uint32_t nc )
 	{
@@ -3772,22 +3727,14 @@ template <bool ANY> bool BVH_Displaced::Walk( Ray& ray, uint32_t& face, uint32_t
 		}
 		const uint32_t f = e.a, lvl = e.m, ca = e.cell & 0xffff, cb = e.cell >> 16, S = n >> lvl;
 		const bool diag = ca + cb == (1u << lvl) - 1; // the cell is a diagonal one (its lower triangle)
+		if (f != lf) faceRay( f ); // the ray in the face's frame
 		if (S == 2) // odd levels: the four leaf squares (three on the diagonal)
 		{
-			if (TestBlock( ray, ANY, f, 2 * ca, 2 * cb, 2, diag ? 0x13 : 0x33, local )) { if (ANY) return true; hit = true, face = f; }
+			if (TestBlock( ray, lO, lD, ANY, f, 2 * ca, 2 * cb, 2, diag ? 0x13 : 0x33, local )) { if (ANY) return true; hit = true, face = f; }
 			continue;
 		}
 		// the grandchildren (lvl + 2, 4 ca + r, 4 cb + c): child r's record (GetGPUBoxes) holds its four children's boxes;
 		// B[plane][g], g = 4 r + c, planes xmin, xmax, ymin, ymax, zmin, zmax in the face's frame
-		const GPUFace& rec = gpuFace[f];
-		if (f != lf) // the ray in the face's frame: G (O - origin), G D
-		{
-			const bvhvec3 d = O - rec.origin, D = ray.D;
-			const float* G = rec.G;
-			lO = bvhvec3( G[0] * d.x + G[1] * d.y + G[2] * d.z, G[3] * d.x + G[4] * d.y + G[5] * d.z, G[6] * d.x + G[7] * d.y + G[8] * d.z );
-			lrD = tinybvh_safercp( bvhvec3( G[0] * D.x + G[1] * D.y + G[2] * D.z, G[3] * D.x + G[4] * D.y + G[5] * D.z, G[6] * D.x + G[7] * D.y + G[8] * D.z ) );
-			lf = f;
-		}
 		// the children's records: (0, 0) and (0, 1) in a row, (1, 0) and (1, 1) in the next row (a diagonal cell's (1, 1)
 		// is empty: its record is another cell's, masked below)
 		const uint64_t g0 = QIndex( lvl + 1, 2 * ca, 2 * cb ) + 1, g2 = QIndex( lvl + 1, 2 * ca + 1, 2 * cb ) + 1;
@@ -3859,7 +3806,7 @@ template <bool ANY> bool BVH_Displaced::Walk( Ray& ray, uint32_t& face, uint32_t
 		{
 			uint32_t bits = 0;
 			for (uint32_t m = mask; m; m &= m - 1) bits |= 1u << dispGB[tinybvh_ctz( m )];
-			if (TestBlock( ray, ANY, f, ca * 4, cb * 4, 4, bits, local )) { if (ANY) return true; hit = true, face = f; }
+			if (TestBlock( ray, lO, lD, ANY, f, ca * 4, cb * 4, 4, bits, local )) { if (ANY) return true; hit = true, face = f; }
 			continue;
 		}
 		// the grandchildren the ray enters (of equal distances the lower g on top)
