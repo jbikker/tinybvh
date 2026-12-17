@@ -36,15 +36,15 @@ Overview of changes to TinyBVH on the `main` branch.
   records on upload (see `GPUTLAS` in `examples/tiny_bvh_tlas_gpu.cpp`). With
   many instances this keeps the TLAS walk in cache (tom-036, tom-037).
 - `BVH_Displaced` stores each zero-tree cell's four child boxes instead of
-  computing them during traversal: 8-bit boxes by default (about 10 bytes per
-  micro-triangle, 1.13x faster on the R9700 for a 528-face sphere), or floats with
+  computing them during traversal: 8-bit boxes by default (40 bytes per cell, about
+  7 bytes per micro-triangle, 1.13x faster on the R9700 for a 528-face sphere), or floats with
   `displacementSettings.exactBoxes` (about 19 bytes, 1.22x; the boxes the GPU
   kernel computed before, bit for bit). `GetGPURanges()`, `GPURangesPerFace()`
   and `GPURangeBytes()` are replaced by `GetGPUBoxes()`, `GPUBoxesPerFace()`,
-  `GPUBoxBytes()` and `GPUBoxFloat4()`; `kernels/traverse_displaced.cl` takes the
-  boxes in the argument slot of the ranges (`float4`), and `GPUOptions()` adds
+  `GPUBoxBytes()` and `GPUBoxRecordBytes()`; `kernels/traverse_displaced.cl` takes
+  the boxes in the argument slot of the ranges (`uint`), and `GPUOptions()` adds
   `DISP_EXACT_BOXES` for exact boxes. `GPUFace::trimXY` and `GPUItem::Pl` / `Ph`
-  are unused (tom-047, tom-048).
+  are unused (tom-047, tom-048, tom-049, tom-050).
 
 ---
 
