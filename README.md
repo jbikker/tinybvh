@@ -43,7 +43,7 @@ bvh.Intersect( ray );   // hit if ray.hit.t < BVH_FAR; see ray.hit.prim, ray.hit
 
 Here, `myTriData` holds three vertices per triangle, each four floats: x, y, z and a dummy value that exists purely for a more efficient memory layout. `bvh.Intersect( ray )` finds the nearest intersection along the ray. Shadow rays use `bvh.IsOccluded( ray )`.
 
-See [`tiny_bvh_minimal.cpp`](https://github.com/jbikker/tinybvh/blob/main/examples/tiny_bvh_minimal.cpp) for a (really) small example, and the [Basic Use](https://jacco.ompf2.com/2025/01/24/tinybvh-manual-basic-use) and [Advanced Topics](https://jacco.ompf2.com/2025/01/25/tinybvh-manual-advanced) manuals for more. New to BVHs? Start with [this series of articles](https://jacco.ompf2.com/2022/04/13/how-to-build-a-bvh-part-1-basics).
+See [`minimal_tinybvh.cpp`](https://github.com/jbikker/tinybvh/blob/main/examples_new/minimal_tinybvh.cpp) for a (really) small example, and the [Basic Use](https://jacco.ompf2.com/2025/01/24/tinybvh-manual-basic-use) and [Advanced Topics](https://jacco.ompf2.com/2025/01/25/tinybvh-manual-advanced) manuals for more. New to BVHs? Start with [this series of articles](https://jacco.ompf2.com/2022/04/13/how-to-build-a-bvh-part-1-basics).
 
 # Builders
 
@@ -232,10 +232,10 @@ Threaded builds are tuned with the `MT_*` defines at the top of `tiny_bvh.h`.
 A Visual Studio solution and a CMake file are included, but most examples are a single source file:
 
 ```
-g++ examples/tiny_bvh_minimal.cpp
-g++ -mwindows -O3 examples/tiny_bvh_viewer.cpp -I. -o tiny_bvh_viewer               # CPU ray tracing viewer
-g++ -mwindows -O3 examples/tiny_bvh_pt.cpp -I. -o tiny_bvh_pt                       # multi-threaded path tracer
-g++ -mavx2 -mfma -Ofast examples/tiny_bvh_speedtest.cpp -I. -o tiny_bvh_speedtest   # performance measurement
+g++ -std=c++17 -I. examples_new/minimal_tinybvh.cpp -o minimal_tinybvh
+g++ -mwindows -O3 -std=c++17 examples_new/minimal_render.cpp -I. -o minimal_render       # CPU ray tracing renderer
+g++ -mwindows -O3 examples_old/tiny_bvh_pt.cpp -I. -o tiny_bvh_pt                       # multi-threaded path tracer
+g++ -mavx2 -mfma -Ofast examples_old/tiny_bvh_speedtest.cpp -I. -o tiny_bvh_speedtest   # performance measurement
 ```
 
 On macOS, use `c++ --std=c++17 -framework Cocoa` for the windowed examples and `-framework OpenCL` for the speedtest. The benchmark tool, which times and validates all builders and traversal kernels, builds with [build.bat](https://github.com/jbikker/tinybvh/tree/main/build.bat) / [build.sh](https://github.com/jbikker/tinybvh/tree/main/build.sh).
