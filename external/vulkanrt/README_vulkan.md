@@ -19,10 +19,24 @@ backends are cycled one per frame so they see the same clocks.
 | `program_vk.sln`, `.vcxproj`, `.vcxproj.filters`, `.vcxproj.user` | (new) VS2022 project |
 | `Makefile`, `compile_shaders.sh` | (new) Linux build |
 
-Drop the whole folder where `program.cpp` lives, so `../../tiny_bvh.h`,
-`../../testdata/cryteksponza.bin` and `raysets/view3rays.bin` still resolve.
-`shaders/` stays a subfolder of the project directory; the loader searches
-`shaders/`, `../shaders/`, `../../shaders/`.
+## In the lab (clean clone)
+
+Tested 2026-12-03 from a fresh clone of `tinybvh_lab` (albert-002), RTX 5080 Laptop:
+
+1. `testdata/` linked in the repo root (`labtools/setup_clone.py` does it). The default
+   scene and rays are `testdata/conference.bin` and `testdata/view1rays_cnf.bin`; the
+   `#if 0` block above them in `program_vk.cpp` selects Sponza with `testdata/view3rays.bin`.
+2. Vulkan SDK installed (`VULKAN_SDK` set; 1.4.357.0 on the laptop); MSVC with the
+   v143 toolset.
+3. Build: `msbuild program_vk.vcxproj -p:Configuration=Release -p:Platform=x64`
+   (exe in `bin\Release\`), or `build.bat` from a Developer Command Prompt (exe next to
+   the sources; works when called from any folder).
+4. Run with `external\vulkanrt` as the working directory: the scene, ray set and
+   `shaders/` are found relative to it. The program runs until its window is closed;
+   it prints one MRays/s line per frame (only the backends enabled by `ENABLE_*`).
+
+No files outside the clone and `testdata/` are needed. `shaders/` stays a subfolder
+of the project directory; the loader searches `shaders/`, `../shaders/`, `../../shaders/`.
 
 ## Build
 
