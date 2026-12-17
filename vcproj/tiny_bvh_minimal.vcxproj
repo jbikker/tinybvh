@@ -29,7 +29,7 @@
     <ClInclude Include="..\tiny_bvh_x86_float.h" />
   </ItemGroup>
   <ItemGroup>
-    <ClCompile Include="..\examples\tiny_bvh_minimal.cpp" />
+    <ClCompile Include="..\examples_old\tiny_bvh_minimal.cpp" />
   </ItemGroup>
   <PropertyGroup Label="Globals">
     <VCProjectVersion>17.0</VCProjectVersion>

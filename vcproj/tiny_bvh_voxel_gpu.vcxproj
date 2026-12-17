@@ -29,7 +29,7 @@
     <ClInclude Include="..\tiny_bvh_x86_float.h" />
   </ItemGroup>
   <ItemGroup>
-    <ClCompile Include="..\examples\tiny_bvh_voxel_gpu.cpp" />
+    <ClCompile Include="..\examples_old\tiny_bvh_voxel_gpu.cpp" />
   </ItemGroup>
   <ItemGroup>
     <None Include="..\kernels\tlasblas.cl" />

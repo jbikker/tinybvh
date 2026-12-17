@@ -19,7 +19,7 @@
     </ProjectConfiguration>
   </ItemGroup>
   <ItemGroup>
-    <ClCompile Include="..\examples\tiny_bvh_amd_hwrt.cpp" />
+    <ClCompile Include="..\examples_old\tiny_bvh_amd_hwrt.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="..\tiny_bvh.h" />

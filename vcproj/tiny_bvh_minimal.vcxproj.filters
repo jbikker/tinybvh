@@ -27,7 +27,7 @@
     </ClInclude>
   </ItemGroup>
   <ItemGroup>
-    <ClCompile Include="..\examples\tiny_bvh_minimal.cpp" />
+    <ClCompile Include="..\examples_old\tiny_bvh_minimal.cpp" />
   </ItemGroup>
   <ItemGroup>
     <Filter Include="tinybvh">

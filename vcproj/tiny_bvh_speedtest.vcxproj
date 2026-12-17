@@ -30,7 +30,7 @@
     <ClInclude Include="..\tiny_ocl.h" />
   </ItemGroup>
   <ItemGroup>
-    <ClCompile Include="..\examples\tiny_bvh_speedtest.cpp" />
+    <ClCompile Include="..\examples_old\tiny_bvh_speedtest.cpp" />
   </ItemGroup>
   <ItemGroup>
     <None Include="..\traverse.cl" />
