@@ -144,10 +144,14 @@ void UpdateRayBuffer()
         D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS( &staging ) );
     float* data;
     staging->Map( 0, nullptr, reinterpret_cast<void**>(&data) );
-	FILE* f = fopen( "raysets/view3rays.bin", "rb" );
+	// albert-002: the ray sets live in the shared testdata, relative to external/dx12rt (the project folder)
+	const char* raySetPath = "../../testdata/dx12rt_raysets/view3rays.bin";
+	FILE* f = fopen( raySetPath, "rb" );
+	if (!f) { printf( "cannot open %s: run from external/dx12rt, with testdata linked in the repo root\n", raySetPath ); exit( 1 ); }
 	memset( data, 0, 32 * 1024 * 1024 );
 	for( int i = 0; i < rtWidth * rtHeight; i++ ) fread( data + i * 8, 4, 3, f );
 	for( int i = 0; i < rtWidth * rtHeight; i++ ) fread( data + i * 8 + 4, 4, 3, f );
+	fclose( f );
 	staging->Unmap( 0, nullptr );
     // DEVICE-LOCAL (VRAM) buffer the shaders actually read from on every ray.
     device->CreateCommittedResource( &DEFAULT_HEAP, D3D12_HEAP_FLAG_NONE, &desc,
@@ -621,6 +625,60 @@ void UpdateScene()
 	cmdList->ResourceBarrier( 1, &barrier );
 }
 
+// albert-005: DX12RT_CHECK=1 reads back one frame per backend (after 20 per backend) and compares the
+// depth images with BVH_GPU's; one 'check' line per backend. Off by default: no effect on timing.
+static const bool checkMode = getenv( "DX12RT_CHECK" ) != nullptr;
+static ID3D12Resource* checkReadback = nullptr;
+static D3D12_PLACED_SUBRESOURCE_FOOTPRINT checkFootprint = {};
+static std::vector<std::vector<uint8_t>> checkImages( BACKEND_COUNT );
+
+void CheckCopy() // renderTarget is in COPY_SOURCE state here
+{
+	D3D12_RESOURCE_DESC rd = renderTarget->GetDesc();
+	UINT64 total = 0;
+	device->GetCopyableFootprints( &rd, 0, 1, 0, &checkFootprint, nullptr, nullptr, &total );
+	if (!checkReadback)
+	{
+		D3D12_HEAP_PROPERTIES rb = { .Type = D3D12_HEAP_TYPE_READBACK };
+		D3D12_RESOURCE_DESC bd = BASIC_BUFFER_DESC;
+		bd.Width = total;
+		device->CreateCommittedResource( &rb, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS( &checkReadback ) );
+	}
+	D3D12_TEXTURE_COPY_LOCATION dst = { .pResource = checkReadback, .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .PlacedFootprint = checkFootprint };
+	D3D12_TEXTURE_COPY_LOCATION src = { .pResource = renderTarget, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, .SubresourceIndex = 0 };
+	cmdList->CopyTextureRegion( &dst, 0, 0, 0, &src, nullptr );
+}
+
+void CheckCompare( const int backend, const bool last ) // after the GPU finished the frame with CheckCopy
+{
+	const UINT w = checkFootprint.Footprint.Width, h = checkFootprint.Footprint.Height, pitch = checkFootprint.Footprint.RowPitch;
+	uint8_t* p = nullptr;
+	checkReadback->Map( 0, nullptr, reinterpret_cast<void**>(&p) );
+	std::vector<uint8_t>& img = checkImages[backend];
+	img.resize( (size_t)w * h );
+	for (UINT y = 0; y < h; y++) for (UINT x = 0; x < w; x++) img[(size_t)y * w + x] = p[(size_t)y * pitch + x * 4]; // red = depth
+	D3D12_RANGE none = { 0, 0 };
+	checkReadback->Unmap( 0, &none );
+	if (!last) return;
+	const std::vector<uint8_t>& ref = checkImages[BACKEND_BVH_GPU];
+	printf( "\n" ); // the frame line may be unfinished
+	for (int k = 0; k < activeBackends; k++)
+	{
+		if (k == BACKEND_BVH_GPU) continue;
+		if (checkImages[k].size() != ref.size()) { printf( "check %s: no image\n", backendName[k] ); continue; }
+		size_t differ = 0, off1 = 0, hitRef = 0, hitK = 0;
+		for (size_t i = 0; i < ref.size(); i++)
+		{
+			const int d = abs( (int)checkImages[k][i] - (int)ref[i] );
+			if (d > 1) differ++; else if (d == 1) off1++;
+			hitRef += ref[i] > 0, hitK += checkImages[k][i] > 0;
+		}
+		printf( "check %s vs BVH_GPU: %zu of %zu pixels differ by more than 1 (%zu by 1); nonzero depth %zu vs %zu\n",
+			backendName[k], differ, ref.size(), off1, hitK, hitRef );
+	}
+	fflush( stdout );
+}
+
 void Render()
 {
 	UINT frameIndex = swapChain->GetCurrentBackBufferIndex();
@@ -672,6 +730,9 @@ void Render()
 	}
 	cmdAllocs[frameIndex]->Reset();
 	cmdList->Reset( cmdAllocs[frameIndex], nullptr );
+	// albert-005: DX12RT_BARRIER=1 serializes the timed dispatches (UAV barrier on the render target between them)
+	static const bool barrierMode = getenv( "DX12RT_BARRIER" ) != nullptr;
+	const D3D12_RESOURCE_BARRIER rtBarrier = { .Type = D3D12_RESOURCE_BARRIER_TYPE_UAV, .UAV = {.pResource = renderTarget} };
 	static bool sceneDirty = true;
 	if (sceneDirty) { UpdateScene(); sceneDirty = false; }
 	if (backend != BACKEND_DXR)
@@ -704,7 +765,11 @@ void Render()
 		}
 		D3D12_RESOURCE_DESC rtDesc = renderTarget->GetDesc();
 		cmdList->EndQuery( queryHeap, D3D12_QUERY_TYPE_TIMESTAMP, baseSlot );
-		for( int i = 0; i < NUM_DISPATCHES; i++ ) cmdList->Dispatch( (static_cast<UINT>(rtDesc.Width) + 7) / 8, (rtDesc.Height + 7) / 8, 1 );
+		for( int i = 0; i < NUM_DISPATCHES; i++ )
+		{
+			if (i > 0 && barrierMode) cmdList->ResourceBarrier( 1, &rtBarrier );
+			cmdList->Dispatch( (static_cast<UINT>(rtDesc.Width) + 7) / 8, (rtDesc.Height + 7) / 8, 1 );
+		}
 		cmdList->EndQuery( queryHeap, D3D12_QUERY_TYPE_TIMESTAMP, baseSlot + 1 );
 	}
 	else
@@ -729,7 +794,11 @@ void Render()
 				.SizeInBytes = D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES, .StrideInBytes = 32 },
 			.Width = static_cast<UINT>(rtDesc.Width), .Height = rtDesc.Height, .Depth = 1 };
 		cmdList->EndQuery( queryHeap, D3D12_QUERY_TYPE_TIMESTAMP, baseSlot );
-		for( int i = 0; i < NUM_DISPATCHES; i++ ) cmdList->DispatchRays( &dispatchDesc );
+		for( int i = 0; i < NUM_DISPATCHES; i++ )
+		{
+			if (i > 0 && barrierMode) cmdList->ResourceBarrier( 1, &rtBarrier );
+			cmdList->DispatchRays( &dispatchDesc );
+		}
 		cmdList->EndQuery( queryHeap, D3D12_QUERY_TYPE_TIMESTAMP, baseSlot + 1 );
 	}
 	slotBackend[frameIndex] = backend; // for the timing readback next time this slot runs
@@ -743,6 +812,9 @@ void Render()
 	barrier( renderTarget, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE );
 	barrier( backBuffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST );
 	cmdList->CopyResource( backBuffer, renderTarget );
+	const UINT64 warmFrames = 20ull * activeBackends; // frameCounter was incremented above
+	const bool checkFrame = checkMode && frameCounter > warmFrames && frameCounter <= warmFrames + activeBackends;
+	if (checkFrame) CheckCopy();
 	barrier( backBuffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT );
 	barrier( renderTarget, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS );
 	backBuffer->Release();
@@ -751,6 +823,7 @@ void Render()
 	fenceValue++;
 	cmdQueue->Signal( fence, fenceValue );
 	frameFenceValues[frameIndex] = fenceValue;
+	if (checkFrame) WaitForGpu(), CheckCompare( backend, frameCounter == warmFrames + activeBackends );
 	swapChain->Present( 0, 0 );
 }
 
@@ -775,6 +848,7 @@ void Init( HWND hwnd )
 
 int main()
 {
+	setvbuf( stdout, nullptr, _IONBF, 0 ); // albert-004: keep output when the process crashes with stdout piped
 	SetProcessDpiAwarenessContext( DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 /* or DPI_AWARENESS_CONTEXT_UNAWARE */ );
 	WNDCLASSW wcw = { .lpfnWndProc = &WndProc, .hCursor = LoadCursor( nullptr, IDC_ARROW ), .lpszClassName = L"μDXR" };
 	RegisterClassW( &wcw );
