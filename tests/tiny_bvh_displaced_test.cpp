@@ -1,8 +1,8 @@
 // BVH_Displaced: hit for hit against the tessellated surface (a BVH over MicroTriangle, and brute force where they
 // differ), on a grid, a sphere with smooth normals and a cube with bent corner normals (folded faces); rays at random
 // and aimed exactly at micro-vertices and micro-edges; Intersect against IsOccluded on shadow rays; GetNormal; move;
-// a TLAS with two instances; the zero tree's data (ruben-043, ruben-045); GetShadingNormal (albert-051). Synthetic meshes
-// and height maps only.
+// a TLAS with two instances; the zero tree's data; GetShadingNormal; the curved base; subdivision surfaces. Synthetic
+// meshes and height maps only.
 
 #define TINYBVH_IMPLEMENTATION
 #include "tiny_bvh.h"
@@ -148,7 +148,7 @@ struct Reference
 	}
 };
 
-// The error budget (board/plans/displacement-cpu.md and displacement-gpu.md), against the tessellated surface: the
+// The error budget against the tessellated surface: the
 // reference hit is the reference BVH's, or brute force over every micro-triangle where the two disagree (the BVH
 // misses some hits exactly on an edge). A flip is a ray where one side hits and the other misses, or where both hit
 // but different surfaces (|dt| / t > 1e-4): a real miss (the reference hit is not found) or a false hit. Each flip
@@ -247,22 +247,12 @@ static std::vector<Ray> MakeRays( const BVH_Displaced& d, const Reference& ref, 
 	return rays;
 }
 
-static void TestScene( const char* name, const Mesh& m, const std::vector<float>& map, const uint32_t w, const float scale, const uint32_t level, const bool curved = false, const bool bake16 = false )
+static void TestScene( const char* name, const Mesh& m, const std::vector<float>& map, const uint32_t w, const float scale, const uint32_t level, const bool curved = false )
 {
-	printf( "%s%s%s\n", name, curved ? ", curved base" : "", bake16 ? ", 16-bit baked heights" : "" );
+	printf( "%s%s\n", name, curved ? ", curved base" : "" );
 	BVH_Displaced d;
 	d.displacementSettings.level = level, d.displacementSettings.heightScale = scale, d.displacementSettings.curvedBase = curved;
-	d.displacementSettings.bake16 = bake16;
-	if (bake16) d.displacementSettings.bakeLimit = 1e9f; // bake whatever the map size
 	d.Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), (uint32_t)(m.idx.size() / 3), map.data(), w, w );
-	if (bake16) // albert-054: the codes decode to the float table exactly, on a power-of-two step
-	{
-		const size_t count = (size_t)d.triCount * d.MicroHeightsPerFace();
-		size_t bad = 0;
-		for (size_t k = 0; k < count; k++) bad += d.GetMicroHeights()[k] != d.H16Lo() + (float)d.GetMicroHeights16()[k] * d.H16Step();
-		int e;
-		Check( d.GetMicroHeights16() && bad == 0 && frexpf( d.H16Step(), &e ) == 0.5f, "bake16: codes decode to the baked floats, power-of-two step" );
-	}
 	const Reference ref( d );
 	printf( "  %u base triangles, level %u, %zu micro-triangles\n", d.triCount, d.Level(), ref.face.size() );
 	std::vector<Ray> rays = MakeRays( d, ref, 4000 );
@@ -309,24 +299,19 @@ static void TestScene( const char* name, const Mesh& m, const std::vector<float>
 		Check( occWrong == 0, "IsOccluded agrees with Intersect" );
 		Check( normalBad == 0, "GetNormal: unit length, facing the ray" );
 	}
-	// baked heights: the same mesh built the other way (baked if d is not, and the reverse) gives the same hits, bit for bit
-	// (unless -ffast-math: then only the budget above applies)
+	// the same mesh built the other way (baked if d is not, and the reverse): baked heights are 16-bit codes, so the two
+	// surfaces differ; the other build's walk against its own tessellation, on the random rays
 	{
 		BVH_Displaced o;
 		o.displacementSettings = d.displacementSettings, o.displacementSettings.bakeLimit = d.GetMicroHeights() ? 0.0f : 1e30f;
 		o.Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), (uint32_t)(m.idx.size() / 3), map.data(), w, w );
-		uint32_t differ = 0;
-		for (const Ray& r0 : rays)
-		{
-			Ray a = r0, b = r0;
-			d.Intersect( a ), o.Intersect( b );
-			differ += memcmp( &a.hit.t, &b.hit.t, 4 ) != 0 || memcmp( &a.hit.u, &b.hit.u, 4 ) != 0 || memcmp( &a.hit.v, &b.hit.v, 4 ) != 0 || a.hit.prim != b.hit.prim;
-			Ray s1( r0.O, r0.D, a.hit.t < 1e30f ? a.hit.t * 1.0001f : 1e30f );
-			differ += d.IsOccluded( s1 ) != o.IsOccluded( s1 );
-		}
+		const Reference ro( o );
+		Budget bg;
+		const float span = tinybvh_length( o.aabbMax - o.aabbMin );
+		for (size_t i = 0; i < rays.size(); i += 2) Classify( bg, o, ro, rays[i], span * (0.5f + 1.5f * (float)fmod( i * 0.6180339887, 1.0 )), false );
 		printf( "  heights baked: %s; built the other way: %s\n", d.GetMicroHeights() ? "yes" : "no", o.GetMicroHeights() ? "yes" : "no" );
-		if (bake16) printf( "  bake16: %u of the rays differ from unbaked float heights (quantized, expected)\n", differ ); // albert-054
-		else Check( (differ == 0 || FastMath()) && (d.GetMicroHeights() != 0) != (o.GetMicroHeights() != 0), "baked heights: the same hits as unbaked, bit for bit" );
+		bg.Print( "built the other way" );
+		Check( bg.Pass() && (d.GetMicroHeights() != 0) != (o.GetMicroHeights() != 0), "built the other way: error budget against its tessellation" );
 	}
 	// move
 	{
@@ -389,11 +374,11 @@ static void TestAccessors( const char* name, const Mesh& m, const std::vector<fl
 	printf( "accessors: %s\n", name );
 	BVH_Displaced d;
 	d.displacementSettings.level = level, d.displacementSettings.heightScale = scale, d.displacementSettings.bakeLimit = 1e30f;
-	d.displacementSettings.bake16 = false; // the float table, exact against unbaked (bake16, the default since albert-054: TestScene)
 	const uint32_t triCount = (uint32_t)(m.idx.size() / 3);
 	d.Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), triCount, map.data(), w, h );
-	// baked heights: (n + 1)(n + 2) / 2 per face, (i, j) at i (2n + 3 - i) / 2 + j; vertex = P + h D (within rounding),
-	// and the micro-triangles equal those of an unbaked build bit for bit
+	// baked heights: (n + 1)(n + 2) / 2 per face, (i, j) at i (2n + 3 - i) / 2 + j; vertex = P + h D (within rounding);
+	// 16-bit codes that decode to the floats on a power-of-two step; micro-vertices within half a step (times |D|) of an
+	// unbaked build's
 	{
 		BVH_Displaced u;
 		u.displacementSettings = d.displacementSettings, u.displacementSettings.bakeLimit = 0;
@@ -401,7 +386,12 @@ static void TestAccessors( const char* name, const Mesh& m, const std::vector<fl
 		const uint32_t n = 1u << d.Level(), V = (n + 1) * (n + 2) / 2;
 		bool baked = d.GetMicroHeights() != 0 && u.GetMicroHeights() == 0 && d.MicroHeightsPerFace() == V && u.MicroHeightsPerFace() == 0;
 		const BVH_Displaced::BuildReport rd = d.Report(), ru = u.Report();
-		baked &= rd.heightsBaked && !ru.heightsBaked && d.Bytes() == u.Bytes() + (uint64_t)triCount * V * 4;
+		baked &= rd.heightsBaked && !ru.heightsBaked && d.Bytes() == u.Bytes() + (uint64_t)triCount * V * 6;
+		int e;
+		baked &= d.GetMicroHeights16() && frexpf( d.H16Step(), &e ) == 0.5f && std::string( d.GPUOptions() ).find( "-DDISP_BAKED16=" ) != std::string::npos;
+		for (size_t k = 0; baked && k < (size_t)triCount * V; k++) baked = d.GetMicroHeights()[k] == d.H16Lo() + (float)d.GetMicroHeights16()[k] * d.H16Step();
+		const float quant = d.H16Step() * 0.5f / d.displacementSettings.creaseCos;
+		float qworst = 0;
 		const bvhvec4* cn = d.GetGPUCorners();
 		float worst = 0, span = tinybvh_length( d.aabbMax - d.aabbMin );
 		for (uint32_t f = 0; baked && f < triCount; f++)
@@ -425,11 +415,11 @@ static void TestAccessors( const char* name, const Mesh& m, const std::vector<fl
 			{
 				bvhvec4 a0, a1, a2, c0, c1, c2;
 				d.MicroTriangle( f, l, a0, a1, a2 ), u.MicroTriangle( f, l, c0, c1, c2 );
-				baked &= memcmp( &a0, &c0, 12 ) == 0 && memcmp( &a1, &c1, 12 ) == 0 && memcmp( &a2, &c2, 12 ) == 0;
+				qworst = tinybvh_max( qworst, tinybvh_max( tinybvh_length( tinybvh_xyz( a0 - c0 ) ), tinybvh_max( tinybvh_length( tinybvh_xyz( a1 - c1 ) ), tinybvh_length( tinybvh_xyz( a2 - c2 ) ) ) ) );
 			}
 		}
-		baked &= worst <= 1e-5f * span;
-		Check( baked, "baked heights: layout, P + h D, micro-triangles as unbaked" );
+		baked &= worst <= 1e-5f * span && qworst <= quant + 1e-5f * span;
+		Check( baked, "baked heights: layout, P + h D, 16-bit codes, micro-vertices as unbaked within the quantization" );
 		BVH_Displaced none;
 		none.displacementSettings = d.displacementSettings, none.displacementSettings.bakeLimit = 1;
 		none.Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), triCount, map.data(), w, h );
@@ -438,11 +428,6 @@ static void TestAccessors( const char* name, const Mesh& m, const std::vector<fl
 		def.displacementSettings = d.displacementSettings, def.displacementSettings.bakeLimit = BVH_Displaced().displacementSettings.bakeLimit;
 		def.Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), triCount, map.data(), w, h );
 		Check( def.displacementSettings.bakeLimit == 2 && (def.GetMicroHeights() != 0) == ((uint64_t)triCount * V <= 2ull * w * h), "default bakeLimit 2: baked when the table is at most twice the map" );
-		BVH_Displaced def16; // the default bake16 (on, albert-054): codes exactly when baked
-		def16.displacementSettings = d.displacementSettings, def16.displacementSettings.bake16 = BVH_Displaced().displacementSettings.bake16;
-		def16.Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), triCount, map.data(), w, h );
-		Check( def16.displacementSettings.bake16 && def16.GetMicroHeights() && def16.GetMicroHeights16() && std::string( def16.GPUOptions() ).find( "-DDISP_BAKED16=" ) != std::string::npos
-			&& def16.Bytes() == d.Bytes() + (uint64_t)triCount * V * 2, "default bake16: 16-bit codes when baked, DISP_BAKED16, Bytes() counts them" );
 		Check( rd.fineFaces <= triCount && (rd.fineFaces * 2 > triCount) == (rd.hint[0] != 0), "build report: counts and hint" );
 	}
 	// corners: 2 float4 per corner of the base triangles, in index order: (P, u), (D, v), D = N / c, |D| in [1, 1 / creaseCos]
@@ -472,8 +457,7 @@ static void TestAccessors( const char* name, const Mesh& m, const std::vector<fl
 	Check( moved.GetHeightMap() == heights && d.GetHeightMap() == 0 && d.GetGPUFaces() == 0 && d.GetGPUNodes() == 0 && moved.GetGPUFaces() != 0, "accessors after a move" );
 }
 
-// The zero tree's data (ruben-043; Build makes it since ruben-045; squares since don-033), which Intersect and the GPU
-// kernel walk. Layout (cells, face records, base tree, options), and the proof both walks rely on: walking each face's
+// The zero tree's data, which Intersect and the GPU kernel walk. Layout (cells, face records, base tree, options), and the proof both walks rely on: walking each face's
 // tree top down with the agreed box function and the absolute ranges, every child box holds the micro-vertices below it.
 struct ZeroCell { uint32_t l, a, b; };
 static bool CellHolds( const uint32_t n, const ZeroCell& c, const uint32_t i, const uint32_t j ) // micro-vertex (i, j) in cell c
@@ -483,11 +467,13 @@ static bool CellHolds( const uint32_t n, const ZeroCell& c, const uint32_t i, co
 	return c.a + c.b + 1 < (1u << c.l) || (i - i0) + (j - j0) <= S; // a square, or the diagonal cell's lower triangle
 }
 // the agreed box function (GetGPUFaces): cell c's box for the range [hl, hh], over its four corners
-// (i, j, 0) + h (DA + i DEi + j DEj), minus and plus (epsU, epsV, epsW)
-static void CellBox( const BVH_Displaced::GPUFace& g, const uint32_t n, const ZeroCell& c, const float hl, const float hh, float lo[3], float hi[3] )
+// (i, j, 0) + h (DA + i DEi + j DEj), minus and plus (epsU, epsV, epsW); trim: as DISP_BOX_TRIM, x's minimum from the
+// two corners at the lower i and its maximum from the upper i, y likewise in j, z = h D.z from D.z's range
+static void CellBox( const BVH_Displaced::GPUFace& g, const uint32_t n, const ZeroCell& c, const float hl, const float hh, float lo[3], float hi[3], const bool trim = false )
 {
 	const uint32_t S = n >> c.l;
 	const float DA[3] = { g.DA.x, g.DA.y, g.DA.z }, DEi[3] = { g.DEi.x, g.DEi.y, g.DEi.z }, DEj[3] = { g.DEj.x, g.DEj.y, g.DEj.z }, ep[3] = { g.epsU, g.epsV, g.epsW };
+	float dn = 1e30f, dx = -1e30f;
 	for (int a = 0; a < 3; a++) lo[a] = 1e30f, hi[a] = -1e30f;
 	for (uint32_t x = 0; x < 2; x++) for (uint32_t y = 0; y < 2; y++)
 	{
@@ -495,10 +481,14 @@ static void CellBox( const BVH_Displaced::GPUFace& g, const uint32_t n, const Ze
 		for (int a = 0; a < 3; a++)
 		{
 			const float P = a == 0 ? fi : (a == 1 ? fj : 0.0f), D = (DA[a] + fi * DEi[a]) + fj * DEj[a];
+			if (trim && a == 2) { dn = std::min( dn, D ), dx = std::max( dx, D ); continue; }
 			const float v0 = P + hl * D, v1 = P + hh * D;
-			lo[a] = std::min( lo[a], std::min( v0, v1 ) ), hi[a] = std::max( hi[a], std::max( v0, v1 ) );
+			const uint32_t upper = a == 0 ? x : y;
+			if (!trim || !upper) lo[a] = std::min( lo[a], std::min( v0, v1 ) );
+			if (!trim || upper) hi[a] = std::max( hi[a], std::max( v0, v1 ) );
 		}
 	}
+	if (trim) lo[2] = std::min( std::min( hl * dn, hl * dx ), std::min( hh * dn, hh * dx ) ), hi[2] = std::max( std::max( hl * dn, hl * dx ), std::max( hh * dn, hh * dx ) );
 	for (int a = 0; a < 3; a++) lo[a] -= ep[a], hi[a] += ep[a];
 }
 static void TestGPU( const char* name, const Mesh& m, const std::vector<float>& map, const uint32_t w, const uint32_t h, const float scale, const uint32_t level, const bool curved = false )
@@ -506,7 +496,7 @@ static void TestGPU( const char* name, const Mesh& m, const std::vector<float>& 
 	printf( "zero tree: %s%s\n", name, curved ? ", curved base" : "" );
 	BVH_Displaced d, u;
 	d.displacementSettings.level = level, d.displacementSettings.heightScale = scale, d.displacementSettings.bakeLimit = 1e30f;
-	d.displacementSettings.curvedBase = curved, d.displacementSettings.bake16 = false; // the float table: the same tree as unbaked, bit for bit
+	d.displacementSettings.curvedBase = curved;
 	d.displacementSettings.gpuItemLevel = 0; // the tree over whole faces (TestItems checks k > 0)
 	u.displacementSettings = d.displacementSettings, u.displacementSettings.bakeLimit = 0;
 	const uint32_t triCount = (uint32_t)(m.idx.size() / 3);
@@ -514,7 +504,7 @@ static void TestGPU( const char* name, const Mesh& m, const std::vector<float>& 
 	const uint32_t L = d.Level(), n = 1u << L;
 	const uint64_t perFace = d.GPURangesPerFace();
 	// cells: per level the non-empty cells in rows of a, levels one after another (QIndex), the node reference packing
-	// (side hoisted: with a < (1u << l) in the loop conditions MSVC 18 /O2 ran only half the rows here, don-033)
+	// (side hoisted: with a < (1u << l) in the loop conditions MSVC 18 /O2 ran only half the rows here)
 	bool cells = perFace > 0 && BVH_Displaced::QOff( 1 ) == 0 && 4 * (BVH_Displaced::QOff( L ) + 1) == perFace;
 	for (uint32_t l = 1; l <= L; l++)
 	{
@@ -523,7 +513,7 @@ static void TestGPU( const char* name, const Mesh& m, const std::vector<float>& 
 		cells &= next == BVH_Displaced::QOff( l + 1 );
 	}
 	Check( cells, "cells: QIndex numbers the non-empty cells of levels 1 .. L in order" );
-	// ranges grouped by parent (don-034): each cell of levels 1 .. L one slot, 4 per cell of levels 0 .. L - 1, the
+	// ranges grouped by parent: each cell of levels 1 .. L one slot, 4 per cell of levels 0 .. L - 1, the
 	// diagonal cells' empty children's slots (2^L - 1 of them) 0, 0
 	{
 		std::vector<uint8_t> slot( perFace, 0 );
@@ -550,13 +540,17 @@ static void TestGPU( const char* name, const Mesh& m, const std::vector<float>& 
 		for (uint32_t i = 0; i <= n; i++) for (uint32_t j = 0; i + j <= n; j++) hgt[i * (n + 1) + j] = d.GetMicroHeights()[(size_t)f * V + i * (2 * n + 3 - i) / 2 + j];
 	};
 	// face records, then each face's tree
-	bool records = true, ranges = true;
+	bool records = true, ranges = true, trimSame = true, trimFlag = true;
 	uint64_t children = 0, uncovered = 0, short16 = 0;
+	uint32_t trimFaces = 0;
 	for (uint32_t f = 0; f < triCount; f++)
 	{
 		Load( f );
 		const BVH_Displaced::GPUFace& g = d.GetGPUFaces()[f];
 		const float hlo = g.hlo, hhi = g.hhi;
+		const float hm = std::max( fabsf( hlo ), fabsf( hhi ) );
+		trimFlag &= g.trimXY == ((hm * fabsf( g.DEi.x ) <= 0.5f && hm * fabsf( g.DEj.y ) <= 0.5f) ? 1.0f : 0.0f);
+		trimFaces += g.trimXY != 0;
 		const bvhvec3 origin = g.origin;
 		float hmin = 1e30f, hmax = -1e30f;
 		for (uint32_t i = 0; i <= n; i++) for (uint32_t j = 0; i + j <= n; j++)
@@ -577,7 +571,7 @@ static void TestGPU( const char* name, const Mesh& m, const std::vector<float>& 
 		// the micro-vertices in the face's frame, where the computed boxes are
 		for (uint32_t i = 0; i <= n; i++) for (uint32_t j = 0; i + j <= n; j++) grid[i * (n + 1) + j] = frame( grid[i * (n + 1) + j] );
 		{
-			// ranges: absolute integer intervals on a 16-bit grid of [hlo, hhi] (GetGPURanges, tom-045), within the parent's
+			// ranges: absolute integer intervals on a 16-bit grid of [hlo, hhi] (GetGPURanges), within the parent's
 			struct Item { ZeroCell c; uint32_t Pl, Ph; };
 			std::vector<Item> stack = { { { 0, 0, 0 }, 0, 65535 } };
 			const float hs = (hhi - hlo) * (1.0f / 65535.0f);
@@ -596,6 +590,12 @@ static void TestGPU( const char* name, const Mesh& m, const std::vector<float>& 
 					const float hl = hP( cl ), hh = hP( ch );
 					float lo[3], hi[3];
 					CellBox( g, n, cs, hl, hh, lo, hi );
+					if (g.trimXY != 0) // the trimmed box (DISP_BOX_TRIM, Intersect) is the same box
+					{
+						float tlo[3], thi[3];
+						CellBox( g, n, cs, hl, hh, tlo, thi, true );
+						for (int a = 0; a < 3; a++) trimSame &= tlo[a] == lo[a] && thi[a] == hi[a];
+					}
 					bool in = true, held = true;
 					for (uint32_t i = cs.a * (n >> cs.l); i <= (cs.a + 1) * (n >> cs.l); i++) for (uint32_t j = cs.b * (n >> cs.l); j <= (cs.b + 1) * (n >> cs.l); j++)
 					{
@@ -614,6 +614,9 @@ static void TestGPU( const char* name, const Mesh& m, const std::vector<float>& 
 	printf( "  %llu child boxes; uncovered %llu; ranges short of their heights (eps covers): %llu\n",
 		(unsigned long long)children, (unsigned long long)uncovered, (unsigned long long)short16 );
 	Check( uncovered == 0 && children == (uint64_t)triCount * BVH_Displaced::QOff( L + 1 ), "every computed child box holds its micro-vertices" );
+	printf( "  %u of %u faces with trimXY\n", trimFaces, triCount );
+	const std::string trimOption = trimFaces == triCount ? "-DDISP_BOX_TRIM=1" : "-DDISP_BOX_TRIM=2";
+	Check( trimFlag && trimSame && std::string( d.GPUOptions() ).find( trimOption ) != std::string::npos, "trimXY: flag, trimmed boxes the same, DISP_BOX_TRIM" );
 	Check( ranges && d.GPURangeBytes() == 4ull * triCount * perFace, "absolute ranges: within the face's range and the parent's, 4 pairs per parent" );
 	// base tree: every face once; leaf slot boxes hold their faces' root boxes; inner slots hold their child's slots
 	bool base = d.GPUNodeCount() > 0;
@@ -657,11 +660,8 @@ static void TestGPU( const char* name, const Mesh& m, const std::vector<float>& 
 		&& optU.find( "-DDISP_BAKED" ) == std::string::npos && d.GPUStackSize() > 3 * L, "GPUOptions: level, stack, faces, baked" );
 	const uint64_t mapFloats = (uint64_t)d.MapWidth() * d.MapHeight();
 	const uint64_t treeBytes = (uint64_t)d.GPUNodeCount() * sizeof( BVH_Displaced::Node ) + (uint64_t)triCount * (4 + 144) + d.GPURangeBytes() + (uint64_t)d.CurveFloats() * 4;
-	Check( d.Bytes() == (uint64_t)triCount * (3 * 32 + (uint64_t)d.MicroHeightsPerFace() * 4) + mapFloats * 4 + treeBytes, "Bytes(): corners, map, baked heights, the tree" );
-	bool same = u.GPURangeBytes() == d.GPURangeBytes() && u.GPUNodeCount() == d.GPUNodeCount();
-	same = same && !memcmp( u.GetGPUFaces(), d.GetGPUFaces(), (size_t)triCount * 144 ) && !memcmp( u.GetGPURanges(), d.GetGPURanges(), d.GPURangeBytes() );
-	same = same && !memcmp( u.GetGPUNodes(), d.GetGPUNodes(), d.GPUNodeCount() * sizeof( BVH_Displaced::Node ) );
-	Check( same, "baked and unbaked heights: the same tree data, bit for bit" );
+	Check( d.Bytes() == (uint64_t)triCount * (3 * 32 + (uint64_t)d.MicroHeightsPerFace() * 6) + mapFloats * 4 + treeBytes, "Bytes(): corners, map, baked heights, the tree" );
+	Check( u.GPURangeBytes() == d.GPURangeBytes() && u.GPUNodeCount() == d.GPUNodeCount(), "baked and unbaked heights: the same tree sizes" );
 	BVH_Displaced moved( std::move( d ) );
 	Check( d.GetGPUFaces() == 0 && d.GetGPUNodes() == 0 && moved.GetGPUFaces() != 0 && std::string( moved.GPUOptions() ) == opt, "tree data after a move" );
 	const std::vector<uint8_t> faces( (const uint8_t*)moved.GetGPUFaces(), (const uint8_t*)moved.GetGPUFaces() + (size_t)triCount * 144 );
@@ -815,11 +815,11 @@ static void TestShading( const char* name, const Mesh& m, const std::vector<floa
 	Check( dispHits > 1000 && dispBad == 0, flatNormals ? "GetShadingNormal, face normals at the corners: GetNormal's" : "GetShadingNormal, displaced: unit length" );
 }
 
-// The curved base (displacementSettings.curvedBase, ruben-059), on a closed mesh with zero heights, so the micro-vertices
+// The curved base (displacementSettings.curvedBase), on a closed mesh with zero heights, so the micro-vertices
 // are the curved base itself: off leaves no curve data and no DISP_CURVED; on, faces that share an edge put its
 // micro-vertices at the same floats (no cracks), the surface is rounder than the flat triangles (a sphere's micro-vertices
-// nearer its radius), and the options carry DISP_CURVED, the offset after the baked heights (albert-054: no map in
-// front of them; GetGPUHeights()) or after the map without them.
+// nearer its radius), and the options carry DISP_CURVED, the offset after the baked heights or after the map without
+// them (GetGPUHeights()).
 static void TestCurved( const char* name, const Mesh& m, const uint32_t level, const bool sphere )
 {
 	printf( "curved base: %s\n", name );
@@ -828,15 +828,15 @@ static void TestCurved( const char* name, const Mesh& m, const uint32_t level, c
 	BVH_Displaced flat, cur, unbaked;
 	flat.displacementSettings.level = cur.displacementSettings.level = level;
 	cur.displacementSettings.curvedBase = true;
-	flat.displacementSettings.bake16 = cur.displacementSettings.bake16 = false; // float baked heights: exact against unbaked (albert-054)
 	unbaked.displacementSettings = cur.displacementSettings, unbaked.displacementSettings.bakeLimit = 0;
 	for (BVH_Displaced* x : { &flat, &cur, &unbaked }) x->Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), triCount, zero.data(), 64, 64 );
 	char baked[64], mapOnly[64];
-	snprintf( baked, sizeof( baked ), " -DDISP_CURVED=%uu", (uint32_t)((uint64_t)triCount * cur.MicroHeightsPerFace()) );
+	const uint64_t codeFloats = ((uint64_t)triCount * cur.MicroHeightsPerFace() + 1) / 2; // 16-bit codes, two per float
+	snprintf( baked, sizeof( baked ), " -DDISP_CURVED=%uu", (uint32_t)codeFloats );
 	snprintf( mapOnly, sizeof( mapOnly ), " -DDISP_CURVED=%uu", unbaked.MapFloats() );
 	Check( !flat.GetCurve() && flat.CurveFloats() == 0 && std::string( flat.GPUOptions() ).find( "DISP_CURVED" ) == std::string::npos && cur.CurveFloats() == 8 * triCount
 		&& cur.GetMicroHeights() && std::string( cur.GPUOptions() ).find( baked ) != std::string::npos && std::string( unbaked.GPUOptions() ).find( mapOnly ) != std::string::npos
-		&& std::string( cur.GPUOptions() ).find( " -DDISP_BAKED=0u" ) != std::string::npos && cur.GPUHeightFloats() == (uint64_t)triCount * cur.MicroHeightsPerFace() + cur.CurveFloats()
+		&& std::string( cur.GPUOptions() ).find( " -DDISP_BAKED=0u" ) != std::string::npos && cur.GPUHeightFloats() == codeFloats + cur.CurveFloats()
 		&& unbaked.GPUHeightFloats() == (uint64_t)unbaked.MapFloats() + unbaked.CurveFloats(),
 		"curved base: data and DISP_CURVED (after the baked heights, or the map without them) only when on" );
 	const uint32_t n = 1u << cur.Level();
@@ -870,17 +870,18 @@ static void TestCurved( const char* name, const Mesh& m, const uint32_t level, c
 	}
 	printf( "  %u shared edges, %u micro-vertices differ\n", shared, cracks );
 	Check( shared > 0 && cracks == 0, "curved base: no cracks (shared edges' micro-vertices bit for bit)" );
-	// the baked and the evaluated curve agree (MicroVertex adds h_s where heights are not baked)
-	bool same = true;
+	// the baked and the evaluated curve agree within the codes' quantization (MicroVertex adds h_s where heights are not baked)
+	bool same = cur.GetMicroHeights16() != 0;
+	const float quant = cur.H16Step() * 0.5f / cur.displacementSettings.creaseCos * 1.0001f;
 	for (uint32_t f = 0; f < triCount && same; f++) for (uint32_t t = 0; t < n * n && same; t++)
 	{
 		const uint32_t i = t / n, j = t % n;
 		if (i + j >= n) continue;
 		bvhvec4 p[3], q[3];
 		cur.MicroTriangle( f, 2 * (i * n + j), p[0], p[1], p[2] ), unbaked.MicroTriangle( f, 2 * (i * n + j), q[0], q[1], q[2] );
-		for (int k = 0; k < 3; k++) same = same && p[k].x == q[k].x && p[k].y == q[k].y && p[k].z == q[k].z;
+		for (int k = 0; k < 3; k++) same = same && tinybvh_length( tinybvh_xyz( p[k] - q[k] ) ) <= quant + 1e-6f;
 	}
-	Check( same, "curved base: baked and unbaked micro-vertices bit for bit" );
+	Check( same, "curved base: baked and unbaked micro-vertices within the quantization" );
 	if (sphere) // a unit sphere: the curved base's micro-vertices are nearer radius 1 than the flat triangles'
 	{
 		double errFlat = 0, errCur = 0;
@@ -897,7 +898,7 @@ static void TestCurved( const char* name, const Mesh& m, const uint32_t level, c
 	}
 }
 
-// Subdivision surfaces (ruben-060): cages written here, checked against direct B-spline evaluation, against more
+// Subdivision surfaces: cages written here, checked against direct B-spline evaluation, against more
 // refinement, and V1 (BVH_Displaced::Build( SubdivMesh )) against its own tessellation.
 struct Cage
 {
@@ -1125,7 +1126,7 @@ int main()
 	TestScene( "grid 2 x 2, 128 x 128 map, level 5", Grid( 2 ), map128, 128, 0.2f, 5 );
 	TestScene( "grid 1 x 1 (the base tree is one leaf), 64 x 64 map, level 5", Grid( 1 ), map64, 64, 0.2f, 5 );
 	TestScene( "sphere 16 x 8, 64 x 64 map, level 3", Sphere( 16, 8 ), map64, 64, 0.1f, 3 );
-	// the cube: faces folded by the bent normals (until ruben-045 the march tested them by brute force); levels 3, 4
+	// the cube: faces folded by the bent normals; levels 3, 4
 	// (even and odd: Intersect ends on side-4 and on side-2 nodes) and 6
 	TestScene( "cube with bent normals, 64 x 64 map, level 3", Cube(), map64, 64, 1.5f, 3 );
 	TestScene( "cube with bent normals, 64 x 64 map, level 4", Cube(), map64, 64, 1.5f, 4 );
@@ -1141,21 +1142,18 @@ int main()
 	TestItems( "sphere 16 x 8, 64 x 64 map, level 5", Sphere( 16, 8 ), map64, 64, 64, 0.1f, 5, 2 );
 	TestItems( "grid 2 x 2, 128 x 128 map, level 2", Grid( 2 ), map128, 128, 128, 0.2f, 2, 1 );
 	TestItems( "cube with bent normals, 64 x 64 map, level 4", Cube(), map64, 64, 64, 1.5f, 4, 3 );
-	// the smoothed shading normal (albert-051)
+	// the smoothed shading normal
 	TestShading( "shading, sphere 16 x 8, level 3", Sphere( 16, 8 ), map64, 64, 0.1f, 3, false );
 	TestShading( "shading, cube with bent normals, level 4", Cube(), map64, 64, 1.5f, 4, false );
 	TestShading( "shading, grid 2 x 2, level 5", Grid( 2 ), map128, 128, 0.2f, 5, true );
-	// the curved base (ruben-059): coarse closed meshes, zero heights; then the scene and tree tests with it on
+	// the curved base: coarse closed meshes, zero heights; then the scene and tree tests with it on
 	TestCurved( "sphere 8 x 4, level 4", Sphere( 8, 4 ), 4, true );
 	TestCurved( "cube with bent normals, level 3", Cube(), 3, false );
 	TestScene( "sphere 16 x 8, 64 x 64 map, level 3", Sphere( 16, 8 ), map64, 64, 0.1f, 3, true );
 	TestScene( "cube with bent normals, 64 x 64 map, level 4", Cube(), map64, 64, 1.5f, 4, true );
-	// 16-bit baked heights (albert-054): the CPU walk against the tessellation of the same (decoded) heights
-	TestScene( "sphere 16 x 8, 64 x 64 map, level 3", Sphere( 16, 8 ), map64, 64, 0.1f, 3, false, true );
-	TestScene( "cube with bent normals, 64 x 64 map, level 6", Cube(), map64, 64, 1.5f, 6, false, true );
 	TestGPU( "sphere 16 x 8, 64 x 64 map, level 5", Sphere( 16, 8 ), map64, 64, 64, 0.1f, 5, true );
 	TestGPU( "cube with bent normals, 64 x 64 map, level 6", Cube(), map64, 64, 64, 1.5f, 6, true );
-	// subdivision surfaces (ruben-060): the reference refiner, then V1
+	// subdivision surfaces: the reference refiner, then V1
 	TestSubdivReference();
 	{
 		const Cage torus = TorusCage( 8, 6 ), sphere = SphereCage( 12, 6 );
