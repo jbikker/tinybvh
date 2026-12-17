@@ -1,7 +1,8 @@
 // BVH_Displaced on the GPU (kernels/traverse_displaced.cl, batch_displaced and batch_displaced_any, on the zero tree's data
 // and GPUOptions()) against BVH_Displaced::Intersect / IsOccluded on the CPU: primary rays and shadow rays on three
 // scenes, a 16 x 16 grid with a 4096 x 4096 height map, a two-triangle grid (a base tree that is one leaf) and a
-// sphere; each with baked heights where Build bakes them, and with heights from the map (a build with bakeLimit 0). The
+// sphere; each with baked heights where Build bakes them, and with heights from the map (a build with bakeLimit 0), with
+// the default 8-bit child boxes and on the grid and the sphere also with exactBoxes. The
 // kernel tests the CPU's micro-triangles in the GPU's floats, so the hits are the CPU's up to float rounding. Limits:
 // at most 2 in 10,000 primary rays a hit on one side only, 1 in 10,000 shadow rays occluded on one side only, and the
 // relative error of t at most 1e-5 at the 99.9th percentile (the shadow rays: 5-95% occluded, so both answers are
@@ -178,7 +179,7 @@ struct GpuDisplaced
 		else buf[0] = Upload( bvh.GetGPUNodes(), bvh.GPUNodeCount() * sizeof( BVH_Displaced::Node ) ), buf[1] = Upload( bvh.GetGPUFaceList(), bvh.triCount * 4 );
 		buf[2] = Upload( bvh.GetGPUCorners(), (size_t)bvh.triCount * 3 * 2 * sizeof( bvhvec4 ) );
 		buf[3] = Upload( bvh.GetGPUFaces(), bvh.triCount * BVH_Displaced::GPU_FACE_FLOAT4 * sizeof( bvhvec4 ) );
-		buf[4] = Upload( bvh.GetGPURanges(), (size_t)bvh.GPURangeBytes() );
+		buf[4] = Upload( bvh.GetGPUBoxes(), (size_t)bvh.GPUBoxBytes() );
 		heights.resize( (size_t)bvh.GPUHeightFloats() ), bvh.GetGPUHeights( heights.data() );
 		buf[5] = Upload( heights.data(), heights.size() * 4 );
 		buf[6] = Upload( bvh.GetGPUMeta(), 8 * 4 );
@@ -214,10 +215,11 @@ struct GpuDisplaced
 static void ScenePass( const char* name, const BVH_Displaced& bvh, GpuDisplaced& gpu, const Rays& prim, const Rays& shadow, const std::vector<bool>& oc,
 	const uint32_t occluded, const int fixedRay, const uint32_t fixedPrim );
 // one build: bakeLimit < 0 keeps the default; returns true when Build baked the heights
-static bool SceneBuild( const char* name, const Mesh& m, const float heightScale, const bvhvec3 eyeDir, const bvhvec3 light, const int fixedRay, const uint32_t fixedPrim, const uint32_t items, const bool curved, const float bakeLimit )
+static bool SceneBuild( const char* name, const Mesh& m, const float heightScale, const bvhvec3 eyeDir, const bvhvec3 light, const int fixedRay, const uint32_t fixedPrim, const uint32_t items, const bool curved, const float bakeLimit, const bool exact )
 {
 	BVH_Displaced bvh;
 	bvh.displacementSettings.heightScale = heightScale, bvh.displacementSettings.gpuItemLevel = items, bvh.displacementSettings.curvedBase = curved;
+	bvh.displacementSettings.exactBoxes = exact;
 	if (bakeLimit >= 0) bvh.displacementSettings.bakeLimit = bakeLimit;
 	std::vector<uint32_t> idx( m.F * 3 );
 	for (uint32_t i = 0; i < m.F * 3; i++) idx[i] = i;
@@ -233,7 +235,7 @@ static bool SceneBuild( const char* name, const Mesh& m, const float heightScale
 	for (size_t i = 0; i < shadow.r.size(); i++) oc[i] = bvh.IsOccluded( shadow.r[i] ), occluded += oc[i] ? 1 : 0;
 	const bool baked = bvh.GetMicroHeights() != 0;
 	char name2[128];
-	snprintf( name2, sizeof( name2 ), "%s, %s heights", name, baked ? "baked" : "map" );
+	snprintf( name2, sizeof( name2 ), "%s, %s heights%s", name, baked ? "baked" : "map", exact ? ", exact boxes" : "" );
 	const cl_program prog = BuildProgram( bvh.GPUOptions() );
 	if (!prog) { failures++, printf( "%s: the kernel build (%s) FAILED\n", name2, bvh.GPUOptions() ); return baked; }
 	{
@@ -243,11 +245,12 @@ static bool SceneBuild( const char* name, const Mesh& m, const float heightScale
 	clReleaseProgram( prog );
 	return baked;
 }
-// the default build; when it baked the heights, again with heights from the map (bakeLimit 0)
-static void Scene( const char* name, const Mesh& m, const float heightScale, const bvhvec3 eyeDir, const bvhvec3 light, const int fixedRay = -1, const uint32_t fixedPrim = 0, const uint32_t items = 1, const bool curved = false )
+// the default build; when it baked the heights, again with heights from the map (bakeLimit 0); exact: exactBoxes
+static void Scene( const char* name, const Mesh& m, const float heightScale, const bvhvec3 eyeDir, const bvhvec3 light, const int fixedRay = -1, const uint32_t fixedPrim = 0,
+	const uint32_t items = 1, const bool curved = false, const bool exact = false )
 {
-	if (SceneBuild( name, m, heightScale, eyeDir, light, fixedRay, fixedPrim, items, curved, -1 ))
-		SceneBuild( name, m, heightScale, eyeDir, light, fixedRay, fixedPrim, items, curved, 0 );
+	if (SceneBuild( name, m, heightScale, eyeDir, light, fixedRay, fixedPrim, items, curved, -1, exact ))
+		SceneBuild( name, m, heightScale, eyeDir, light, fixedRay, fixedPrim, items, curved, 0, exact );
 }
 static void ScenePass( const char* name, const BVH_Displaced& bvh, GpuDisplaced& gpu, const Rays& prim, const Rays& shadow, const std::vector<bool>& oc,
 	const uint32_t occluded, const int fixedRay, const uint32_t fixedPrim )
@@ -314,6 +317,7 @@ int main()
 		Grid( m, 16 ), Fbm( m, 4096, 1 );
 		Scene( "grid 16x16, 4K map", m, 0.05f, eyeDir, light, 41678, 487 );
 		Scene( "grid 16x16, 4K map, items of level 2", m, 0.05f, eyeDir, light, 41678, 487, 2 );
+		Scene( "grid 16x16, 4K map", m, 0.05f, eyeDir, light, 41678, 487, 1, false, true );
 	}
 	{
 		// two triangles: the base tree is a single leaf with both, so the kernel tests their root boxes
@@ -327,6 +331,7 @@ int main()
 		Scene( "sphere, 1K map", m, 0.05f, bvhvec3( 0.4f, -0.3f, 0.85f ), bvhvec3( 6, -1, 0.5f ) );
 		Scene( "sphere, 1K map, the tree over whole faces (gpuItemLevel 0)", m, 0.05f, bvhvec3( 0.4f, -0.3f, 0.85f ), bvhvec3( 6, -1, 0.5f ), -1, 0, 0 );
 		Scene( "sphere, 1K map, curved base", m, 0.05f, bvhvec3( 0.4f, -0.3f, 0.85f ), bvhvec3( 6, -1, 0.5f ), -1, 0, 1, true );
+		Scene( "sphere, 1K map", m, 0.05f, bvhvec3( 0.4f, -0.3f, 0.85f ), bvhvec3( 6, -1, 0.5f ), -1, 0, 1, false, true );
 	}
 	{
 		// a coarse sphere (24 faces) on the curved base: baked heights, then heights from the map plus the curve
