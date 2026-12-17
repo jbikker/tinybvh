@@ -569,6 +569,7 @@ int main()
 	printf( "VK_GEOMETRY_FLAG_BITS_MAX_ENUM_KHR %lld\n", (long long)VK_GEOMETRY_FLAG_BITS_MAX_ENUM_KHR );
 	printf( "VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR %lld\n", (long long)VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR );
 	printf( "VK_GEOMETRY_INSTANCE_FLAG_BITS_MAX_ENUM_KHR %lld\n", (long long)VK_GEOMETRY_INSTANCE_FLAG_BITS_MAX_ENUM_KHR );
+	printf( "VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR %lld\n", (long long)VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR );
 	printf( "VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR %lld\n", (long long)VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR );
 	printf( "VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR %lld\n", (long long)VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR );
 	printf( "VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR %lld\n", (long long)VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR );
@@ -594,6 +595,7 @@ int main()
 	printf( "VkAccelerationStructureBuildSizesInfoKHR.buildScratchSize %zu\n", offsetof( VkAccelerationStructureBuildSizesInfoKHR, buildScratchSize ) );
 	printf( "VK_KHR_acceleration_structure %llu\n", (unsigned long long)(VK_KHR_acceleration_structure) );
 	printf( "VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR %lld\n", (long long)VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR );
+	printf( "VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR %lld\n", (long long)VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR );
 	printf( "VK_BUILD_ACCELERATION_STRUCTURE_MODE_MAX_ENUM_KHR %lld\n", (long long)VK_BUILD_ACCELERATION_STRUCTURE_MODE_MAX_ENUM_KHR );
 	printf( "sizeof VkAccelerationStructureBuildRangeInfoKHR %zu\n", sizeof( VkAccelerationStructureBuildRangeInfoKHR ) );
 	printf( "VkAccelerationStructureBuildRangeInfoKHR.primitiveCount %zu\n", offsetof( VkAccelerationStructureBuildRangeInfoKHR, primitiveCount ) );
