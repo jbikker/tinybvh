@@ -1,43 +1,10 @@
 // The OpenCL side of minimal_displaced_gpu.cpp: one thread per pixel traces a primary ray and a shadow ray through a
 // BVH_Displaced and shades the pixel as minimal_displaced.cpp does. The traversal is kernels/traverse_displaced.cl
-// (disp_trace, disp_normal and the DispMesh with the class's GPU data); the host compiles that file first and this one
-// after it, as one program, with BVH_Displaced::GPUOptions().
+// (disp_trace, disp_normal, disp_shading_normal and the DispMesh with the class's GPU data); the host compiles that file
+// first and this one after it, as one program, with BVH_Displaced::GPUOptions().
 
 // The ball spins around the y axis: the rays turn the other way, into the ball's space (c, s: of minus the angle).
 float3 Turn( float3 p, float c, float s ) { return (float3)( c * p.x + s * p.z, p.y, c * p.z - s * p.x ); }
-
-// BVH_Displaced::GetShadingNormal on the GPU: the micro-triangle's normal n_m with the base face's normal n_0 (the same
-// micro-triangle with zero heights) swapped for the blend N_i of the corner normals, normalize( N_i + |N_i| (n_m - n_0) ).
-// With all heights zero it is normalize( N_i ); negated on a hit from behind. Uses traverse_displaced.cl's helpers.
-float3 disp_shading_normal( const DispMesh* m, const float4 hit, const float3 D )
-{
-	const int n = (int)DISP_N;
-	const float x = hit.y * n, y = hit.z * n; // the micro-triangle, as disp_normal finds it
-	int i = max( min( (int)floor( x ), n - 1 ), 0 ), j = max( min( (int)floor( y ), n - 1 ), 0 );
-	while (i + j > n - 1) { if (i > j) i--; else j--; }
-	const bool down = (x - i) + (y - j) > 1 && i + j + 1 < n;
-	const uint f = as_uint( hit.w ), c = f * 3, id = 2 * (uint)(i * n + j) + (down ? 1 : 0);
-	uint g[6];
-	disp_micro_grid( m, id, g );
-	float3 v0, v1, v2, p0, p1, p2, d;
-	float2 uv;
-	disp_micro_triangle( m, f, id, &v0, &v1, &v2 );
-#ifdef DISP_CURVED // the curved base (BVH_Displaced::BasePoint): the base points lifted by h_s
-	disp_frame( m, f, g[0], g[1], &p0, &d, &uv ), p0 += disp_curve( m, f, g[0], g[1] ) * d;
-	disp_frame( m, f, g[2], g[3], &p1, &d, &uv ), p1 += disp_curve( m, f, g[2], g[3] ) * d;
-	disp_frame( m, f, g[4], g[5], &p2, &d, &uv ), p2 += disp_curve( m, f, g[4], g[5] ) * d;
-#else
-	disp_frame( m, f, g[0], g[1], &p0, &d, &uv ), disp_frame( m, f, g[2], g[3], &p1, &d, &uv ), disp_frame( m, f, g[4], g[5], &p2, &d, &uv );
-#endif
-	float3 Nm = disp_normalize( disp_cross( v1 - v0, v2 - v0 ) ), N0 = disp_normalize( disp_cross( p1 - p0, p2 - p0 ) );
-	const float b0 = 1 - hit.y - hit.z;
-	const float3 Ni = disp_normalize( disp_dir( m, c ) ) * b0 + disp_normalize( disp_dir( m, c + 1 ) ) * hit.y + disp_normalize( disp_dir( m, c + 2 ) ) * hit.z;
-	const float li = sqrt( disp_dot( Ni, Ni ) );
-	if (li == 0) return disp_dot( Nm, D ) > 0 ? Nm * -1.0f : Nm; // opposing corner normals: the micro-triangle's
-	if (disp_dot( Ni, N0 ) < 0) Nm = Nm * -1.0f, N0 = N0 * -1.0f; // the corner normals' side of the face
-	const float3 Ns = disp_normalize( Ni + (Nm - N0) * li );
-	return disp_dot( Nm, D ) > 0 ? Ns * -1.0f : Ns;
-}
 
 // One thread per pixel of a quarter of the window (quarter: its corner, width and height): a primary ray, a shadow ray,
 // Blinn-Phong with the colour texture (white when textured is 0); as minimal_displaced.cpp.
