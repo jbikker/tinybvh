@@ -134,8 +134,8 @@ static void InitGPU()
 		gpu[i].render = new tinyocl::Kernel( program, (char*)"render" );
 		tinyocl::Buffer** gpuData = gpu[i].data;
 		// BVH_Displaced's GPU data, read-only on the GPU: the 4-wide tree over the base triangles and the triangle list its
-		// leaves index, per triangle the box and frame its tree's boxes are computed from and its cells' 4-byte height
-		// ranges, the corners (two float4 per corner: position and u,
+		// leaves index, per triangle its box and frame and its cells' stored child boxes, the corners (two float4 per corner:
+		// position and u,
 		// displacement direction and v), the heights (the baked table when Build stored one, else the map), and the sizes
 		// and settings.
 		// (with displacementSettings.gpuItemLevel > 0 the kernel walks the tree over the items, GetGPUItemNodes(), and reads
@@ -152,7 +152,7 @@ static void InitGPU()
 		}
 		gpuData[2] = new tinyocl::Buffer( bvh.triCount * 3 * 2 * (unsigned)sizeof( bvhvec4 ), (void*)bvh.GetGPUCorners(), ro );
 		gpuData[3] = new tinyocl::Buffer( bvh.triCount * BVH_Displaced::GPU_FACE_FLOAT4 * (unsigned)sizeof( bvhvec4 ), (void*)bvh.GetGPUFaces(), ro );
-		gpuData[4] = new tinyocl::Buffer( (unsigned)bvh.GPURangeBytes(), (void*)bvh.GetGPURanges(), ro );
+		gpuData[4] = new tinyocl::Buffer( (unsigned)bvh.GPUBoxBytes(), (void*)bvh.GetGPUBoxes(), ro );
 		std::vector<float> gpuHeights( (size_t)bvh.GPUHeightFloats() ); // baked heights or the map, then the curved base
 		bvh.GetGPUHeights( gpuHeights.data() );
 		gpuData[5] = new tinyocl::Buffer( (unsigned)(gpuHeights.size() * 4), gpuHeights.data(), ro );

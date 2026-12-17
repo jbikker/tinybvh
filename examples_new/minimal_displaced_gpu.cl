@@ -9,13 +9,13 @@ float3 Turn( float3 p, float c, float s ) { return (float3)( c * p.x + s * p.z, 
 // One thread per pixel of a quarter of the window (quarter: its corner, width and height): a primary ray, a shadow ray,
 // Blinn-Phong with the colour texture (white when textured is 0); as minimal_displaced.cpp.
 kernel void render( global const float4* nodes, global const uint* faceList, global const float4* corners, global const float4* faces,
-	global const ushort* ranges, global const float* map, global const uint* meta, global const uint* texels,
+	global const float4* boxes, global const float* map, global const uint* meta, global const uint* texels,
 	global uint* pixels, uint2 texSize, uint4 quarter, uint textured, float4 eye, float4 topLeft, float4 topRight,
 	float4 bottomLeft, float4 toLight, float2 cs )
 {
 	const uint qx = get_global_id( 0 ), qy = get_global_id( 1 );
 	if (qx >= quarter.z || qy >= quarter.w) return; // the work-groups may reach past the quarter
-	const DispMesh mesh = disp_mesh( nodes, faceList, corners, faces, ranges, map, meta );
+	const DispMesh mesh = disp_mesh( nodes, faceList, corners, faces, boxes, map, meta );
 	const DispMesh* m = &mesh;
 	const uint x = quarter.x + qx, y = quarter.y + qy, width = 2 * quarter.z; // the window is two quarters wide
 	const float u = (qx + 0.5f) / quarter.z, v = (qy + 0.5f) / quarter.w;

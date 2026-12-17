@@ -1,6 +1,6 @@
 // BVH_Displaced traversal on the GPU: a 4-wide tree over the base triangles, and below each base triangle an implicit
-// quadtree of square cells over its micro-grid, with boxes computed during traversal from a 4-byte height range per
-// cell. A leaf square holds two micro-triangles. Hits match BVH_Displaced::Intersect / IsOccluded up to float rounding.
+// quadtree of square cells over its micro-grid, each cell storing its four children's boxes (8-bit, or exact floats).
+// A leaf square holds two micro-triangles. Hits match BVH_Displaced::Intersect / IsOccluded up to float rounding.
 // The math is in BVH_Displaced's GPU data comment (tiny_bvh_experimental.h).
 //
 // Build options, from BVH_Displaced::GPUOptions():
@@ -9,9 +9,8 @@
 // - DISP_BAKED=0u, DISP_BAKED16=<step>f, DISP_BAKED16_LO=<lo>f: heights from the baked table of 16-bit codes,
 //   h = lo + code * step. Without DISP_BAKED, heights are filtered from the map.
 // - DISP_CURVED=<offset>u: the curved base's 8 floats per face (GetCurve()) in the map buffer at that offset.
-// - DISP_BOX_TRIM=1: every face has GPUFace::trimXY set, so child boxes take x from the i = ia / ib corners and y from
-//   the j = ja / jb corners only; DISP_BOX_TRIM=2: per face by its trimXY. With either, z is the interval product of
-//   [hl, hh] and the corners' Dv.z range. Absent: all four corners on every axis. The boxes are the same either way.
+// - DISP_EXACT_BOXES (displacementSettings.exactBoxes): the cells' child boxes as floats (6 float4 per cell), else 8-bit
+//   (3 float4 per cell).
 //
 // Buffers:
 // - nodes: GetGPUNodes() (or GetGPUItemNodes()), 7 float4 per BVH_Displaced::Node; child 0: empty, bit 31: a leaf
@@ -19,7 +18,7 @@
 // - faceList: GetGPUFaceList(), or with DISP_ITEMS GetGPUItems(): 3 float4 per item, (bmin, face), (bmax, cell), ...
 // - corners: GetGPUCorners(), 2 float4 per corner: (P, u), (D, v).
 // - faces: GetGPUFaces(), one GPUFace (9 float4) per base triangle.
-// - ranges: GetGPURanges(), per cell (Pl, Ph) as ushorts, the 4 children of a cell in one 16-byte group.
+// - boxes: GetGPUBoxes(), per face and cell of levels 0 .. Level() - 1 its children's boxes (GPUBoxFloat4() float4).
 // - map: GetGPUHeights(), the baked heights or the height map, then the curved base.
 // - meta: GetGPUMeta(): [0] map width, [1] map height, [4] heightScale, [5] heightOffset (as uint).
 // Hit: (t, u, v, base triangle as uint), u and v on the base triangle; a miss leaves t at tmax and the triangle at ~0.
@@ -38,9 +37,9 @@
 #define DISP_LEAF 0x80000000u
 #define DISP_FACE_FLOAT4 9 // BVH_Displaced::GPU_FACE_FLOAT4
 #define DISP_N ((uint)1 << DISP_TREE_L) // micro-triangles per base triangle edge
-// The non-empty cells before level l (l >= 1); range entries per face (GPURangesPerFace())
+// The non-empty cells before level l (l >= 1); box records per face (GPUBoxesPerFace())
 #define DISP_QOFF( l ) (((((uint)1 << (2 * (l))) - 4) / 3 + ((uint)1 << (l)) - 2) / 2)
-#define DISP_TREE_E (4 * (DISP_QOFF( DISP_TREE_L ) + 1))
+#define DISP_BOXES_PER_FACE (DISP_QOFF( DISP_TREE_L ) + 1)
 // A reference (cur and the stack entries): a kind, and a base node or leaf (Node's child reference), or a face and a
 // cell code 1 << 2l | a << l | b: a face cell (DISP_K_NODE) or a leaf square (DISP_K_MICRO).
 #define DISP_K_BASE 0u
@@ -82,7 +81,7 @@ typedef struct
 	global const uint* faceList;
 	global const float4* corners;
 	global const float4* faces;
-	global const ushort* ranges;
+	global const float4* boxes;
 	global const float* map;
 	global const uint* meta;
 	uint mapW, mapH;
@@ -90,10 +89,10 @@ typedef struct
 } DispMesh;
 
 DispMesh disp_mesh( global const float4* nodes, global const uint* faceList, global const float4* corners, global const float4* faces,
-	global const ushort* ranges, global const float* map, global const uint* meta )
+	global const float4* boxes, global const float* map, global const uint* meta )
 {
 	DispMesh m;
-	m.nodes = nodes, m.faceList = faceList, m.corners = corners, m.faces = faces, m.ranges = ranges, m.map = map, m.meta = meta;
+	m.nodes = nodes, m.faceList = faceList, m.corners = corners, m.faces = faces, m.boxes = boxes, m.map = map, m.meta = meta;
 	m.mapW = meta[0], m.mapH = meta[1], m.scale = as_float( meta[4] ), m.offset = as_float( meta[5] );
 	return m;
 }
@@ -245,101 +244,38 @@ void disp_set_hit( const DispMesh* m, const uint f, const float4 h, float4* hit 
 	*hit = (float4)( h.x, b1, b2, as_float( f ) );
 }
 
-// ---- the per-face tree: computed boxes ---------------------------------------------------------------------------------
+// ---- the per-face tree: stored boxes -----------------------------------------------------------------------------------
 #define DISP_FACE( m, f ) ((m)->faces + (size_t)(f) * DISP_FACE_FLOAT4)
-#define DISP_ZC( v, a ) ((a) == 0 ? (v).x : ((a) == 1 ? (v).y : (v).z))
-#define DISP_ZC4( v, c ) ((c) == 0 ? (v).x : ((c) == 1 ? (v).y : ((c) == 2 ? (v).z : (v).w)))
 // A cell code's level: its highest bit is 2l
 uint disp_cell_level( const uint code ) { return (31 - clz( code )) >> 1; }
-// The range entry of cell (l, a, b), l >= 1 (BVH_Displaced::QIndex)
+// The index of cell (l, a, b), l >= 1, among a face's cells (BVH_Displaced::QIndex)
 uint disp_qindex( const uint l, const uint a, const uint b ) { const uint m = (uint)1 << l; return DISP_QOFF( l ) + a * (2 * m + 1 - a) / 2 + b; }
-// The children of cell (l, a, b) are c = 2x + y: (l + 1, 2a + x, 2b + y). Their boxes (b[0] xmin of children 0..3,
-// b[1] xmax, b[2] ymin, ..., b[5] zmax) from the 3 x 3 lattice points (2a s + x s, 2b s + y s), s = the children's side,
-// in the face's sheared frame: point (i, j) at height h is (i, j, 0) + h (DA + i DEi + j DEj); a child's box is over its
-// four corners at its range [hl, hh], minus and plus eps per axis (GPUFace float4 0..2). x = i + h Dv.x grows with i
-// where GPUFace::trimXY is set (1 + h DEi.x >= 0.5 over the face's heights), so a box's x minimum is on its i = ia
-// corners and its maximum on its i = ib corners; y likewise in j. z = h Dv.z is the product of [hl, hh] and Dv.z's
-// range over the corners, the same values as the eight products.
-void disp_zero_boxes( const DispMesh* m, const uint f, const uint l, const uint a, const uint b, const float4 hl, const float4 hh, float4* bx )
+// The children of cell (l, a, b) are c = 2x + y: (l + 1, 2a + x, 2b + y). Their boxes (bx[0] xmin of children 0..3,
+// bx[1] xmax, bx[2] ymin, ..., bx[5] zmax) in the face's sheared frame, from the cell's record (GetGPUBoxes()). 8-bit:
+// a plane is origin + byte x 2^e, the exponent e + 127 a byte per axis (an exact product, so the fused value is the CPU's).
+void disp_cell_boxes( const DispMesh* m, const uint f, const uint l, const uint a, const uint b, float4* bx )
 {
-	const global float4* fr = DISP_FACE( m, f );
-	const float4 g0 = fr[0], g1 = fr[1], g2 = fr[2];
-	const uint s = DISP_N >> (l + 1);
-	const float fs = (float)s, i0 = (float)(2 * a * s), j0 = (float)(2 * b * s);
-	const float fi[3] = { i0, i0 + fs, i0 + 2 * fs }, fj[3] = { j0, j0 + fs, j0 + 2 * fs };
-#if defined DISP_BOX_TRIM && DISP_BOX_TRIM == 2
-	const bool trim = fr[3].z != 0; // GPUFace::trimXY
-#elif defined DISP_BOX_TRIM
-	const bool trim = true;
-#endif
-#pragma unroll
-	for (int ax = 0; ax < 3; ax++)
-	{
-		const float DA = DISP_ZC( g0, ax ), DEi = DISP_ZC( g1, ax ), DEj = DISP_ZC( g2, ax ), eps = ax == 0 ? g0.w : (ax == 1 ? g1.w : g2.w);
-		float Dv[3][3];
-#pragma unroll
-		for (int x = 0; x < 3; x++)
-#pragma unroll
-			for (int y = 0; y < 3; y++) Dv[x][y] = fma( fj[y], DEj, fma( fi[x], DEi, DA ) );
-#define DISP_ZP( x, y ) (ax == 0 ? fi[x] : (ax == 1 ? fj[y] : 0.0f))
-#define DISP_ZBOX( c, cx, cy, LO, HI ) { \
-			const float l_ = DISP_ZC4( hl, c ), u_ = DISP_ZC4( hh, c ); \
-			const float a0 = fma( l_, Dv[cx][cy], DISP_ZP( cx, cy ) ), a1 = fma( l_, Dv[cx + 1][cy], DISP_ZP( cx + 1, cy ) ); \
-			const float a2 = fma( l_, Dv[cx][cy + 1], DISP_ZP( cx, cy + 1 ) ), a3 = fma( l_, Dv[cx + 1][cy + 1], DISP_ZP( cx + 1, cy + 1 ) ); \
-			const float a4 = fma( u_, Dv[cx][cy], DISP_ZP( cx, cy ) ), a5 = fma( u_, Dv[cx + 1][cy], DISP_ZP( cx + 1, cy ) ); \
-			const float a6 = fma( u_, Dv[cx][cy + 1], DISP_ZP( cx, cy + 1 ) ), a7 = fma( u_, Dv[cx + 1][cy + 1], DISP_ZP( cx + 1, cy + 1 ) ); \
-			LO = fmin( fmin( fmin( a0, a1 ), fmin( a2, a3 ) ), fmin( fmin( a4, a5 ), fmin( a6, a7 ) ) ) - eps; \
-			HI = fmax( fmax( fmax( a0, a1 ), fmax( a2, a3 ) ), fmax( fmax( a4, a5 ), fmax( a6, a7 ) ) ) + eps; }
-// x (ax 0) from corners (cx, *) for the minimum and (cx + 1, *) for the maximum; y (ax 1) from (*, cy) and (*, cy + 1)
-#define DISP_ZV( h, x, y ) fma( h, Dv[x][y], DISP_ZP( x, y ) )
-#define DISP_TBOX( c, cx, cy, LO, HI ) { \
-			const float l_ = DISP_ZC4( hl, c ), u_ = DISP_ZC4( hh, c ); \
-			if (ax == 0) \
-				LO = fmin( fmin( DISP_ZV( l_, cx, cy ), DISP_ZV( u_, cx, cy ) ), fmin( DISP_ZV( l_, cx, cy + 1 ), DISP_ZV( u_, cx, cy + 1 ) ) ) - eps, \
-				HI = fmax( fmax( DISP_ZV( l_, cx + 1, cy ), DISP_ZV( u_, cx + 1, cy ) ), fmax( DISP_ZV( l_, cx + 1, cy + 1 ), DISP_ZV( u_, cx + 1, cy + 1 ) ) ) + eps; \
-			else \
-				LO = fmin( fmin( DISP_ZV( l_, cx, cy ), DISP_ZV( u_, cx, cy ) ), fmin( DISP_ZV( l_, cx + 1, cy ), DISP_ZV( u_, cx + 1, cy ) ) ) - eps, \
-				HI = fmax( fmax( DISP_ZV( l_, cx, cy + 1 ), DISP_ZV( u_, cx, cy + 1 ) ), fmax( DISP_ZV( l_, cx + 1, cy + 1 ), DISP_ZV( u_, cx + 1, cy + 1 ) ) ) + eps; }
-#define DISP_ZZ( c, cx, cy, LO, HI ) { \
-			const float l_ = DISP_ZC4( hl, c ), u_ = DISP_ZC4( hh, c ); \
-			const float dn_ = fmin( fmin( Dv[cx][cy], Dv[cx + 1][cy] ), fmin( Dv[cx][cy + 1], Dv[cx + 1][cy + 1] ) ); \
-			const float dx_ = fmax( fmax( Dv[cx][cy], Dv[cx + 1][cy] ), fmax( Dv[cx][cy + 1], Dv[cx + 1][cy + 1] ) ); \
-			const float p0_ = l_ * dn_, p1_ = l_ * dx_, p2_ = u_ * dn_, p3_ = u_ * dx_; \
-			LO = fmin( fmin( p0_, p1_ ), fmin( p2_, p3_ ) ) - eps, HI = fmax( fmax( p0_, p1_ ), fmax( p2_, p3_ ) ) + eps; }
-		float4 lo, hi;
-#ifdef DISP_BOX_TRIM // per child: a branch around all four children costs 107 VGPRs on gfx1201 against 87 (albert-055)
-#define DISP_CBOX( c, cx, cy, LO, HI ) if (ax == 2) DISP_ZZ( c, cx, cy, LO, HI ) else if (trim) DISP_TBOX( c, cx, cy, LO, HI ) else DISP_ZBOX( c, cx, cy, LO, HI )
+	const size_t r = (size_t)f * DISP_BOXES_PER_FACE + (l ? disp_qindex( l, a, b ) + 1 : 0);
+#ifdef DISP_EXACT_BOXES
+	const global float4* p = m->boxes + r * 6;
+	bx[0] = p[0], bx[1] = p[1], bx[2] = p[2], bx[3] = p[3], bx[4] = p[4], bx[5] = p[5];
 #else
-#define DISP_CBOX( c, cx, cy, LO, HI ) DISP_ZBOX( c, cx, cy, LO, HI )
+	const global float4* p = m->boxes + r * 3;
+	const float4 o = p[0];
+	const uint4 u = as_uint4( p[1] );
+	const uint2 v = as_uint2( p[2].xy );
+	const uint e = as_uint( o.w );
+	const float4 sx = (float4)( as_float( (e & 255u) << 23 ) ), sy = (float4)( as_float( ((e >> 8) & 255u) << 23 ) );
+	const float4 sz = (float4)( as_float( ((e >> 16) & 255u) << 23 ) );
+	bx[0] = fma( convert_float4( as_uchar4( u.x ) ), sx, (float4)( o.x ) ), bx[1] = fma( convert_float4( as_uchar4( u.y ) ), sx, (float4)( o.x ) );
+	bx[2] = fma( convert_float4( as_uchar4( u.z ) ), sy, (float4)( o.y ) ), bx[3] = fma( convert_float4( as_uchar4( u.w ) ), sy, (float4)( o.y ) );
+	bx[4] = fma( convert_float4( as_uchar4( v.x ) ), sz, (float4)( o.z ) ), bx[5] = fma( convert_float4( as_uchar4( v.y ) ), sz, (float4)( o.z ) );
 #endif
-		DISP_CBOX( 0, 0, 0, lo.x, hi.x ) DISP_CBOX( 1, 0, 1, lo.y, hi.y ) DISP_CBOX( 2, 1, 0, lo.z, hi.z ) DISP_CBOX( 3, 1, 1, lo.w, hi.w )
-#undef DISP_CBOX
-#undef DISP_ZZ
-#undef DISP_TBOX
-#undef DISP_ZV
-#undef DISP_ZBOX
-#undef DISP_ZP
-		bx[2 * ax] = lo, bx[2 * ax + 1] = hi;
-	}
-}
-// The children of cell (l, a, b): their heights [hl, hh] from their ranges [Pl, Ph], one 16-byte load at the cell's group
-// (0 for the root, its QIndex + 1 otherwise). P is a position on a 16-bit grid of the face's height range [hlo, hhi]
-// (GPUFace float4 3): h = hlo + P (hhi - hlo) / 65535. A diagonal cell's (1, 1) child is empty (slot 0, 0).
-void disp_zero_ranges( const DispMesh* m, const uint f, const uint l, const uint a, const uint b, float4* hl, float4* hh )
-{
-	const size_t g = (size_t)f * (DISP_TREE_E / 4) + (l ? disp_qindex( l, a, b ) + 1 : 0);
-	const float8 q = convert_float8( vload8( g, m->ranges ) );
-	const float2 fh = DISP_FACE( m, f )[3].xy;
-	const float flo = fh.x, s = (fh.y - flo) * (1.0f / 65535.0f);
-	*hl = fma( q.even, (float4)( s ), (float4)( flo ) );
-	*hh = fma( q.odd, (float4)( s ), (float4)( flo ) );
 }
 // A face cell step: the children's boxes, refs and validity (a diagonal cell's (1, 1) child is empty)
 #define DISP_FACE_CELL( hi_, lo_, b_, r0, r1, r2, r3, valid ) { \
 	const uint code_ = DISP_HEAP( lo_ ), l_ = disp_cell_level( code_ ), mk_ = ((uint)1 << l_) - 1, ca_ = (code_ >> l_) & mk_, cb_ = code_ & mk_; \
-	float4 hl_, hh_; \
-	disp_zero_ranges( m, hi_, l_, ca_, cb_, &hl_, &hh_ ); \
-	disp_zero_boxes( m, hi_, l_, ca_, cb_, hl_, hh_, b_ ); \
+	disp_cell_boxes( m, hi_, l_, ca_, cb_, b_ ); \
 	const uint l1_ = l_ + 1, kind1_ = l1_ == DISP_TREE_L ? DISP_K_MICRO : DISP_K_NODE; \
 	const uint c00_ = ((uint)1 << (2 * l1_)) | ((2 * ca_) << l1_) | (2 * cb_); \
 	r0 = DISP_REF( kind1_, hi_, c00_ ), r1 = DISP_REF( kind1_, hi_, c00_ + 1 ); \
@@ -357,7 +293,7 @@ float disp_box( const float4 lo, const float4 hi, const float3 O, const float3 r
 	const float tf = fmin( fmin( fmax( x0, x1 ), fmax( y0, y1 ) ), fmax( z0, z1 ) );
 	return (tn <= tf && tn < tmax) ? tn : DISP_BIG;
 }
-// Four boxes' entry distances (SoA boxes b as disp_zero_boxes writes them), DISP_BIG where the ray misses a box, enters
+// Four boxes' entry distances (SoA boxes b as disp_cell_boxes writes them), DISP_BIG where the ray misses a box, enters
 // it at or after tmax, or the slot is empty
 float4 disp_box4( const float4* b, const float3 O, const float3 rD, const int4 valid, const float tmax )
 {
@@ -424,7 +360,7 @@ void disp_face_ray( const DispMesh* m, const uint f, const float3 O, const float
 
 // Nearest hit (anyHit false) or any hit closer than tmax. Returns (t, u, v, base triangle). Children whose boxes the
 // ray enters before the nearest hit so far go on the stack farthest first; the nearest is visited next. A base leaf
-// puts its faces' roots on the stack; a face's tree node computes its children's boxes; a micro-triangle is tested.
+// puts its faces' roots on the stack; a face's tree node reads its children's boxes; a micro-triangle is tested.
 float4 disp_trace( const DispMesh* m, const float3 O, const float3 D, const float tmax, const bool anyHit )
 {
 	float4 h = (float4)( tmax, 0, 0, 0 ); // the nearest micro hit so far: (t, micro u, micro v, micro id)
@@ -558,20 +494,20 @@ float3 disp_shading_normal( const DispMesh* m, const float4 hit, const float3 D 
 // Batch entry points, packed rays: rays[2 i] = (O, tmax), rays[2 i + 1] = (D, 0).
 // Nearest: hits[i] = (t, u, v, base triangle as uint; ~0 on a miss). Any hit: occluded[i] = 1 or 0.
 void kernel batch_displaced( global const float4* nodes, global const uint* faceList, global const float4* corners, global const float4* faces,
-	global const ushort* ranges, global const float* map, global const uint* meta, global const float4* rays, global float4* hits, const uint count )
+	global const float4* boxes, global const float* map, global const uint* meta, global const float4* rays, global float4* hits, const uint count )
 {
 	const uint i = get_global_id( 0 );
 	if (i >= count) return;
-	const DispMesh m = disp_mesh( nodes, faceList, corners, faces, ranges, map, meta );
+	const DispMesh m = disp_mesh( nodes, faceList, corners, faces, boxes, map, meta );
 	const float4 O4 = rays[2 * i], D4 = rays[2 * i + 1];
 	hits[i] = disp_trace( &m, O4.xyz, D4.xyz, O4.w, false );
 }
 void kernel batch_displaced_any( global const float4* nodes, global const uint* faceList, global const float4* corners, global const float4* faces,
-	global const ushort* ranges, global const float* map, global const uint* meta, global const float4* rays, global uint* occluded, const uint count )
+	global const float4* boxes, global const float* map, global const uint* meta, global const float4* rays, global uint* occluded, const uint count )
 {
 	const uint i = get_global_id( 0 );
 	if (i >= count) return;
-	const DispMesh m = disp_mesh( nodes, faceList, corners, faces, ranges, map, meta );
+	const DispMesh m = disp_mesh( nodes, faceList, corners, faces, boxes, map, meta );
 	const float4 O4 = rays[2 * i], D4 = rays[2 * i + 1];
 	occluded[i] = as_uint( disp_trace( &m, O4.xyz, D4.xyz, O4.w, true ).w ) != ~0u ? 1 : 0;
 }
