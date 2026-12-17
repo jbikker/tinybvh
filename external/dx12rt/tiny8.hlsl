@@ -16,7 +16,7 @@ StructuredBuffer<float4> cwbvhNodes : register(t4, space1); // 5x float4 per CWB
 StructuredBuffer<float4> cwbvhTris : register(t5, space1); // 3x (or 4x) float4 per triangle
 RWTexture2D<float4> uav : register(u0); // render target
 
-#define CWBVH_COMPRESSED_TRIS
+// #define CWBVH_COMPRESSED_TRIS // albert-005: must match tiny_bvh.h (off there): program.cpp uploads 3x float4 per tri
 
 #ifdef CWBVH_COMPRESSED_TRIS
 #define TRI_STRIDE 4 // must match the tiny_bvh.h build define
