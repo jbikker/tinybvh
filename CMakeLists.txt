@@ -60,18 +60,20 @@ if (NOT EXISTS ${CMAKE_CURRENT_LIST_DIR}/external/eigen/Eigen/Core)
 endif()
 set(cpu_targets minimal_tinybvh)
 add_executable(minimal_tinybvh examples_new/minimal_tinybvh.cpp)
-if (WIN32 OR APPLE OR (UNIX AND X11_FOUND AND NOT EMSCRIPTEN)) # minimal_render opens a window (fenster)
+if (WIN32 OR APPLE OR (UNIX AND X11_FOUND AND NOT EMSCRIPTEN)) # these examples open a window (fenster)
 	find_package(Threads REQUIRED)
-	add_executable(minimal_render examples_new/minimal_render.cpp)
-	list(APPEND cpu_targets minimal_render)
-	target_link_libraries(minimal_render PRIVATE Threads::Threads)
+	foreach (t minimal_render minimal_subdiv)
+		add_executable(${t} examples_new/${t}.cpp)
+		list(APPEND cpu_targets ${t})
+		target_link_libraries(${t} PRIVATE Threads::Threads)
 	if (WIN32)
-		set_target_properties(minimal_render PROPERTIES WIN32_EXECUTABLE ON) # fenster app uses WinMain
+			set_target_properties(${t} PROPERTIES WIN32_EXECUTABLE ON) # fenster app uses WinMain
 	elseif (APPLE)
-		target_link_libraries(minimal_render PRIVATE ${COCOA_LIBRARY})
+			target_link_libraries(${t} PRIVATE ${COCOA_LIBRARY})
 	else()
-		target_link_libraries(minimal_render PRIVATE X11::X11)
+			target_link_libraries(${t} PRIVATE X11::X11)
 	endif()
+	endforeach()
 endif()
 set(own_targets ${cpu_targets}) # targets that get the warning flags at the end; research targets do not
 include(${CMAKE_CURRENT_LIST_DIR}/tools/research/research.cmake OPTIONAL) # extra targets, where present; adds to cpu_targets
@@ -299,6 +301,25 @@ foreach (t ${gpu_tests})
 	endif()
 	add_test(NAME "tests/tiny_bvh_${t}" COMMAND tiny_bvh_${t} WORKING_DIRECTORY ${CMAKE_CURRENT_LIST_DIR})
 endforeach()
+# OpenCL examples with a window (fenster): where an OpenCL loader is found and a window can open
+if (gpu_test_opencl AND (WIN32 OR (UNIX AND X11_FOUND AND NOT APPLE AND NOT EMSCRIPTEN)))
+	foreach (t minimal_subdiv_gpu)
+		add_executable(${t} examples_new/${t}.cpp)
+		list(APPEND own_targets ${t})
+		target_include_directories(${t} PRIVATE ${CMAKE_CURRENT_LIST_DIR} ${CMAKE_CURRENT_LIST_DIR}/external/OpenCL/inc)
+		target_compile_options(${t} PRIVATE ${common_cxx_flags})
+		target_link_options(${t} PRIVATE ${common_link_flags})
+		if (WIN32)
+			set_target_properties(${t} PROPERTIES WIN32_EXECUTABLE ON) # fenster app uses WinMain
+			target_link_libraries(${t} PRIVATE ${gpu_test_opencl})
+			target_link_directories(${t} PRIVATE ${CMAKE_CURRENT_LIST_DIR}/external) # the relative pragma lib in tiny_ocl.h
+		else()
+			file(COPY ${CMAKE_CURRENT_LIST_DIR}/external/OpenCL/inc/ DESTINATION ${CMAKE_CURRENT_BINARY_DIR}/opencl_inc/CL)
+			target_include_directories(${t} PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/opencl_inc)
+			target_link_libraries(${t} PRIVATE ${gpu_test_opencl} Threads::Threads X11::X11)
+		endif()
+	endforeach()
+endif()
 
 # Hardware ray tracing through Vulkan (tiny_bvh_vk.h): the programs open the Vulkan loader at run time, so building needs
 # no SDK and no library. Without a GPU with ray queries they exit with 77, which ctest reports as skipped.
