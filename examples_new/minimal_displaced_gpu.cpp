@@ -117,13 +117,13 @@ static void InitGPU()
 	// GPUOptions() tells the kernel the data's sizes and variant: the levels of the per-triangle trees, its stack size,
 	// where the baked heights start (when Build stored every micro-vertex's height, displacementSettings.bakeLimit) and
 	// where the curved base's data starts (DISP_CURVED, curvedBase). They differ per BVH_Displaced, so each sphere
-	// gets its own program, from the same source. On an NVIDIA GPU GPU_OPTIONS_NVIDIA adds a few NVIDIA-only kernel paths.
+	// gets its own program, from the same source. On an NVIDIA GPU GPUOptionsNVIDIA() adds a few NVIDIA-only kernel paths.
 	const unsigned ro = tinyocl::Buffer::READONLY | tinyocl::Buffer::DEVICEONLY; // the data: copied to the GPU here, once
 	for (int i = 0; i < 3; i++)
 	{
 		BVH_Displaced& bvh = spheres[i];
 		cl_program program = clCreateProgramWithSource( tinyocl::Kernel::GetContext(), 1, &src, 0, 0 );
-		const std::string options = std::string( bvh.GPUOptions() ) + (tinyocl::Kernel::isNVidia ? BVH_Displaced::GPU_OPTIONS_NVIDIA : "");
+		const std::string options = std::string( bvh.GPUOptions() ) + (tinyocl::Kernel::isNVidia ? bvh.GPUOptionsNVIDIA() : "");
 		if (clBuildProgram( program, 0, 0, options.c_str(), 0, 0 ) != CL_SUCCESS) // on an error, print the log and stop
 		{
 			static char log[16384];
@@ -132,31 +132,21 @@ static void InitGPU()
 			exit( 1 );
 		}
 		gpu[i].render = new tinyocl::Kernel( program, (char*)"render" );
-		tinyocl::Buffer** gpuData = gpu[i].data;
 		// BVH_Displaced's GPU data, read-only on the GPU: the 4-wide tree over the base triangles and the triangle list its
-		// leaves index, per triangle its box and frame and its cells' stored child boxes, the corners (two float4 per corner:
-		// position and u,
-		// displacement direction and v), the heights (the baked table when Build stored one, else the map), and the sizes
-		// and settings.
-		// (with displacementSettings.gpuItemLevel > 0 the kernel walks the tree over the items, GetGPUItemNodes(), and reads
-		// the items, GetGPUItems(), in place of the triangle list)
-		if (bvh.GPUItemCount())
-		{
-			gpuData[0] = new tinyocl::Buffer( bvh.GPUItemNodeCount() * (unsigned)sizeof( BVH_Displaced::Node ), (void*)bvh.GetGPUItemNodes(), ro );
-			gpuData[1] = new tinyocl::Buffer( bvh.GPUItemCount() * (unsigned)sizeof( BVH_Displaced::GPUItem ), (void*)bvh.GetGPUItems(), ro );
-		}
-		else
-		{
-			gpuData[0] = new tinyocl::Buffer( bvh.GPUNodeCount() * (unsigned)sizeof( BVH_Displaced::Node ), (void*)bvh.GetGPUNodes(), ro );
-			gpuData[1] = new tinyocl::Buffer( bvh.triCount * 4, (void*)bvh.GetGPUFaceList(), ro );
-		}
-		gpuData[2] = new tinyocl::Buffer( bvh.triCount * 3 * 2 * (unsigned)sizeof( bvhvec4 ), (void*)bvh.GetGPUCorners(), ro );
-		gpuData[3] = new tinyocl::Buffer( bvh.triCount * BVH_Displaced::GPU_FACE_FLOAT4 * (unsigned)sizeof( bvhvec4 ), (void*)bvh.GetGPUFaces(), ro );
-		gpuData[4] = new tinyocl::Buffer( (unsigned)bvh.GPUBoxBytes(), (void*)bvh.GetGPUBoxes(), ro );
+		// leaves index (with displacementSettings.gpuItemLevel > 0: the tree over the items, and the items), per triangle
+		// its box and frame, its cells' child boxes, the corners, the heights, and the sizes and settings.
+		auto upload = [&]( uint64_t bytes, const void* data ) { return new tinyocl::Buffer( (unsigned)bytes, (void*)data, ro ); };
+		const bool items = bvh.GPUItemCount() > 0;
+		tinyocl::Buffer** gpuData = gpu[i].data;
+		gpuData[0] = items ? upload( bvh.GPUItemNodeBytes(), bvh.GetGPUItemNodes() ) : upload( bvh.GPUNodeBytes(), bvh.GetGPUNodes() );
+		gpuData[1] = items ? upload( bvh.GPUItemBytes(), bvh.GetGPUItems() ) : upload( bvh.GPUFaceListBytes(), bvh.GetGPUFaceList() );
+		gpuData[2] = upload( bvh.GPUCornerBytes(), bvh.GetGPUCorners() );
+		gpuData[3] = upload( bvh.GPUFaceBytes(), bvh.GetGPUFaces() );
+		gpuData[4] = upload( bvh.GPUBoxBytes(), bvh.GetGPUBoxes() );
 		std::vector<float> gpuHeights( (size_t)bvh.GPUHeightFloats() ); // baked heights or the map, then the curved base
 		bvh.GetGPUHeights( gpuHeights.data() );
-		gpuData[5] = new tinyocl::Buffer( (unsigned)(gpuHeights.size() * 4), gpuHeights.data(), ro );
-		gpuData[6] = new tinyocl::Buffer( 8 * 4, (void*)bvh.GetGPUMeta(), ro );
+		gpuData[5] = upload( bvh.GPUHeightBytes(), gpuHeights.data() );
+		gpuData[6] = upload( bvh.GPUMetaBytes(), bvh.GetGPUMeta() );
 	}
 	gpuTexels = new tinyocl::Buffer( (unsigned)texels.size() * 4, texels.data(), ro );
 	gpuImage = new tinyocl::Buffer( SCRWIDTH * SCRHEIGHT * 4, image.data() );
@@ -187,7 +177,7 @@ void Init()
 	const float h = 1.1f * SCRHEIGHT / SCRWIDTH;
 	eye = sqrtf( 1 + 1 / (h * h) ) * tinybvh_normalize( bvhvec3( 0, 0.6f, 2.2f ) );
 	view = tinybvh_normalize( bvhvec3( 0, 0, 0 ) - eye );
-	side = tinybvh_normalize( tinybvh_cross( view, bvhvec3( 0, 1, 0 ) ) ); // side: to the right (tiny_ocl.h has std::right in scope)
+	side = tinybvh_normalize( tinybvh_cross( view, bvhvec3( 0, 1, 0 ) ) ); // to the right
 	up = tinybvh_cross( side, view );
 	const bvhvec3 center = eye + view, screenUp = ((float)SCRHEIGHT / SCRWIDTH) * up;
 	topLeft = center - side + screenUp, topRight = center + side + screenUp, bottomLeft = center - side - screenUp;

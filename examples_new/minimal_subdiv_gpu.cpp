@@ -82,7 +82,7 @@ static void InitGPU()
 	{
 		BVH_Displaced& bvh = cubes[i];
 		cl_program program = clCreateProgramWithSource( tinyocl::Kernel::GetContext(), 1, &src, 0, 0 );
-		const std::string options = std::string( bvh.GPUOptions() ) + (tinyocl::Kernel::isNVidia ? BVH_Displaced::GPU_OPTIONS_NVIDIA : "");
+		const std::string options = std::string( bvh.GPUOptions() ) + (tinyocl::Kernel::isNVidia ? bvh.GPUOptionsNVIDIA() : "");
 		if (clBuildProgram( program, 0, 0, options.c_str(), 0, 0 ) != CL_SUCCESS) // on an error, print the log and stop
 		{
 			static char log[16384];
@@ -94,16 +94,17 @@ static void InitGPU()
 		// BVH_Displaced's GPU data, read-only on the GPU, as in minimal_displaced_gpu.cpp: the trees, the corners, the faces,
 		// the cells' child boxes, the heights (for a subdivision surface always the baked table) and the sizes.
 		// The kernel's base tree is over each face's level-1 cells (displacementSettings.gpuItemLevel, 1 by default).
+		auto upload = [&]( uint64_t bytes, const void* data ) { return new tinyocl::Buffer( (unsigned)bytes, (void*)data, ro ); };
 		tinyocl::Buffer** gpuData = gpu[i].data;
-		gpuData[0] = new tinyocl::Buffer( bvh.GPUItemNodeCount() * (unsigned)sizeof( BVH_Displaced::Node ), (void*)bvh.GetGPUItemNodes(), ro );
-		gpuData[1] = new tinyocl::Buffer( bvh.GPUItemCount() * (unsigned)sizeof( BVH_Displaced::GPUItem ), (void*)bvh.GetGPUItems(), ro );
-		gpuData[2] = new tinyocl::Buffer( bvh.triCount * 3 * 2 * (unsigned)sizeof( bvhvec4 ), (void*)bvh.GetGPUCorners(), ro );
-		gpuData[3] = new tinyocl::Buffer( bvh.triCount * BVH_Displaced::GPU_FACE_FLOAT4 * (unsigned)sizeof( bvhvec4 ), (void*)bvh.GetGPUFaces(), ro );
-		gpuData[4] = new tinyocl::Buffer( (unsigned)bvh.GPUBoxBytes(), (void*)bvh.GetGPUBoxes(), ro );
-		std::vector<float> gpuHeights( (size_t)bvh.GPUHeightFloats() );
+		gpuData[0] = upload( bvh.GPUItemNodeBytes(), bvh.GetGPUItemNodes() );
+		gpuData[1] = upload( bvh.GPUItemBytes(), bvh.GetGPUItems() );
+		gpuData[2] = upload( bvh.GPUCornerBytes(), bvh.GetGPUCorners() );
+		gpuData[3] = upload( bvh.GPUFaceBytes(), bvh.GetGPUFaces() );
+		gpuData[4] = upload( bvh.GPUBoxBytes(), bvh.GetGPUBoxes() );
+		std::vector<float> gpuHeights( (size_t)bvh.GPUHeightFloats() ); // baked heights or the map, then the curved base
 		bvh.GetGPUHeights( gpuHeights.data() );
-		gpuData[5] = new tinyocl::Buffer( (unsigned)(gpuHeights.size() * 4), gpuHeights.data(), ro );
-		gpuData[6] = new tinyocl::Buffer( 8 * 4, (void*)bvh.GetGPUMeta(), ro );
+		gpuData[5] = upload( bvh.GPUHeightBytes(), gpuHeights.data() );
+		gpuData[6] = upload( bvh.GPUMetaBytes(), bvh.GetGPUMeta() );
 	}
 	gpuImage = new tinyocl::Buffer( SCRWIDTH * SCRHEIGHT * 4, image.data() );
 }
@@ -132,7 +133,7 @@ void Init()
 	// The camera, as in minimal_subdiv.cpp: the screen corners of one half, one unit in front of the eye.
 	eye = 2.8f * tinybvh_normalize( bvhvec3( 0, 1, 1.8f ) );
 	view = tinybvh_normalize( bvhvec3( 0, 0, 0 ) - eye );
-	side = tinybvh_normalize( tinybvh_cross( view, bvhvec3( 0, 1, 0 ) ) ); // side: to the right (tiny_ocl.h has std::right in scope)
+	side = tinybvh_normalize( tinybvh_cross( view, bvhvec3( 0, 1, 0 ) ) ); // to the right
 	up = tinybvh_cross( side, view );
 	const bvhvec3 center = eye + view;
 	topLeft = center - side + up, topRight = center + side + up, bottomLeft = center - side - up;

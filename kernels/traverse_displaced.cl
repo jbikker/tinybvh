@@ -11,7 +11,7 @@
 // - DISP_CURVED=<offset>u: the curved base's 8 floats per face (GetCurve()) in the map buffer at that offset.
 // - DISP_EXACT_BOXES (displacementSettings.exactBoxes): the cells' child boxes as floats (96 bytes per cell), else 8-bit
 //   (40 bytes per cell, 8-byte aligned).
-// - DISP_NVIDIA (the host appends BVH_Displaced::GPU_OPTIONS_NVIDIA on an NVIDIA device; tinyocl's kernel loader defines
+// - DISP_NVIDIA (the host appends BVH_Displaced::GPUOptionsNVIDIA() on an NVIDIA device; tinyocl's kernel loader defines
 //   ISNVIDIA, which does the same): one 8-byte stack entry and small unsigned ints to float through PTX prmt (tom-051).
 //   Same hits; on AMD the packed entry is slower (don-042), so other vendors keep the generic code.
 //
@@ -233,25 +233,6 @@ void disp_micro_triangle( const DispMesh* m, const uint f, const uint id, float3
 	disp_micro_grid( m, id, g );
 	*v0 = disp_micro_vertex( m, f, g[0], g[1] ), * v1 = disp_micro_vertex( m, f, g[2], g[3] ), * v2 = disp_micro_vertex( m, f, g[4], g[5] );
 }
-// Moeller-Trumbore. hit: (t, u, v, micro-triangle id), u and v on the micro-triangle.
-bool disp_test_tri( const float3 p0, const float3 p1, const float3 p2, const uint id, const float3 O, const float3 D, float4* hit )
-{
-	const float3 e1 = p1 - p0, e2 = p2 - p0, h = disp_cross( D, e2 );
-	const float a = disp_dot( e1, h );
-	if (a == 0) return false;
-	const float3 s = O - p0;
-	const float xs = disp_dot( s, h );
-	const float3 q = disp_cross( s, e1 );
-	const float ys = disp_dot( D, q );
-	const float k = 1 / a;
-	const float u = k * xs;
-	const float v = k * ys;
-	if (!(u >= 0 && v >= 0 && u + v <= 1)) return false;
-	const float t = k * disp_dot( e2, q );
-	if (!(t >= 0 && t < hit->x)) return false;
-	*hit = (float4)( t, u, v, as_float( id ) );
-	return true;
-}
 // A micro-hit (t, micro u, micro v, micro id) of face f as (t, u, v, f), u and v on the base triangle
 void disp_set_hit( const DispMesh* m, const uint f, const float4 h, float4* hit )
 {
@@ -271,22 +252,42 @@ uint disp_cell_level( const uint code ) { return (31 - clz( code )) >> 1; }
 uint disp_qindex( const uint l, const uint a, const uint b ) { const uint m = (uint)1 << l; return DISP_QOFF( l ) + a * (2 * m + 1 - a) / 2 + b; }
 // The record of cell (l, a, b) of face f (GetGPUBoxes()): its children c = 2x + y, the cells (l + 1, 2a + x, 2b + y)
 #define DISP_CELL_RECORD( f, l, a, b ) ((size_t)(f) * DISP_BOXES_PER_FACE + ((l) ? disp_qindex( (l), (a), (b) ) + 1 : 0))
-#ifdef DISP_EXACT_BOXES
+// DISP_SLAB (don-047, displacementSettings.slab): 56-byte records with the cell's plane and its children's bands (the
+// face frame's direction lD is kept next to lO and lrD); without it the extra parameters below are empty
+#ifdef DISP_SLAB
+#define DISP_BOX_U 14
+#define DISP_SLAB_PARAMS , const float3 lD, float4* sn, float4* sf
+#define DISP_SLAB_ARGS , lD, &sn, &sf
+#define DISP_LD_PARAM , float3* lD
+#define DISP_LD_ARG , &lD
+#define DISP_BOX_SLAB_PARAMS , const float4 sn, const float4 sf
+#define DISP_BOX_SLAB_ARGS , sn, sf
+#else
+#define DISP_BOX_U 10
+#define DISP_SLAB_PARAMS
+#define DISP_SLAB_ARGS
+#define DISP_LD_PARAM
+#define DISP_LD_ARG
+#define DISP_BOX_SLAB_PARAMS
+#define DISP_BOX_SLAB_ARGS
 #endif
 // The children's planes of cell (l, a, b) of face f as values v (bx[0] xmin of children 0..3, bx[1] xmax, bx[2] ymin, ...,
 // bx[5] zmax) and per axis A and B, so that a plane's distance along the ray (lO, lrD: in the face's sheared frame) is
 // fma( v, A, B ) (disp_box4). Exact boxes: v the plane, A = lrD, B = -lO lrD. 8-bit (the record's origin o, per axis an
 // exponent e + 127, a byte q per child and plane; the plane is o + q 2^e): v = q, A = 2^e lrD (exact), B = (o - lO) lrD.
-// One fma per plane and no decoded boxes (tom-051, don-042: Sara's one fma per plane).
-void disp_cell_planes( const DispMesh* m, const uint f, const uint l, const uint a, const uint b, const float3 lO, const float3 lrD,
-	float4* bx, float3* A, float3* B )
+// One fma per plane and no decoded boxes (tom-051, don-042: Sara's one fma per plane). DISP_SLAB: also the children's
+// slab intervals sn, sf along the ray: w = z - b x - c y of the frame ray (lO, lD), a band plane so + q 2^ez (the
+// record's z step) reached at t = q 2^ez / dw + (so - ow) / dw, one fma per plane as the box planes (don-046).
+uint disp_cell_planes( const DispMesh* m, const uint f, const uint l, const uint a, const uint b, const float3 lO, const float3 lrD,
+	float4* bx, float3* A, float3* B DISP_SLAB_PARAMS ) // returns the cell's slope byte (255: none)
 {
 #ifdef DISP_EXACT_BOXES
 	const global float4* p = (const global float4*)m->boxes + DISP_CELL_RECORD( f, l, a, b ) * 6;
 	bx[0] = p[0], bx[1] = p[1], bx[2] = p[2], bx[3] = p[3], bx[4] = p[4], bx[5] = p[5];
 	*A = lrD, *B = -lO * lrD;
+	return 255u;
 #else
-	const global uint2* p = (const global uint2*)(m->boxes + DISP_CELL_RECORD( f, l, a, b ) * 10); // five 8-byte loads (merged)
+	const global uint2* p = (const global uint2*)(m->boxes + DISP_CELL_RECORD( f, l, a, b ) * DISP_BOX_U); // five 8-byte loads (merged)
 	const uint2 p0 = p[0], p1 = p[1], p2 = p[2], p3 = p[3], v = p[4];
 	const float4 o = as_float4( (uint4)( p0, p1 ) );
 	const uint4 u = (uint4)( p2, p3 );
@@ -294,18 +295,29 @@ void disp_cell_planes( const DispMesh* m, const uint f, const uint l, const uint
 	bx[0] = DISP_B2F( u.x ), bx[1] = DISP_B2F( u.y ), bx[2] = DISP_B2F( u.z ), bx[3] = DISP_B2F( u.w ), bx[4] = DISP_B2F( v.x ), bx[5] = DISP_B2F( v.y );
 	*A = (float3)( as_float( (e & 255u) << 23 ), as_float( ((e >> 8) & 255u) << 23 ), as_float( ((e >> 16) & 255u) << 23 ) ) * lrD;
 	*B = (o.xyz - lO) * lrD;
+#ifdef DISP_SLAB
+	const uint2 s0 = p[5], s1 = p[6];
+	const float so = as_float( s0.x ), sb = vload_half( 2, (const global half*)(p + 5) ), sc = vload_half( 3, (const global half*)(p + 5) );
+	const float ow = fma( -sc, lO.y, fma( -sb, lO.x, lO.z ) ), dw = fma( -sc, lD.y, fma( -sb, lD.x, lD.z ) );
+	const float rw = disp_rcp( dw ), aw = as_float( ((e >> 16) & 255u) << 23 ) * rw, bw = (so - ow) * rw; // the record's z step
+	const float4 w0 = fma( DISP_B2F( s1.x ), (float4)( aw ), (float4)( bw ) ), w1 = fma( DISP_B2F( s1.y ), (float4)( aw ), (float4)( bw ) );
+	*sn = fmin( w0, w1 ), *sf = fmax( w0, w1 );
+#endif
+	return e >> 24;
 #endif
 }
 // A face cell step: the children's plane values and A, B (disp_cell_planes), refs and validity (a diagonal cell's (1, 1)
-// child is empty)
+// child is empty). A cell of a shadow ray's origin chain that the ray clears (its slope byte below oT, disp_trace_origin)
+// gets no valid child; with oT = 0 the test folds away.
 #define DISP_FACE_CELL( hi_, lo_, b_, r0, r1, r2, r3, valid, A_, B_ ) { \
 	const uint code_ = DISP_HEAP( lo_ ), l_ = disp_cell_level( code_ ), mk_ = ((uint)1 << l_) - 1, ca_ = (code_ >> l_) & mk_, cb_ = code_ & mk_; \
-	disp_cell_planes( m, hi_, l_, ca_, cb_, lO, lrD, b_, &A_, &B_ ); \
+	const uint slope_ = disp_cell_planes( m, hi_, l_, ca_, cb_, lO, lrD, b_, &A_, &B_ DISP_SLAB_ARGS ); \
 	const uint l1_ = l_ + 1, kind1_ = l1_ == DISP_TREE_L ? DISP_K_MICRO : DISP_K_NODE; \
 	const uint c00_ = ((uint)1 << (2 * l1_)) | ((2 * ca_) << l1_) | (2 * cb_); \
 	r0 = DISP_REF( kind1_, hi_, c00_ ), r1 = DISP_REF( kind1_, hi_, c00_ + 1 ); \
 	r2 = DISP_REF( kind1_, hi_, c00_ + ((uint)1 << l1_) ), r3 = DISP_REF( kind1_, hi_, c00_ + ((uint)1 << l1_) + 1 ); \
-	valid = (int4)( -1, -1, -1, ca_ + cb_ == mk_ ? 0 : -1 ); }
+	valid = (int4)( -1, -1, -1, ca_ + cb_ == mk_ ? 0 : -1 ); \
+	if (slope_ < oT && (hi_) == oF && (oI >> (DISP_TREE_L - l_)) == ca_ && (oJ >> (DISP_TREE_L - l_)) == cb_) valid = (int4)( 0 ); }
 
 // ---- traversal ---------------------------------------------------------------------------------------------------------
 // A box's entry distance if the ray enters it before tmax, else DISP_BIG
@@ -322,23 +334,33 @@ float disp_box( const float4 lo, const float4 hi, const float3 O, const float3 r
 // Four boxes' entry distances, DISP_BIG where the ray misses a box, enters it at or after tmax, or the slot is empty. The
 // boxes' planes are values b (SoA: b[0] xmin of boxes 0..3, b[1] xmax, ..., b[5] zmax) whose distance along the ray is
 // fma( b, A, B ) per axis: for planes in world space A = rD, B = -O rD; for a face cell see disp_cell_planes.
-float4 disp_box4( const float4* b, const float3 A, const float3 B, const int4 valid, const float tmax )
+float4 disp_box4( const float4* b, const float3 A, const float3 B, const int4 valid, const float tmax DISP_BOX_SLAB_PARAMS )
 {
 	const float4 x0 = fma( b[0], (float4)( A.x ), (float4)( B.x ) ), x1 = fma( b[1], (float4)( A.x ), (float4)( B.x ) );
 	const float4 y0 = fma( b[2], (float4)( A.y ), (float4)( B.y ) ), y1 = fma( b[3], (float4)( A.y ), (float4)( B.y ) );
 	const float4 z0 = fma( b[4], (float4)( A.z ), (float4)( B.z ) ), z1 = fma( b[5], (float4)( A.z ), (float4)( B.z ) );
+#ifdef DISP_SLAB
+	const float4 tn = fmax( fmax( fmax( fmin( x0, x1 ), fmin( y0, y1 ) ), fmax( fmin( z0, z1 ), (float4)( 0 ) ) ), sn );
+	const float4 tf = fmin( fmin( fmin( fmax( x0, x1 ), fmax( y0, y1 ) ), fmax( z0, z1 ) ), sf );
+#else
 	const float4 tn = fmax( fmax( fmin( x0, x1 ), fmin( y0, y1 ) ), fmax( fmin( z0, z1 ), (float4)( 0 ) ) );
 	const float4 tf = fmin( fmin( fmax( x0, x1 ), fmax( y0, y1 ) ), fmax( z0, z1 ) );
+#endif
 	return select( (float4)( DISP_BIG ), tn, valid && tn <= tf && tn < (float4)( tmax ) );
 }
 // The ray in face f's frame: R (O - origin), and the reciprocals of R D (GPUFace floats 24..35)
-void disp_face_ray( const DispMesh* m, const uint f, const float3 O, const float3 D, float3* lO, float3* lrD )
+void disp_face_ray( const DispMesh* m, const uint f, const float3 O, const float3 D, float3* lO, float3* lrD DISP_LD_PARAM )
 {
 	const global float4* fr = DISP_FACE( m, f );
 	const float4 g6 = fr[6], g7 = fr[7], g8 = fr[8];
 	const float3 R0 = (float3)( g6.w, g7.x, g7.y ), R1 = (float3)( g7.z, g7.w, g8.x ), R2 = g8.yzw, d = O - g6.xyz;
 	*lO = (float3)( disp_dot( R0, d ), disp_dot( R1, d ), disp_dot( R2, d ) );
+#ifdef DISP_SLAB
+	*lD = (float3)( disp_dot( R0, D ), disp_dot( R1, D ), disp_dot( R2, D ) );
+	*lrD = (float3)( disp_rcp( lD->x ), disp_rcp( lD->y ), disp_rcp( lD->z ) );
+#else
 	*lrD = (float3)( disp_rcp( disp_dot( R0, D ) ), disp_rcp( disp_dot( R1, D ) ), disp_rcp( disp_dot( R2, D ) ) );
+#endif
 }
 // The ray's direction in face f's frame: R D. Recomputed per leaf square rather than kept live (fewer registers).
 float3 disp_face_dir( const DispMesh* m, const uint f, const float3 D )
@@ -367,6 +389,27 @@ float3 disp_leaf_vertex( const DispMesh* m, const uint f, const uint i, const ui
 #endif
 	return fma( (float3)( h ), Dv, (float3)( fi, fj, 0 ) );
 }
+// ruben-065: the watertight micro-triangle test's helpers (BVH_Displaced::TestBlock). A face-frame point a relative to the
+// ray origin, in the ray's space: (a_kx - Sx a_kz, a_ky - Sy a_kz, Sz a_kz), kx and ky the axes after kz.
+float3 disp_ray_space( const float3 a, const uint kz, const float Sx, const float Sy, const float Sz )
+{
+	const float az = kz == 0 ? a.x : kz == 1 ? a.y : a.z, ax = kz == 0 ? a.y : kz == 1 ? a.z : a.x, ay = kz == 0 ? a.z : kz == 1 ? a.x : a.y;
+	return (float3)( fma( -Sx, az, ax ), fma( -Sy, az, ay ), Sz * az );
+}
+// The 2D edge function of points a, b (lower lattice point first), its multiply-add spelled out
+float disp_edge( const float3 a, const float3 b ) { return fma( a.x, b.y, -(a.y * b.x) ); }
+// The seam slack's scale at a point: the largest terms of its 2D coordinates (a_kz = Z dz, a_kx = X + Sx a_kz)
+float disp_seam_scale( const float3 q, const float Sx, const float Sy, const float dz )
+{
+	const float az = q.z * dz, sx = Sx * az, sy = Sy * az;
+	return fmax( fabs( q.x + sx ) + fabs( sx ), fabs( q.y + sy ) + fabs( sy ) );
+}
+// A border edge (a, b) with value e passes up to sqrt( slack2 ) outside
+bool disp_seam_ok( const float e, const float3 a, const float3 b, const float slack2 ) { const float dx = a.x - b.x, dy = a.y - b.y; return e * e <= slack2 * (dx * dx + dy * dy); }
+#ifndef DISP_SEAM_SLACK
+#define DISP_SEAM_SLACK 16.0f // BVH_Displaced::SEAM_SLACK
+#endif
+
 // Sorting network for four children, nearest first: refs and distances
 #define DISP_SWAP_TR( a, b ) if (t##b < t##a) { const float t_ = t##a; t##a = t##b, t##b = t_; const disp_ref r_ = r##a; r##a = r##b, r##b = r_; }
 #define DISP_SORT4( S ) S( 0, 1 ) S( 2, 3 ) S( 0, 2 ) S( 1, 3 ) S( 1, 2 )
@@ -423,7 +466,8 @@ float3 disp_leaf_vertex( const DispMesh* m, const uint f, const uint i, const ui
 // Nearest hit (anyHit false) or any hit closer than tmax. Returns (t, u, v, base triangle). Children whose boxes the
 // ray enters before the nearest hit so far go on the stack farthest first; the nearest is visited next. A base leaf
 // puts its faces' roots on the stack; a face's tree node reads its children's boxes; a micro-triangle is tested.
-float4 disp_trace( const DispMesh* m, const float3 O, const float3 D, const float tmax, const bool anyHit )
+// oF, oI, oJ, oT: a shadow ray's origin face, leaf square and threshold (disp_trace_origin); oT = 0: none.
+float4 disp_trace_o( const DispMesh* m, const float3 O, const float3 D, const float tmax, const bool anyHit, const uint oF, const uint oI, const uint oJ, const uint oT )
 {
 	float4 h = (float4)( tmax, 0, 0, 0 ); // the nearest micro hit so far: (t, micro u, micro v, micro id)
 	uint hf = ~0u; // and its face
@@ -431,6 +475,9 @@ float4 disp_trace( const DispMesh* m, const float3 O, const float3 D, const floa
 	DISP_STACK_DECL
 	uint lf = ~0u; // the face whose frame lO, lrD hold
 	float3 lO = (float3)( 0 ), lrD = (float3)( 0 );
+#ifdef DISP_SLAB
+	float3 lD = (float3)( 0 ); // the frame direction, for the slab
+#endif
 	disp_ref cur = DISP_REF( DISP_K_BASE, 0, 0 ); // the root of the base tree
 	float curT = 0;
 	bool haveCur = true; // cur is a step to take
@@ -442,20 +489,51 @@ float4 disp_trace( const DispMesh* m, const float3 O, const float3 D, const floa
 		else if (kind == DISP_K_MICRO) // a leaf square (i, j) of face hi: its lower micro-triangle, then the upper one off the diagonal
 		{ // tested in the face's frame, where the cell steps put the ray (t is the same there)
 			const uint code = DISP_HEAP( lo ), i = (code >> DISP_TREE_L) & (DISP_N - 1), j = code & (DISP_N - 1), id = 2 * (i * DISP_N + j);
-			if (hi != lf) disp_face_ray( m, hi, O, D, &lO, &lrD ), lf = hi;
+			if (hi != lf) disp_face_ray( m, hi, O, D, &lO, &lrD DISP_LD_ARG ), lf = hi;
 			const global float4* fr = DISP_FACE( m, hi );
 			const float3 DA = fr[0].xyz, DEi = fr[1].xyz, DEj = fr[2].xyz, fD = disp_face_dir( m, hi, D );
-			const float3 p00 = disp_leaf_vertex( m, hi, i, j, DA, DEi, DEj ), p10 = disp_leaf_vertex( m, hi, i + 1, j, DA, DEi, DEj );
-			const float3 p01 = disp_leaf_vertex( m, hi, i, j + 1, DA, DEi, DEj );
-			if (disp_test_tri( p00, p10, p01, id, lO, fD, &h ))
+			// ruben-065: watertight within the face (Woop, Benthin and Wald 2013), as BVH_Displaced::TestBlock. The ray's
+			// space: kz the dominant axis of fD, the points relative to lO and sheared so that the ray runs along z.
+			const float3 aD = fabs( fD );
+			const uint kz = aD.x > aD.y ? (aD.x > aD.z ? 0u : 2u) : (aD.y > aD.z ? 1u : 2u);
+			const float dz = kz == 0 ? fD.x : kz == 1 ? fD.y : fD.z, Sz = 1 / dz;
+			const float Sx = (kz == 0 ? fD.y : kz == 1 ? fD.z : fD.x) * Sz, Sy = (kz == 0 ? fD.z : kz == 1 ? fD.x : fD.y) * Sz;
+			const float3 q00 = disp_ray_space( disp_leaf_vertex( m, hi, i, j, DA, DEi, DEj ) - lO, kz, Sx, Sy, Sz );
+			const float3 q10 = disp_ray_space( disp_leaf_vertex( m, hi, i + 1, j, DA, DEi, DEj ) - lO, kz, Sx, Sy, Sz );
+			const float3 q01 = disp_ray_space( disp_leaf_vertex( m, hi, i, j + 1, DA, DEi, DEj ) - lO, kz, Sx, Sy, Sz );
+			// the lower triangle (q00, q10, q01): U, V, W its corners' weights times det, from the square's edges with the
+			// lower lattice point first, so the micro-triangles of an edge get the same float of opposite sign
+			const float eD = disp_edge( q01, q10 ), U = -eD, V = -disp_edge( q00, q01 ), W = disp_edge( q00, q10 ), det = U + V + W;
+			bool in = (U >= 0 && V >= 0 && W >= 0) || (U <= 0 && V <= 0 && W <= 0);
+			if (!in && det != 0 && (i == 0 || j == 0 || i + j + 1 == DISP_N)) // a base-triangle border edge may be slack outside
 			{
-				hf = hi;
-				if (anyHit) break;
+				const float sc = fmax( disp_seam_scale( q00, Sx, Sy, dz ), fmax( disp_seam_scale( q10, Sx, Sy, dz ), disp_seam_scale( q01, Sx, Sy, dz ) ) );
+				const float slack = DISP_SEAM_SLACK * 1.1920929e-7f * sc, slack2 = slack * slack, sg = det < 0 ? -1.0f : 1.0f;
+				in = (sg * U >= 0 || (i + j + 1 == DISP_N && disp_seam_ok( U, q10, q01, slack2 ))) && (sg * V >= 0 || (i == 0 && disp_seam_ok( V, q01, q00, slack2 ))) &&
+					(sg * W >= 0 || (j == 0 && disp_seam_ok( W, q00, q10, slack2 )));
 			}
-			if (i + j + 2 <= DISP_N && disp_test_tri( p10, disp_leaf_vertex( m, hi, i + 1, j + 1, DA, DEi, DEj ), p01, id + 1, lO, fD, &h ))
+			if (in && det != 0)
 			{
-				hf = hi;
-				if (anyHit) break;
+				const float k = 1 / det, t = fma( U, q00.z, fma( V, q10.z, W * q01.z ) ) * k;
+				if (t >= 0 && t < h.x)
+				{
+					h = (float4)( t, V * k, W * k, as_float( id ) ), hf = hi;
+					if (anyHit) break;
+				}
+			}
+			if (i + j + 2 <= DISP_N) // the upper triangle (q10, q11, q01), never on the border
+			{
+				const float3 q11 = disp_ray_space( disp_leaf_vertex( m, hi, i + 1, j + 1, DA, DEi, DEj ) - lO, kz, Sx, Sy, Sz );
+				const float U2 = -disp_edge( q01, q11 ), V2 = eD, W2 = disp_edge( q10, q11 ), det2 = U2 + V2 + W2;
+				if (((U2 >= 0 && V2 >= 0 && W2 >= 0) || (U2 <= 0 && V2 <= 0 && W2 <= 0)) && det2 != 0)
+				{
+					const float k = 1 / det2, t = fma( U2, q10.z, fma( V2, q11.z, W2 * q01.z ) ) * k;
+					if (t >= 0 && t < h.x)
+					{
+						h = (float4)( t, V2 * k, W2 * k, as_float( id + 1 ) ), hf = hi;
+						if (anyHit) break;
+					}
+				}
 			}
 		}
 		else // a node of the base tree or a cell of a face's tree: its children's boxes (a face's in its frame)
@@ -464,6 +542,9 @@ float4 disp_trace( const DispMesh* m, const float3 O, const float3 D, const floa
 			disp_ref r0, r1, r2, r3;
 			int4 valid = (int4)( -1 );
 			float3 A = rD, B = nOrD; // the planes' distances are fma( b, A, B ) per axis (disp_box4)
+#ifdef DISP_SLAB
+			float4 sn = (float4)( 0 ), sf = (float4)( DISP_BIG ); // the slab intervals (a base node has none)
+#endif
 			if (kind == DISP_K_BASE)
 			{
 				const global float4* n4 = m->nodes + (size_t)lo * 7;
@@ -474,10 +555,10 @@ float4 disp_trace( const DispMesh* m, const float3 O, const float3 D, const floa
 			}
 			else
 			{
-				if (hi != lf) disp_face_ray( m, hi, O, D, &lO, &lrD ), lf = hi;
+				if (hi != lf) disp_face_ray( m, hi, O, D, &lO, &lrD DISP_LD_ARG ), lf = hi;
 				DISP_FACE_CELL( hi, lo, b, r0, r1, r2, r3, valid, A, B )
 			}
-			const float4 t4 = disp_box4( b, A, B, valid, h.x ); // shared by both node kinds (fewer registers than one per branch)
+			const float4 t4 = disp_box4( b, A, B, valid, h.x DISP_BOX_SLAB_ARGS ); // shared by both node kinds (fewer registers than one per branch)
 			float t0 = t4.x, t1 = t4.y, t2 = t4.z, t3 = t4.w;
 			DISP_SORT4( DISP_SWAP_TR )
 			if (kind == DISP_K_BASE) // leaf children push their faces' roots here, farthest first; a nearest node child becomes cur
@@ -509,6 +590,57 @@ float4 disp_trace( const DispMesh* m, const float3 O, const float3 D, const floa
 	float4 hit = (float4)( tmax, 0, 0, as_float( ~0u ) );
 	if (hf != ~0u) disp_set_hit( m, hf, h, &hit );
 	return hit;
+}
+float4 disp_trace( const DispMesh* m, const float3 O, const float3 D, const float tmax, const bool anyHit )
+{
+	return disp_trace_o( m, O, D, tmax, anyHit, 0, 0, 0, 0 );
+}
+// Any hit for a shadow ray that starts on the surface (BVH_Displaced::IsOccluded with origin). origin: as
+// BVH_Displaced::ShadowOrigin fills it on the host: (base triangle of its primary hit, leaf square | threshold << 24),
+// for this very ray (O after its offset from the hit point, D); for another ray the skip is not conservative. On the
+// GPU, disp_shadow_origin computes it.
+// Same result as disp_trace( .., true ); cells of the origin's chain whose slope byte is below the threshold are not entered.
+float4 disp_trace_origin( const DispMesh* m, const float3 O, const float3 D, const float tmax, const uint2 origin )
+{
+	const uint sq = origin.y & 0xffffffu;
+	return disp_trace_o( m, O, D, tmax, true, origin.x, sq >> DISP_TREE_L, sq & (DISP_N - 1), origin.y >> 24 );
+}
+// BVH_Displaced::ShadowOrigin on the GPU, for shadow rays made on the GPU (a shading kernel, or a kernel that traces
+// both rays): face and micro are the primary hit's base triangle and micro-triangle (disp_hit_micro), O and D the shadow
+// ray as traced. In floats with wider margins than the host's double version (its threshold is mostly the same or lower).
+// o: the origin micro-triangle at O's (x, y) in the face's frame (clamped into it); the ray clears a slope byte c when
+// c < 255 k / (1 + k), k the smaller of its own steepness |dz| / |(dx, dy)| and that of O - o (z on the ray's side).
+uint2 disp_shadow_origin( const DispMesh* m, const uint face, const uint micro, const float3 O, const float3 D )
+{
+	uint oT = 0;
+	const uint sq = micro >> 1;
+#ifndef DISP_EXACT_BOXES
+	if (face < DISP_FACES)
+	{
+		const uint i = sq >> DISP_TREE_L, j = sq & (DISP_N - 1);
+		const global float4* fr = DISP_FACE( m, face );
+		const float3 DA = fr[0].xyz, DEi = fr[1].xyz, DEj = fr[2].xyz;
+		const bool up = micro & 1;
+		const float3 v0 = disp_leaf_vertex( m, face, up ? i + 1 : i, j, DA, DEi, DEj );
+		const float3 v1 = disp_leaf_vertex( m, face, i + 1, up ? j + 1 : j, DA, DEi, DEj ), v2 = disp_leaf_vertex( m, face, i, j + 1, DA, DEi, DEj );
+		float3 lO, lrD, lD;
+		disp_face_ray( m, face, O, D, &lO, &lrD DISP_LD_ARG ); // DISP_SLAB: also writes lD
+#ifndef DISP_SLAB
+		lD = disp_face_dir( m, face, D );
+#endif
+		const float3 e1 = v1 - v0, e2 = v2 - v0;
+		const float det = e1.x * e2.y - e1.y * e2.x;
+		float u = det != 0 ? ((lO.x - v0.x) * e2.y - (lO.y - v0.y) * e2.x) / det : 0, v = det != 0 ? (e1.x * (lO.y - v0.y) - e1.y * (lO.x - v0.x)) / det : 0;
+		u = fmax( u, 0.0f ), v = fmax( v, 0.0f );
+		if (u + v > 1) { const float w = u + v; u /= w, v /= w; }
+		const float3 e = lO - (v0 + u * e1 + v * e2);
+		const float sg = lD.z >= 0 ? 1.0f : -1.0f, dxy = length( lD.xy ), exy = length( e.xy ), mrg = sg * e.z - 1e-3f * length( e );
+		float k = dxy > 0 ? (sg * lD.z) / (dxy * 1.001f) : 1e30f;
+		if (exy > 0) k = fmin( k, mrg / exy );
+		if (mrg > 0 && k > 0) oT = (uint)min( ceil( 255.0f * (k / (1 + k)) * 0.999f ), 255.0f );
+	}
+#endif
+	return (uint2)( face, (sq & 0xffffffu) | (oT << 24) );
 }
 
 // The micro-triangle id of a hit (BVH_Displaced::HitMicro)
@@ -566,6 +698,18 @@ void kernel batch_displaced( global const float4* nodes, global const uint* face
 	const DispMesh m = disp_mesh( nodes, faceList, corners, faces, boxes, map, meta );
 	const float4 O4 = rays[2 * i], D4 = rays[2 * i + 1];
 	hits[i] = disp_trace( &m, O4.xyz, D4.xyz, O4.w, false );
+}
+// Any hit with origins: origins[i] from BVH_Displaced::ShadowOrigin (disp_trace_origin); (~0, 0): none. Same result as
+// batch_displaced_any.
+void kernel batch_displaced_any_origin( global const float4* nodes, global const uint* faceList, global const float4* corners, global const float4* faces,
+	global const uint* boxes, global const float* map, global const uint* meta, global const float4* rays, global const uint2* origins, global uint* occluded, const uint count )
+{
+	const uint i = get_global_id( 0 );
+	if (i >= count) return;
+	const DispMesh m = disp_mesh( nodes, faceList, corners, faces, boxes, map, meta );
+	const float4 O4 = rays[2 * i], D4 = rays[2 * i + 1];
+	const uint2 o = origins[i];
+	occluded[i] = as_uint( disp_trace_origin( &m, O4.xyz, D4.xyz, O4.w, o ).w ) != ~0u ? 1 : 0;
 }
 void kernel batch_displaced_any( global const float4* nodes, global const uint* faceList, global const float4* corners, global const float4* faces,
 	global const uint* boxes, global const float* map, global const uint* meta, global const float4* rays, global uint* occluded, const uint count )
