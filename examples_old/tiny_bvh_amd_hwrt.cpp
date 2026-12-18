@@ -139,7 +139,7 @@ void Tick( float delta_time_s, fenster& f, uint32_t* buf )
 	rayGen->Run2D( oclint2( SCRWIDTH, SCRHEIGHT ) );
 	for (int i = 0; i < 3; i++)
 	{
-		swap( raysOut, raysIn );
+		std::swap( raysOut, raysIn );
 		extend->SetArguments( raysIn );
 		extend->Run( computeUnits * 64 * 16, 64 );
 		updateCounters1->Run( 1 );
