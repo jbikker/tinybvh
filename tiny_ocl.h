@@ -426,7 +426,6 @@ public:
 GLFWwindow* GetGLFWWindow(); // we need access to the glfw window..
 #endif
 
-using namespace std;
 using namespace tinyocl;
 
 #include <stdarg.h>
@@ -466,15 +465,15 @@ void FatalError( const char* fmt, ... )
 	exit( EXIT_FAILURE );
 }
 
-static string ReadTextFile( const char* _File )
+static std::string ReadTextFile( const char* _File )
 {
-	ifstream s( _File );
-	string str( (istreambuf_iterator<char>( s )), istreambuf_iterator<char>() );
+	std::ifstream s( _File );
+	std::string str( (std::istreambuf_iterator<char>( s )), std::istreambuf_iterator<char>() );
 	s.close();
 	return str;
 }
 
-int LineCount( const string s )
+int LineCount( const std::string s )
 {
 	const char* p = s.c_str();
 	int lines = 0;
@@ -847,7 +846,7 @@ Kernel::Kernel( const char* file, const char* entryPoint, const char* defines )
 	// load a cl file
 	sourceFile = new char[strlen( file ) + 1];
 	memcpy( sourceFile, file, strlen( file ) + 1 );
-	string csText = ReadTextFile( fileName );
+	std::string csText = ReadTextFile( fileName );
 	delete[] dir; // note: fileName points into dir; neither is valid past here
 	if (csText.size() == 0) FatalError( "File %s not found", file );
 	// add user defines; these end up directly above the source text, below the
@@ -857,7 +856,7 @@ Kernel::Kernel( const char* file, const char* entryPoint, const char* defines )
 	{
 		sourceDefines = new char[strlen( defines ) + 1];
 		memcpy( sourceDefines, defines, strlen( defines ) + 1 );
-		string userText = defines;
+		std::string userText = defines;
 		if (userText.back() != '\n') userText += "\n";
 		vendorLines += LineCount( userText );
 		csText = userText + csText;
@@ -881,16 +880,16 @@ Kernel::Kernel( const char* file, const char* entryPoint, const char* defines )
 	if (isRDNA4) csText = "#define ISRDNA4\n" + csText, vendorLines++;
 	// expand #include directives: cl compiler doesn't support these natively
 	// warning: this simple system does not handle nested includes.
-	struct Include { int start, end; string file; } includes[64];
+	struct Include { int start, end; std::string file; } includes[64];
 	int Ninc = 0;
 #if 1 // should not be needed, but AMD seems to require it anyway...
 	if (isAMD) while (1)
 	{
 		// see if any #includes remain
 		size_t pos = csText.find( "#include" );
-		if (pos == string::npos) break;
+		if (pos == std::string::npos) break;
 		// start of expanded source construction
-		string tmp;
+		std::string tmp;
 		if (pos > 0)
 			tmp = csText.substr( 0, pos - 1 ) + "\n",
 			includes[Ninc].start = LineCount( tmp ); // record first line of #include content
@@ -898,12 +897,12 @@ Kernel::Kernel( const char* file, const char* entryPoint, const char* defines )
 			includes[Ninc].start = 0;
 		// parse filename of include file
 		pos = csText.find( "\"", pos + 1 );
-		if (pos == string::npos) FatalError( "Expected \" after #include in shader." );
+		if (pos == std::string::npos) FatalError( "Expected \" after #include in shader." );
 		size_t end = csText.find( "\"", pos + 1 );
-		if (end == string::npos) FatalError( "Expected second \" after #include in shader." );
-		string incFile = csText.substr( pos + 1, end - pos - 1 );
+		if (end == std::string::npos) FatalError( "Expected second \" after #include in shader." );
+		std::string incFile = csText.substr( pos + 1, end - pos - 1 );
 		// load include file content
-		string incText = ReadTextFile( incFile.c_str() );
+		std::string incText = ReadTextFile( incFile.c_str() );
 		includes[Ninc].end = includes[Ninc].start + LineCount( incText );
 		includes[Ninc++].file = incFile;
 		if (incText.size() == 0) FatalError( "#include file not found:\n%s", incFile.c_str() );
@@ -911,8 +910,8 @@ Kernel::Kernel( const char* file, const char* entryPoint, const char* defines )
 		int firstValidChar = 0;
 		while (incText[firstValidChar] < 0) firstValidChar++;
 		// add include file content and remainder of source to expanded source string
-		tmp += incText.substr( firstValidChar, string::npos );
-		tmp += csText.substr( end + 1, string::npos ) + "\n";
+		tmp += incText.substr( firstValidChar, std::string::npos );
+		tmp += csText.substr( end + 1, std::string::npos ) + "\n";
 		// repeat until no #includes left
 		csText = tmp;
 	}
@@ -927,7 +926,7 @@ Kernel::Kernel( const char* file, const char* entryPoint, const char* defines )
 	// -cl-nv-maxrregcount=64 not faster than leaving it out (same for 128)
 	// -cl-no-subgroup-ifp ? fails on nvidia.
 	// AMD-compatible compilation, thanks Rosalie de Winther
-	string buildString = "-cl-std=CL2.0 -cl-strict-aliasing -cl-fast-relaxed-math -cl-single-precision-constant ";
+	std::string buildString = "-cl-std=CL2.0 -cl-strict-aliasing -cl-fast-relaxed-math -cl-single-precision-constant ";
 	// not used: -cl-uniform-work-group-size, -cl-no-subgroup-ifp, -cl-nv-maxrregcount=32
 	if (isNVidia) buildString += "-cl-nv-opt-level=9 ";
 	error = clBuildProgram( program, 0, NULL, buildString.c_str(), NULL, NULL );
@@ -972,7 +971,7 @@ Kernel::Kernel( const char* file, const char* entryPoint, const char* defines )
 			clGetProgramBuildInfo( program, getFirstDevice( context ), CL_PROGRAM_BUILD_LOG, logSize, log, 0 );
 		log[logSize] = 0;
 		// save error log for closer inspection
-		ofstream( "errorlog.txt", ios::binary ).write( log, strlen( log ) ); // may fail: we chdir'ed into the kernel folder, which can be read-only.
+		std::ofstream( "errorlog.txt", std::ios::binary ).write( log, strlen( log ) ); // may fail: we chdir'ed into the kernel folder, which can be read-only.
 	#if 0
 		// find and display the first errormat; just dump it to a window
 		log[2048] = 0; // truncate very long logs
@@ -1000,7 +999,7 @@ Kernel::Kernel( const char* file, const char* entryPoint, const char* defines )
 				*eol = 0;
 				lineNr--; // we count from 0 instead of 1
 				// adjust file and linenr based on include file data
-				string errorFile = file;
+				std::string errorFile = file;
 				bool errorInInclude = false;
 				for (int i = Ninc - 1; i >= 0; i--)
 				{
@@ -1099,9 +1098,9 @@ bool Kernel::InitCL( const char* vendor )
 			char* extensions = (char*)malloc( extensionSize );
 			CHECKCL( error = clGetDeviceInfo( devices[i], CL_DEVICE_EXTENSIONS, extensionSize, extensions, &extensionSize ) );
 			// pad with spaces so the first and last name in the list match too
-			string deviceList = " " + string( extensions ) + " ";
+			std::string deviceList = " " + std::string( extensions ) + " ";
 			free( extensions );
-			const string mustHave[] = {
+			const std::string mustHave[] = {
 #if defined(__APPLE__) && defined(__MACH__)
 				"cl_APPLE_gl_sharing",
 #else
@@ -1111,7 +1110,7 @@ bool Kernel::InitCL( const char* vendor )
 			};
 			bool hasAll = true;
 			for (size_t j = 0; j < sizeof( mustHave ) / sizeof( mustHave[0] ); j++)
-				if (deviceList.find( " " + mustHave[j] + " " ) == string::npos) hasAll = false;
+				if (deviceList.find( " " + mustHave[j] + " " ) == std::string::npos) hasAll = false;
 			if (hasAll)
 			{
 				cl_context_properties props[] =
