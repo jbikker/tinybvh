@@ -11,6 +11,9 @@
 // - DISP_CURVED=<offset>u: the curved base's 8 floats per face (GetCurve()) in the map buffer at that offset.
 // - DISP_EXACT_BOXES (displacementSettings.exactBoxes): the cells' child boxes as floats (96 bytes per cell), else 8-bit
 //   (40 bytes per cell, 8-byte aligned).
+// - DISP_NVIDIA (the host appends BVH_Displaced::GPU_OPTIONS_NVIDIA on an NVIDIA device; tinyocl's kernel loader defines
+//   ISNVIDIA, which does the same): one 8-byte stack entry and small unsigned ints to float through PTX prmt (tom-051).
+//   Same hits; on AMD the packed entry is slower (don-042), so other vendors keep the generic code.
 //
 // Buffers:
 // - nodes: GetGPUNodes() (or GetGPUItemNodes()), 7 float4 per BVH_Displaced::Node; child 0: empty, bit 31: a leaf
@@ -53,6 +56,7 @@
 // in bits 26..29; or a face in bits DISP_HB..29 and a cell code in bits 0..DISP_HB - 1. DISP_LO is bits 0..29; a face
 // kind's cell code is DISP_HEAP( DISP_LO( r ) ), masked only where the kind is known.
 typedef uint disp_ref;
+#define DISP_REF32
 #define DISP_HB (2 * DISP_TREE_L + 1)
 #define DISP_REF( kind, hi, lo ) (((uint)(kind) << 30) | ((uint)(hi) << DISP_HB) | (uint)(lo))
 #define DISP_KIND( r ) ((uint)(r) >> 30)
@@ -98,6 +102,20 @@ DispMesh disp_mesh( global const float4* nodes, global const uint* faceList, glo
 	return m;
 }
 
+#if defined DISP_NVIDIA || defined ISNVIDIA
+#define DISP_NV
+#endif
+// Small unsigned ints (below 2^23) to float. NVIDIA: through the bits of 2^23 (exact) instead of a conversion instruction,
+// which runs at a fraction of the fma rate there; the bytes of a uint go in with one prmt each (tom-051).
+#ifdef DISP_NV
+#define DISP_U2F( x ) (as_float( (uint)(x) | 0x4B000000u ) - 8388608.0f)
+uint disp_prmt( const uint a, const uint sel ) { uint d; asm( "prmt.b32 %0, %1, 0x4B000000, %2;" : "=r"(d) : "r"(a), "r"(sel) ); return d; }
+#define DISP_B2F( w ) (as_float4( (uint4)( disp_prmt( (w), 0x7540u ), disp_prmt( (w), 0x7541u ), disp_prmt( (w), 0x7542u ), disp_prmt( (w), 0x7543u ) ) ) - (float4)( 8388608.0f ))
+#else
+#define DISP_U2F( x ) ((float)(x))
+#define DISP_B2F( w ) convert_float4( as_uchar4( w ) )
+#endif
+
 // ---- vector math (a zero vector normalizes to itself) ------------------------------------------------------------------
 float3 disp_cross( const float3 a, const float3 b ) { return cross( a, b ); }
 float disp_dot( const float3 a, const float3 b ) { return dot( a, b ); }
@@ -132,7 +150,7 @@ float disp_vh( const DispMesh* m, const uint f, const uint i, const uint j, cons
 #ifdef DISP_BAKED
 	const uint n = DISP_N;
 	const size_t k = (size_t)f * ((n + 1) * (n + 2) / 2) + i * (2 * n + 3 - i) / 2 + j;
-	return DISP_BAKED16_LO + (float)((global const ushort*)m->map)[2 * (size_t)(DISP_BAKED) + k] * DISP_BAKED16;
+	return DISP_BAKED16_LO + DISP_U2F( ((global const ushort*)m->map)[2 * (size_t)(DISP_BAKED) + k] ) * DISP_BAKED16;
 #else
 	return disp_height( m, uv );
 #endif
@@ -251,32 +269,38 @@ void disp_set_hit( const DispMesh* m, const uint f, const float4 h, float4* hit 
 uint disp_cell_level( const uint code ) { return (31 - clz( code )) >> 1; }
 // The index of cell (l, a, b), l >= 1, among a face's cells (BVH_Displaced::QIndex)
 uint disp_qindex( const uint l, const uint a, const uint b ) { const uint m = (uint)1 << l; return DISP_QOFF( l ) + a * (2 * m + 1 - a) / 2 + b; }
-// The children of cell (l, a, b) are c = 2x + y: (l + 1, 2a + x, 2b + y). Their boxes (bx[0] xmin of children 0..3,
-// bx[1] xmax, bx[2] ymin, ..., bx[5] zmax) in the face's sheared frame, from the cell's record (GetGPUBoxes()). 8-bit:
-// a plane is origin + byte x 2^e, the exponent e + 127 a byte per axis (an exact product, so the fused value is the CPU's).
-void disp_cell_boxes( const DispMesh* m, const uint f, const uint l, const uint a, const uint b, float4* bx )
-{
-	const size_t r = (size_t)f * DISP_BOXES_PER_FACE + (l ? disp_qindex( l, a, b ) + 1 : 0);
+// The record of cell (l, a, b) of face f (GetGPUBoxes()): its children c = 2x + y, the cells (l + 1, 2a + x, 2b + y)
+#define DISP_CELL_RECORD( f, l, a, b ) ((size_t)(f) * DISP_BOXES_PER_FACE + ((l) ? disp_qindex( (l), (a), (b) ) + 1 : 0))
 #ifdef DISP_EXACT_BOXES
-	const global float4* p = (const global float4*)m->boxes + r * 6;
+#endif
+// The children's planes of cell (l, a, b) of face f as values v (bx[0] xmin of children 0..3, bx[1] xmax, bx[2] ymin, ...,
+// bx[5] zmax) and per axis A and B, so that a plane's distance along the ray (lO, lrD: in the face's sheared frame) is
+// fma( v, A, B ) (disp_box4). Exact boxes: v the plane, A = lrD, B = -lO lrD. 8-bit (the record's origin o, per axis an
+// exponent e + 127, a byte q per child and plane; the plane is o + q 2^e): v = q, A = 2^e lrD (exact), B = (o - lO) lrD.
+// One fma per plane and no decoded boxes (tom-051, don-042: Sara's one fma per plane).
+void disp_cell_planes( const DispMesh* m, const uint f, const uint l, const uint a, const uint b, const float3 lO, const float3 lrD,
+	float4* bx, float3* A, float3* B )
+{
+#ifdef DISP_EXACT_BOXES
+	const global float4* p = (const global float4*)m->boxes + DISP_CELL_RECORD( f, l, a, b ) * 6;
 	bx[0] = p[0], bx[1] = p[1], bx[2] = p[2], bx[3] = p[3], bx[4] = p[4], bx[5] = p[5];
+	*A = lrD, *B = -lO * lrD;
 #else
-	const global uint2* p = (const global uint2*)(m->boxes + r * 10); // 40 bytes: five 8-byte loads (merged by the compiler)
+	const global uint2* p = (const global uint2*)(m->boxes + DISP_CELL_RECORD( f, l, a, b ) * 10); // five 8-byte loads (merged)
 	const uint2 p0 = p[0], p1 = p[1], p2 = p[2], p3 = p[3], v = p[4];
 	const float4 o = as_float4( (uint4)( p0, p1 ) );
 	const uint4 u = (uint4)( p2, p3 );
 	const uint e = as_uint( o.w );
-	const float4 sx = (float4)( as_float( (e & 255u) << 23 ) ), sy = (float4)( as_float( ((e >> 8) & 255u) << 23 ) );
-	const float4 sz = (float4)( as_float( ((e >> 16) & 255u) << 23 ) );
-	bx[0] = fma( convert_float4( as_uchar4( u.x ) ), sx, (float4)( o.x ) ), bx[1] = fma( convert_float4( as_uchar4( u.y ) ), sx, (float4)( o.x ) );
-	bx[2] = fma( convert_float4( as_uchar4( u.z ) ), sy, (float4)( o.y ) ), bx[3] = fma( convert_float4( as_uchar4( u.w ) ), sy, (float4)( o.y ) );
-	bx[4] = fma( convert_float4( as_uchar4( v.x ) ), sz, (float4)( o.z ) ), bx[5] = fma( convert_float4( as_uchar4( v.y ) ), sz, (float4)( o.z ) );
+	bx[0] = DISP_B2F( u.x ), bx[1] = DISP_B2F( u.y ), bx[2] = DISP_B2F( u.z ), bx[3] = DISP_B2F( u.w ), bx[4] = DISP_B2F( v.x ), bx[5] = DISP_B2F( v.y );
+	*A = (float3)( as_float( (e & 255u) << 23 ), as_float( ((e >> 8) & 255u) << 23 ), as_float( ((e >> 16) & 255u) << 23 ) ) * lrD;
+	*B = (o.xyz - lO) * lrD;
 #endif
 }
-// A face cell step: the children's boxes, refs and validity (a diagonal cell's (1, 1) child is empty)
-#define DISP_FACE_CELL( hi_, lo_, b_, r0, r1, r2, r3, valid ) { \
+// A face cell step: the children's plane values and A, B (disp_cell_planes), refs and validity (a diagonal cell's (1, 1)
+// child is empty)
+#define DISP_FACE_CELL( hi_, lo_, b_, r0, r1, r2, r3, valid, A_, B_ ) { \
 	const uint code_ = DISP_HEAP( lo_ ), l_ = disp_cell_level( code_ ), mk_ = ((uint)1 << l_) - 1, ca_ = (code_ >> l_) & mk_, cb_ = code_ & mk_; \
-	disp_cell_boxes( m, hi_, l_, ca_, cb_, b_ ); \
+	disp_cell_planes( m, hi_, l_, ca_, cb_, lO, lrD, b_, &A_, &B_ ); \
 	const uint l1_ = l_ + 1, kind1_ = l1_ == DISP_TREE_L ? DISP_K_MICRO : DISP_K_NODE; \
 	const uint c00_ = ((uint)1 << (2 * l1_)) | ((2 * ca_) << l1_) | (2 * cb_); \
 	r0 = DISP_REF( kind1_, hi_, c00_ ), r1 = DISP_REF( kind1_, hi_, c00_ + 1 ); \
@@ -287,20 +311,22 @@ void disp_cell_boxes( const DispMesh* m, const uint f, const uint l, const uint 
 // A box's entry distance if the ray enters it before tmax, else DISP_BIG
 float disp_box( const float4 lo, const float4 hi, const float3 O, const float3 rD, const float tmax )
 {
-	const float x0 = (lo.x - O.x) * rD.x, x1 = (hi.x - O.x) * rD.x;
-	const float y0 = (lo.y - O.y) * rD.y, y1 = (hi.y - O.y) * rD.y;
-	const float z0 = (lo.z - O.z) * rD.z, z1 = (hi.z - O.z) * rD.z;
+	const float3 oR = -O * rD; // a plane's distance is fma( plane, rD, -O rD )
+	const float x0 = fma( lo.x, rD.x, oR.x ), x1 = fma( hi.x, rD.x, oR.x );
+	const float y0 = fma( lo.y, rD.y, oR.y ), y1 = fma( hi.y, rD.y, oR.y );
+	const float z0 = fma( lo.z, rD.z, oR.z ), z1 = fma( hi.z, rD.z, oR.z );
 	const float tn = fmax( fmax( fmin( x0, x1 ), fmin( y0, y1 ) ), fmax( fmin( z0, z1 ), 0.0f ) );
 	const float tf = fmin( fmin( fmax( x0, x1 ), fmax( y0, y1 ) ), fmax( z0, z1 ) );
 	return (tn <= tf && tn < tmax) ? tn : DISP_BIG;
 }
-// Four boxes' entry distances (SoA boxes b as disp_cell_boxes writes them), DISP_BIG where the ray misses a box, enters
-// it at or after tmax, or the slot is empty
-float4 disp_box4( const float4* b, const float3 O, const float3 rD, const int4 valid, const float tmax )
+// Four boxes' entry distances, DISP_BIG where the ray misses a box, enters it at or after tmax, or the slot is empty. The
+// boxes' planes are values b (SoA: b[0] xmin of boxes 0..3, b[1] xmax, ..., b[5] zmax) whose distance along the ray is
+// fma( b, A, B ) per axis: for planes in world space A = rD, B = -O rD; for a face cell see disp_cell_planes.
+float4 disp_box4( const float4* b, const float3 A, const float3 B, const int4 valid, const float tmax )
 {
-	const float4 x0 = (b[0] - O.x) * rD.x, x1 = (b[1] - O.x) * rD.x;
-	const float4 y0 = (b[2] - O.y) * rD.y, y1 = (b[3] - O.y) * rD.y;
-	const float4 z0 = (b[4] - O.z) * rD.z, z1 = (b[5] - O.z) * rD.z;
+	const float4 x0 = fma( b[0], (float4)( A.x ), (float4)( B.x ) ), x1 = fma( b[1], (float4)( A.x ), (float4)( B.x ) );
+	const float4 y0 = fma( b[2], (float4)( A.y ), (float4)( B.y ) ), y1 = fma( b[3], (float4)( A.y ), (float4)( B.y ) );
+	const float4 z0 = fma( b[4], (float4)( A.z ), (float4)( B.z ) ), z1 = fma( b[5], (float4)( A.z ), (float4)( B.z ) );
 	const float4 tn = fmax( fmax( fmin( x0, x1 ), fmin( y0, y1 ) ), fmax( fmin( z0, z1 ), (float4)( 0 ) ) );
 	const float4 tf = fmin( fmin( fmax( x0, x1 ), fmax( y0, y1 ) ), fmax( z0, z1 ) );
 	return select( (float4)( DISP_BIG ), tn, valid && tn <= tf && tn < (float4)( tmax ) );
@@ -325,7 +351,7 @@ float3 disp_face_dir( const DispMesh* m, const uint f, const float3 D )
 // fused multiply-adds Build uses for the cell boxes. Cheaper than disp_micro_vertex: no corner loads, one path.
 float3 disp_leaf_vertex( const DispMesh* m, const uint f, const uint i, const uint j, const float3 DA, const float3 DEi, const float3 DEj )
 {
-	const float fi = (float)i, fj = (float)j;
+	const float fi = DISP_U2F( i ), fj = DISP_U2F( j );
 	const float3 Dv = fma( (float3)( fj ), DEj, fma( (float3)( fi ), DEi, DA ) );
 #ifdef DISP_BAKED
 	const float h = disp_vh( m, f, i, j, (float2)( 0 ) ); // baked heights hold the curved base
@@ -345,11 +371,19 @@ float3 disp_leaf_vertex( const DispMesh* m, const uint f, const uint i, const ui
 #define DISP_SWAP_TR( a, b ) if (t##b < t##a) { const float t_ = t##a; t##a = t##b, t##b = t_; const disp_ref r_ = r##a; r##a = r##b, r##b = r_; }
 #define DISP_SORT4( S ) S( 0, 1 ) S( 2, 3 ) S( 0, 2 ) S( 1, 3 ) S( 1, 2 )
 
-// The stack: per entry a reference and its entry distance
+// The stack: per entry a reference and its entry distance. NVIDIA with uint references: one 8-byte entry (one load and
+// one store per pop and push, tom-051).
+#if defined DISP_NV && defined DISP_REF32
+#define DISP_STACK_DECL uint2 stack[DISP_TREE_STACK]; uint sp = 0;
+#define DISP_STACK_EMPTY (sp == 0)
+#define DISP_PUSH( r, t ) { if (sp < DISP_TREE_STACK) stack[sp] = (uint2)( (uint)(r), as_uint( t ) ), sp++; }
+#define DISP_POP( r, t ) { sp--; const uint2 e_ = stack[sp]; r = e_.x, t = as_float( e_.y ); }
+#else
 #define DISP_STACK_DECL disp_ref stackR[DISP_TREE_STACK]; float stackT[DISP_TREE_STACK]; uint sp = 0;
 #define DISP_STACK_EMPTY (sp == 0)
 #define DISP_PUSH( r, t ) { if (sp < DISP_TREE_STACK) stackR[sp] = (r), stackT[sp] = (t), sp++; }
 #define DISP_POP( r, t ) { sp--; r = stackR[sp], t = stackT[sp]; }
+#endif
 
 // A base leaf's faces as face roots on the stack (lo: the leaf's child reference, t: its entry distance). One face:
 // the leaf's box is its root box; several: those whose root boxes the ray enters before the nearest hit so far.
@@ -393,7 +427,7 @@ float4 disp_trace( const DispMesh* m, const float3 O, const float3 D, const floa
 {
 	float4 h = (float4)( tmax, 0, 0, 0 ); // the nearest micro hit so far: (t, micro u, micro v, micro id)
 	uint hf = ~0u; // and its face
-	const float3 rD = (float3)( disp_rcp( D.x ), disp_rcp( D.y ), disp_rcp( D.z ) );
+	const float3 rD = (float3)( disp_rcp( D.x ), disp_rcp( D.y ), disp_rcp( D.z ) ), nOrD = -O * rD; // a world plane's distance: fma( plane, rD, -O rD )
 	DISP_STACK_DECL
 	uint lf = ~0u; // the face whose frame lO, lrD hold
 	float3 lO = (float3)( 0 ), lrD = (float3)( 0 );
@@ -429,7 +463,7 @@ float4 disp_trace( const DispMesh* m, const float3 O, const float3 D, const floa
 			float4 b[6];
 			disp_ref r0, r1, r2, r3;
 			int4 valid = (int4)( -1 );
-			float3 bO = O, brD = rD;
+			float3 A = rD, B = nOrD; // the planes' distances are fma( b, A, B ) per axis (disp_box4)
 			if (kind == DISP_K_BASE)
 			{
 				const global float4* n4 = m->nodes + (size_t)lo * 7;
@@ -440,11 +474,10 @@ float4 disp_trace( const DispMesh* m, const float3 O, const float3 D, const floa
 			}
 			else
 			{
-				DISP_FACE_CELL( hi, lo, b, r0, r1, r2, r3, valid )
 				if (hi != lf) disp_face_ray( m, hi, O, D, &lO, &lrD ), lf = hi;
-				bO = lO, brD = lrD;
+				DISP_FACE_CELL( hi, lo, b, r0, r1, r2, r3, valid, A, B )
 			}
-			const float4 t4 = disp_box4( b, bO, brD, valid, h.x );
+			const float4 t4 = disp_box4( b, A, B, valid, h.x ); // shared by both node kinds (fewer registers than one per branch)
 			float t0 = t4.x, t1 = t4.y, t2 = t4.z, t3 = t4.w;
 			DISP_SORT4( DISP_SWAP_TR )
 			if (kind == DISP_K_BASE) // leaf children push their faces' roots here, farthest first; a nearest node child becomes cur

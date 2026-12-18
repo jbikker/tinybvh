@@ -669,7 +669,10 @@ public:
 	// GetGPUNodes(): a tree over whole faces in Node's format; a leaf's faces are GetGPUFaceList()[first .. first + count - 1].
 	// GetGPUItems() (gpuItemLevel = k > 0, else 0): per face its cells of level k as GPUItems (world box padded as a root
 	// box, face, node reference), in the leaf order of GetGPUItemNodes(), a tree over them as GetGPUNodes() is over faces.
-	// GPUOptions(): the kernel's build options for this data (DISP_EXACT_BOXES with exactBoxes).
+	// GPUOptions(): the kernel's build options for this data (DISP_EXACT_BOXES with exactBoxes). On an NVIDIA device append
+	// GPU_OPTIONS_NVIDIA (e.g. when tinyocl::Kernel::isNVidia): an 8-byte stack entry, bytes to float through PTX prmt, and
+	// 64 registers per thread (tom-053: 1.045x on the RTX 5080). Other vendors build without it (on AMD the stack entry is
+	// slower, don-042).
 	struct GPUFace
 	{
 		bvhvec3 DA; float epsU; bvhvec3 DEi; float epsV; bvhvec3 DEj; float epsW;
@@ -694,6 +697,7 @@ public:
 	const Node* GetGPUItemNodes() const { return gpuItemNode; }
 	uint32_t GPUItemNodeCount() const { return gpuItemNodes; }
 	const char* GPUOptions() const { return gpuOptions; }
+	static constexpr const char* GPU_OPTIONS_NVIDIA = " -DDISP_NVIDIA -cl-nv-maxrregcount=64";
 	uint32_t GPUStackSize() const { return gpuStack; } // the kernel's stack entries needed (DISP_TREE_STACK)
 private:
 	float Height( const bvhvec2& uv ) const;

@@ -236,8 +236,10 @@ static bool SceneBuild( const char* name, const Mesh& m, const float heightScale
 	const bool baked = bvh.GetMicroHeights() != 0;
 	char name2[128];
 	snprintf( name2, sizeof( name2 ), "%s, %s heights%s", name, baked ? "baked" : "map", exact ? ", exact boxes" : "" );
-	const cl_program prog = BuildProgram( bvh.GPUOptions() );
-	if (!prog) { failures++, printf( "%s: the kernel build (%s) FAILED\n", name2, bvh.GPUOptions() ); return baked; }
+	// as an application builds it: GPUOptions(), plus GPU_OPTIONS_NVIDIA on an NVIDIA device
+	const std::string options = std::string( bvh.GPUOptions() ) + (Kernel::isNVidia ? BVH_Displaced::GPU_OPTIONS_NVIDIA : "");
+	const cl_program prog = BuildProgram( options );
+	if (!prog) { failures++, printf( "%s: the kernel build (%s) FAILED\n", name2, options.c_str() ); return baked; }
 	{
 		GpuDisplaced gpu( bvh, prog );
 		ScenePass( name2, bvh, gpu, prim, shadow, oc, occluded, fixedRay, fixedPrim );

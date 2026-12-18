@@ -117,13 +117,13 @@ static void InitGPU()
 	// GPUOptions() tells the kernel the data's sizes and variant: the levels of the per-triangle trees, its stack size,
 	// where the baked heights start (when Build stored every micro-vertex's height, displacementSettings.bakeLimit) and
 	// where the curved base's data starts (DISP_CURVED, curvedBase). They differ per BVH_Displaced, so each sphere
-	// gets its own program, from the same source.
+	// gets its own program, from the same source. On an NVIDIA GPU GPU_OPTIONS_NVIDIA adds a few NVIDIA-only kernel paths.
 	const unsigned ro = tinyocl::Buffer::READONLY | tinyocl::Buffer::DEVICEONLY; // the data: copied to the GPU here, once
 	for (int i = 0; i < 3; i++)
 	{
 		BVH_Displaced& bvh = spheres[i];
 		cl_program program = clCreateProgramWithSource( tinyocl::Kernel::GetContext(), 1, &src, 0, 0 );
-		const std::string options = bvh.GPUOptions();
+		const std::string options = std::string( bvh.GPUOptions() ) + (tinyocl::Kernel::isNVidia ? BVH_Displaced::GPU_OPTIONS_NVIDIA : "");
 		if (clBuildProgram( program, 0, 0, options.c_str(), 0, 0 ) != CL_SUCCESS) // on an error, print the log and stop
 		{
 			static char log[16384];
