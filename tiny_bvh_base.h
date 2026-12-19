@@ -1847,6 +1847,11 @@ using BVH4_Double = impl::BVH4_CPU<double, uint64_t>;
 using BLASInstanceEx = impl::BLASInstance<double, uint64_t>;
 #endif
 
+// Opacity micromaps for SetOpacityMicroMaps from an 8-bit alpha map (texel (x, y) at alpha[(x + y width) stride], row 0 at
+// v = 0): N^2 bits per triangle into maps; uvs 3 per triangle, wrapping; opaque if any sample has alpha >= threshold.
+void BuildOpacityMicroMaps( uint32_t* maps, const uint32_t N, const bvhvec2* uvs, const uint32_t triCount,
+	const uint8_t* alpha, const uint32_t width, const uint32_t height, const uint8_t threshold = 128, const uint32_t stride = 1 );
+
 #ifdef ENABLE_VOXEL_SUPPORT
 
 class VoxelSet : public BVHBase // just so it can be attached conveniently in a TLAS
@@ -8923,15 +8928,16 @@ TEMPLATED template <typename V> bool BVHBase<Float, Index>::TriHit( const Ray& r
 	const Float Ax = A[kx] - Sx * A[kz], Ay = A[ky] - Sy * A[kz];
 	const Float Bx = B[kx] - Sx * B[kz], By = B[ky] - Sy * B[kz];
 	const Float Cx = C[kx] - Sx * C[kz], Cy = C[ky] - Sy * C[kz];
-	const Float U = Cx * By - Cy * Bx, V = Ax * Cy - Ay * Cx, W = Bx * Ay - By * Ax;
-	if (!((U >= 0 && V >= 0 && W >= 0) || (U <= 0 && V <= 0 && W <= 0))) return false;
-	const Float det = U + V + W;
+	// bu, bv, bw: the scaled barycentrics (not U, V, W: V is this function's template parameter)
+	const Float bu = Cx * By - Cy * Bx, bv = Ax * Cy - Ay * Cx, bw = Bx * Ay - By * Ax;
+	if (!((bu >= 0 && bv >= 0 && bw >= 0) || (bu <= 0 && bv <= 0 && bw <= 0))) return false;
+	const Float det = bu + bv + bw;
 	if (det == 0) return false;
 	const Float Az = Sz * A[kz], Bz = Sz * B[kz], Cz = Sz * C[kz];
-	const Float T = U * Az + V * Bz + W * Cz;
+	const Float T = bu * Az + bv * Bz + bw * Cz;
 	const Float invDet = 1.0f / det, t = T * invDet;
 	if (!(t >= 0 && t < ray.hit.t)) return false;
-	tHit = t, uHit = U * invDet, vHit = V * invDet;
+	tHit = t, uHit = bu * invDet, vHit = bv * invDet;
 #else
 	// Moeller-Trumbore ray/triangle intersection algorithm.
 	const Vec3 v0 = tinybvh_xyz( p0 ), e1 = tinybvh_xyz( p1 - p0 ), e2 = tinybvh_xyz( p2 - p0 );
@@ -9955,6 +9961,37 @@ void tinybvh_builtin_parallel_for( uint32_t n, void (*fn)(uint32_t, void*), void
 }
 
 #endif
+
+// 4N x 4N samples over the uv square, those with u + v < 1 on the triangle (as tiny_scene.h's builder did)
+void BuildOpacityMicroMaps( uint32_t* maps, const uint32_t N, const bvhvec2* uvs, const uint32_t triCount,
+	const uint8_t* alpha, const uint32_t width, const uint32_t height, const uint8_t threshold, const uint32_t stride )
+{
+	BVH_FATAL_ERROR_IF( triCount > 0 && (maps == nullptr || uvs == nullptr || alpha == nullptr), "BuildOpacityMicroMaps( .. ), maps, uvs or alpha == 0." );
+	BVH_FATAL_ERROR_IF( N == 0 || width == 0 || height == 0, "BuildOpacityMicroMaps( .. ), N, width or height == 0." );
+	const uint32_t words = (N * N + 31) >> 5, S = 4 * N;
+	const float fN = (float)N, rN = 1.0f / fN, w = (float)width, h = (float)height;
+	for (uint32_t i = 0; i < triCount; i++)
+	{
+		uint32_t* map = maps + (size_t)i * words;
+		memset( map, 0, words * 4 );
+		const bvhvec2 t0 = uvs[3 * i], t1 = uvs[3 * i + 1], t2 = uvs[3 * i + 2];
+		for (uint32_t y = 0; y < S; y++)
+		{
+			const float v = ((float)y + 0.5f) * 0.25f * rN;
+			float u = 0.125f / fN;
+			for (uint32_t x = 0; x < S; x++, u += 0.25f / fN)
+			{
+				if (u + v >= 1) break;
+				const float tu = u * t1.x + v * t2.x + (1 - u - v) * t0.x, tv = u * t1.y + v * t2.y + (1 - u - v) * t0.y;
+				const uint32_t iu = tinybvh_min( width - 1, (uint32_t)((tu - floorf( tu )) * w) );
+				const uint32_t iv = tinybvh_min( height - 1, (uint32_t)((tv - floorf( tv )) * h) );
+				if (alpha[((size_t)iu + (size_t)iv * width) * stride] < threshold) continue;
+				const uint32_t idx = impl::tinybvh_opmap_index( u, v, N );
+				map[idx >> 5] |= 1u << (idx & 31);
+			}
+		}
+	}
+}
 
 } // namespace tinybvh
 
