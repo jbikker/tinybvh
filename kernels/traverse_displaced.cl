@@ -653,6 +653,12 @@ uint disp_hit_micro( const float4 hit )
 	const bool down = (x - i) + (y - j) > 1 && i + j + 1 < n;
 	return 2 * (uint)(i * n + j) + (down ? 1 : 0);
 }
+// A shadow ray from a primary hit (disp_trace's (t, u, v, base triangle); a miss: no origin), as BVH_Displaced::IsOccluded(
+// shadowRay, primaryRay). O and D: the shadow ray as traced. One disp_trace_o: a miss gets threshold 0, which skips nothing.
+float4 disp_trace_shadow( const DispMesh* m, const float4 hit, const float3 O, const float3 D, const float tmax )
+{
+	return disp_trace_origin( m, O, D, tmax, disp_shadow_origin( m, as_uint( hit.w ), disp_hit_micro( hit ), O, D ) );
+}
 // The unit normal of the micro-triangle at a hit, turned to face the ray (BVH_Displaced::GetNormal)
 float3 disp_normal( const DispMesh* m, const float4 hit, const float3 D )
 {
@@ -710,6 +716,17 @@ void kernel batch_displaced_any_origin( global const float4* nodes, global const
 	const float4 O4 = rays[2 * i], D4 = rays[2 * i + 1];
 	const uint2 o = origins[i];
 	occluded[i] = as_uint( disp_trace_origin( &m, O4.xyz, D4.xyz, O4.w, o ).w ) != ~0u ? 1 : 0;
+}
+// Any hit for shadow rays made on the host from primary hits: hits[i] as batch_displaced wrote it for shadow ray i's
+// primary ray; the origin is computed here (disp_trace_shadow). Same result as batch_displaced_any.
+void kernel batch_displaced_any_hit( global const float4* nodes, global const uint* faceList, global const float4* corners, global const float4* faces,
+	global const uint* boxes, global const float* map, global const uint* meta, global const float4* rays, global const float4* hits, global uint* occluded, const uint count )
+{
+	const uint i = get_global_id( 0 );
+	if (i >= count) return;
+	const DispMesh m = disp_mesh( nodes, faceList, corners, faces, boxes, map, meta );
+	const float4 O4 = rays[2 * i], D4 = rays[2 * i + 1];
+	occluded[i] = as_uint( disp_trace_shadow( &m, hits[i], O4.xyz, D4.xyz, O4.w ).w ) != ~0u ? 1 : 0;
 }
 void kernel batch_displaced_any( global const float4* nodes, global const uint* faceList, global const float4* corners, global const float4* faces,
 	global const uint* boxes, global const float* map, global const uint* meta, global const float4* rays, global uint* occluded, const uint count )

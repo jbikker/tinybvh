@@ -113,7 +113,7 @@ static void RenderLines( uint32_t* buf, const bvhvec3 toLight, const float c, co
 		// creased surface: it blends the base triangles' corner normals, which are averaged across the creases.)
 		const bvhvec3 N = bvh.GetNormal( ray ), hit = ray.O + ray.hit.t * ray.D;
 		float light = tinybvh_max( 0.0f, tinybvh_dot( N, toLight ) ), highlight = 0;
-		if (light > 0 && bvh.IsOccluded( Ray( hit + 0.0001f * N, toLight ) )) light = 0;
+		if (light > 0 && bvh.IsOccluded( Ray( hit + 0.0001f * N, toLight ), ray )) light = 0; // with its primary ray: as minimal_displaced.cpp
 		if (light > 0) highlight = powf( tinybvh_max( 0.0f, tinybvh_dot( N, tinybvh_normalize( toLight - ray.D ) ) ), 60 );
 		const bvhvec3 color = (bvhvec3( 1, 0.75f, 0.45f ) * (0.25f + 0.8f * light) + bvhvec3( 0.6f * highlight )) * 255;
 		buf[x + y * SCRWIDTH] = ((int)tinybvh_min( color.x, 255.0f ) << 16)

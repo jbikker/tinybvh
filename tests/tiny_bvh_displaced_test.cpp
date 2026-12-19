@@ -858,7 +858,9 @@ static void TestOrigin( const char* name, const Mesh& m, const std::vector<float
 	for (const bvhvec4& p : m.P) lo = tinybvh_min( lo, bvhvec3( p ) ), hi = tinybvh_max( hi, bvhvec3( p ) );
 	const bvhvec3 c = (lo + hi) * 0.5f;
 	const float rad = tinybvh_length( hi - lo ), off = rad * 1e-5f;
-	uint32_t shadows = 0, occluded = 0, differ = 0, skips = 0;
+	uint32_t shadows = 0, occluded = 0, differ = 0, differPrimary = 0, skips = 0;
+	std::vector<Ray> sr, pr; // shadow rays and their primary rays, for IsOccludedBatch; a missed primary ray: plain walk
+	std::vector<bool> plain;
 	for (int e = 0; e < 4; e++)
 	{
 		const bvhvec3 eye = c + tinybvh_normalize( bvhvec3( Rand() - 0.5f, 0.6f + Rand(), Rand() - 0.5f ) ) * rad * 1.5f;
@@ -868,18 +870,26 @@ static void TestOrigin( const char* name, const Mesh& m, const std::vector<float
 			const bvhvec3 target = lo + (hi - lo) * bvhvec3( Rand(), Rand(), Rand() );
 			Ray r( eye, tinybvh_normalize( target - eye ) );
 			d.Intersect( r );
-			if (r.hit.t >= 1e30f) continue;
+			if (r.hit.t >= 1e30f) { sr.push_back( Ray( eye, r.D ) ), pr.push_back( r ), plain.push_back( d.IsOccluded( sr.back() ) ); continue; }
 			const bvhvec3 p = r.O + r.D * r.hit.t + d.GetNormal( r ) * off, L2 = light - p;
 			const float dist = tinybvh_length( L2 );
 			const Ray s( p, L2 * (1 / dist), dist );
-			const bool o0 = d.IsOccluded( s ), o1 = d.IsOccluded( s, r.hit.prim, d.HitMicro( r ) );
+			const bool o0 = d.IsOccluded( s ), o1 = d.IsOccluded( s, r.hit.prim, d.HitMicro( r ) ), o2 = d.IsOccluded( s, r );
+			sr.push_back( s ), pr.push_back( r ), plain.push_back( o0 );
 			uint32_t org[2];
 			d.ShadowOrigin( s, r.hit.prim, d.HitMicro( r ), org );
-			shadows++, occluded += o0, differ += o0 != o1, skips += (org[1] >> 24) > 0;
+			shadows++, occluded += o0, differ += o0 != o1, differPrimary += o0 != o2, skips += (org[1] >> 24) > 0;
 		}
 	}
-	printf( "  %u shadow rays, %u occluded, %u with a threshold above 0; with origin: %u differ\n", shadows, occluded, skips, differ );
+	bool* batch = new bool[sr.size()];
+	d.IsOccludedBatch( sr.data(), pr.data(), (uint32_t)sr.size(), batch );
+	uint32_t differBatch = 0;
+	for (size_t i = 0; i < sr.size(); i++) differBatch += batch[i] != plain[i];
+	delete[] batch;
+	printf( "  %u shadow rays, %u occluded, %u with a threshold above 0; with origin: %u differ; with the primary ray: %u differ,"
+		" batch (%zu, missed primaries included): %u differ\n", shadows, occluded, skips, differ, differPrimary, sr.size(), differBatch );
 	Check( differ == 0 && shadows > 1000, "IsOccluded with origin agrees with IsOccluded" );
+	Check( differPrimary == 0 && differBatch == 0 && sr.size() >= shadows, "IsOccluded( shadowRay, primaryRay ) and its batch agree with IsOccluded" );
 	Check( exact ? skips == 0 : true, "exact boxes: threshold 0 (no slope bytes)" );
 }
 

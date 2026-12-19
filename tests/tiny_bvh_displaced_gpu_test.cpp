@@ -108,7 +108,9 @@ static void Fbm( Mesh& m, const int size, const uint32_t seed )
 }
 
 // ---- rays: a pinhole camera that sees the whole mesh, res x res; shadow rays from the CPU's hits to a point light ----
-struct Rays { std::vector<Ray> r; std::vector<bvhvec4> packed; std::vector<uint32_t> origin, fm; }; // origin: per shadow ray ShadowOrigin's two uints; fm: its primary hit's face, micro-triangle
+// origin: per shadow ray ShadowOrigin's two uints; fm: its primary hit's face, micro-triangle; hit: that hit as
+// batch_displaced writes it (t, u, v, face as uint)
+struct Rays { std::vector<Ray> r; std::vector<bvhvec4> packed, hit; std::vector<uint32_t> origin, fm; };
 static void Pack( Rays& rs )
 {
 	for (const Ray& r : rs.r) rs.packed.push_back( bvhvec4( r.O, r.hit.t ) ), rs.packed.push_back( bvhvec4( r.D, 0 ) );
@@ -144,6 +146,8 @@ static Rays Shadow( const Mesh& m, const BVH_Displaced& bvh, const Rays& from, c
 		rs.r.push_back( Ray( p, L * (1 / dist), dist ) ), rs.origin.resize( rs.origin.size() + 2 );
 		bvh.ShadowOrigin( rs.r.back(), r.hit.prim, bvh.HitMicro( r ), &rs.origin[rs.origin.size() - 2] );
 		rs.fm.push_back( r.hit.prim ), rs.fm.push_back( bvh.HitMicro( r ) );
+		float w;
+		memcpy( &w, &r.hit.prim, 4 ), rs.hit.push_back( bvhvec4( r.hit.t, r.hit.u, r.hit.v, w ) );
 	}
 	return rs;
 }
@@ -222,6 +226,18 @@ struct GpuDisplaced
 		occ->CopyFromDevice();
 		std::vector<uint32_t> out( occ->GetHostPtr(), occ->GetHostPtr() + n );
 		delete rays, delete org, delete occ;
+		return out;
+	}
+	std::vector<uint32_t> OccludedHit( const Rays& rs, const std::vector<bvhvec4>& hits ) // batch_displaced_any_hit
+	{
+		const uint32_t n = (uint32_t)rs.r.size();
+		Buffer* rays = Upload( rs.packed.data(), rs.packed.size() * 16 ), * hit = Upload( hits.data(), std::max( n, 1u ) * 16 ), * occ = new Buffer( std::max( n, 4u ) * 4 );
+		Kernel k( prog, (char*)"batch_displaced_any_hit" );
+		k.SetArguments( buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], rays, hit, occ, n );
+		k.Run( (size_t)((n + 63) / 64 * 64), 64 );
+		occ->CopyFromDevice();
+		std::vector<uint32_t> out( occ->GetHostPtr(), occ->GetHostPtr() + n );
+		delete rays, delete hit, delete occ;
 		return out;
 	}
 	std::vector<uint32_t> OccludedDeviceOrigin( const Rays& rs, std::vector<uint32_t>& origins ) // disp_shadow_origin (test kernel)
@@ -373,6 +389,16 @@ static void ScenePass( const char* name, const BVH_Displaced& bvh, GpuDisplaced&
 	printf( "%s: with GPU origins (threshold above 0 on %u rays; above the host's on %u, below on %u): %u differ\n", name, dskips, higher, lower, ddiff );
 	snprintf( what, sizeof( what ), "%s: occlusion with GPU origins as without", name );
 	Check( ddiff == 0 && bad == 0, what );
+	// with the primary hits (batch_displaced_any_hit, disp_trace_shadow); and with every hit a miss: no origin
+	static const uint32_t noFace = ~0u;
+	std::vector<bvhvec4> miss( shadow.hit );
+	for (bvhvec4& h : miss) memcpy( &h.w, &noFace, 4 );
+	const std::vector<uint32_t> oh = gpu.OccludedHit( shadow, shadow.hit ), om = gpu.OccludedHit( shadow, miss );
+	uint32_t hdiff = 0, mdiff = 0;
+	for (size_t i = 0; i < shadow.r.size(); i++) hdiff += (oh[i] != 0) != (o[i] != 0), mdiff += (om[i] != 0) != (o[i] != 0);
+	printf( "%s: with the primary hits: %u differ; with missed primary hits: %u differ\n", name, hdiff, mdiff );
+	snprintf( what, sizeof( what ), "%s: occlusion with the primary hits as without", name );
+	Check( hdiff == 0 && mdiff == 0, what );
 }
 
 

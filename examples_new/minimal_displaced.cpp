@@ -164,7 +164,8 @@ static void RenderLines( uint32_t* buf, const bvhvec3 toLight, const float c, co
 		// GetShadingNormal tilts that normal by the interpolated vertex normal minus the base triangle's normal.
 		const bvhvec3 Ns = bvh.GetShadingNormal( ray );
 		float light = tinybvh_max( 0.0f, tinybvh_dot( Ns, toLight ) ), highlight = 0;
-		if (light > 0 && bvh.IsOccluded( Ray( hit + 0.0001f * N, toLight ) )) light = 0;
+		// The shadow ray with its primary ray: from that hit, it skips the surface right around its start.
+		if (light > 0 && bvh.IsOccluded( Ray( hit + 0.0001f * N, toLight ), ray )) light = 0;
 		// Blinn-Phong highlights: bright where the normal is close to halfway between the light and the eye.
 		const bvhvec3 halfway = tinybvh_normalize( toLight - ray.D );
 		if (light > 0) highlight = powf( tinybvh_max( 0.0f, tinybvh_dot( Ns, halfway ) ), 60 );

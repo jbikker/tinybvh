@@ -582,9 +582,12 @@ public:
 	// GPU, the kernel's disp_shadow_origin computes the same two uints.
 	void ShadowOrigin( const Ray& shadowRay, const uint32_t originFace, const uint32_t originMicro, uint32_t origin[2] ) const;
 	uint32_t HitMicro( const Ray& ray ) const; // the micro-triangle (local id) of a hit, as GetNormal takes it
+	// IsOccluded with origin, taken from primaryRay's hit on this BVH (Intersect); a miss (hit.t == BVH_FAR): plain IsOccluded.
+	bool IsOccluded( const Ray& shadowRay, const Ray& primaryRay ) const;
 	// Intersect / IsOccluded for every ray of an array, over the BVHContext's parallel_for; maxThreads 0: all threads.
 	void IntersectBatch( Ray* rays, const uint32_t count, const uint32_t maxThreads = 0 ) const;
 	void IsOccludedBatch( const Ray* rays, const uint32_t count, bool* occluded, const uint32_t maxThreads = 0 ) const;
+	void IsOccludedBatch( const Ray* shadowRays, const Ray* primaryRays, const uint32_t count, bool* occluded, const uint32_t maxThreads = 0 ) const;
 	TEMPLATED int32_t Intersect( impl::Ray<Float, Index>& ) const; // TLAS dispatch: single precision rays only
 	TEMPLATED bool IsOccluded( const impl::Ray<Float, Index>& ) const;
 	// The surface as traversal sees it, for a tessellated reference or for export. With n = 2^r, micro-triangle
@@ -4264,12 +4267,23 @@ bool BVH_Displaced::IsOccluded( const Ray& ray, const uint32_t originFace, const
 	const uint32_t sq = o[1] & 0xffffff, origin[4] = { originFace, sq / gridN, sq % gridN, o[1] >> 24 };
 	return Walk<true>( r, face, local, visits, origin[3] ? origin : 0 );
 }
+bool BVH_Displaced::IsOccluded( const Ray& shadowRay, const Ray& primaryRay ) const
+{
+	const uint32_t face = (uint32_t)primaryRay.hit.prim & PRIM_IDX_MASK;
+	if (primaryRay.hit.t == BVH_FAR || face >= triCount) return IsOccluded( shadowRay );
+	return IsOccluded( shadowRay, face, HitMicro( primaryRay ) );
+}
 void BVH_Displaced::ShadowOrigin( const Ray& shadowRay, const uint32_t originFace, const uint32_t originMicro, uint32_t origin[2] ) const
 {
 	origin[0] = originFace, origin[1] = ((originMicro >> 1) & 0xffffff) | (SlopeThreshold( originFace, originMicro, shadowRay ) << 24);
 }
 void BVH_Displaced::IntersectBatch( Ray* rays, const uint32_t count, const uint32_t maxThreads ) const { tinybvh_intersect_batch( *this, rays, count, maxThreads ); }
 void BVH_Displaced::IsOccludedBatch( const Ray* rays, const uint32_t count, bool* occluded, const uint32_t maxThreads ) const { tinybvh_occluded_batch( *this, rays, count, occluded, maxThreads ); }
+void BVH_Displaced::IsOccludedBatch( const Ray* shadowRays, const Ray* primaryRays, const uint32_t count, bool* occluded, const uint32_t maxThreads ) const
+{
+	BVH_FATAL_ERROR_IF( count > 0 && (shadowRays == nullptr || primaryRays == nullptr || occluded == nullptr), "IsOccludedBatch( .. ), shadowRays, primaryRays or occluded == 0." );
+	tinybvh_batch( context, count, maxThreads, [&]( const uint32_t first, const uint32_t last ) { for (uint32_t i = first; i < last; i++) occluded[i] = IsOccluded( shadowRays[i], primaryRays[i] ); } );
+}
 
 TEMPLATED int32_t BVH_Displaced::Intersect( impl::Ray<Float, Index>& ) const
 {
