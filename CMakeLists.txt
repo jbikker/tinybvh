@@ -45,8 +45,12 @@ endif()
 
 enable_testing()
 
+# Off: only the tests, examples_new and tiny_bvh_vk_minimal (the lab's compile recipe, fred-051); on: also the other
+# examples_old targets, the benchmarks and tools/research
+option(TINYBVH_LAB_EXTRAS "Also build examples_old, the benchmarks and tools/research" ON)
+
 # CPU tests; the GPU and hardware-layout tests are not built here
-set(cpu_tests double_test tlas_state_test axis_ray_test simd_reference_test capsule_test motion_test orient_test dobb_layout_test hair_test displaced_test batch_test pairs_test overlap_test closest_test sweep_test filter_test sbvh_test vecmath_glm_test vecmath_eigen_test)
+set(cpu_tests double_test tlas_state_test axis_ray_test simd_reference_test capsule_test motion_test orient_test dobb_layout_test hair_test displaced_test batch_test pairs_test overlap_test closest_test sweep_test filter_test sbvh_test opmap_test vecmath_glm_test vecmath_eigen_test)
 foreach (t ${cpu_tests}) # a test whose source is not in this checkout is skipped
 	if (NOT EXISTS ${CMAKE_CURRENT_LIST_DIR}/tests/tiny_bvh_${t}.cpp)
 		list(REMOVE_ITEM cpu_tests ${t})
@@ -76,7 +80,9 @@ if (WIN32 OR APPLE OR (UNIX AND X11_FOUND AND NOT EMSCRIPTEN)) # these examples 
 	endforeach()
 endif()
 set(own_targets ${cpu_targets}) # targets that get the warning flags at the end; research targets do not
-include(${CMAKE_CURRENT_LIST_DIR}/tools/research/research.cmake OPTIONAL) # extra targets, where present; adds to cpu_targets
+if (TINYBVH_LAB_EXTRAS)
+	include(${CMAKE_CURRENT_LIST_DIR}/tools/research/research.cmake OPTIONAL) # extra targets, where present; adds to cpu_targets
+endif()
 foreach (t ${cpu_tests})
 	add_executable(tiny_bvh_${t} tests/tiny_bvh_${t}.cpp)
 	list(APPEND cpu_targets tiny_bvh_${t})
@@ -204,7 +210,7 @@ endif()
 # the vendored headers (copied to a CL/ folder) and the system loader (rusticl on fastcpu). VULKAN_RT loads libvulkan.so.1 at run time; without
 # the loader the layout is compiled out.
 set(embree_linux $ENV{HOME}/opt/embree-4.4.1)
-if (UNIX AND NOT APPLE AND NOT EMSCRIPTEN AND EXISTS ${embree_linux}/lib64/libembree4.so.4)
+if (TINYBVH_LAB_EXTRAS AND UNIX AND NOT APPLE AND NOT EMSCRIPTEN AND EXISTS ${embree_linux}/lib64/libembree4.so.4)
 	find_library(opencl_loader NAMES OpenCL libOpenCL.so.1)
 	find_library(vulkan_loader NAMES vulkan libvulkan.so.1)
 	find_package(Threads)
@@ -228,7 +234,7 @@ endif()
 
 # VoxelSet BLASses in kernels/tlasblas.cl (tom-005), headless; Linux only, where it reads the voxel files through gzip.
 # Windows builds it from vcproj/tiny_bvh_voxel_gpu.vcxproj, which links the vendored zlib.
-if (UNIX AND NOT APPLE AND NOT EMSCRIPTEN AND EXISTS ${CMAKE_CURRENT_LIST_DIR}/examples_old/tiny_bvh_voxel_gpu.cpp)
+if (TINYBVH_LAB_EXTRAS AND UNIX AND NOT APPLE AND NOT EMSCRIPTEN AND EXISTS ${CMAKE_CURRENT_LIST_DIR}/examples_old/tiny_bvh_voxel_gpu.cpp)
 	find_library(voxel_gpu_opencl NAMES OpenCL libOpenCL.so.1)
 	find_package(Threads)
 	if (voxel_gpu_opencl AND Threads_FOUND)
@@ -251,8 +257,8 @@ add_test(NAME "tests/tiny_bvh_c_test" COMMAND tiny_bvh_c_test)
 
 # CPU baseline against Embree 4; built only where its source and Embree are present: vendored on Windows, ~/opt/embree-4.4.1 on Linux
 set(embree_linux $ENV{HOME}/opt/embree-4.4.1)
-if (NOT EXISTS ${CMAKE_CURRENT_LIST_DIR}/benchmark/cpu_baseline.cpp)
-	# not in this checkout
+if (NOT TINYBVH_LAB_EXTRAS OR NOT EXISTS ${CMAKE_CURRENT_LIST_DIR}/benchmark/cpu_baseline.cpp)
+	# not wanted, or not in this checkout
 elseif (WIN32 AND EXISTS ${CMAKE_CURRENT_LIST_DIR}/external/embree/lib/embree4.lib)
 	add_executable(cpu_baseline benchmark/cpu_baseline.cpp)
 	target_include_directories(cpu_baseline PRIVATE ${CMAKE_CURRENT_LIST_DIR})
@@ -324,7 +330,7 @@ endif()
 # Hardware ray tracing through Vulkan (tiny_bvh_vk.h): the programs open the Vulkan loader at run time, so building needs
 # no SDK and no library. Without a GPU with ray queries they exit with 77, which ctest reports as skipped.
 if (NOT APPLE AND NOT EMSCRIPTEN AND CMAKE_SIZEOF_VOID_P EQUAL 8)
-	add_executable(tiny_bvh_vk_minimal examples_old/tiny_bvh_vk_minimal.cpp)
+	add_executable(tiny_bvh_vk_minimal examples_old/tiny_bvh_vk_minimal.cpp) # kept in the small set: a ctest example
 	add_executable(tiny_bvh_vk_test tests/tiny_bvh_vk_test.cpp)
 	foreach (t tiny_bvh_vk_minimal tiny_bvh_vk_test)
 		target_include_directories(${t} PRIVATE ${CMAKE_CURRENT_LIST_DIR})
