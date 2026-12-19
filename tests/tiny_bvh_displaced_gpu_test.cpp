@@ -3,7 +3,8 @@
 // scenes, a 16 x 16 grid with a 4096 x 4096 height map, a two-triangle grid (a base tree that is one leaf) and a
 // sphere; each with baked heights where Build bakes them, and with heights from the map (a build with bakeLimit 0), with
 // the default 8-bit child boxes and on the grid and the sphere also with exactBoxes; the affine slab (displacementSettings.slab,
-// don-047) as SLAB_AUTO picks it (on for the grids, off for the spheres) and forced the other way on one build each. The
+// don-047) as SLAB_AUTO picks it (on for the grids, off for the spheres) and forced the other way on one build each; compact
+// records (displacementSettings.compactBoxes, ruben-070) on the grid and the sphere, with and without the slab. The
 // kernel tests the CPU's micro-triangles in the GPU's floats, so the hits are the CPU's up to float rounding. Limits:
 // at most 2 in 10,000 primary rays a hit on one side only, 1 in 10,000 shadow rays occluded on one side only, and the
 // relative error of t at most 1e-5 at the 99.9th percentile (the shadow rays: 5-95% occluded, so both answers are
@@ -303,12 +304,12 @@ static void ScenePass( const char* name, const BVH_Displaced& bvh, GpuDisplaced&
 	const uint32_t occluded, const int fixedRay, const uint32_t fixedPrim );
 // one build: bakeLimit < 0 keeps the default; returns true when Build baked the heights
 static bool SceneBuild( const char* name, const Mesh& m, const float heightScale, const bvhvec3 eyeDir, const bvhvec3 light, const int fixedRay, const uint32_t fixedPrim, const uint32_t items, const bool curved, const float bakeLimit, const bool exact,
-	const int slab )
+	const int slab, const bool compact )
 {
 	BVH_Displaced bvh;
 	if (slab >= 0) bvh.displacementSettings.slab = (uint32_t)slab; // else SLAB_AUTO
 	bvh.displacementSettings.heightScale = heightScale, bvh.displacementSettings.gpuItemLevel = items, bvh.displacementSettings.curvedBase = curved;
-	bvh.displacementSettings.exactBoxes = exact;
+	bvh.displacementSettings.exactBoxes = exact, bvh.displacementSettings.compactBoxes = compact;
 	if (bakeLimit >= 0) bvh.displacementSettings.bakeLimit = bakeLimit;
 	std::vector<uint32_t> idx( m.F * 3 );
 	for (uint32_t i = 0; i < m.F * 3; i++) idx[i] = i;
@@ -324,7 +325,8 @@ static bool SceneBuild( const char* name, const Mesh& m, const float heightScale
 	for (size_t i = 0; i < shadow.r.size(); i++) oc[i] = bvh.IsOccluded( shadow.r[i] ), occluded += oc[i] ? 1 : 0;
 	const bool baked = bvh.GetMicroHeights() != 0;
 	char name2[128];
-	snprintf( name2, sizeof( name2 ), "%s, %s heights%s, slab %s", name, baked ? "baked" : "map", exact ? ", exact boxes" : "", bvh.Report().slab );
+	snprintf( name2, sizeof( name2 ), "%s, %s heights%s, slab %s", name, baked ? "baked" : "map", exact ? ", exact boxes" : compact ? ", compact boxes" : "", bvh.Report().slab );
+	if (compact && !bvh.GPUCompactBoxes()) { failures++, printf( "%s: compact records expected (Report().boxes: %s) FAILED\n", name2, bvh.Report().boxes ); }
 	// as an application builds it: GPUOptions(), plus GPUOptionsNVIDIA() on an NVIDIA device
 	const std::string options = std::string( bvh.GPUOptions() ) + (Kernel::isNVidia ? bvh.GPUOptionsNVIDIA() : "");
 	const cl_program prog = BuildProgram( options );
@@ -336,12 +338,13 @@ static bool SceneBuild( const char* name, const Mesh& m, const float heightScale
 	clReleaseProgram( prog );
 	return baked;
 }
-// the default build; when it baked the heights, again with heights from the map (bakeLimit 0); exact: exactBoxes
+// the default build; when it baked the heights, again with heights from the map (bakeLimit 0); exact: exactBoxes;
+// compact: compactBoxes
 static void Scene( const char* name, const Mesh& m, const float heightScale, const bvhvec3 eyeDir, const bvhvec3 light, const int fixedRay = -1, const uint32_t fixedPrim = 0,
-	const uint32_t items = 1, const bool curved = false, const bool exact = false, const int slab = -1 )
+	const uint32_t items = 1, const bool curved = false, const bool exact = false, const int slab = -1, const bool compact = false )
 {
-	if (SceneBuild( name, m, heightScale, eyeDir, light, fixedRay, fixedPrim, items, curved, -1, exact, slab ))
-		SceneBuild( name, m, heightScale, eyeDir, light, fixedRay, fixedPrim, items, curved, 0, exact, slab );
+	if (SceneBuild( name, m, heightScale, eyeDir, light, fixedRay, fixedPrim, items, curved, -1, exact, slab, compact ))
+		SceneBuild( name, m, heightScale, eyeDir, light, fixedRay, fixedPrim, items, curved, 0, exact, slab, compact );
 }
 // SLAB_AUTO's choice for a mesh: on for a planar base, off for a curved one (don-047)
 static void AutoSlab( const char* name, const Mesh& m, const bool planar )
@@ -473,6 +476,8 @@ int main()
 		Scene( "grid 16x16, 4K map, items of level 2", m, 0.05f, eyeDir, light, 41678, 487, 2 );
 		Scene( "grid 16x16, 4K map", m, 0.05f, eyeDir, light, 41678, 487, 1, false, true );
 		Scene( "grid 16x16, 4K map", m, 0.05f, eyeDir, light, 41678, 487, 1, false, false, (int)BVH_Displaced::SLAB_OFF );
+		Scene( "grid 16x16, 4K map", m, 0.05f, eyeDir, light, 41678, 487, 1, false, false, -1, true ); // ruben-070: compact, the slab on
+		Scene( "grid 16x16, 4K map", m, 0.05f, eyeDir, light, 41678, 487, 1, false, false, (int)BVH_Displaced::SLAB_OFF, true );
 		AutoSlab( "grid 16x16", m, true );
 	}
 	{
@@ -490,6 +495,8 @@ int main()
 		Scene( "sphere, 1K map, curved base", m, 0.05f, bvhvec3( 0.4f, -0.3f, 0.85f ), bvhvec3( 6, -1, 0.5f ), -1, 0, 1, true );
 		Scene( "sphere, 1K map", m, 0.05f, bvhvec3( 0.4f, -0.3f, 0.85f ), bvhvec3( 6, -1, 0.5f ), -1, 0, 1, false, true );
 		Scene( "sphere, 1K map", m, 0.05f, bvhvec3( 0.4f, -0.3f, 0.85f ), bvhvec3( 6, -1, 0.5f ), -1, 0, 1, false, false, (int)BVH_Displaced::SLAB_ON );
+		Scene( "sphere, 1K map", m, 0.05f, bvhvec3( 0.4f, -0.3f, 0.85f ), bvhvec3( 6, -1, 0.5f ), -1, 0, 1, false, false, -1, true ); // ruben-070: compact
+		Scene( "sphere, 1K map", m, 0.05f, bvhvec3( 0.4f, -0.3f, 0.85f ), bvhvec3( 6, -1, 0.5f ), -1, 0, 1, false, false, (int)BVH_Displaced::SLAB_ON, true );
 		AutoSlab( "sphere 24x12", m, false );
 	}
 	{

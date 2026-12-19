@@ -808,6 +808,75 @@ static void TestSlab( const char* name, const Mesh& m, const std::vector<float>&
 	seed = seed0;
 }
 
+// Compact records (displacementSettings.compactBoxes, ruben-070): 16-byte records (32 with the slab) whose child boxes
+// hold the exact boxes; the slope bytes after the records equal the 8-bit records'; the CPU walk's nearest t and
+// occlusion, with and without the shadow ray's origin, as with the 8-bit records; Report(), GPUOptions(), memory;
+// exactBoxes wins; a move.
+static void TestCompact( const char* name, const Mesh& m, const std::vector<float>& map, const uint32_t w, const float scale, const uint32_t level, const bool planar )
+{
+	printf( "compact boxes: %s\n", name );
+	const uint32_t seed0 = seed; // restored at the end: the later cases keep their rays
+	BVH_Displaced b8, cp, ex, cx;
+	Check( !b8.displacementSettings.compactBoxes, "compactBoxes defaults to false" );
+	for (BVH_Displaced* x : { &b8, &cp, &ex, &cx }) x->displacementSettings.level = level, x->displacementSettings.heightScale = scale, x->displacementSettings.bakeLimit = 1e30f;
+	cp.displacementSettings.compactBoxes = true, ex.displacementSettings.exactBoxes = true;
+	cx.displacementSettings.compactBoxes = true, cx.displacementSettings.exactBoxes = true;
+	const uint32_t triCount = (uint32_t)(m.idx.size() / 3);
+	for (BVH_Displaced* x : { &b8, &cp, &ex, &cx }) x->Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), triCount, map.data(), w, w );
+	const uint64_t perFace = cp.GPUBoxesPerFace(), recs = (uint64_t)triCount * perFace;
+	const uint32_t rb = planar ? 32 : 16, U8 = b8.GPUBoxRecordBytes() / 4;
+	Check( !strcmp( cp.Report().boxes, "compact" ) && cp.GPUCompactBoxes() && cp.GPUBoxRecordBytes() == rb && cp.GPUBoxBytes() == rb * recs + (recs + 3) / 4 * 4
+		&& !strcmp( b8.Report().boxes, "8-bit" ) && !b8.GPUCompactBoxes() && !strcmp( ex.Report().boxes, "exact" ) && !strcmp( cx.Report().boxes, "exact" )
+		&& cx.GPUBoxRecordBytes() == 96 && cp.Bytes() == b8.Bytes() - b8.GPUBoxBytes() + cp.GPUBoxBytes() && cp.Report().slabBytes == b8.Report().slabBytes,
+		"compact: record size, GPU bytes, Report().boxes; exactBoxes wins" );
+	const std::string opt = cp.GPUOptions();
+	Check( opt.find( " -DDISP_COMPACT_BOXES" ) != std::string::npos && std::string( b8.GPUOptions() ).find( "COMPACT" ) == std::string::npos
+		&& std::string( cx.GPUOptions() ).find( "COMPACT" ) == std::string::npos && (opt.find( " -DDISP_SLAB" ) != std::string::npos) == planar,
+		"GPUOptions: DISP_COMPACT_BOXES (and DISP_SLAB on a planar base)" );
+	// the boxes hold the exact boxes; the slope bytes are the 8-bit records'
+	bool held = true, slopes = true;
+	const uint8_t* sb = (const uint8_t*)(cp.GetGPUBoxes() + recs * (rb / 4));
+	for (uint32_t f = 0; f < triCount; f++) for (uint32_t l = 0; l < cp.Level(); l++)
+		for (uint32_t a = 0, side = 1u << l; a < side; a++) for (uint32_t b = 0; a + b < side; b++)
+		{
+			float cl[3][4], ch[3][4], el[3][4], eh[3][4];
+			cp.GPUCellBoxes( f, l, a, b, cl, ch ), ex.GPUCellBoxes( f, l, a, b, el, eh );
+			for (uint32_t k = 0; k < 4; k++) if (2 * a + (k >> 1) + 2 * b + (k & 1) < 2 * side)
+				for (uint32_t ax = 0; ax < 3; ax++) held &= cl[ax][k] <= el[ax][k] && ch[ax][k] >= eh[ax][k];
+			const uint64_t g = (uint64_t)f * perFace + BVH_Displaced::Group( l, a, b );
+			slopes &= sb[g] == (b8.GetGPUBoxes()[g * U8 + 3] >> 24);
+		}
+	Check( held, "compact records: every child box holds the exact box" );
+	Check( slopes, "compact records: the slope bytes are the 8-bit records'" );
+	// the CPU walk: the nearest t and occlusion as with the 8-bit records; shadow rays with their origin too
+	uint32_t differ = 0, occDiffer = 0, hits = 0, shadows = 0;
+	bvhvec3 lo( 1e30f ), hi( -1e30f );
+	for (const bvhvec4& p : m.P) lo = tinybvh_min( lo, bvhvec3( p ) ), hi = tinybvh_max( hi, bvhvec3( p ) );
+	const bvhvec3 c = (lo + hi) * 0.5f;
+	const float rad = tinybvh_length( hi - lo ) + 1, off = rad * 1e-5f;
+	const bvhvec3 light = c + bvhvec3( 0.3f, 1, 0.2f ) * rad * 3;
+	for (int i = 0; i < 4000; i++)
+	{
+		const bvhvec3 dir = tinybvh_normalize( bvhvec3( Rand() - 0.5f, Rand() - 0.5f, Rand() - 0.5f ) ), tgt = lo + (hi - lo) * bvhvec3( Rand(), Rand(), Rand() );
+		const Ray r0( c + dir * rad, tinybvh_normalize( tgt - (c + dir * rad) ) );
+		Ray r1 = r0, r2 = r0;
+		b8.Intersect( r1 ), cp.Intersect( r2 );
+		hits += r1.hit.t < BVH_FAR;
+		differ += memcmp( &r1.hit.t, &r2.hit.t, 4 ) != 0;
+		occDiffer += b8.IsOccluded( r0 ) != cp.IsOccluded( r0 );
+		if (r1.hit.t >= BVH_FAR) continue;
+		const bvhvec3 p = r1.O + r1.D * r1.hit.t + b8.GetNormal( r1 ) * off, L2 = light - p;
+		const float dist = tinybvh_length( L2 );
+		const Ray sh( p, L2 * (1 / dist), dist );
+		shadows++, occDiffer += b8.IsOccluded( sh, r1 ) != cp.IsOccluded( sh, r1 ), occDiffer += b8.IsOccluded( sh ) != cp.IsOccluded( sh );
+	}
+	printf( "  %u rays (%u hits, %u shadow rays): nearest t differs %u, occlusion %u\n", 4000u, hits, shadows, differ, occDiffer );
+	Check( (differ == 0 || LooseFloats()) && occDiffer == 0 && hits > 400, "CPU walk with compact records: the same nearest t and occlusion as 8-bit" );
+	BVH_Displaced moved( std::move( cp ) );
+	Check( !strcmp( moved.Report().boxes, "compact" ) && moved.GPUBoxRecordBytes() == rb && std::string( moved.GPUOptions() ) == opt, "compact state after a move" );
+	seed = seed0;
+}
+
 // The GPU items (displacementSettings.gpuItemLevel = k): the face data and the CPU's tree as with k = 0, bit for bit;
 // per face its level-k cells once, each box holding the cell's micro-vertices, each interval its range; the
 // tree over the items as the base tree over faces; options, stack, memory, the clamp to Level() - 1, a move
@@ -1486,6 +1555,10 @@ int main()
 	TestSlab( "grid 2 x 2, 128 x 128 map, level 5", Grid( 2 ), map128, 128, 0.2f, 5, true );
 	TestSlab( "sphere 16 x 8, 64 x 64 map, level 4", Sphere( 16, 8 ), map64, 64, 0.1f, 4, false );
 	TestSlab( "cube with bent normals, 64 x 64 map, level 3", Cube(), map64, 64, 1.5f, 3, false );
+	// compact records (ruben-070): with the slab on the grid, without on the sphere and the folded cube
+	TestCompact( "grid 2 x 2, 128 x 128 map, level 5", Grid( 2 ), map128, 128, 0.2f, 5, true );
+	TestCompact( "sphere 16 x 8, 64 x 64 map, level 5", Sphere( 16, 8 ), map64, 64, 0.1f, 5, false );
+	TestCompact( "cube with bent normals, 64 x 64 map, level 4", Cube(), map64, 64, 1.5f, 4, false );
 	// the GPU items: k = 1 and 2 on the sphere (level 5), k = 1 at level 2 (blocks of one level), k = 3 at level 4
 	TestItems( "sphere 16 x 8, 64 x 64 map, level 5", Sphere( 16, 8 ), map64, 64, 64, 0.1f, 5, 1 );
 	TestItems( "sphere 16 x 8, 64 x 64 map, level 5", Sphere( 16, 8 ), map64, 64, 64, 0.1f, 5, 2 );

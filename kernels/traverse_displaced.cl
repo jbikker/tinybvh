@@ -11,6 +11,8 @@
 // - DISP_CURVED=<offset>u: the curved base's 8 floats per face (GetCurve()) in the map buffer at that offset.
 // - DISP_EXACT_BOXES (displacementSettings.exactBoxes): the cells' child boxes as floats (96 bytes per cell), else 8-bit
 //   (40 bytes per cell, 8-byte aligned).
+// - DISP_COMPACT_BOXES (displacementSettings.compactBoxes, ruben-070): 16-byte records (z as the 8-bit record, x and y from
+//   the cell lattice), the slope bytes in an array after the records.
 // - DISP_NVIDIA (the host appends BVH_Displaced::GPUOptionsNVIDIA() on an NVIDIA device; tinyocl's kernel loader defines
 //   ISNVIDIA, which does the same): one 8-byte stack entry and small unsigned ints to float through PTX prmt (tom-051).
 //   Same hits; on AMD the packed entry is slower (don-042), so other vendors keep the generic code.
@@ -254,8 +256,12 @@ uint disp_qindex( const uint l, const uint a, const uint b ) { const uint m = (u
 #define DISP_CELL_RECORD( f, l, a, b ) ((size_t)(f) * DISP_BOXES_PER_FACE + ((l) ? disp_qindex( (l), (a), (b) ) + 1 : 0))
 // DISP_SLAB (don-047, displacementSettings.slab): 56-byte records with the cell's plane and its children's bands (the
 // face frame's direction lD is kept next to lO and lrD); without it the extra parameters below are empty
-#ifdef DISP_SLAB
+#if defined DISP_SLAB && defined DISP_COMPACT_BOXES
+#define DISP_BOX_U 8 // compact: 16 bytes and the slab's 16
+#elif defined DISP_SLAB
 #define DISP_BOX_U 14
+#endif
+#ifdef DISP_SLAB
 #define DISP_SLAB_PARAMS , const float3 lD, float4* sn, float4* sf
 #define DISP_SLAB_ARGS , lD, &sn, &sf
 #define DISP_LD_PARAM , float3* lD
@@ -263,7 +269,11 @@ uint disp_qindex( const uint l, const uint a, const uint b ) { const uint m = (u
 #define DISP_BOX_SLAB_PARAMS , const float4 sn, const float4 sf
 #define DISP_BOX_SLAB_ARGS , sn, sf
 #else
+#ifdef DISP_COMPACT_BOXES
+#define DISP_BOX_U 4
+#else
 #define DISP_BOX_U 10
+#endif
 #define DISP_SLAB_PARAMS
 #define DISP_SLAB_ARGS
 #define DISP_LD_PARAM
@@ -278,14 +288,45 @@ uint disp_qindex( const uint l, const uint a, const uint b ) { const uint m = (u
 // One fma per plane and no decoded boxes (tom-051, don-042: Sara's one fma per plane). DISP_SLAB: also the children's
 // slab intervals sn, sf along the ray: w = z - b x - c y of the frame ray (lO, lD), a band plane so + q 2^ez (the
 // record's z step) reached at t = q 2^ez / dw + (so - ow) / dw, one fma per plane as the box planes (don-046).
+// DISP_COMPACT_BOXES (the record u: z origin oz with k in its 3 low bits, ez | pad << 8 | dx << 16 | dy << 24, zlo, zhi
+// bytes; s = 2^(L - l - 1) the children's side, c = s 2^(2k - 8)): child (x, y) has the x planes X0 + s x - pad c and
+// X0 + s (x + 1) + pad c, X0 = 2a s + dx c (y the same with b, dy); as values v = x - P and x + 1 + P, P = pad 2^(2k - 8),
+// with A = s lrD and B = (X0 - lO) lrD, so fma( v, A, B ) is the plane's distance (as the 8-bit planes, exact in float);
+// z as the 8-bit record. Returns the record's index: its slope byte is in the array after the records (disp_cell_slope).
+#ifdef DISP_COMPACT_BOXES
+#define DISP_SLOPE_U ((size_t)DISP_FACES * DISP_BOXES_PER_FACE * DISP_BOX_U) // the slope bytes, after the records
+uint disp_cell_slope( const DispMesh* m, const uint rec ) { return ((const global uchar*)(m->boxes + DISP_SLOPE_U))[rec]; }
+#endif
 uint disp_cell_planes( const DispMesh* m, const uint f, const uint l, const uint a, const uint b, const float3 lO, const float3 lrD,
-	float4* bx, float3* A, float3* B DISP_SLAB_PARAMS ) // returns the cell's slope byte (255: none)
+	float4* bx, float3* A, float3* B DISP_SLAB_PARAMS ) // returns the cell's slope byte (255: none); compact: the record's index
 {
 #ifdef DISP_EXACT_BOXES
 	const global float4* p = (const global float4*)m->boxes + DISP_CELL_RECORD( f, l, a, b ) * 6;
 	bx[0] = p[0], bx[1] = p[1], bx[2] = p[2], bx[3] = p[3], bx[4] = p[4], bx[5] = p[5];
 	*A = lrD, *B = -lO * lrD;
 	return 255u;
+#elif defined DISP_COMPACT_BOXES
+	const uint rec = (uint)DISP_CELL_RECORD( f, l, a, b );
+	const global uint* pw = m->boxes + (size_t)rec * DISP_BOX_U;
+	const uint4 u = *(const global uint4*)pw; // one 16-byte load
+	const uint k = u.x & 7u, e = u.y;
+	const float s = as_float( (uint)(127 + DISP_TREE_L - 1 - l) << 23 ), c = as_float( (119u + 2 * k) << 23 ); // 2^(2k - 8)
+	const float P = DISP_U2F( (e >> 8) & 255u ) * c, sc = s * c;
+	const float X0 = fma( (float)(as_int( e << 8 ) >> 24), sc, s * DISP_U2F( 2 * a ) ), Y0 = fma( (float)(as_int( e ) >> 24), sc, s * DISP_U2F( 2 * b ) );
+	bx[0] = (float4)( 0, 0, 1, 1 ) - P, bx[1] = (float4)( 1, 1, 2, 2 ) + P, bx[2] = (float4)( 0, 1, 0, 1 ) - P, bx[3] = (float4)( 1, 2, 1, 2 ) + P;
+	bx[4] = DISP_B2F( u.z ), bx[5] = DISP_B2F( u.w );
+	const float ez = as_float( (e & 255u) << 23 );
+	*A = (float3)( s * lrD.x, s * lrD.y, ez * lrD.z );
+	*B = ((float3)( X0, Y0, as_float( u.x & ~7u ) ) - lO) * lrD;
+#ifdef DISP_SLAB
+	const uint4 w4 = *(const global uint4*)(pw + 4); // the slab words: so, b | c (half floats), the band bytes
+	const float so = as_float( w4.x ), sb = vload_half( 0, (const global half*)(pw + 5) ), sc2 = vload_half( 1, (const global half*)(pw + 5) );
+	const float ow = fma( -sc2, lO.y, fma( -sb, lO.x, lO.z ) ), dw = fma( -sc2, lD.y, fma( -sb, lD.x, lD.z ) );
+	const float rw = disp_rcp( dw ), aw = ez * rw, bw = (so - ow) * rw; // the record's z step
+	const float4 w0 = fma( DISP_B2F( w4.z ), (float4)( aw ), (float4)( bw ) ), w1 = fma( DISP_B2F( w4.w ), (float4)( aw ), (float4)( bw ) );
+	*sn = fmin( w0, w1 ), *sf = fmax( w0, w1 );
+#endif
+	return rec;
 #else
 	const global uint2* p = (const global uint2*)(m->boxes + DISP_CELL_RECORD( f, l, a, b ) * DISP_BOX_U); // five 8-byte loads (merged)
 	const uint2 p0 = p[0], p1 = p[1], p2 = p[2], p3 = p[3], v = p[4];
@@ -311,13 +352,20 @@ uint disp_cell_planes( const DispMesh* m, const uint f, const uint l, const uint
 // gets no valid child; with oT = 0 the test folds away.
 #define DISP_FACE_CELL( hi_, lo_, b_, r0, r1, r2, r3, valid, A_, B_ ) { \
 	const uint code_ = DISP_HEAP( lo_ ), l_ = disp_cell_level( code_ ), mk_ = ((uint)1 << l_) - 1, ca_ = (code_ >> l_) & mk_, cb_ = code_ & mk_; \
-	const uint slope_ = disp_cell_planes( m, hi_, l_, ca_, cb_, lO, lrD, b_, &A_, &B_ DISP_SLAB_ARGS ); \
+	const uint cs_ = disp_cell_planes( m, hi_, l_, ca_, cb_, lO, lrD, b_, &A_, &B_ DISP_SLAB_ARGS ); /* the slope byte; compact: the record's index */ \
 	const uint l1_ = l_ + 1, kind1_ = l1_ == DISP_TREE_L ? DISP_K_MICRO : DISP_K_NODE; \
 	const uint c00_ = ((uint)1 << (2 * l1_)) | ((2 * ca_) << l1_) | (2 * cb_); \
 	r0 = DISP_REF( kind1_, hi_, c00_ ), r1 = DISP_REF( kind1_, hi_, c00_ + 1 ); \
 	r2 = DISP_REF( kind1_, hi_, c00_ + ((uint)1 << l1_) ), r3 = DISP_REF( kind1_, hi_, c00_ + ((uint)1 << l1_) + 1 ); \
 	valid = (int4)( -1, -1, -1, ca_ + cb_ == mk_ ? 0 : -1 ); \
-	if (slope_ < oT && (hi_) == oF && (oI >> (DISP_TREE_L - l_)) == ca_ && (oJ >> (DISP_TREE_L - l_)) == cb_) valid = (int4)( 0 ); }
+	DISP_ORIGIN_CELL( hi_, l_, ca_, cb_, cs_, valid ) }
+#ifdef DISP_COMPACT_BOXES // cs_ is the record's index: its slope byte is read on the origin's chain only
+#define DISP_ORIGIN_CELL( hi_, l_, ca_, cb_, rec_, valid ) \
+	if (oT && (hi_) == oF && (oI >> (DISP_TREE_L - l_)) == ca_ && (oJ >> (DISP_TREE_L - l_)) == cb_ && disp_cell_slope( m, rec_ ) < oT) valid = (int4)( 0 );
+#else
+#define DISP_ORIGIN_CELL( hi_, l_, ca_, cb_, slope_, valid ) \
+	if (slope_ < oT && (hi_) == oF && (oI >> (DISP_TREE_L - l_)) == ca_ && (oJ >> (DISP_TREE_L - l_)) == cb_) valid = (int4)( 0 );
+#endif
 
 // ---- traversal ---------------------------------------------------------------------------------------------------------
 // A box's entry distance if the ray enters it before tmax, else DISP_BIG
