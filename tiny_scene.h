@@ -1786,8 +1786,6 @@ void Mesh::BuildMaterialList()
 //  +-----------------------------------------------------------------------------+
 void CreateOpacityMicroMap( Mesh* mesh, const int N, const int first, const int last )
 {
-	const float fN = (float)N;
-	const float rN = 1.0f / fN;
 	const int dwordsPerTri = (N * N + 31) >> 5;
 	for (int i = first; i < last; i++)
 	{
@@ -1802,28 +1800,8 @@ void CreateOpacityMicroMap( Mesh* mesh, const int N, const int first, const int 
 			if (!tex->idata) tex = 0; // can't use hdr textures for now.
 		}
 		if (!tex) { memset( map, 255, dwordsPerTri * 4 ); continue; }
-		memset( map, 0, dwordsPerTri * 4 );
-		const float u0 = tri.u0, u1 = tri.u1, u2 = tri.u2, w = (float)tex->width;
-		const float v0 = tri.v0, v1 = tri.v1, v2 = tri.v2, h = (float)tex->height;
-		const int iw = tex->width, ih = tex->height;
-		for (int y = 0; y < N * 4; y++)
-		{
-			float v = ((float)y + 0.5f) * 0.25f * rN, u = 0.125f / fN;
-			for (int x = 0; x < N * 4; x++, u += 0.25f / fN)
-			{
-				if (u + v >= 1) break;
-				// formula from the paper: Sub-triangle opacity masks for faster ray
-				// tracing of transparent objects, Gruen et al., 2020
-				const int row = int( (u + v) * fN ), diag = int( (1 - u) * fN );
-				const int idx = (row * row) + int( v * fN ) + (diag - (N - 1 - row));
-				const float tu = u * u1 + v * u2 + (1 - u - v) * u0;
-				const float tv = u * v1 + v * v2 + (1 - u - v) * v0;
-				const int iu = ts_min( iw - 1, (int)((tu - floorf( tu )) * w) );
-				const int iv = ts_min( ih - 1, (int)((tv - floorf( tv )) * h) );
-				const uint32_t pixel = ((uint32_t*)tex->idata)[iu + iv * iw];
-				if ((pixel >> 24) > 2) map[idx >> 5] |= 1 << (idx & 31);
-			}
-		}
+		const tinybvh::bvhvec2 uv[3] = { tinybvh::bvhvec2( tri.u0, tri.v0 ), tinybvh::bvhvec2( tri.u1, tri.v1 ), tinybvh::bvhvec2( tri.u2, tri.v2 ) };
+		tinybvh::BuildOpacityMicroMaps( map, (uint32_t)N, uv, 1, (const uint8_t*)tex->idata + 3, (uint32_t)tex->width, (uint32_t)tex->height, 3, 4 ); // alpha > 2
 	}
 }
 void Mesh::CreateOpacityMicroMaps( const int N /* defaults to 32, for 32 * 32 = 1024bits = 32 uints per tri */ )
