@@ -858,9 +858,14 @@ static void TestOrigin( const char* name, const Mesh& m, const std::vector<float
 	for (const bvhvec4& p : m.P) lo = tinybvh_min( lo, bvhvec3( p ) ), hi = tinybvh_max( hi, bvhvec3( p ) );
 	const bvhvec3 c = (lo + hi) * 0.5f;
 	const float rad = tinybvh_length( hi - lo ), off = rad * 1e-5f;
-	uint32_t shadows = 0, occluded = 0, differ = 0, differPrimary = 0, skips = 0;
+	uint32_t shadows = 0, occluded = 0, differ = 0, differPrimary = 0, skips = 0, own = 0, ownFree = 0;
 	std::vector<Ray> sr, pr; // shadow rays and their primary rays, for IsOccludedBatch; a missed primary ray: plain walk
 	std::vector<bool> plain;
+	// reflection rays from the same hits (Intersect( ray, primaryRay )); rr: as traced, rh: plain Intersect's hits
+	uint32_t reflections = 0, reflHits = 0, reflDiffer = 0, reflSkips = 0;
+	uint64_t visitsPlain = 0, visitsOrigin = 0;
+	std::vector<Ray> rr, rp, rh;
+	auto sameHit = []( const Ray& a, const Ray& b ) { return a.hit.t == b.hit.t && a.hit.u == b.hit.u && a.hit.v == b.hit.v && a.hit.prim == b.hit.prim; };
 	for (int e = 0; e < 4; e++)
 	{
 		const bvhvec3 eye = c + tinybvh_normalize( bvhvec3( Rand() - 0.5f, 0.6f + Rand(), Rand() - 0.5f ) ) * rad * 1.5f;
@@ -870,7 +875,13 @@ static void TestOrigin( const char* name, const Mesh& m, const std::vector<float
 			const bvhvec3 target = lo + (hi - lo) * bvhvec3( Rand(), Rand(), Rand() );
 			Ray r( eye, tinybvh_normalize( target - eye ) );
 			d.Intersect( r );
-			if (r.hit.t >= 1e30f) { sr.push_back( Ray( eye, r.D ) ), pr.push_back( r ), plain.push_back( d.IsOccluded( sr.back() ) ); continue; }
+			if (r.hit.t >= 1e30f)
+			{
+				sr.push_back( Ray( eye, r.D ) ), pr.push_back( r ), plain.push_back( d.IsOccluded( sr.back() ) );
+				Ray q( eye, r.D );
+				rr.push_back( q ), rp.push_back( r ), d.Intersect( q ), rh.push_back( q );
+				continue;
+			}
 			const bvhvec3 p = r.O + r.D * r.hit.t + d.GetNormal( r ) * off, L2 = light - p;
 			const float dist = tinybvh_length( L2 );
 			const Ray s( p, L2 * (1 / dist), dist );
@@ -878,7 +889,14 @@ static void TestOrigin( const char* name, const Mesh& m, const std::vector<float
 			sr.push_back( s ), pr.push_back( r ), plain.push_back( o0 );
 			uint32_t org[2];
 			d.ShadowOrigin( s, r.hit.prim, d.HitMicro( r ), org );
-			shadows++, occluded += o0, differ += o0 != o1, differPrimary += o0 != o2, skips += (org[1] >> 24) > 0;
+			shadows++, occluded += o0, differ += o0 != o1, differPrimary += o0 != o2, skips += org[1] != ~0u && (org[1] >> 24) > 0;
+			own += org[1] == ~0u, ownFree += org[1] == ~0u && !o0; // don-049: the ray hits its origin micro-triangle
+			const bvhvec3 N = d.GetNormal( r ), R = r.D - N * (2 * tinybvh_dot( r.D, N ));
+			Ray q0( p, R ), q1( p, R );
+			visitsPlain += d.Intersect( q0 ), visitsOrigin += d.Intersect( q1, r );
+			d.ShadowOrigin( q1, r.hit.prim, d.HitMicro( r ), org );
+			rr.push_back( Ray( p, R ) ), rp.push_back( r ), rh.push_back( q0 );
+			reflections++, reflHits += q0.hit.t < 1e30f, reflDiffer += !sameHit( q0, q1 ), reflSkips += org[1] != ~0u && (org[1] >> 24) > 0;
 		}
 	}
 	bool* batch = new bool[sr.size()];
@@ -886,11 +904,20 @@ static void TestOrigin( const char* name, const Mesh& m, const std::vector<float
 	uint32_t differBatch = 0;
 	for (size_t i = 0; i < sr.size(); i++) differBatch += batch[i] != plain[i];
 	delete[] batch;
-	printf( "  %u shadow rays, %u occluded, %u with a threshold above 0; with origin: %u differ; with the primary ray: %u differ,"
-		" batch (%zu, missed primaries included): %u differ\n", shadows, occluded, skips, differ, differPrimary, sr.size(), differBatch );
+	printf( "  %u shadow rays, %u occluded, %u with a threshold above 0, %u hit their origin micro-triangle; with origin: %u differ;"
+		" with the primary ray: %u differ, batch (%zu, missed primaries included): %u differ\n", shadows, occluded, skips, own, differ, differPrimary,
+		sr.size(), differBatch );
 	Check( differ == 0 && shadows > 1000, "IsOccluded with origin agrees with IsOccluded" );
+	Check( own > 0 && ownFree == 0, "shadow rays into their origin micro-triangle: some, all occluded" );
 	Check( differPrimary == 0 && differBatch == 0 && sr.size() >= shadows, "IsOccluded( shadowRay, primaryRay ) and its batch agree with IsOccluded" );
 	Check( exact ? skips == 0 : true, "exact boxes: threshold 0 (no slope bytes)" );
+	std::vector<Ray> rb = rr;
+	d.IntersectBatch( rb.data(), rp.data(), (uint32_t)rb.size() );
+	uint32_t reflBatch = 0;
+	for (size_t i = 0; i < rb.size(); i++) reflBatch += !sameHit( rb[i], rh[i] );
+	printf( "  %u reflection rays, %u hit, %u with a threshold above 0, nodes %llu plain, %llu with origin; with the primary ray: %u differ,"
+		" batch (%zu): %u differ\n", reflections, reflHits, reflSkips, (unsigned long long)visitsPlain, (unsigned long long)visitsOrigin, reflDiffer, rb.size(), reflBatch );
+	Check( reflDiffer == 0 && reflBatch == 0 && reflections > 1000 && reflHits > 0, "Intersect( ray, primaryRay ) and its batch: the same hits as Intersect" );
 }
 
 static void TestItems( const char* name, const Mesh& m, const std::vector<float>& map, const uint32_t w, const uint32_t h, const float scale, const uint32_t level, const uint32_t k )
@@ -1337,7 +1364,10 @@ static void TestSubdivV1( const char* name, const Cage& c, const SubdivMesh::Sch
 // points. The origin is on the side every micro-triangle of the face around the point faces (cos > 0.1), and a ray
 // counts only when the reference BVH hits within 1e-4 of the point. Intersect must not go past it (by 1e-3 relative):
 // with lisa-039's Moeller-Trumbore test in the face frame, 15-30% of the rays aimed at edges and vertices went through.
-// (Seam vertices are left out: there the next face may turn away, a silhouette within tolerance.)
+// ruben-069: seam vertices too (they were left out as silhouettes; the leaks dispgpu --sweep found there were rays
+// that a micro-triangle at the vertex faced away from, which its facing check missed).
+// ruben-068: also points next to a border edge, a few float steps of their coordinates to either side within the
+// surface: there one face's triangle misses on its border edge alone, and only the seam slack test decides.
 static void TestWatertight( const char* name, const BVH_Displaced& d )
 {
 	const Reference ref( d );
@@ -1350,8 +1380,8 @@ static void TestWatertight( const char* name, const BVH_Displaced& d )
 		if (i > 0) { d.MicroTriangle( f, 2 * ((i - 1) * n + j), a, b, e ); return tinybvh_xyz( b ); }
 		d.MicroTriangle( f, 2 * (i * n + j - 1), a, b, e ); return tinybvh_xyz( e );
 	};
-	uint32_t tested[4] = {}, leaks[4] = {};
-	for (uint32_t kind = 0; kind < 4; kind++) for (int s = 0; s < 2500; s++)
+	uint32_t tested[6] = {}, leaks[6] = {};
+	for (uint32_t kind = 0; kind < 6; kind++) for (int s = 0; s < 2500; s++)
 	{
 		const uint32_t f = (uint32_t)(Rand() * d.triCount) % d.triCount;
 		uint32_t i, j;
@@ -1375,13 +1405,23 @@ static void TestWatertight( const char* name, const BVH_Displaced& d )
 			X = P( f, i, j );
 			if (kind == 1) X = X * (1 - w) + P( f, (uint32_t)((int)i + di[e]), (uint32_t)((int)j + dj[e]) ) * w;
 		}
-		else // a point on a border edge: between points k and k + 1 of one side
+		else // a point on a border edge: between points k and k + 1 of one side (kind 4: moved off it a little; kind 5: point k)
 		{
 			const uint32_t side = (uint32_t)(Rand() * 3) % 3, k = (uint32_t)(Rand() * n) % n;
 			auto bi = [&]( uint32_t q ) { return side == 0 ? q : (side == 1 ? n - q : 0); };
 			auto bj = [&]( uint32_t q ) { return side == 0 ? 0 : (side == 1 ? q : n - q); };
 			const float w = 0.05f + 0.9f * Rand();
-			X = P( f, bi( k ), bj( k ) ) * (1 - w) + P( f, bi( k + 1 ), bj( k + 1 ) ) * w, i = bi( k ), j = bj( k );
+			const bvhvec3 A = P( f, bi( k ), bj( k ) ), B = P( f, bi( k + 1 ), bj( k + 1 ) );
+			X = kind == 5 ? A : A * (1 - w) + B * w, i = bi( k ), j = bj( k );
+			if (kind == 4) // across the edge within the surface, by -8 .. 8 float steps of the point's largest coordinate
+			{
+				const bvhvec3 C = P( f, side == 1 ? n - k - 1 : (side == 0 ? k : 1), side == 1 ? k : (side == 0 ? 1 : n - k - 1) ); // a point inside
+				const bvhvec3 e = B - A, nn = tinybvh_cross( e, C - A );
+				bvhvec3 out = tinybvh_cross( e, nn );
+				if (tinybvh_dot( out, C - A ) > 0) out = out * -1.0f;
+				const float big = tinybvh_max( fabsf( X.x ), tinybvh_max( fabsf( X.y ), fabsf( X.z ) ) );
+				if (tinybvh_dot( out, out ) > 0) X += tinybvh_normalize( out ) * ((Rand() * 16 - 8) * 1.1920929e-7f * big);
+			}
 		}
 		// the normals of the face's micro-triangles near (i, j), and a direction that faces them all
 		std::vector<bvhvec3> nrm;
@@ -1410,11 +1450,11 @@ static void TestWatertight( const char* name, const BVH_Displaced& d )
 		if (fabsf( b.hit.t - 1 ) > 1e-4f) continue;
 		tested[kind]++, leaks[kind] += a.hit.t > 1.001f;
 	}
-	printf( "  %s, level %u: leaks %u of %u at interior vertices, %u of %u at interior edges, %u of %u at seams, %u of %u at random points\n",
-		name, d.Level(), leaks[0], tested[0], leaks[1], tested[1], leaks[2], tested[2], leaks[3], tested[3] );
+	printf( "  %s, level %u: leaks %u of %u at interior vertices, %u of %u at interior edges, %u of %u at seams, %u of %u at seam vertices, %u of %u next to seams, %u of %u at random points\n",
+		name, d.Level(), leaks[0], tested[0], leaks[1], tested[1], leaks[2], tested[2], leaks[5], tested[5], leaks[4], tested[4], leaks[3], tested[3] );
 	char what[160];
 	snprintf( what, sizeof( what ), "watertight: %s", name );
-	Check( leaks[0] + leaks[1] + leaks[2] + leaks[3] == 0 && tested[0] > 1000 && tested[1] > 1000 && tested[2] > 1000, what );
+	Check( leaks[0] + leaks[1] + leaks[2] + leaks[3] + leaks[4] + leaks[5] == 0 && tested[0] > 1000 && tested[1] > 1000 && tested[2] > 1000 && tested[4] > 1000 && tested[5] > 1000, what );
 }
 
 int main()

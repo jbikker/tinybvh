@@ -152,6 +152,21 @@ static Rays Shadow( const Mesh& m, const BVH_Displaced& bvh, const Rays& from, c
 	return rs;
 }
 
+// reflection rays from the hits of 'from' (mirror about GetNormal), with their primary hits as batch_displaced writes them
+static Rays Reflect( const BVH_Displaced& bvh, const Rays& from )
+{
+	const float off = tinybvh_length( bvh.aabbMax - bvh.aabbMin ) * 1e-5f;
+	Rays rs;
+	for (const Ray& r : from.r) if (r.hit.t < BVH_FAR)
+	{
+		const bvhvec3 N = bvh.GetNormal( r ), p = r.O + r.D * r.hit.t + N * off;
+		rs.r.push_back( Ray( p, r.D - N * (2 * tinybvh_dot( r.D, N )) ) );
+		float w;
+		memcpy( &w, &r.hit.prim, 4 ), rs.hit.push_back( bvhvec4( r.hit.t, r.hit.u, r.hit.v, w ) );
+	}
+	return rs;
+}
+
 // ---- the GPU side: the class's GPU data as kernels/traverse_displaced.cl reads it -------------------------------------
 static std::string kernelSource;
 // options: BVH_Displaced::GPUOptions() (or a variant of it)
@@ -228,6 +243,18 @@ struct GpuDisplaced
 		delete rays, delete org, delete occ;
 		return out;
 	}
+	std::vector<bvhvec4> IntersectFrom( const Rays& rs, const std::vector<bvhvec4>& primary ) // batch_displaced_from
+	{
+		const uint32_t n = (uint32_t)rs.r.size();
+		Buffer* rays = Upload( rs.packed.data(), rs.packed.size() * 16 ), * ph = Upload( primary.data(), std::max( n, 1u ) * 16 ), * hits = new Buffer( std::max( n, 1u ) * 16 );
+		Kernel k( prog, (char*)"batch_displaced_from" );
+		k.SetArguments( buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], rays, ph, hits, n );
+		k.Run( (size_t)((n + 63) / 64 * 64), 64 );
+		hits->CopyFromDevice();
+		std::vector<bvhvec4> out( (bvhvec4*)hits->GetHostPtr(), (bvhvec4*)hits->GetHostPtr() + n );
+		delete rays, delete ph, delete hits;
+		return out;
+	}
 	std::vector<uint32_t> OccludedHit( const Rays& rs, const std::vector<bvhvec4>& hits ) // batch_displaced_any_hit
 	{
 		const uint32_t n = (uint32_t)rs.r.size();
@@ -265,7 +292,7 @@ void kernel test_shadow_origin( global const float4* nodes, global const uint* f
 	if (i >= count) return;
 	const DispMesh m = disp_mesh( nodes, faceList, corners, faces, boxes, map, meta );
 	const float4 O4 = rays[2 * i], D4 = rays[2 * i + 1];
-	const uint2 o = disp_shadow_origin( &m, fm[i].x, fm[i].y, O4.xyz, D4.xyz );
+	const uint2 o = disp_shadow_origin( &m, fm[i].x, fm[i].y, O4.xyz, D4.xyz, O4.w );
 	origins[i] = o;
 	occluded[i] = as_uint( disp_trace_origin( &m, O4.xyz, D4.xyz, O4.w, o ).w ) != ~0u ? 1 : 0;
 }
@@ -371,22 +398,30 @@ static void ScenePass( const char* name, const BVH_Displaced& bvh, GpuDisplaced&
 	// with origins (batch_displaced_any_origin): the same answers as batch_displaced_any, ray for ray
 	const std::vector<uint32_t> oo = gpu.OccludedOrigin( shadow );
 	uint32_t odiff = 0;
-	uint32_t skips = 0;
-	for (size_t i = 0; i < shadow.r.size(); i++) odiff += (oo[i] != 0) != (o[i] != 0), skips += (shadow.origin[2 * i + 1] >> 24) > 0;
-	printf( "%s: with origins (threshold above 0 on %u rays): %u differ\n", name, skips, odiff );
+	uint32_t skips = 0, own = 0; // own: the ray hits its origin micro-triangle (don-049: ~0u, no walk)
+	for (size_t i = 0; i < shadow.r.size(); i++)
+	{
+		const uint32_t y = shadow.origin[2 * i + 1];
+		odiff += (oo[i] != 0) != (o[i] != 0), own += y == ~0u, skips += y != ~0u && (y >> 24) > 0;
+	}
+	printf( "%s: with origins (threshold above 0 on %u rays, origin hit on %u): %u differ\n", name, skips, own, odiff );
 	snprintf( what, sizeof( what ), "%s: occlusion with origins as without", name );
 	Check( odiff == 0, what );
 	// with origins computed on the GPU (disp_shadow_origin): the same answers; its thresholds against the host's
 	std::vector<uint32_t> dorg;
 	const std::vector<uint32_t> od = gpu.OccludedDeviceOrigin( shadow, dorg );
-	uint32_t ddiff = 0, dskips = 0, higher = 0, lower = 0, bad = 0;
+	uint32_t ddiff = 0, dskips = 0, higher = 0, lower = 0, bad = 0, down = 0, ownDiff = 0;
 	for (size_t i = 0; i < shadow.r.size(); i++)
 	{
-		const uint32_t th = shadow.origin[2 * i + 1] >> 24, td = dorg[2 * i + 1] >> 24;
-		ddiff += (od[i] != 0) != (o[i] != 0), dskips += td > 0, higher += td > th, lower += td < th;
-		bad += dorg[2 * i] != shadow.origin[2 * i] || (dorg[2 * i + 1] & 0xffffff) != (shadow.origin[2 * i + 1] & 0xffffff);
+		const uint32_t yh = shadow.origin[2 * i + 1], yd = dorg[2 * i + 1];
+		ddiff += (od[i] != 0) != (o[i] != 0), bad += dorg[2 * i] != shadow.origin[2 * i];
+		down += yd == ~0u, ownDiff += (yd == ~0u) != (yh == ~0u); // origin hits (the margins are the same, floats against doubles)
+		if (yd == ~0u || yh == ~0u) continue;
+		const uint32_t th = yh >> 24, td = yd >> 24;
+		dskips += td > 0, higher += td > th, lower += td < th, bad += (yd & 0xffffff) != (yh & 0xffffff);
 	}
-	printf( "%s: with GPU origins (threshold above 0 on %u rays; above the host's on %u, below on %u): %u differ\n", name, dskips, higher, lower, ddiff );
+	printf( "%s: with GPU origins (threshold above 0 on %u rays; above the host's on %u, below on %u; origin hit on %u, %u not as the host): %u differ\n",
+		name, dskips, higher, lower, down, ownDiff, ddiff );
 	snprintf( what, sizeof( what ), "%s: occlusion with GPU origins as without", name );
 	Check( ddiff == 0 && bad == 0, what );
 	// with the primary hits (batch_displaced_any_hit, disp_trace_shadow); and with every hit a miss: no origin
@@ -399,6 +434,18 @@ static void ScenePass( const char* name, const BVH_Displaced& bvh, GpuDisplaced&
 	printf( "%s: with the primary hits: %u differ; with missed primary hits: %u differ\n", name, hdiff, mdiff );
 	snprintf( what, sizeof( what ), "%s: occlusion with the primary hits as without", name );
 	Check( hdiff == 0 && mdiff == 0, what );
+	// reflection rays (batch_displaced_from, disp_trace_from): the same hits as batch_displaced, bit for bit
+	Rays refl = Reflect( bvh, prim );
+	Pack( refl );
+	std::vector<bvhvec4> rmiss( refl.hit );
+	for (bvhvec4& h : rmiss) memcpy( &h.w, &noFace, 4 );
+	const std::vector<bvhvec4> rg = gpu.Intersect( refl ), rf = gpu.IntersectFrom( refl, refl.hit ), rm = gpu.IntersectFrom( refl, rmiss );
+	uint32_t rhits = 0, fdiff = 0, fmdiff = 0;
+	for (size_t i = 0; i < refl.r.size(); i++)
+		rhits += rg[i].x < 1e30f, fdiff += memcmp( &rg[i], &rf[i], 16 ) != 0, fmdiff += memcmp( &rg[i], &rm[i], 16 ) != 0;
+	printf( "%s: %u of %zu reflection rays hit; from the primary hits: %u differ; with missed primary hits: %u differ\n", name, rhits, refl.r.size(), fdiff, fmdiff );
+	snprintf( what, sizeof( what ), "%s: reflection hits from the primary hits as without", name );
+	Check( fdiff == 0 && fmdiff == 0, what );
 }
 
 
