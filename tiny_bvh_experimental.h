@@ -559,9 +559,10 @@ public:
 	// along the limit normal the surface error (Report()).
 	// Heights are always baked (bakeLimit is ignored). An optional height map (with the mesh's uvs) adds displacement on
 	// top: heightOffset + heightScale x map, as with the triangle Build. curvedBase must be off. Crack-free: neighbouring
-	// faces get the same S, P and D on a shared edge. Memory: Build refines the whole cage to level k + r once, in
-	// std::vector scratch on the C++ heap, not through BVHContext::malloc (that throws std::bad_alloc when memory runs
-	// out; other errors are BVH_FATAL_ERROR); the class's own data goes through the context as usual.
+	// faces get the same S, P and D on a shared edge. Memory: Build refines the cage to level k, then blocks of base
+	// faces with their neighbours to level k + r, one block per thread (albert-060), in std::vector scratch on the C++
+	// heap, not through BVHContext::malloc (that throws std::bad_alloc when memory runs out; other errors are
+	// BVH_FATAL_ERROR); the class's own data goes through the context as usual.
 	void Build( const SubdivMesh& mesh, const float* heights = 0, const uint32_t width = 0, const uint32_t height = 0 );
 	// Traversal. A hit sets hit.t, hit.u and hit.v (barycentric coordinates b1, b2 of the hit on the base triangle,
 	// at its place in the micro-triangle) and hit.prim = the base triangle, through Ray::SetHitPrim, so a TLAS adds
@@ -572,11 +573,13 @@ public:
 	// IsOccluded for a shadow ray that starts on this surface: originFace and originMicro are its primary hit's face
 	// (hit.prim) and micro-triangle (HitMicro). Same result; faster where the ray climbs more steeply than the surface
 	// around its origin, which then skips its origin's cells (the records' slope bytes, GetGPUBoxes; exactBoxes: no
-	// slope bytes, as IsOccluded). On the GPU: batch_displaced_any_origin with ShadowOrigin's values, computed for the
-	// rays as uploaded.
+	// slope bytes), and where it goes into its origin micro-triangle (the light behind it, don-049): occluded without a
+	// walk, on any mesh, open or closed. On the GPU: batch_displaced_any_origin with ShadowOrigin's values, computed for
+	// the rays as uploaded.
 	bool IsOccluded( const Ray& ray, const uint32_t originFace, const uint32_t originMicro ) const;
 	// A shadow ray's origin for batch_displaced_any_origin (kernels/traverse_displaced.cl): origin[0] = originFace,
-	// origin[1] = the origin's leaf square (originMicro >> 1) | the ray's slope threshold << 24 (0: no skip).
+	// origin[1] = the origin's leaf square (originMicro >> 1) | the ray's slope threshold << 24 (0: no skip), or ~0u when
+	// the ray hits its origin micro-triangle before tmax (inside it by a margin): occluded, the kernel does not walk.
 	// shadowRay must be the ray exactly as traced: its O after any offset from the hit point (P + eps N) and its D. The
 	// threshold holds only for that ray; for another one the skip is no longer conservative. For shadow rays made on the
 	// GPU, the kernel's disp_shadow_origin computes the same two uints.
@@ -584,10 +587,13 @@ public:
 	uint32_t HitMicro( const Ray& ray ) const; // the micro-triangle (local id) of a hit, as GetNormal takes it
 	// IsOccluded with origin, taken from primaryRay's hit on this BVH (Intersect); a miss (hit.t == BVH_FAR): plain IsOccluded.
 	bool IsOccluded( const Ray& shadowRay, const Ray& primaryRay ) const;
+	// Intersect for a ray leaving primaryRay's hit (reflection etc.), skipping the origin cells it climbs out of; same hit.
+	int32_t Intersect( Ray& ray, const Ray& primaryRay ) const;
 	// Intersect / IsOccluded for every ray of an array, over the BVHContext's parallel_for; maxThreads 0: all threads.
 	void IntersectBatch( Ray* rays, const uint32_t count, const uint32_t maxThreads = 0 ) const;
 	void IsOccludedBatch( const Ray* rays, const uint32_t count, bool* occluded, const uint32_t maxThreads = 0 ) const;
 	void IsOccludedBatch( const Ray* shadowRays, const Ray* primaryRays, const uint32_t count, bool* occluded, const uint32_t maxThreads = 0 ) const;
+	void IntersectBatch( Ray* rays, const Ray* primaryRays, const uint32_t count, const uint32_t maxThreads = 0 ) const;
 	TEMPLATED int32_t Intersect( impl::Ray<Float, Index>& ) const; // TLAS dispatch: single precision rays only
 	TEMPLATED bool IsOccluded( const impl::Ray<Float, Index>& ) const;
 	// The surface as traversal sees it, for a tessellated reference or for export. With n = 2^r, micro-triangle
@@ -778,6 +784,7 @@ private:
 	void CellBoxes( const uint32_t f, const uint32_t l, const uint32_t a, const uint32_t b, const uint16_t* qa );
 	void BakeSlopes(); // the 8-bit records' slope bytes
 	uint32_t SlopeThreshold( const uint32_t face, const uint32_t micro, const Ray& ray ) const; // codes below it: cleared
+	static constexpr uint32_t ORIGIN_HIT = 256; // SlopeThreshold: the ray hits its origin micro-triangle (occluded)
 	void BuildFrame( const uint32_t f, const float eps );
 	bool PlanarBase() const; // SLAB_AUTO: every base face normal within SLAB_AUTO_COS of their area-weighted mean
 	void BuildSlabFace( const uint32_t f, float* hv, float* nrm ); // the slab words of face f's records
@@ -3210,6 +3217,62 @@ inline void FromMesh( const SubdivMesh& m, Level& L )
 
 inline bool AllQuads( const Level& L ) { for (uint32_t f = 0; f < L.F(); f++) if (L.Size( f ) != 4) return false; return true; }
 
+inline void SortUnique( std::vector<uint32_t>& a ) { std::sort( a.begin(), a.end() ), a.erase( std::unique( a.begin(), a.end() ), a.end() ); }
+
+// The faces within two rings of the faces in 'faces' (those that share a vertex with a face that shares a vertex with
+// one of them), sorted; verts is scratch.
+inline void TwoRing( const Level& L, std::vector<uint32_t>& faces, std::vector<uint32_t>& verts )
+{
+	for (uint32_t ring = 0; ring < 2; ring++)
+	{
+		verts.clear();
+		for (size_t i = 0; i < faces.size(); i++) for (uint32_t k = L.fStart[faces[i]]; k < L.fStart[faces[i] + 1]; k++) verts.push_back( L.fv[k] );
+		SortUnique( verts ), faces.clear();
+		for (size_t i = 0; i < verts.size(); i++) for (uint32_t k = L.vfStart[verts[i]]; k < L.vfStart[verts[i] + 1]; k++) faces.push_back( L.vFace[k] );
+		SortUnique( faces );
+	}
+}
+
+// TwoRing with marks over all of L (a part being refined): linear in L's size, no sorting.
+inline void TwoRing( const Level& L, std::vector<uint32_t>& faces, std::vector<uint32_t>& verts, std::vector<uint8_t>& vm, std::vector<uint8_t>& fm )
+{
+	vm.assign( L.V(), 0 ), fm.assign( L.F(), 0 );
+	for (size_t i = 0; i < faces.size(); i++) fm[faces[i]] = 1;
+	for (uint32_t ring = 0; ring < 2; ring++)
+	{
+		verts.clear();
+		for (size_t i = 0; i < faces.size(); i++) for (uint32_t k = L.fStart[faces[i]]; k < L.fStart[faces[i] + 1]; k++)
+			if (!vm[L.fv[k]]) vm[L.fv[k]] = 1, verts.push_back( L.fv[k] );
+		faces.clear();
+		for (size_t i = 0; i < verts.size(); i++) for (uint32_t k = L.vfStart[verts[i]]; k < L.vfStart[verts[i] + 1]; k++)
+			if (!fm[L.vFace[k]]) fm[L.vFace[k]] = 1, faces.push_back( L.vFace[k] );
+	}
+	faces.clear();
+	for (uint32_t f = 0; f < L.F(); f++) if (fm[f]) faces.push_back( f );
+}
+
+// The part of L made of the sorted faces 'faces', with their sharpness; verts: L's ids of its vertices. Faces and
+// vertices keep L's order, and so do the edges (Connect sorts them by their vertex ids): Refine and Limit then add in
+// the same order as on L, and a vertex whose faces are all in the part gets L's values bit for bit.
+inline void Extract( const Level& L, const std::vector<uint32_t>& faces, std::vector<uint32_t>& verts, Level& out )
+{
+	verts.clear();
+	for (size_t i = 0; i < faces.size(); i++) for (uint32_t k = L.fStart[faces[i]]; k < L.fStart[faces[i] + 1]; k++) verts.push_back( L.fv[k] );
+	SortUnique( verts );
+	out.P.resize( verts.size() );
+	for (size_t i = 0; i < verts.size(); i++) out.P[i] = L.P[verts[i]];
+	out.fStart.assign( 1, 0 ), out.fv.clear(), out.fuv.clear();
+	for (size_t i = 0; i < faces.size(); i++)
+	{
+		for (uint32_t k = L.fStart[faces[i]]; k < L.fStart[faces[i] + 1]; k++)
+			out.fv.push_back( (uint32_t)(std::lower_bound( verts.begin(), verts.end(), L.fv[k] ) - verts.begin()) );
+		out.fStart.push_back( (uint32_t)out.fv.size() );
+	}
+	out.Connect();
+	for (uint32_t i = 0, c = 0; i < (uint32_t)faces.size(); i++) for (uint32_t k = L.fStart[faces[i]]; k < L.fStart[faces[i] + 1]; k++, c++) out.es[out.fe[c]] = L.es[L.fe[k]];
+	for (size_t i = 0; i < verts.size(); i++) out.vs[i] = L.vs[verts[i]];
+}
+
 } // namespace subdiv
 
 SubdivSurface::~SubdivSurface() { Release(); }
@@ -3886,7 +3949,7 @@ template <bool ANY> bool BVH_Displaced::Walk( Ray& ray, uint32_t& face, uint32_t
 		}
 		const uint32_t f = e.a, lvl = e.m, ca = e.cell & 0xffff, cb = e.cell >> 16, S = n >> lvl;
 		const bool diag = ca + cb == (1u << lvl) - 1; // the cell is a diagonal one (its lower triangle)
-		// a shadow ray's origin cell that it clears (IsOccluded with origin): not entered
+		// an origin cell that the ray clears (IsOccluded / Intersect with origin): not entered
 		const bool chain = origin && f == origin[0] && (origin[1] >> (gridLevel - lvl)) == ca && (origin[2] >> (gridLevel - lvl)) == cb;
 		if (chain && (gpuBox[((size_t)f * perFace + Group( lvl, ca, cb )) * boxU + 3] >> 24) < origin[3]) continue;
 		if (f != lf) faceRay( f ); // the ray in the face's frame
@@ -4076,9 +4139,15 @@ void BVH_Displaced::Build( const bvhvec4* positions, const bvhvec3* normals, con
 	memcpy( gpuMeta + 4, &hs, 4 ), memcpy( gpuMeta + 5, &ho, 4 );
 }
 
-// Build( SubdivMesh ): refine the cage k times (the base mesh) and r more times, keeping per base face the vertex ids of
-// its micro-grid (vertex ids stay the same on every finer level), take the limit points of level k + r, and hand the
-// base triangles to the triangle Build with the limit points for BakeHeights.
+// Build( SubdivMesh ): refine the cage k times (the base mesh), then each block of base faces on its own: the two rings
+// of faces around it refined r more times, cut back after a step to the two rings around the block's descendants when
+// that drops a quarter of the faces, keeping the vertex ids of each face's micro-grid; take the limit points there and
+// hand the base triangles to the triangle Build with the limit points for BakeHeights. Ids keep the order of the whole
+// mesh's (subdiv::Extract), so each limit point is the whole mesh's refinement's bit for bit, and two faces get the
+// same point on their shared edge. Two rings, not one: a crease or boundary vertex's normal comes from its neighbours'
+// limit positions, which need their own ring. A block is up to 1024 micro-faces (65536 without threads) of consecutive
+// base faces (neighbours, as Refine writes a face's children one after another), fewer to give the pool 32 blocks or
+// more; the build holds one block per thread instead of the whole mesh at level k + r.
 void BVH_Displaced::Build( const SubdivMesh& mesh, const float* heights, const uint32_t width, const uint32_t height )
 {
 	BVH_FATAL_ERROR_IF( displacementSettings.level == 0 || displacementSettings.level > MAX_LEVEL, "BVH_Displaced::Build( SubdivMesh .. ), level must be 1..12." );
@@ -4091,66 +4160,77 @@ void BVH_Displaced::Build( const SubdivMesh& mesh, const float* heights, const u
 	BVH_FATAL_ERROR_IF( !loop && k == 0 && !subdiv::AllQuads( L ), "BVH_Displaced::Build( SubdivMesh .. ), Catmull-Clark needs subdivLevels >= 1 for faces other than quads." );
 	if (L.fuv.empty()) L.fuv.assign( L.fv.size(), bvhvec2( 0 ) );
 	for (uint32_t l = 0; l < k; l++) subdiv::Refine( L, C, loop ), std::swap( L, C );
-	// the base triangles: corner vertex ids and uvs; a quad q0 q1 q2 q3 gives (q0, q1, q3) and (q2, q3, q1)
+	C = subdiv::Level();
+	// the base triangles' uvs; a quad q0 q1 q2 q3 gives (q0, q1, q3) and (q2, q3, q1)
 	const uint32_t G = L.F(), T = loop ? G : 2 * G;
 	BVH_FATAL_ERROR_IF( (uint64_t)T > (uint64_t)PRIM_IDX_MASK + 1, "BVH_Displaced::Build( SubdivMesh .. ), too many base triangles." );
-	std::vector<uint32_t> cid( 3 * (size_t)T );
 	std::vector<bvhvec2> cuv( 3 * (size_t)T );
 	for (uint32_t g = 0; g < G; g++)
 	{
 		const uint32_t s = L.fStart[g];
 		static const uint32_t A[6] = { 0, 1, 3, 2, 3, 1 };
-		for (uint32_t c = 0; c < (loop ? 3u : 6u); c++)
-		{
-			const uint32_t q = loop ? c : A[c], t = loop ? 3 * g + c : 6 * g + c;
-			cid[t] = L.fv[s + q], cuv[t] = L.fuv[s + q];
-		}
+		for (uint32_t c = 0; c < (loop ? 3u : 6u); c++) cuv[loop ? 3 * g + c : 6 * g + c] = L.fuv[s + (loop ? c : A[c])];
 	}
 	// per base face the vertex ids of its grid: (u, v) at u (s + 1) + v, u along q0 -> q1, v along q0 -> q3
 	// (Catmull-Clark), or (i, j) at i (2 s + 3 - i) / 2 + j, i along v0 -> v1, j along v0 -> v2 (Loop)
-	uint32_t s = 1;
 	auto gridSize = [&]( const uint32_t m ) { return loop ? (m + 1) * (m + 2) / 2 : (m + 1) * (m + 1); };
-	auto tri = [&]( const uint32_t i, const uint32_t j, const uint32_t m ) { return i * (2 * m + 3 - i) / 2 + j; };
-	std::vector<uint32_t> grid( (size_t)G * gridSize( 1 ) ), next;
-	for (uint32_t g = 0; g < G; g++)
+	auto tri = []( const uint32_t i, const uint32_t j, const uint32_t m ) { return i * (2 * m + 3 - i) / 2 + j; };
+	const uint32_t n = 1u << r, perFace = (n + 1) * (n + 2) / 2;
+	std::vector<bvhvec3> S( (size_t)T * perFace ), SN( (size_t)T * perFace );
+	const uint32_t target = PoolAvailable() ? 10 : 16, perBlock = 2 * r >= target ? 1 : 1u << (target - 2 * r); // 1024 micro-faces per thread, 65536 without
+	const uint32_t B = tinybvh_max( 1u, PoolAvailable() ? tinybvh_min( perBlock, G / 32 ) : perBlock );
+	const uint32_t blocks = (G + B - 1) / B, slices = TaskCount( PoolAvailable(), blocks, 1, MT_PREP_MAX_TASKS );
+	ParallelFor( PoolAvailable(), slices, [&]( uint32_t sl )
 	{
-		const uint32_t* q = &L.fv[L.fStart[g]];
-		uint32_t* o = &grid[(size_t)g * gridSize( 1 )];
+		subdiv::Level P, Q; // the block's part of the mesh, and its refinement
+		std::vector<uint32_t> faces, verts, grid, next;
+		std::vector<uint8_t> vm, fm;
+		std::vector<bvhvec3> lim, nrm;
+		for (uint32_t blk = SliceStart( blocks, sl, slices ); blk < SliceStart( blocks, sl + 1, slices ); blk++)
+		{
+			const uint32_t g0 = blk * B, g1 = tinybvh_min( G, g0 + B ), count = g1 - g0;
+			faces.clear();
+			for (uint32_t g = g0; g < g1; g++) faces.push_back( g );
+			subdiv::TwoRing( L, faces, verts ), subdiv::Extract( L, faces, verts, P );
+			uint32_t f0 = (uint32_t)(std::lower_bound( faces.begin(), faces.end(), g0 ) - faces.begin()); // the block's descendants in P: f0 ..
+			grid.resize( (size_t)count * gridSize( 1 ) );
+			for (uint32_t b = 0; b < count; b++)
+	{
+				const uint32_t* q = &P.fv[P.fStart[f0 + b]];
+				uint32_t* o = &grid[(size_t)b * gridSize( 1 )];
 		if (loop) o[0] = q[0], o[1] = q[2], o[2] = q[1];
 		else o[0] = q[0], o[1] = q[3], o[2] = q[1], o[3] = q[2];
 	}
-	for (uint32_t step = 0; step < r; step++)
+			uint32_t f1 = f0 + count;
+			for (uint32_t step = 0, s = 1; step < r; step++, s *= 2)
 	{
-		subdiv::Refine( L, C, loop );
-		const uint32_t nV = L.V(), base = nV + (loop ? 0 : L.F()), m = 2 * s, os = gridSize( s ), ns = gridSize( m );
-		auto edgePoint = [&]( const uint32_t a, const uint32_t b ) {
-			const uint32_t e = L.FindEdge( a, b );
+				subdiv::Refine( P, Q, loop );
+				const uint32_t nV = P.V(), base = nV + (loop ? 0 : P.F()), m = 2 * s, os = gridSize( s ), ns = gridSize( m );
+				auto edgePoint = [&]( const uint32_t a, const uint32_t c ) {
+					const uint32_t e = P.FindEdge( a, c );
 			BVH_FATAL_ERROR_IF( e == ~0u, "BVH_Displaced::Build( SubdivMesh .. ), internal error: a grid edge is not a mesh edge." );
 			return base + e;
 		};
-		auto facePoint = [&]( const uint32_t a, const uint32_t b, const uint32_t c, const uint32_t d ) {
-			for (uint32_t x = L.vfStart[a]; x < L.vfStart[a + 1]; x++)
+				auto facePoint = [&]( const uint32_t a, const uint32_t c, const uint32_t d, const uint32_t e ) {
+					for (uint32_t x = P.vfStart[a]; x < P.vfStart[a + 1]; x++)
 			{
-				const uint32_t f = L.vFace[x], *q = &L.fv[L.fStart[f]];
-				if (L.Size( f ) != 4) continue;
+						const uint32_t f = P.vFace[x], * w = &P.fv[P.fStart[f]];
+						if (P.Size( f ) != 4) continue;
 				uint32_t hits = 0;
-				for (uint32_t y = 0; y < 4; y++) hits += q[y] == b || q[y] == c || q[y] == d;
+						for (uint32_t y = 0; y < 4; y++) hits += w[y] == c || w[y] == d || w[y] == e;
 				if (hits == 3) return nV + f;
 			}
 			BVH_FATAL_ERROR_IF( true, "BVH_Displaced::Build( SubdivMesh .. ), internal error: a grid cell is not a mesh face." );
 			return 0u;
 		};
-		next.resize( (size_t)G * ns );
-		const uint32_t slices = TaskCount( PoolAvailable(), G, 64, MT_PREP_MAX_TASKS );
-		ParallelFor( PoolAvailable(), slices, [&]( uint32_t sl )
+				next.resize( (size_t)count * ns );
+				for (uint32_t b = 0; b < count; b++)
 		{
-			for (uint32_t g = SliceStart( G, sl, slices ); g < SliceStart( G, sl + 1, slices ); g++)
-			{
-				const uint32_t* o = &grid[(size_t)g * os];
-				uint32_t* w = &next[(size_t)g * ns];
+					const uint32_t* o = &grid[(size_t)b * os];
+					uint32_t* w = &next[(size_t)b * ns];
 				if (!loop) for (uint32_t u = 0; u <= m; u++) for (uint32_t v = 0; v <= m; v++)
 				{
-					auto O = [&]( const uint32_t a, const uint32_t b ) { return o[a * (s + 1) + b]; };
+						auto O = [&]( const uint32_t a, const uint32_t c ) { return o[a * (s + 1) + c]; };
 					const uint32_t hu = u >> 1, hv = v >> 1;
 					uint32_t id;
 					if (!(u & 1) && !(v & 1)) id = O( hu, hv );
@@ -4161,7 +4241,7 @@ void BVH_Displaced::Build( const SubdivMesh& mesh, const float* heights, const u
 				}
 				else for (uint32_t i = 0; i <= m; i++) for (uint32_t j = 0; i + j <= m; j++)
 				{
-					auto O = [&]( const uint32_t a, const uint32_t b ) { return o[tri( a, b, s )]; };
+						auto O = [&]( const uint32_t a, const uint32_t c ) { return o[tri( a, c, s )]; };
 					const uint32_t hi = i >> 1, hj = j >> 1;
 					uint32_t id;
 					if (!(i & 1) && !(j & 1)) id = O( hi, hj );
@@ -4171,18 +4251,25 @@ void BVH_Displaced::Build( const SubdivMesh& mesh, const float* heights, const u
 					w[tri( i, j, m )] = id;
 				}
 			}
-		} );
-		std::swap( L, C ), std::swap( grid, next ), s = m;
+				std::swap( grid, next );
+				// the descendants: the children of faces f0 .. f1 - 1, which Refine writes one after another
+				const uint32_t c0 = loop ? 4 * f0 : P.fStart[f0], c1 = loop ? 4 * f1 : P.fStart[f1];
+				if (step + 1 == r) { std::swap( P, Q ); break; } // the last step: Limit is right on all of Q's part that it needs
+				faces.clear();
+				for (uint32_t f = c0; f < c1; f++) faces.push_back( f );
+				subdiv::TwoRing( Q, faces, verts, vm, fm );
+				if (faces.size() * 4 >= (size_t)Q.F() * 3) { std::swap( P, Q ), f0 = c0, f1 = c1; continue; } // cut back only when that saves a quarter
+				subdiv::Extract( Q, faces, verts, P );
+				for (size_t i = 0; i < grid.size(); i++) grid[i] = (uint32_t)(std::lower_bound( verts.begin(), verts.end(), grid[i] ) - verts.begin());
+				f0 = (uint32_t)(std::lower_bound( faces.begin(), faces.end(), c0 ) - faces.begin()), f1 = f0 + (c1 - c0);
 	}
 	// the limit points, per base triangle in the baked table's order
-	std::vector<bvhvec3> lim, nrm;
-	subdiv::Limit( L, loop, lim, nrm );
-	const uint32_t n = s, perFace = (n + 1) * (n + 2) / 2, gs = gridSize( n );
-	std::vector<bvhvec3> S( (size_t)T * perFace ), SN( (size_t)T * perFace );
-	for (uint32_t t = 0; t < T; t++)
+			subdiv::Limit( P, loop, lim, nrm );
+			const uint32_t gs = gridSize( n );
+			for (uint32_t t = loop ? g0 : 2 * g0; t < (loop ? g1 : 2 * g1); t++)
 	{
-		const uint32_t g = loop ? t : t >> 1, half = loop ? 0 : t & 1;
-		const uint32_t* o = &grid[(size_t)g * gs];
+				const uint32_t half = loop ? 0 : t & 1;
+				const uint32_t* o = &grid[(size_t)((loop ? t : t >> 1) - g0) * gs];
 		bvhvec3* out = &S[(size_t)t * perFace], * outN = &SN[(size_t)t * perFace];
 		for (uint32_t i = 0; i <= n; i++) for (uint32_t j = 0; i + j <= n; j++)
 		{
@@ -4190,12 +4277,20 @@ void BVH_Displaced::Build( const SubdivMesh& mesh, const float* heights, const u
 			*out++ = lim[v], *outN++ = nrm[v];
 		}
 	}
-	// the base mesh at the limit, unindexed (corners share D where they share position and normal)
+		}
+	} );
+	L = subdiv::Level();
+	// the base mesh at the limit, unindexed (corners share D where they share position and normal): the corners
+	// (0, 0), (n, 0) and (0, n) of each triangle's limit points
 	std::vector<bvhvec4> P4( 3 * (size_t)T );
 	std::vector<bvhvec3> N3( 3 * (size_t)T );
 	std::vector<uint32_t> idx( 3 * (size_t)T );
-	for (uint32_t c = 0; c < 3 * T; c++) P4[c] = bvhvec4( lim[cid[c]], 0 ), N3[c] = nrm[cid[c]], idx[c] = c;
-	L = subdiv::Level(), C = subdiv::Level();
+	const uint32_t at[3] = { 0, tri( n, 0, n ), n };
+	for (uint32_t c = 0; c < 3 * T; c++)
+	{
+		const size_t e = (size_t)(c / 3) * perFace + at[c % 3];
+		P4[c] = bvhvec4( S[e], 0 ), N3[c] = SN[e], idx[c] = c;
+	}
 	const float zero = 0;
 	subdivS = S.data(), subdivN = SN.data();
 	Build( P4.data(), N3.data(), cuv.data(), 3 * T, idx.data(), T, heights ? heights : &zero, heights ? width : 1, heights ? height : 1 );
@@ -4264,6 +4359,7 @@ bool BVH_Displaced::IsOccluded( const Ray& ray, const uint32_t originFace, const
 	int32_t visits = 0;
 	uint32_t o[2];
 	ShadowOrigin( ray, originFace, originMicro, o );
+	if (o[1] == ~0u) return true; // the ray hits its origin micro-triangle
 	const uint32_t sq = o[1] & 0xffffff, origin[4] = { originFace, sq / gridN, sq % gridN, o[1] >> 24 };
 	return Walk<true>( r, face, local, visits, origin[3] ? origin : 0 );
 }
@@ -4273,9 +4369,22 @@ bool BVH_Displaced::IsOccluded( const Ray& shadowRay, const Ray& primaryRay ) co
 	if (primaryRay.hit.t == BVH_FAR || face >= triCount) return IsOccluded( shadowRay );
 	return IsOccluded( shadowRay, face, HitMicro( primaryRay ) );
 }
+int32_t BVH_Displaced::Intersect( Ray& ray, const Ray& primaryRay ) const
+{
+	const uint32_t f = (uint32_t)primaryRay.hit.prim & PRIM_IDX_MASK;
+	if (!triCount || primaryRay.hit.t == BVH_FAR || f >= triCount) return Intersect( ray );
+	uint32_t o[2];
+	ShadowOrigin( ray, f, HitMicro( primaryRay ), o );
+	const uint32_t sq = o[1] & 0xffffff, origin[4] = { f, sq / gridN, sq % gridN, o[1] == ~0u ? 0 : o[1] >> 24 }; // ~0u: no skip
+	uint32_t face = 0, local = 0;
+	int32_t visits = 0;
+	if (Walk<false>( ray, face, local, visits, origin[3] ? origin : 0 )) SetHitBary( face, local, ray ), ray.SetHitPrim( face );
+	return visits;
+}
 void BVH_Displaced::ShadowOrigin( const Ray& shadowRay, const uint32_t originFace, const uint32_t originMicro, uint32_t origin[2] ) const
 {
-	origin[0] = originFace, origin[1] = ((originMicro >> 1) & 0xffffff) | (SlopeThreshold( originFace, originMicro, shadowRay ) << 24);
+	const uint32_t c = SlopeThreshold( originFace, originMicro, shadowRay );
+	origin[0] = originFace, origin[1] = c == ORIGIN_HIT ? ~0u : ((originMicro >> 1) & 0xffffff) | (c << 24); // ~0u: no leaf square has it
 }
 void BVH_Displaced::IntersectBatch( Ray* rays, const uint32_t count, const uint32_t maxThreads ) const { tinybvh_intersect_batch( *this, rays, count, maxThreads ); }
 void BVH_Displaced::IsOccludedBatch( const Ray* rays, const uint32_t count, bool* occluded, const uint32_t maxThreads ) const { tinybvh_occluded_batch( *this, rays, count, occluded, maxThreads ); }
@@ -4283,6 +4392,11 @@ void BVH_Displaced::IsOccludedBatch( const Ray* shadowRays, const Ray* primaryRa
 {
 	BVH_FATAL_ERROR_IF( count > 0 && (shadowRays == nullptr || primaryRays == nullptr || occluded == nullptr), "IsOccludedBatch( .. ), shadowRays, primaryRays or occluded == 0." );
 	tinybvh_batch( context, count, maxThreads, [&]( const uint32_t first, const uint32_t last ) { for (uint32_t i = first; i < last; i++) occluded[i] = IsOccluded( shadowRays[i], primaryRays[i] ); } );
+}
+void BVH_Displaced::IntersectBatch( Ray* rays, const Ray* primaryRays, const uint32_t count, const uint32_t maxThreads ) const
+{
+	BVH_FATAL_ERROR_IF( count > 0 && (rays == nullptr || primaryRays == nullptr), "IntersectBatch( .. ), rays or primaryRays == 0." );
+	tinybvh_batch( context, count, maxThreads, [&]( const uint32_t first, const uint32_t last ) { for (uint32_t i = first; i < last; i++) Intersect( rays[i], primaryRays[i] ); } );
 }
 
 TEMPLATED int32_t BVH_Displaced::Intersect( impl::Ray<Float, Index>& ) const
@@ -4736,12 +4850,23 @@ void BVH_Displaced::BakeSlopes()
 // A shadow ray's threshold for the slope bytes: codes below it are cleared. The ray starts at O near the surface point
 // o of its origin micro-triangle (the micro-triangle at O's (x, y) in the face's frame, clamped into it); it clears a
 // bound s when |dz| > s |(dx, dy)| and O - o itself does (z on the ray's side): then it misses the surface of every cell
-// of the origin's chain whose s is that small (the records' slope bytes).
+// of the origin's chain whose s is that small (the records' slope bytes). ORIGIN_HIT (don-049): the ray hits the origin
+// micro-triangle at t in (0, tmax), inside it by 1e-3 in each barycentric coordinate, at least 1e-2 off parallel and with
+// O at least 1e-5 (1 + |O|) from its plane (frame units): the walk's own test of that micro-triangle hits too (its
+// errors are far below these margins), so the ray is occluded. On any mesh; with exact records too. ORIGIN_HIT comes
+// before fred-053's early-out (a ray that cannot clear the finest chain cell clears none): the early-out needs no
+// vertices, but in front of the test it would cost 9-100% of the catches (don-049 article: sphere 50-66%, grid all).
 uint32_t BVH_Displaced::SlopeThreshold( const uint32_t face, const uint32_t micro, const Ray& ray ) const
 {
-	if ((boxU != 10 && boxU != 14) || face >= triCount || !MicroValid( micro )) return 0; // exact records: no slope bytes
+	if (!boxU || face >= triCount || !MicroValid( micro ) || !gridLevel) return 0;
 	const GPUFace& g = gpuFace[face];
 	const uint32_t n = gridN, sq = micro >> 1, i = sq / n, j = sq % n;
+	const float* G = g.G;
+	const bvhvec3 D = ray.D;
+	const double dx = (double)G[0] * D.x + (double)G[1] * D.y + (double)G[2] * D.z, dy = (double)G[3] * D.x + (double)G[4] * D.y + (double)G[5] * D.z;
+	const double dz = (double)G[6] * D.x + (double)G[7] * D.y + (double)G[8] * D.z;
+	const double sg = dz >= 0 ? 1 : -1, dxy = sqrt( dx * dx + dy * dy );
+	double k = dxy > 0 ? (sg * dz - 1e-12) / (dxy * 1.0001) : 1e30; // the ray's own steepness
 	auto vertex = [&]( const uint32_t a, const uint32_t b ) {
 		float h;
 		MicroVertex( face, a, b, &h );
@@ -4751,12 +4876,27 @@ uint32_t BVH_Displaced::SlopeThreshold( const uint32_t face, const uint32_t micr
 	};
 	const bool up = micro & 1;
 	const bvhvec3 v0 = up ? vertex( i + 1, j ) : vertex( i, j ), v1 = up ? vertex( i + 1, j + 1 ) : vertex( i + 1, j ), v2 = vertex( i, j + 1 );
-	const float* G = g.G;
-	const bvhvec3 d = ray.O - g.origin, D = ray.D;
+	const bvhvec3 d = ray.O - g.origin;
 	const double ox = (double)G[0] * d.x + (double)G[1] * d.y + (double)G[2] * d.z, oy = (double)G[3] * d.x + (double)G[4] * d.y + (double)G[5] * d.z;
 	const double oz = (double)G[6] * d.x + (double)G[7] * d.y + (double)G[8] * d.z;
-	const double dx = (double)G[0] * D.x + (double)G[1] * D.y + (double)G[2] * D.z, dy = (double)G[3] * D.x + (double)G[4] * D.y + (double)G[5] * D.z;
-	const double dz = (double)G[6] * D.x + (double)G[7] * D.y + (double)G[8] * D.z;
+	{ // the ray hits its origin micro-triangle (don-049): n its normal, hO O's side of its plane times |n|
+		const double e1[3] = { (double)v1.x - v0.x, (double)v1.y - v0.y, (double)v1.z - v0.z }, e2[3] = { (double)v2.x - v0.x, (double)v2.y - v0.y, (double)v2.z - v0.z };
+		const double nx = e1[1] * e2[2] - e1[2] * e2[1], ny = e1[2] * e2[0] - e1[0] * e2[2], nz = e1[0] * e2[1] - e1[1] * e2[0];
+		const double nn = nx * nx + ny * ny + nz * nz, ln = sqrt( nn ), ld = sqrt( dx * dx + dy * dy + dz * dz );
+		const double wx = ox - v0.x, wy = oy - v0.y, wz = oz - v0.z, nd = nx * dx + ny * dy + nz * dz, hO = nx * wx + ny * wy + nz * wz;
+		const double lO = sqrt( ox * ox + oy * oy + oz * oz ), t = nd != 0 ? -hO / nd : -1;
+		if (ln > 0 && fabs( nd ) >= 1e-2 * ln * ld && fabs( hO ) >= 1e-5 * (1 + lO) * ln && t > 0 && t < (double)ray.hit.t * (1 - 1e-4))
+		{
+			const double px = wx + t * dx, py = wy + t * dy, pz = wz + t * dz; // the hit point - v0
+			const double bu = ((py * e2[2] - pz * e2[1]) * nx + (pz * e2[0] - px * e2[2]) * ny + (px * e2[1] - py * e2[0]) * nz) / nn;
+			const double bv = ((e1[1] * pz - e1[2] * py) * nx + (e1[2] * px - e1[0] * pz) * ny + (e1[0] * py - e1[1] * px) * nz) / nn;
+			if (bu >= 1e-3 && bv >= 1e-3 && 1 - bu - bv >= 1e-3) return ORIGIN_HIT;
+		}
+	}
+	if ((boxU != 10 && boxU != 14) || !(k > 0)) return 0; // exact records: no slope bytes
+	// the chain's finest cell has its lowest byte: a ray that cannot clear it clears none (fred-053)
+	const uint32_t fin = gpuBox[((size_t)face * GPUBoxesPerFace() + Group( gridLevel - 1, i >> 1, j >> 1 )) * boxU + 3] >> 24;
+	if (ceil( 255 * (k / (1 + k)) ) <= fin) return 0;
 	// o: the micro-triangle at (ox, oy), barycentric coordinates clamped into it
 	const double ax = (double)v1.x - v0.x, ay = (double)v1.y - v0.y, bx = (double)v2.x - v0.x, by = (double)v2.y - v0.y, det = ax * by - ay * bx;
 	double u = 0, v = 0;
@@ -4765,8 +4905,6 @@ uint32_t BVH_Displaced::SlopeThreshold( const uint32_t face, const uint32_t micr
 	if (u + v > 1) { const double w = u + v; u /= w, v /= w; }
 	const double px = v0.x + u * ax + v * bx, py = v0.y + u * ay + v * by, pz = v0.z + u * ((double)v1.z - v0.z) + v * ((double)v2.z - v0.z);
 	const double ex = ox - px, ey = oy - py, ez = oz - pz, exy = sqrt( ex * ex + ey * ey ), el = sqrt( ex * ex + ey * ey + ez * ez );
-	const double sg = dz >= 0 ? 1 : -1, dxy = sqrt( dx * dx + dy * dy );
-	double k = dxy > 0 ? (sg * dz - 1e-12) / (dxy * 1.0001) : 1e30; // the ray's own steepness
 	const double m = sg * ez - 1e-3 * el; // the offset's
 	if (!(m > 0)) return 0;
 	if (exy > 0 && m / exy < k) k = m / exy;

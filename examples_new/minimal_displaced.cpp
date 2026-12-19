@@ -184,7 +184,8 @@ void Tick( float deltaTime, fenster&, uint32_t* buf ) // deltaTime: seconds sinc
 	time += deltaTime;
 	const float angle = time * 6.2831853f / 20, c = cosf( -angle ), s = sinf( -angle );
 	const bvhvec3 toLight = Turn( tinybvh_normalize( up - right - view ), c, s ); // from the upper left
-	// tinybvh_parallel_for runs a job for i = 0..63 on TinyBVH's own thread pool; job i renders every 64th line.
+	// tinybvh_parallel_for runs a job for i = 0..63, on TinyBVH's thread pool if built with threads, otherwise serially;
+	// job i renders every 64th line.
 	tinybvh_parallel_for( spheres[0].context, 64, [=]( uint32_t i ) { RenderLines( buf, toLight, c, s, (int)i, 64 ); } );
 	// A black cross, 2 pixels wide, between the four images.
 	for (int i = 0; i < SCRWIDTH; i++) buf[i + (SCRHEIGHT / 2 - 1) * SCRWIDTH] = buf[i + SCRHEIGHT / 2 * SCRWIDTH] = 0;

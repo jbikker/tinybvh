@@ -396,6 +396,15 @@ float3 disp_ray_space( const float3 a, const uint kz, const float Sx, const floa
 	const float az = kz == 0 ? a.x : kz == 1 ? a.y : a.z, ax = kz == 0 ? a.y : kz == 1 ? a.z : a.x, ay = kz == 0 ? a.z : kz == 1 ? a.x : a.y;
 	return (float3)( fma( -Sx, az, ax ), fma( -Sy, az, ay ), Sz * az );
 }
+// The ray space of the frame direction fD (Woop, Benthin and Wald 2013): kz its dominant axis, dz = fD[kz], the shear
+// (Sx, Sy) and the scale Sz
+void disp_shear( const float3 fD, uint* kz, float* dz, float* Sx, float* Sy, float* Sz )
+{
+	const float3 aD = fabs( fD );
+	const uint k = aD.x > aD.y ? (aD.x > aD.z ? 0u : 2u) : (aD.y > aD.z ? 1u : 2u);
+	const float d = k == 0 ? fD.x : k == 1 ? fD.y : fD.z, s = 1 / d;
+	*kz = k, *dz = d, *Sz = s, *Sx = (k == 0 ? fD.y : k == 1 ? fD.z : fD.x) * s, *Sy = (k == 0 ? fD.z : k == 1 ? fD.x : fD.y) * s;
+}
 // The 2D edge function of points a, b (lower lattice point first), its multiply-add spelled out
 float disp_edge( const float3 a, const float3 b ) { return fma( a.x, b.y, -(a.y * b.x) ); }
 // The seam slack's scale at a point: the largest terms of its 2D coordinates (a_kz = Z dz, a_kx = X + Sx a_kz)
@@ -478,6 +487,10 @@ float4 disp_trace_o( const DispMesh* m, const float3 O, const float3 D, const fl
 #ifdef DISP_SLAB
 	float3 lD = (float3)( 0 ); // the frame direction, for the slab
 #endif
+#ifdef DISP_SHEAR_FACE // ruben-068: the leaf squares' ray space once per face, not per leaf square (the same floats)
+	uint sf = ~0u, kz = 0; // sf: the face it holds
+	float dz = 1, Sx = 0, Sy = 0, Sz = 1;
+#endif
 	disp_ref cur = DISP_REF( DISP_K_BASE, 0, 0 ); // the root of the base tree
 	float curT = 0;
 	bool haveCur = true; // cur is a step to take
@@ -491,13 +504,22 @@ float4 disp_trace_o( const DispMesh* m, const float3 O, const float3 D, const fl
 			const uint code = DISP_HEAP( lo ), i = (code >> DISP_TREE_L) & (DISP_N - 1), j = code & (DISP_N - 1), id = 2 * (i * DISP_N + j);
 			if (hi != lf) disp_face_ray( m, hi, O, D, &lO, &lrD DISP_LD_ARG ), lf = hi;
 			const global float4* fr = DISP_FACE( m, hi );
-			const float3 DA = fr[0].xyz, DEi = fr[1].xyz, DEj = fr[2].xyz, fD = disp_face_dir( m, hi, D );
+			const float3 DA = fr[0].xyz, DEi = fr[1].xyz, DEj = fr[2].xyz;
 			// ruben-065: watertight within the face (Woop, Benthin and Wald 2013), as BVH_Displaced::TestBlock. The ray's
-			// space: kz the dominant axis of fD, the points relative to lO and sheared so that the ray runs along z.
-			const float3 aD = fabs( fD );
-			const uint kz = aD.x > aD.y ? (aD.x > aD.z ? 0u : 2u) : (aD.y > aD.z ? 1u : 2u);
-			const float dz = kz == 0 ? fD.x : kz == 1 ? fD.y : fD.z, Sz = 1 / dz;
-			const float Sx = (kz == 0 ? fD.y : kz == 1 ? fD.z : fD.x) * Sz, Sy = (kz == 0 ? fD.z : kz == 1 ? fD.x : fD.y) * Sz;
+			// space: kz the dominant axis of the frame direction, the points relative to lO and sheared so that the ray runs along z.
+#ifdef DISP_SLAB
+#define DISP_FD lD // disp_face_ray wrote it for this face (lf == hi): the same floats as disp_face_dir (Tom, ruben-068)
+#else
+#define DISP_FD disp_face_dir( m, hi, D )
+#endif
+#ifdef DISP_SHEAR_FACE
+			if (hi != sf) sf = hi, disp_shear( DISP_FD, &kz, &dz, &Sx, &Sy, &Sz );
+#else
+			uint kz;
+			float dz, Sx, Sy, Sz;
+			disp_shear( DISP_FD, &kz, &dz, &Sx, &Sy, &Sz );
+#endif
+#undef DISP_FD
 			const float3 q00 = disp_ray_space( disp_leaf_vertex( m, hi, i, j, DA, DEi, DEj ) - lO, kz, Sx, Sy, Sz );
 			const float3 q10 = disp_ray_space( disp_leaf_vertex( m, hi, i + 1, j, DA, DEi, DEj ) - lO, kz, Sx, Sy, Sz );
 			const float3 q01 = disp_ray_space( disp_leaf_vertex( m, hi, i, j + 1, DA, DEi, DEj ) - lO, kz, Sx, Sy, Sz );
@@ -507,10 +529,15 @@ float4 disp_trace_o( const DispMesh* m, const float3 O, const float3 D, const fl
 			bool in = (U >= 0 && V >= 0 && W >= 0) || (U <= 0 && V <= 0 && W <= 0);
 			if (!in && det != 0 && (i == 0 || j == 0 || i + j + 1 == DISP_N)) // a base-triangle border edge may be slack outside
 			{
+				// ruben-068: only when every weight of the wrong sign is on a border edge, the scale and the slack test
+				const float sg = det < 0 ? -1.0f : 1.0f;
+				if ((sg * U >= 0 || i + j + 1 == DISP_N) && (sg * V >= 0 || i == 0) && (sg * W >= 0 || j == 0))
+				{
 				const float sc = fmax( disp_seam_scale( q00, Sx, Sy, dz ), fmax( disp_seam_scale( q10, Sx, Sy, dz ), disp_seam_scale( q01, Sx, Sy, dz ) ) );
-				const float slack = DISP_SEAM_SLACK * 1.1920929e-7f * sc, slack2 = slack * slack, sg = det < 0 ? -1.0f : 1.0f;
-				in = (sg * U >= 0 || (i + j + 1 == DISP_N && disp_seam_ok( U, q10, q01, slack2 ))) && (sg * V >= 0 || (i == 0 && disp_seam_ok( V, q01, q00, slack2 ))) &&
-					(sg * W >= 0 || (j == 0 && disp_seam_ok( W, q00, q10, slack2 )));
+					const float slack = DISP_SEAM_SLACK * 1.1920929e-7f * sc, slack2 = slack * slack;
+					in = (sg * U >= 0 || disp_seam_ok( U, q10, q01, slack2 )) && (sg * V >= 0 || disp_seam_ok( V, q01, q00, slack2 )) &&
+						(sg * W >= 0 || disp_seam_ok( W, q00, q10, slack2 ));
+				}
 			}
 			if (in && det != 0)
 			{
@@ -600,21 +627,25 @@ float4 disp_trace( const DispMesh* m, const float3 O, const float3 D, const floa
 // for this very ray (O after its offset from the hit point, D); for another ray the skip is not conservative. On the
 // GPU, disp_shadow_origin computes it.
 // Same result as disp_trace( .., true ); cells of the origin's chain whose slope byte is below the threshold are not entered.
+// origin.y = ~0: the ray hits its origin micro-triangle (don-049), occluded without a walk (w = the face, t = 0).
 float4 disp_trace_origin( const DispMesh* m, const float3 O, const float3 D, const float tmax, const uint2 origin )
 {
+	if (origin.y == ~0u) return (float4)( 0, 0, 0, as_float( origin.x ) );
 	const uint sq = origin.y & 0xffffffu;
 	return disp_trace_o( m, O, D, tmax, true, origin.x, sq >> DISP_TREE_L, sq & (DISP_N - 1), origin.y >> 24 );
 }
 // BVH_Displaced::ShadowOrigin on the GPU, for shadow rays made on the GPU (a shading kernel, or a kernel that traces
-// both rays): face and micro are the primary hit's base triangle and micro-triangle (disp_hit_micro), O and D the shadow
-// ray as traced. In floats with wider margins than the host's double version (its threshold is mostly the same or lower).
+// both rays): face and micro are the primary hit's base triangle and micro-triangle (disp_hit_micro), O, D and tmax the
+// shadow ray as traced. In floats with wider margins than the host's double version (its threshold is mostly the same
+// or lower; the host's is 0 where the ray cannot clear the chain's finest cell, which skips the same cells).
 // o: the origin micro-triangle at O's (x, y) in the face's frame (clamped into it); the ray clears a slope byte c when
 // c < 255 k / (1 + k), k the smaller of its own steepness |dz| / |(dx, dy)| and that of O - o (z on the ray's side).
-uint2 disp_shadow_origin( const DispMesh* m, const uint face, const uint micro, const float3 O, const float3 D )
+// (face, ~0): the ray hits the origin micro-triangle before tmax, inside it by a margin (don-049, as the host's):
+// occluded, disp_trace_origin does not walk. tmax 0: no such test.
+uint2 disp_shadow_origin( const DispMesh* m, const uint face, const uint micro, const float3 O, const float3 D, const float tmax )
 {
 	uint oT = 0;
 	const uint sq = micro >> 1;
-#ifndef DISP_EXACT_BOXES
 	if (face < DISP_FACES)
 	{
 		const uint i = sq >> DISP_TREE_L, j = sq & (DISP_N - 1);
@@ -629,6 +660,18 @@ uint2 disp_shadow_origin( const DispMesh* m, const uint face, const uint micro, 
 		lD = disp_face_dir( m, face, D );
 #endif
 		const float3 e1 = v1 - v0, e2 = v2 - v0;
+		{ // the ray hits its origin micro-triangle (BVH_Displaced::SlopeThreshold's ORIGIN_HIT, same margins)
+			const float3 n = disp_cross( e1, e2 ), w = lO - v0;
+			const float nn = disp_dot( n, n ), nd = disp_dot( n, lD ), hO = disp_dot( n, w ), t = nd != 0 ? -hO / nd : -1;
+			if (nn > 0 && fabs( nd ) >= 1e-2f * sqrt( nn * disp_dot( lD, lD ) ) && fabs( hO ) >= 1e-5f * (1 + length( lO )) * sqrt( nn ) &&
+				t > 0 && t < tmax * (1 - 1e-4f))
+			{
+				const float3 p = w + t * lD; // the hit point - v0
+				const float bu = disp_dot( disp_cross( p, e2 ), n ) / nn, bv = disp_dot( disp_cross( e1, p ), n ) / nn;
+				if (bu >= 1e-3f && bv >= 1e-3f && 1 - bu - bv >= 1e-3f) return (uint2)( face, ~0u );
+			}
+		}
+#ifndef DISP_EXACT_BOXES
 		const float det = e1.x * e2.y - e1.y * e2.x;
 		float u = det != 0 ? ((lO.x - v0.x) * e2.y - (lO.y - v0.y) * e2.x) / det : 0, v = det != 0 ? (e1.x * (lO.y - v0.y) - e1.y * (lO.x - v0.x)) / det : 0;
 		u = fmax( u, 0.0f ), v = fmax( v, 0.0f );
@@ -638,8 +681,8 @@ uint2 disp_shadow_origin( const DispMesh* m, const uint face, const uint micro, 
 		float k = dxy > 0 ? (sg * lD.z) / (dxy * 1.001f) : 1e30f;
 		if (exy > 0) k = fmin( k, mrg / exy );
 		if (mrg > 0 && k > 0) oT = (uint)min( ceil( 255.0f * (k / (1 + k)) * 0.999f ), 255.0f );
-	}
 #endif
+	}
 	return (uint2)( face, (sq & 0xffffffu) | (oT << 24) );
 }
 
@@ -657,7 +700,15 @@ uint disp_hit_micro( const float4 hit )
 // shadowRay, primaryRay). O and D: the shadow ray as traced. One disp_trace_o: a miss gets threshold 0, which skips nothing.
 float4 disp_trace_shadow( const DispMesh* m, const float4 hit, const float3 O, const float3 D, const float tmax )
 {
-	return disp_trace_origin( m, O, D, tmax, disp_shadow_origin( m, as_uint( hit.w ), disp_hit_micro( hit ), O, D ) );
+	return disp_trace_origin( m, O, D, tmax, disp_shadow_origin( m, as_uint( hit.w ), disp_hit_micro( hit ), O, D, tmax ) );
+}
+// Nearest hit for a ray leaving a primary hit (reflection etc.), as BVH_Displaced::Intersect( ray, primaryRay ): the
+// origin as in disp_trace_shadow. Same result as disp_trace( .., false ).
+float4 disp_trace_from( const DispMesh* m, const float4 hit, const float3 O, const float3 D, const float tmax )
+{
+	const uint2 o = disp_shadow_origin( m, as_uint( hit.w ), disp_hit_micro( hit ), O, D, 0 ); // tmax 0: no origin-hit test
+	const uint sq = o.y & 0xffffffu;
+	return disp_trace_o( m, O, D, tmax, false, o.x, sq >> DISP_TREE_L, sq & (DISP_N - 1), o.y >> 24 );
 }
 // The unit normal of the micro-triangle at a hit, turned to face the ray (BVH_Displaced::GetNormal)
 float3 disp_normal( const DispMesh* m, const float4 hit, const float3 D )
@@ -727,6 +778,17 @@ void kernel batch_displaced_any_hit( global const float4* nodes, global const ui
 	const DispMesh m = disp_mesh( nodes, faceList, corners, faces, boxes, map, meta );
 	const float4 O4 = rays[2 * i], D4 = rays[2 * i + 1];
 	occluded[i] = as_uint( disp_trace_shadow( &m, hits[i], O4.xyz, D4.xyz, O4.w ).w ) != ~0u ? 1 : 0;
+}
+// Nearest hit for rays made on the host from primary hits: primary[i] as batch_displaced wrote it for ray i's primary
+// ray (disp_trace_from). Same result as batch_displaced.
+void kernel batch_displaced_from( global const float4* nodes, global const uint* faceList, global const float4* corners, global const float4* faces,
+	global const uint* boxes, global const float* map, global const uint* meta, global const float4* rays, global const float4* primary, global float4* hits, const uint count )
+{
+	const uint i = get_global_id( 0 );
+	if (i >= count) return;
+	const DispMesh m = disp_mesh( nodes, faceList, corners, faces, boxes, map, meta );
+	const float4 O4 = rays[2 * i], D4 = rays[2 * i + 1];
+	hits[i] = disp_trace_from( &m, primary[i], O4.xyz, D4.xyz, O4.w );
 }
 void kernel batch_displaced_any( global const float4* nodes, global const uint* faceList, global const float4* corners, global const float4* faces,
 	global const uint* boxes, global const float* map, global const uint* meta, global const float4* rays, global uint* occluded, const uint count )
