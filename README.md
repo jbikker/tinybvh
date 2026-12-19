@@ -246,6 +246,8 @@ The [examples folder](https://github.com/jbikker/tinybvh/tree/main/examples) has
 
 GPU traversal examples are provided for OpenCL, OpenGL compute, DirectX12 and Vulkan. `kernels/traverse_cwbvh.slang` is a [Slang](https://shader-slang.org) port of CWBVH traversal (by [Daniel Johansson](https://github.com/djohansson)), which compiles to SPIR-V, Metal, HLSL and the other Slang targets. For OpenCL, `tiny_ocl.h` is a single-header helper that selects a device, loads and compiles kernels (with include expansion, user defines and vendor/architecture `#define`s) and manages host/device buffers, including device-only ones. It links `OpenCL.lib` from the 'external' folder; `tiny_bvh.h` itself stays dependency-free.
 
+Ray order matters on the GPU: give each warp or wave an 8 x 4 pixel tile of primary rays, not a 32-pixel row (in OpenCL, 2D work-groups 8 pixels wide). On an RTX 5080 laptop GPU this traces `BVH_Displaced` primary rays 1.15-1.21x faster than scan order; `examples_new/minimal_displaced_gpu.cpp` shows how.
+
 ![Bistro](images/combined.jpg)
 
 TinyBVH builds with any C++17 compiler (C++14 without threading), including g++, clang, Visual Studio and Emscripten / WASM. Without AVX2 or NEON, every layout still builds and traverses on scalar code. Specifically supported:
