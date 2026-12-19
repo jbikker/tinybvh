@@ -720,7 +720,7 @@ static void TestGPU( const char* name, const Mesh& m, const std::vector<float>& 
 	const BVH_Displaced empty;
 	Check( d.GPUCornerBytes() == 96ull * triCount && d.GPUFaceBytes() == 144ull * triCount && d.GPUFaceListBytes() == 4ull * triCount
 		&& d.GPUNodeBytes() == d.GPUNodeCount() * sizeof( BVH_Displaced::Node ) && d.GPUItemNodeBytes() == d.GPUItemNodeCount() * sizeof( BVH_Displaced::Node )
-		&& d.GPUItemBytes() == 48ull * d.GPUItemCount() && d.GPUHeightBytes() == 4 * d.GPUHeightFloats() && d.GPUMetaBytes() == 32
+		&& d.GPUItemBytes() == 32ull * d.GPUItemCount() && d.GPUHeightBytes() == 4 * d.GPUHeightFloats() && d.GPUMetaBytes() == 32
 		&& empty.GPUCornerBytes() + empty.GPUFaceBytes() + empty.GPUFaceListBytes() + empty.GPUNodeBytes() + empty.GPUItemBytes() + empty.GPUBoxBytes() == 0,
 		"GPU*Bytes(): the GPU buffers' sizes, 0 before Build" );
 	BVH_Displaced moved( std::move( d ) );
@@ -967,7 +967,6 @@ static void TestItems( const char* name, const Mesh& m, const std::vector<float>
 			const bvhvec3& v = grid[i * (n + 1) + j];
 			items &= v.x >= it.bmin.x && v.y >= it.bmin.y && v.z >= it.bmin.z && v.x <= it.bmax.x && v.y <= it.bmax.y && v.z <= it.bmax.z;
 		}
-		items &= it.unused[0] == 0 && it.unused[1] == 0 && it.unused[2] == 0 && it.unused[3] == 0;
 	}
 	for (size_t x = 0; items && x < seen.size(); x++) items = seen[x] == 1;
 	Check( items, "items: each level-k node once, its box holds its micro-vertices" );

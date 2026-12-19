@@ -18,7 +18,7 @@
 // Buffers:
 // - nodes: GetGPUNodes() (or GetGPUItemNodes()), 7 float4 per BVH_Displaced::Node; child 0: empty, bit 31: a leaf
 //   (count - 1 in bits 27..30, first faceList entry in bits 0..26). Node 0 is the root.
-// - faceList: GetGPUFaceList(), or with DISP_ITEMS GetGPUItems(): 3 float4 per item, (bmin, face), (bmax, cell), ...
+// - faceList: GetGPUFaceList(), or with DISP_ITEMS GetGPUItems(): 2 float4 per item, (bmin, face), (bmax, cell).
 // - corners: GetGPUCorners(), 2 float4 per corner: (P, u), (D, v).
 // - faces: GetGPUFaces(), one GPUFace (9 float4) per base triangle.
 // - boxes: GetGPUBoxes(), per face and cell of levels 0 .. Level() - 1 its children's boxes (GPUBoxRecordBytes() each).
@@ -445,7 +445,7 @@ bool disp_seam_ok( const float e, const float3 a, const float3 b, const float sl
 	const uint first_ = DISP_LEAF_FIRST( lo ), cnt_ = DISP_LEAF_COUNT( lo ); \
 	for (uint p_ = first_; p_ < first_ + cnt_; p_++) \
 	{ \
-		const global float4* it_ = (const global float4*)m->faceList + 3 * (size_t)p_; \
+		const global float4* it_ = (const global float4*)m->faceList + 2 * (size_t)p_; \
 		const float4 a_ = it_[0], b_ = it_[1]; /* (bmin, face), (bmax, heap index) */ \
 		float tf_ = (t); \
 		if (cnt_ > 1) \

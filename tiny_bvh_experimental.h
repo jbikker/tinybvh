@@ -723,7 +723,7 @@ public:
 	// small margin, 255: none. A ray from o with |dz| > s |(dx, dy)| misses the cell's surface (IsOccluded with origin).
 	// GetGPUNodes(): a tree over whole faces in Node's format; a leaf's faces are GetGPUFaceList()[first .. first + count - 1].
 	// GetGPUItems() (gpuItemLevel = k > 0, else 0): per face its cells of level k as GPUItems (world box padded as a root
-	// box, face, node reference), in the leaf order of GetGPUItemNodes(), a tree over them as GetGPUNodes() is over faces.
+	// box, face, node reference; 32 bytes), in the leaf order of GetGPUItemNodes(), a tree over them as GetGPUNodes() is over faces.
 	// GPUOptions(): the kernel's build options for this data (DISP_EXACT_BOXES with exactBoxes, DISP_SLAB with the slab). On an NVIDIA device append
 	// GPUOptionsNVIDIA() (e.g. when tinyocl::Kernel::isNVidia): an 8-byte stack entry, bytes to float through PTX prmt, and
 	// a register cap per thread: 64 (GPU_OPTIONS_NVIDIA; tom-053: 1.045x on the RTX 5080), 80 with the slab, which spills
@@ -749,7 +749,7 @@ public:
 	static uint64_t QOff( const uint32_t l ) { return l ? (((1ull << (2 * l)) - 4) / 3 + (1ull << l) - 2) / 2 : 0; }
 	static uint64_t QIndex( const uint32_t l, const uint32_t a, const uint32_t b ) { const uint64_t m = 1ull << l; return QOff( l ) + a * (2 * m + 1 - a) / 2 + b; }
 	static uint64_t Group( const uint32_t l, const uint32_t a, const uint32_t b ) { return l ? QIndex( l, a, b ) + 1 : 0; }
-	struct GPUItem { bvhvec3 bmin; uint32_t face; bvhvec3 bmax; uint32_t node; float unused[4]; };
+	struct GPUItem { bvhvec3 bmin; uint32_t face; bvhvec3 bmax; uint32_t node; }; // 32 bytes
 	uint32_t GPUItemLevel() const { return itemLevel; }
 	const GPUItem* GetGPUItems() const { return gpuItem; }
 	uint32_t GPUItemCount() const { return gpuItems; }
@@ -4679,7 +4679,7 @@ void BVH_Displaced::BuildTreeFace( const uint32_t f, float* hUp, float* bUp, uin
 		const float ipad = DispMax( eps, 1e-5f * iext + 1e-6f * iamax + 1e-30f );
 		GPUItem& it = gpuItem[(size_t)f * perItem + (p - QOff( l ))];
 		it.bmin = bvhvec3( x[0] - ipad, x[1] - ipad, x[2] - ipad ), it.bmax = bvhvec3( x[3] + ipad, x[4] + ipad, x[5] + ipad );
-		it.face = f, it.node = 1u << (2 * l) | a << l | b, it.unused[0] = it.unused[1] = it.unused[2] = it.unused[3] = 0;
+		it.face = f, it.node = 1u << (2 * l) | a << l | b;
 	}
 	// the upper cells' records (levels 0 .. lb - 1)
 	for (uint32_t l = 0; l < lb; l++) for (uint32_t a = 0, m = 1u << l; a < m; a++) for (uint32_t b = 0; a + b < m; b++) CellBoxes( f, l, a, b, q + 8 * Group( l, a, b ) );
