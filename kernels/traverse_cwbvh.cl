@@ -57,7 +57,8 @@ inline uint cw_ballot( const uint m, const bool p ) { uint b; asm volatile ( "{ 
 #define CWBVH_LDS 0
 #endif
 #ifndef CWBVH_GSTACK
-#if CWBVH_IFIF == 2 || defined( ISINTEL ) // Intel: +2-9% with CWBVH_SG_SIZE 16 on an Arc A770 (tom-022)
+#if CWBVH_IFIF == 2 || defined( ISINTEL ) || defined( ISAMD ) // Intel: +2-9% with CWBVH_SG_SIZE 16 on an Arc A770
+// (tom-022); AMD: +2-10% on top of byte conversion on an R9700 (don-055)
 #define CWBVH_GSTACK 1
 #else
 #define CWBVH_GSTACK 0
@@ -186,7 +187,13 @@ inline float fmax_fmax( const float a, const float b, const float c )
 #define UPDATE_HITMASK3 hitmask |= (child_bits4 >> 24) << (bit_index4 >> 24);
 #endif
 
+#ifndef QUNPACK_BITTRICK
+#ifdef ISAMD // don-055: the byte-to-float conversion (v_cvt_f32_ubyteN) is 1.10x the bit trick on an R9700
+#define QUNPACK_BITTRICK 0
+#else
 #define QUNPACK_BITTRICK 1
+#endif
+#endif
 #if QUNPACK_BITTRICK
 #define QUNPACK_SCALE	256.0f
 #define QUNPACK_BIAS	1.0f
