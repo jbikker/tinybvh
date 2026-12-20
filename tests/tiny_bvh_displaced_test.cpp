@@ -144,8 +144,8 @@ struct Reference
 	float Brute( const Ray& ray ) const { return BruteHit( ray ).hit.t; }
 	// The nearest t over every micro-triangle with a watertight test in double (Woop, Benthin and Wald 2013): the
 	// vertices in the ray's sheared space, each edge's function with its lexically lower end first, so a ray through an
-	// edge or vertex hits one of its triangles. The BVH's own test is not watertight, and now that the walk's is, a
-	// random ray through one of the reference's edge gaps would count against the walk (ruben-065).
+	// edge or vertex hits one of its triangles. The BVH's own test is not watertight, so a random ray through one of the
+	// reference's edge gaps would count against the walk.
 	float Exact( const Ray& ray ) const
 	{
 		const double D[3] = { ray.D.x, ray.D.y, ray.D.z }, O[3] = { ray.O.x, ray.O.y, ray.O.z };
@@ -379,7 +379,7 @@ static void TestScene( const char* name, const Mesh& m, const std::vector<float>
 	}
 	// exactBoxes: the same surface with tighter boxes, so the same nearest t and occlusion as the default 8-bit boxes,
 	// except on a grazing micro-triangle (as above: its t can lie before the entry of a box that holds it; seen with
-	// clang on Windows, where main's computed boxes miss the same ray)
+	// clang on Windows, where the computed boxes miss the same ray)
 	{
 		BVH_Displaced x;
 		x.displacementSettings = d.displacementSettings, x.displacementSettings.exactBoxes = true;
@@ -572,10 +572,10 @@ static void TestGPU( const char* name, const Mesh& m, const std::vector<float>& 
 	d.displacementSettings.level = level, d.displacementSettings.heightScale = scale, d.displacementSettings.bakeLimit = 1e30f;
 	d.displacementSettings.curvedBase = curved;
 	d.displacementSettings.gpuItemLevel = 0; // the tree over whole faces (TestItems checks k > 0)
-	d.displacementSettings.exactBoxes = true; // d: exact boxes; x8: the same with 8-bit boxes (the default)
+	d.displacementSettings.exactBoxes = true; // d: exact boxes; x8: the same with 8-bit boxes (compactBoxes false)
 	d.displacementSettings.slab = BVH_Displaced::SLAB_OFF; // the 40-byte records (TestSlab checks the slab's)
 	u.displacementSettings = d.displacementSettings, u.displacementSettings.bakeLimit = 0;
-	x8.displacementSettings = d.displacementSettings, x8.displacementSettings.exactBoxes = false;
+	x8.displacementSettings = d.displacementSettings, x8.displacementSettings.exactBoxes = false, x8.displacementSettings.compactBoxes = false;
 	const uint32_t triCount = (uint32_t)(m.idx.size() / 3);
 	for (BVH_Displaced* x : { &d, &u, &x8 }) x->Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), triCount, map.data(), w, h );
 	const uint32_t L = d.Level(), n = 1u << L;
@@ -730,7 +730,7 @@ static void TestGPU( const char* name, const Mesh& m, const std::vector<float>& 
 	Check( moved.GetGPUFaces() != 0 && !memcmp( faces.data(), moved.GetGPUFaces(), faces.size() ) && std::string( moved.GPUOptions() ) == opt, "Build again: the same tree data" );
 }
 
-// The affine slab (displacementSettings.slab, don-047): SLAB_AUTO (the default) picks on for a planar base mesh and off
+// The affine slab (displacementSettings.slab): SLAB_AUTO (the default) picks on for a planar base mesh and off
 // for a curved one; on: 56-byte records whose first 40 bytes are the 8-bit records bit for bit (the bands use the
 // record's z step), each child's band planes holding its micro-vertices in the face frame as the kernel builds them; the CPU walk's
 // hits bit for bit as without; Report(), GPUOptions(), memory; off with exactBoxes; a move.
@@ -741,6 +741,7 @@ static void TestSlab( const char* name, const Mesh& m, const std::vector<float>&
 	BVH_Displaced off, on, au, ex;
 	Check( au.displacementSettings.slab == BVH_Displaced::SLAB_AUTO, "slab defaults to SLAB_AUTO" );
 	for (BVH_Displaced* x : { &off, &on, &au, &ex }) x->displacementSettings.level = level, x->displacementSettings.heightScale = scale, x->displacementSettings.bakeLimit = 1e30f;
+	for (BVH_Displaced* x : { &off, &on, &au }) x->displacementSettings.compactBoxes = false; // the 8-bit records' slab (TestCompact: compact)
 	off.displacementSettings.slab = BVH_Displaced::SLAB_OFF, on.displacementSettings.slab = BVH_Displaced::SLAB_ON;
 	ex.displacementSettings.slab = BVH_Displaced::SLAB_ON, ex.displacementSettings.exactBoxes = true;
 	const uint32_t triCount = (uint32_t)(m.idx.size() / 3);
@@ -808,7 +809,7 @@ static void TestSlab( const char* name, const Mesh& m, const std::vector<float>&
 	seed = seed0;
 }
 
-// Compact records (displacementSettings.compactBoxes, ruben-070): 16-byte records (32 with the slab) whose child boxes
+// Compact records (displacementSettings.compactBoxes): 16-byte records (32 with the slab) whose child boxes
 // hold the exact boxes; the slope bytes after the records equal the 8-bit records'; the CPU walk's nearest t and
 // occlusion, with and without the shadow ray's origin, as with the 8-bit records; Report(), GPUOptions(), memory;
 // exactBoxes wins; a move.
@@ -817,7 +818,8 @@ static void TestCompact( const char* name, const Mesh& m, const std::vector<floa
 	printf( "compact boxes: %s\n", name );
 	const uint32_t seed0 = seed; // restored at the end: the later cases keep their rays
 	BVH_Displaced b8, cp, ex, cx;
-	Check( !b8.displacementSettings.compactBoxes, "compactBoxes defaults to false" );
+	Check( cp.displacementSettings.compactBoxes, "compactBoxes defaults to true" );
+	b8.displacementSettings.compactBoxes = false; // the 8-bit records
 	for (BVH_Displaced* x : { &b8, &cp, &ex, &cx }) x->displacementSettings.level = level, x->displacementSettings.heightScale = scale, x->displacementSettings.bakeLimit = 1e30f;
 	cp.displacementSettings.compactBoxes = true, ex.displacementSettings.exactBoxes = true;
 	cx.displacementSettings.compactBoxes = true, cx.displacementSettings.exactBoxes = true;
@@ -880,13 +882,14 @@ static void TestCompact( const char* name, const Mesh& m, const std::vector<floa
 // The GPU items (displacementSettings.gpuItemLevel = k): the face data and the CPU's tree as with k = 0, bit for bit;
 // per face its level-k cells once, each box holding the cell's micro-vertices, each interval its range; the
 // tree over the items as the base tree over faces; options, stack, memory, the clamp to Level() - 1, a move
-// fred-046: the slope bytes bound every pair of micro-vertices of their cell (levels L - 2 and L - 1, in the face's
+// The slope bytes bound every pair of micro-vertices of their cell (levels L - 2 and L - 1, in the face's
 // frame as the kernel computes them); shadow rays from primary hits: IsOccluded with origin gives IsOccluded's answer
-static void TestOrigin( const char* name, const Mesh& m, const std::vector<float>& map, const uint32_t w, const float scale, const uint32_t level, const bool exact = false )
+static void TestOrigin( const char* name, const Mesh& m, const std::vector<float>& map, const uint32_t w, const float scale, const uint32_t level, const bool exact = false, const bool compact = true )
 {
-	printf( "origin skip: %s%s\n", name, exact ? ", exact boxes" : "" );
+	printf( "origin skip: %s%s\n", name, exact ? ", exact boxes" : compact ? ", compact records" : ", 8-bit records" );
 	BVH_Displaced d;
 	d.displacementSettings.level = level, d.displacementSettings.heightScale = scale, d.displacementSettings.exactBoxes = exact;
+	d.displacementSettings.compactBoxes = compact;
 	d.displacementSettings.bakeLimit = 1e9f; // the heights (GetMicroHeights) for the slope check
 	d.Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), (uint32_t)(m.idx.size() / 3), map.data(), w, w );
 	const uint32_t L = d.Level(), n = 1u << L;
@@ -904,7 +907,9 @@ static void TestOrigin( const char* name, const Mesh& m, const std::vector<float
 			};
 			for (uint32_t l = L - 2; l < L; l++) for (uint32_t a = 0, mc = 1u << l; a < mc; a++) for (uint32_t b = 0; a + b < mc; b++)
 			{
-				const uint32_t code = d.GetGPUBoxes()[((size_t)f * d.GPUBoxesPerFace() + BVH_Displaced::Group( l, a, b )) * (d.GPUBoxRecordBytes() / 4) + 3] >> 24, S = n >> l;
+				const uint64_t rec = (uint64_t)f * d.GPUBoxesPerFace() + BVH_Displaced::Group( l, a, b ), recs = (uint64_t)d.triCount * d.GPUBoxesPerFace();
+				const uint32_t U = d.GPUBoxRecordBytes() / 4, S = n >> l; // compact: the slope bytes follow the records
+				const uint32_t code = d.GPUCompactBoxes() ? ((const uint8_t*)(d.GetGPUBoxes() + recs * U))[rec] : d.GetGPUBoxes()[rec * U + 3] >> 24;
 				cells++;
 				if (code >= 255) continue;
 				bounded++;
@@ -959,7 +964,7 @@ static void TestOrigin( const char* name, const Mesh& m, const std::vector<float
 			uint32_t org[2];
 			d.ShadowOrigin( s, r.hit.prim, d.HitMicro( r ), org );
 			shadows++, occluded += o0, differ += o0 != o1, differPrimary += o0 != o2, skips += org[1] != ~0u && (org[1] >> 24) > 0;
-			own += org[1] == ~0u, ownFree += org[1] == ~0u && !o0; // don-049: the ray hits its origin micro-triangle
+			own += org[1] == ~0u, ownFree += org[1] == ~0u && !o0; // the ray hits its origin micro-triangle
 			const bvhvec3 N = d.GetNormal( r ), R = r.D - N * (2 * tinybvh_dot( r.D, N ));
 			Ray q0( p, R ), q1( p, R );
 			visitsPlain += d.Intersect( q0 ), visitsOrigin += d.Intersect( q1, r );
@@ -1427,14 +1432,12 @@ static void TestSubdivV1( const char* name, const Cage& c, const SubdivMesh::Sch
 	Check( hits > 500 && diff <= hits / 1000 && shared > 0 && cracks == 0 && rep.heightsBaked, what ); // a rare grazing ray may flip
 }
 
-// Watertightness (ruben-065): rays aimed exactly at points of the micro-triangles (MicroTriangle's floats): micro-vertices
+// Watertightness: rays aimed exactly at points of the micro-triangles (MicroTriangle's floats): micro-vertices
 // and micro-edge points inside a base triangle, points on its border edges (seams with the next face), and random
 // points. The origin is on the side every micro-triangle of the face around the point faces (cos > 0.1), and a ray
-// counts only when the reference BVH hits within 1e-4 of the point. Intersect must not go past it (by 1e-3 relative):
-// with lisa-039's Moeller-Trumbore test in the face frame, 15-30% of the rays aimed at edges and vertices went through.
-// ruben-069: seam vertices too (they were left out as silhouettes; the leaks dispgpu --sweep found there were rays
-// that a micro-triangle at the vertex faced away from, which its facing check missed).
-// ruben-068: also points next to a border edge, a few float steps of their coordinates to either side within the
+// counts only when the reference BVH hits within 1e-4 of the point. Intersect must not go past it (by 1e-3 relative).
+// Seam vertices too, including rays that a micro-triangle at the vertex faces away from.
+// Also points next to a border edge, a few float steps of their coordinates to either side within the
 // surface: there one face's triangle misses on its border edge alone, and only the seam slack test decides.
 static void TestWatertight( const char* name, const BVH_Displaced& d )
 {
@@ -1555,7 +1558,7 @@ int main()
 	TestSlab( "grid 2 x 2, 128 x 128 map, level 5", Grid( 2 ), map128, 128, 0.2f, 5, true );
 	TestSlab( "sphere 16 x 8, 64 x 64 map, level 4", Sphere( 16, 8 ), map64, 64, 0.1f, 4, false );
 	TestSlab( "cube with bent normals, 64 x 64 map, level 3", Cube(), map64, 64, 1.5f, 3, false );
-	// compact records (ruben-070): with the slab on the grid, without on the sphere and the folded cube
+	// compact records: with the slab on the grid, without on the sphere and the folded cube
 	TestCompact( "grid 2 x 2, 128 x 128 map, level 5", Grid( 2 ), map128, 128, 0.2f, 5, true );
 	TestCompact( "sphere 16 x 8, 64 x 64 map, level 5", Sphere( 16, 8 ), map64, 64, 0.1f, 5, false );
 	TestCompact( "cube with bent normals, 64 x 64 map, level 4", Cube(), map64, 64, 1.5f, 4, false );
@@ -1577,7 +1580,12 @@ int main()
 	TestGPU( "cube with bent normals, 64 x 64 map, level 6", Cube(), map64, 64, 64, 1.5f, 6, true );
 	// subdivision surfaces: the reference refiner, then V1
 	TestOrigin( "sphere 16 x 8, 64 x 64 map, level 5", Sphere( 16, 8 ), map64, 64, 0.1f, 5 );
-	TestOrigin( "grid 2 x 2, 128 x 128 map, level 6", Grid( 2 ), map128, 128, 0.8f, 6 );
+	{	// compact records and 8-bit records on the same rays
+		const uint32_t s0 = seed;
+		TestOrigin( "grid 2 x 2, 128 x 128 map, level 6", Grid( 2 ), map128, 128, 0.8f, 6 );
+		seed = s0;
+		TestOrigin( "grid 2 x 2, 128 x 128 map, level 6", Grid( 2 ), map128, 128, 0.8f, 6, false, false );
+	}
 	TestOrigin( "cube with bent normals, 64 x 64 map, level 4", Cube(), map64, 64, 1.5f, 4 );
 	TestOrigin( "sphere 16 x 8, 64 x 64 map, level 5", Sphere( 16, 8 ), map64, 64, 0.1f, 5, true );
 	TestSubdivReference();
@@ -1593,7 +1601,7 @@ int main()
 		a.Build( torus.Get( SubdivMesh::CATMULL_CLARK ) ), b.Build( torus.Get( SubdivMesh::CATMULL_CLARK ) );
 		Check( b.Report().lateralRms < 0.6f * a.Report().lateralRms, "V1: the lateral error (micro-edges) falls with k" );
 		Check( a.Report().surfaceMax < 0.05f && b.Report().surfaceMax < 0.25f * a.Report().surfaceMax, "V1: the torus within 0.05 micro-edges of its limit surface, less with k" );
-		// ruben-066: lisa-039's crease cube (no corner) kinks beside its creases at subdivLevels 2, not at 4: the normal
+		// the crease cube (no corner) kinks beside its creases at subdivLevels 2, not at 4: the normal
 		// error (degrees, against the limit surface's own micro-triangles) and the hint
 		const Cage cube = CubeCage( true, false );
 		float nerr[5] = {}, rel[5] = {};
@@ -1613,7 +1621,7 @@ int main()
 		printf( "  torus, r 3: normal error rms %.3f degrees at k 1, %.3f at k 2\n", a.Report().normalErrorRms, b.Report().normalErrorRms );
 		Check( a.Report().normalErrorRms > 0 && b.Report().normalErrorRms < 0.5f * a.Report().normalErrorRms, "V1: the torus's normal error falls with k (coarse cage: 2 degrees at k 1)" );
 	}
-	// watertightness (ruben-065): lisa-039's leaking ray, then rays aimed at micro-edges, vertices and seams
+	// watertightness: a ray that leaked through a vertex with a non-watertight test, then rays aimed at micro-edges, vertices and seams
 	printf( "watertightness\n" );
 	{
 		const Cage cube = CubeCage( true, false );
@@ -1624,12 +1632,12 @@ int main()
 		BVH_Displaced d;
 		d.displacementSettings.subdivLevels = 4, d.displacementSettings.level = 3, d.displacementSettings.heightScale = 0.04f;
 		d.Build( sm );
-		// examples_new/minimal_subdiv.cpp at 1600 x 800, t = 4 s, pixel (202, 376): it went through the front at
-		// micro-vertex (5, 2) of base triangle 2454 (t 2.1163) and hit the far side (t 2.5821)
+		// examples_new/minimal_subdiv.cpp at 1600 x 800, t = 4 s, pixel (202, 376): through micro-vertex (5, 2) of base
+		// triangle 2454 (t 2.1163); a leak hits the far side (t 2.5821)
 		Ray r( bvhvec3( -0x1.29f6cep+1f, 0x1.5c1bep+0f, 0x1.8341fp-1f ), bvhvec3( 0x1.43a2dcp-1f, -0x1.8e331ep-2f, -0x1.572a7cp-1f ) );
 		d.Intersect( r );
-		printf( "  lisa-039's ray: t %.5f, base triangle %u\n", r.hit.t, r.hit.prim );
-		Check( fabsf( r.hit.t - 2.11629f ) < 1e-3f && r.hit.prim == 2454, "watertight: lisa-039's ray hits the front of the crease cube" );
+		printf( "  leak ray: t %.5f, base triangle %u\n", r.hit.t, r.hit.prim );
+		Check( fabsf( r.hit.t - 2.11629f ) < 1e-3f && r.hit.prim == 2454, "watertight: the leak ray hits the front of the crease cube" );
 		TestWatertight( "crease cube (k 4)", d );
 		BVH_Displaced s;
 		const Mesh sp = Sphere( 16, 8 );
