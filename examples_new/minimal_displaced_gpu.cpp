@@ -1,5 +1,5 @@
 // Displacement mapping on the GPU: minimal_displaced.cpp, with the rays traced by OpenCL. The CPU builds the
-// BVH_Displaced as before (a sphere of 3072 triangles, made from a cube, with a sci-fi panel on each face), whose data
+// BVH_Displaced as minimal_displaced.cpp does (a sphere of 3072 triangles, made from a cube, with a sci-fi panel on each face), whose data
 // the CPU and GPU traverse alike, shown four times as there: top left, textured only; top right, displaced from the flat
 // base triangles; bottom left, displaced from a curved base (curvedBase); bottom right, the same untextured. Sphere 1 is
 // a BVH_Displaced too, with heightScale 0: the base mesh, traced by the same kernel.

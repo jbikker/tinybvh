@@ -1,5 +1,5 @@
 // Subdivision surfaces on the GPU: minimal_subdiv.cpp, with the rays traced by OpenCL. The CPU builds the two
-// BVH_Displaced objects from the Catmull-Clark cage as before (a cube with sharp top edges, semi-sharp vertical edges and
+// BVH_Displaced objects from the Catmull-Clark cage as minimal_subdiv.cpp does (a cube with sharp top edges, semi-sharp vertical edges and
 // smooth bottom edges); the GPU traverses their data with the displacement kernel. Left: the subdivision surface (the
 // smooth limit surface that repeated Catmull-Clark refinement of the cage converges to). Right:
 // the same with procedural raised tiles. Kernel code: minimal_subdiv_gpu.cl / kernels/traverse_displaced.cl. Build using:
