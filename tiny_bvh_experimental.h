@@ -503,7 +503,7 @@ private:
 // (c_i: the mean of N_i . N_g over the faces that share the vertex position and normal, clamped at creaseCos), so
 // neighbouring base triangles meet without cracks. Traversal finds the exact micro-triangle hits of that surface
 // without storing it: per base triangle an implicit 4-ary tree over its micro-grid (the zero tree), whose nodes store
-// their four children's boxes in a per-face frame (8-bit by default); a 4-wide BVH over the base triangles leads to
+// their four children's boxes in a per-face frame (16-byte compact records by default); a 4-wide BVH over the base triangles leads to
 // them. The CPU and the GPU (kernels/traverse_displaced.cl) walk the same data.
 // The height map's width and height must be powers of two (not necessarily equal); Build stops with a fatal error
 // otherwise. The interface speaks of the base mesh and the height map; the internal layout may change between versions.
@@ -530,17 +530,15 @@ public:
 		uint32_t subdivLevels = 1;		// Build( SubdivMesh ): k, the uniform refinements of the cage that give the base mesh
 		bool exactBoxes = false;		// the zero tree's stored child boxes (GetGPUBoxes) as floats, 96 bytes per cell (about
 										// 19 B per micro-triangle), instead of 8-bit (40 bytes per cell, about 7 B); exact
-										// boxes cull a little more (R9700, tom-047: 1.08x on a sphere of 528 faces at level 5)
-		bool compactBoxes = false;		// ruben-070: the stored child boxes as 16-byte records (GetGPUBoxes; 17 bytes per cell
-										// with the slope byte, GPU data 0.53-0.63x of the 8-bit records): z as the 8-bit
-										// record, x and y from the cell lattice plus a shift and a pad. Their boxes are a little
-										// larger, so a ray takes a few more steps. Ignored with exactBoxes; if a cell's lateral
-										// offset does not fit (degenerate faces), Build uses exact boxes (Report().boxes).
-		uint32_t slab = SLAB_AUTO;		// the affine slab per cell (don-046): every 8-bit record also holds its cell's plane and the
-										// four children's bands around it, 56 bytes instead of 40 (about 35% more GPU data); the GPU
+										// boxes cull a little more. Wins over compactBoxes.
+		bool compactBoxes = true;		// the stored child boxes as 16-byte records (GetGPUBoxes; 17 bytes per cell with the
+										// slope byte, about 0.6x the GPU data of the 8-bit records): z as the 8-bit record, x and
+										// y from the cell lattice plus a shift and a pad. false: the 8-bit records (40 bytes per
+										// cell). If a cell's lateral offset does not fit (degenerate faces), Build uses exact boxes.
+		uint32_t slab = SLAB_AUTO;		// the affine slab per cell: every record also holds its cell's plane and the
+										// four children's bands around it (compact 32 bytes instead of 16, 8-bit 56 instead of 40); the GPU
 										// kernel (-DDISP_SLAB in GPUOptions()) skips a child whose band the ray misses. It pays on
-										// height fields (R9700: two-triangle grid 1.19x, shadow rays up to 1.33x), not on curved
-										// meshes (sphere 0.94-1.16x, head predicted 0.94x). SLAB_AUTO: on when every base face's
+										// height fields, not on curved meshes. SLAB_AUTO: on when every base face's
 										// normal is within 10 degrees of their area-weighted mean (SLAB_AUTO_COS), else off.
 										// Ignored with exactBoxes. The CPU walk reads the wider records but does not test the slab.
 	} displacementSettings;
@@ -565,7 +563,7 @@ public:
 	// Heights are always baked (bakeLimit is ignored). An optional height map (with the mesh's uvs) adds displacement on
 	// top: heightOffset + heightScale x map, as with the triangle Build. curvedBase must be off. Crack-free: neighbouring
 	// faces get the same S, P and D on a shared edge. Memory: Build refines the cage to level k, then blocks of base
-	// faces with their neighbours to level k + r, one block per thread (albert-060), in std::vector scratch on the C++
+	// faces with their neighbours to level k + r, one block per thread, in std::vector scratch on the C++
 	// heap, not through BVHContext::malloc (that throws std::bad_alloc when memory runs out; other errors are
 	// BVH_FATAL_ERROR); the class's own data goes through the context as usual.
 	void Build( const SubdivMesh& mesh, const float* heights = 0, const uint32_t width = 0, const uint32_t height = 0 );
@@ -578,7 +576,7 @@ public:
 	// IsOccluded for a shadow ray that starts on this surface: originFace and originMicro are its primary hit's face
 	// (hit.prim) and micro-triangle (HitMicro). Same result; faster where the ray climbs more steeply than the surface
 	// around its origin, which then skips its origin's cells (the records' slope bytes, GetGPUBoxes; exactBoxes: no
-	// slope bytes), and where it goes into its origin micro-triangle (the light behind it, don-049): occluded without a
+	// slope bytes), and where it goes into its origin micro-triangle (the light behind it): occluded without a
 	// walk, on any mesh, open or closed. On the GPU: batch_displaced_any_origin with ShadowOrigin's values, computed for
 	// the rays as uploaded.
 	bool IsOccluded( const Ray& ray, const uint32_t originFace, const uint32_t originMicro ) const;
@@ -620,8 +618,7 @@ public:
 	// surfaceMaxRel: surfaceMax as a fraction of the base mesh's bounding box diagonal (comparable across meshes).
 	// normalErrorRms: the RMS angle, in degrees, between each micro-triangle (before the height map) and the limit
 	// surface's own triangle on the same grid; above 1 degree the surface shows kinks along the base triangles (beside
-	// creases, or on a coarse cage), and the hint says to raise subdivLevels (lisa-039's crease cube at level 3: 1.65 at
-	// subdivLevels 2, 0.59 at 4; a torus of 8 x 6 quads: 1.99 at 1, 0.50 at 2).
+	// creases, or on a coarse cage), and the hint says to raise subdivLevels.
 	// slab: whether the affine slab is on and why ("on", "off", "auto-on: planar base", "auto-off: curved base", "off: exact
 	// boxes"); slabBytes: the bytes it adds to the GPU data (16 per record).
 	// boxes: the record format of GetGPUBoxes ("8-bit", "compact", "exact", or "exact: compact records do not fit").
@@ -717,7 +714,7 @@ public:
 	// a byte per child (child k in bits 8k .. 8k + 7):
 	// a plane is origin + byte x 2^e (exact in float, so a fused multiply-add gives the same value), rounded outward from
 	// the exact box. A diagonal cell's empty child (1, 1) has an unused box. The CPU walk reads the same records.
-	// compactBoxes (ruben-070): 16 bytes, 4 uints: uint 0 the z origin oz with k in its 3 lowest bits (oz = the float with
+	// compactBoxes: 16 bytes, 4 uints: uint 0 the z origin oz with k in its 3 lowest bits (oz = the float with
 	// them cleared), uint 1 ez | pad << 8 | dx << 16 | dy << 24 (ez the z exponent + 127, dx and dy signed), uints 2 and 3
 	// the zlo and zhi bytes (z planes oz + byte 2^(ez - 127), as above). With s = n / 2^(l + 1) the children's side in the
 	// lattice and c = s 2^(2k - 8), child (x, y) has the x planes s (2a + x) + dx c - pad c and s (2a + x + 1) + dx c +
@@ -737,11 +734,10 @@ public:
 	// GetGPUNodes(): a tree over whole faces in Node's format; a leaf's faces are GetGPUFaceList()[first .. first + count - 1].
 	// GetGPUItems() (gpuItemLevel = k > 0, else 0): per face its cells of level k as GPUItems (world box padded as a root
 	// box, face, node reference; 32 bytes), in the leaf order of GetGPUItemNodes(), a tree over them as GetGPUNodes() is over faces.
-	// GPUOptions(): the kernel's build options for this data (DISP_EXACT_BOXES with exactBoxes, DISP_SLAB with the slab). On an NVIDIA device append
+	// GPUOptions(): the kernel's build options for this data (DISP_COMPACT_BOXES or DISP_EXACT_BOXES, DISP_SLAB with the slab). On an NVIDIA device append
 	// GPUOptionsNVIDIA() (e.g. when tinyocl::Kernel::isNVidia): an 8-byte stack entry, bytes to float through PTX prmt, and
-	// a register cap per thread: 64 (GPU_OPTIONS_NVIDIA; tom-053: 1.045x on the RTX 5080), 80 with the slab, which spills
-	// under 64 (Tom's don-047 review; the cap for the slab is untimed). Other vendors build without it (on AMD the stack
-	// entry is slower, don-042).
+	// a register cap per thread: 64 (GPU_OPTIONS_NVIDIA), 80 with the slab, which spills under 64. Other vendors build
+	// without it (on AMD the stack entry is slower).
 	struct GPUFace
 	{
 		bvhvec3 DA; float epsU; bvhvec3 DEi; float epsV; bvhvec3 DEj; float epsW;
@@ -870,7 +866,7 @@ private:
 #pragma warning ( disable: 4127 /* conditional expression is constant: template constants, C++17 */ )
 #endif
 #ifdef ENABLE_DISPLACEMENT_SUPPORT
-#include <vector> // the subdivision refiner (ruben-060), during Build only
+#include <vector> // the subdivision refiner, during Build only
 #endif
 
 namespace tinybvh {
@@ -3749,17 +3745,15 @@ static const uint8_t dispGB[16] = { 0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11
 // 4) at (i0, j0): per leaf the lower one, then the upper one unless the leaf is on the diagonal, tested in the face's
 // sheared frame (GetGPUFaces()), as the GPU kernel does: lattice point (i, j) at height h is (i, j, 0) +
 // h (DA + i DEi + j DEj), and the ray is lO = G (O - origin), lD = G D (the walk's), so t, u and v are the world ones up
-// to rounding. Cheaper
-// than world vertices (MicroVertex), but not the same floats: hits match a tessellation (MicroTriangle) within
-// tolerance, and a point on a shared base edge differs slightly per face. The lattice points (i0 + x, j0 + y), x, y in
+// to rounding. Cheaper than world vertices (MicroVertex), but not the same floats: hits match a tessellation
+// (MicroTriangle) within tolerance, and a point on a shared base edge differs slightly per face. The lattice points (i0 + x, j0 + y), x, y in
 // 0 .. S, on the face (i + j <= n), that are corners of the squares in mask are computed once per call.
 // The triangle test is watertight within the face (Woop, Benthin and Wald 2013): the points are moved into the ray's
 // space once (origin at lO, sheared so the ray runs along the z axis), and an edge shared by two micro-triangles gets
 // the same 2D edge function in both, of opposite sign: it is evaluated with its lower lattice point first, and every
-// multiply-add of the points and the edges is spelled out (DISP_MAD), so that the two cannot differ: gcc -O3 fuses per
-// call site after unrolling and sharing subexpressions, and one lattice point could round apart in two blocks. A ray through an edge or a vertex hits at least one
-// micro-triangle (with Moeller-Trumbore, all of them could miss: lisa-039's leak, ruben-065). An edge on the base
-// triangle's border is shared with the next face, whose frame rounds differently (by about the float epsilon times the
+// multiply-add of the points and the edges is spelled out (DISP_MAD), so that the two cannot differ (gcc -O3 fuses per
+// call site, so one lattice point could round apart in two blocks). A ray through an edge or a vertex hits at least one
+// micro-triangle (with Moeller-Trumbore, all of them could miss). An edge on the base triangle's border is shared with the next face, whose frame rounds differently (by about the float epsilon times the
 // terms of the points' 2D coordinates): there the test accepts the ray up to SEAM_SLACK x that distance outside the
 // edge, so neighbouring faces overlap a little instead of leaving a gap.
 // a * b + c as one fused multiply-add where the target has one (gcc and clang would otherwise fuse some and not others),
@@ -4058,7 +4052,7 @@ template <bool ANY> bool BVH_Displaced::Walk( Ray& ray, uint32_t& face, uint32_t
 		if (chain) // the child of the origin's chain, if the ray clears it: none of its grandchildren
 		{
 			const uint32_t s = gridLevel - lvl - 1, r = 2 * ((origin[1] >> s) & 1) + ((origin[2] >> s) & 1);
-			if ((rr[r][3] >> 24) < origin[3]) mask &= ~(15u << (4 * r));
+			if (SlopeByte( (uint64_t)f * perFace + (r < 2 ? g0 + r : g2 + r - 2) ) < origin[3]) mask &= ~(15u << (4 * r)); // 8-bit or compact
 		}
 		if (!mask) continue;
 		if (S == 4) // the grandchildren are leaf squares
@@ -4959,12 +4953,11 @@ void BVH_Displaced::BakeSlopes()
 // A shadow ray's threshold for the slope bytes: codes below it are cleared. The ray starts at O near the surface point
 // o of its origin micro-triangle (the micro-triangle at O's (x, y) in the face's frame, clamped into it); it clears a
 // bound s when |dz| > s |(dx, dy)| and O - o itself does (z on the ray's side): then it misses the surface of every cell
-// of the origin's chain whose s is that small (the records' slope bytes). ORIGIN_HIT (don-049): the ray hits the origin
+// of the origin's chain whose s is that small (the records' slope bytes). ORIGIN_HIT: the ray hits the origin
 // micro-triangle at t in (0, tmax), inside it by 1e-3 in each barycentric coordinate, at least 1e-2 off parallel and with
 // O at least 1e-5 (1 + |O|) from its plane (frame units): the walk's own test of that micro-triangle hits too (its
 // errors are far below these margins), so the ray is occluded. On any mesh; with exact records too. ORIGIN_HIT comes
-// before fred-053's early-out (a ray that cannot clear the finest chain cell clears none): the early-out needs no
-// vertices, but in front of the test it would cost 9-100% of the catches (don-049 article: sphere 50-66%, grid all).
+// before the early-out (a ray that cannot clear the finest chain cell clears none), which would skip many of its catches.
 uint32_t BVH_Displaced::SlopeThreshold( const uint32_t face, const uint32_t micro, const Ray& ray ) const
 {
 	if (!boxU || face >= triCount || !MicroValid( micro ) || !gridLevel) return 0;
@@ -4988,7 +4981,7 @@ uint32_t BVH_Displaced::SlopeThreshold( const uint32_t face, const uint32_t micr
 	const bvhvec3 d = ray.O - g.origin;
 	const double ox = (double)G[0] * d.x + (double)G[1] * d.y + (double)G[2] * d.z, oy = (double)G[3] * d.x + (double)G[4] * d.y + (double)G[5] * d.z;
 	const double oz = (double)G[6] * d.x + (double)G[7] * d.y + (double)G[8] * d.z;
-	{ // the ray hits its origin micro-triangle (don-049): n its normal, hO O's side of its plane times |n|
+	{ // the ray hits its origin micro-triangle: n its normal, hO O's side of its plane times |n|
 		const double e1[3] = { (double)v1.x - v0.x, (double)v1.y - v0.y, (double)v1.z - v0.z }, e2[3] = { (double)v2.x - v0.x, (double)v2.y - v0.y, (double)v2.z - v0.z };
 		const double nx = e1[1] * e2[2] - e1[2] * e2[1], ny = e1[2] * e2[0] - e1[0] * e2[2], nz = e1[0] * e2[1] - e1[1] * e2[0];
 		const double nn = nx * nx + ny * ny + nz * nz, ln = sqrt( nn ), ld = sqrt( dx * dx + dy * dy + dz * dz );
@@ -5003,7 +4996,7 @@ uint32_t BVH_Displaced::SlopeThreshold( const uint32_t face, const uint32_t micr
 		}
 	}
 	if (boxU == 24 || !(k > 0)) return 0; // exact records: no slope bytes
-	// the chain's finest cell has its lowest byte: a ray that cannot clear it clears none (fred-053)
+	// the chain's finest cell has its lowest byte: a ray that cannot clear it clears none
 	const uint32_t fin = SlopeByte( (uint64_t)face * GPUBoxesPerFace() + Group( gridLevel - 1, i >> 1, j >> 1 ) );
 	if (ceil( 255 * (k / (1 + k)) ) <= fin) return 0;
 	// o: the micro-triangle at (ox, oy), barycentric coordinates clamped into it
@@ -5031,7 +5024,7 @@ void BVH_Displaced::BuildTree()
 	// the next one, which for the last face's last cells is past its records)
 	static_assert( sizeof( GPUFace ) == GPU_FACE_FLOAT4 * 16, "GPUFace: 9 float4" );
 	gpuFace = (GPUFace*)AlignedAlloc( (size_t)triCount * sizeof( GPUFace ) );
-	// the slab (don-046): 8-bit records only; SLAB_AUTO decides on the base mesh's planarity
+	// the slab: 8-bit records only; SLAB_AUTO decides on the base mesh's planarity
 	const uint32_t sm = displacementSettings.slab;
 	bool slabOn = !displacementSettings.exactBoxes && (sm == SLAB_ON || (sm == SLAB_AUTO && PlanarBase()));
 	slabWhy = displacementSettings.exactBoxes ? (sm == SLAB_OFF ? "off" : "off: exact boxes") : sm == SLAB_ON ? "on" : sm == SLAB_AUTO ?
@@ -5151,7 +5144,7 @@ void BVH_Displaced::BuildTree()
 	if (boxU == 14 || boxU == 8) snprintf( gpuOptions + w, sizeof( gpuOptions ) - w, " -DDISP_SLAB" );
 }
 
-// SLAB_AUTO (don-047): the base mesh is close to a flat plane when every face's normal is within 10 degrees of the faces'
+// SLAB_AUTO: the base mesh is close to a flat plane when every face's normal is within 10 degrees of the faces'
 // area-weighted mean normal. Degenerate faces are skipped; an empty or fully degenerate mesh is not planar.
 bool BVH_Displaced::PlanarBase() const
 {
