@@ -176,9 +176,9 @@ int main( int argc, char** argv )
 			Buffer* nodes = Upload( cw.bvh8Data, (size_t)cw.usedBlocks * 16 ), * tris = Upload( cw.bvh8Tris, (size_t)cw.usedTriBlocks * 16 );
 			hit[s].resize( R ), occ[s].resize( R );
 			Buffer* hitBuf = new Buffer( R * 16, hit[s].data() ), * occBuf = new Buffer( R * 4, occ[s].data() );
-			nearest[s]->SetArguments( nodes, tris, rayBuf, hitBuf );
+			nearest[s]->SetArguments( nodes->CWBVHNodes(), tris, rayBuf, hitBuf );
 			nearest[s]->Run( R, 64 ), hitBuf->CopyFromDevice();
-			any[s]->SetArguments( nodes, tris, rayBuf, occBuf );
+			any[s]->SetArguments( nodes->CWBVHNodes(), tris, rayBuf, occBuf );
 			any[s]->Run( R, 64 ), occBuf->CopyFromDevice();
 			delete nodes, delete tris, delete hitBuf, delete occBuf;
 		}
