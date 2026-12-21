@@ -248,6 +248,8 @@ GPU traversal examples are provided for OpenCL, OpenGL compute, DirectX12 and Vu
 
 Ray order matters on the GPU: give each warp or wave an 8 x 4 pixel tile of primary rays, not a 32-pixel row (in OpenCL, 2D work-groups 8 pixels wide). On an RTX 5080 laptop GPU this traces `BVH_Displaced` primary rays 1.15-1.21x faster than scan order; `examples_new/minimal_displaced_gpu.cpp` shows how.
 
+Incoherent rays (bounce, AO) benefit from the same idea: write them grouped by direction octant (the three sign bits of the direction), and within an octant by origin, for example by a Morton code of the origin in the scene bounds. With the CWBVH kernels this traces bounce and AO rays 1.09-1.20x faster on an AMD Radeon AI PRO R9700 and 1.06-1.98x on an RTX 5080 laptop GPU. Do it where the rays are generated: a separate GPU sort pass costs about as much as it saves.
+
 ![Bistro](images/combined.jpg)
 
 TinyBVH builds with any C++17 compiler (C++14 without threading), including g++, clang, Visual Studio and Emscripten / WASM. Without AVX2 or NEON, every layout still builds and traverses on scalar code. Specifically supported:
