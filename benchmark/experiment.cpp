@@ -912,9 +912,9 @@ float Experiment::RunGPU_CWBVH( char* rayData, const int N, bool anyHit )
 		bvhvec4 r[3];
 		kernel = anyHit ? RotatedKernel( cwbvh_kernel_any_rotated, "batch_cwbvh_any_rotated_packed", cwbvh->orientation, r )
 			: RotatedKernel( cwbvh_kernel_rotated, "batch_cwbvh_rotated_packed", cwbvh->orientation, r );
-		kernel->SetArguments( cwbvhNodes, cwbvhTris, gpuRayData, gpuHitData, r[0], r[1], r[2] );
+		kernel->SetArguments( cwbvhNodes->CWBVHNodes(), cwbvhTris, gpuRayData, gpuHitData, r[0], r[1], r[2] );
 	}
-	else kernel->SetArguments( cwbvhNodes, cwbvhTris, gpuRayData, gpuHitData );
+	else kernel->SetArguments( cwbvhNodes->CWBVHNodes(), cwbvhTris, gpuRayData, gpuHitData );
 	ExperimentCore( kernel, N, traceTime );
 	// get results from GPU for verification.
 	gpuHitData->CopyFromDevice(); // after timing: nearest hits, or occlusion words, for HitCheck
