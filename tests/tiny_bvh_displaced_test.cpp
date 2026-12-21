@@ -811,26 +811,31 @@ static void TestSlab( const char* name, const Mesh& m, const std::vector<float>&
 
 // Compact records (displacementSettings.compactBoxes): 16-byte records (32 with the slab) whose child boxes
 // hold the exact boxes; the slope bytes after the records equal the 8-bit records'; the CPU walk's nearest t and
-// occlusion, with and without the shadow ray's origin, as with the 8-bit records; Report(), GPUOptions(), memory;
-// exactBoxes wins; a move.
+// occlusion, with and without the shadow ray's origin, as with the 8-bit records (bit for bit with its own 8-bit copy,
+// the default; cpuCompactBoxes: the compact records, same GPU data); Report(), GPUOptions(), memory; exactBoxes wins; a move.
 static void TestCompact( const char* name, const Mesh& m, const std::vector<float>& map, const uint32_t w, const float scale, const uint32_t level, const bool planar )
 {
 	printf( "compact boxes: %s\n", name );
 	const uint32_t seed0 = seed; // restored at the end: the later cases keep their rays
-	BVH_Displaced b8, cp, ex, cx;
-	Check( cp.displacementSettings.compactBoxes, "compactBoxes defaults to true" );
+	BVH_Displaced b8, cp, ex, cx, cc;
+	Check( cp.displacementSettings.compactBoxes && !cp.displacementSettings.cpuCompactBoxes, "compactBoxes defaults to true, cpuCompactBoxes to false" );
 	b8.displacementSettings.compactBoxes = false; // the 8-bit records
-	for (BVH_Displaced* x : { &b8, &cp, &ex, &cx }) x->displacementSettings.level = level, x->displacementSettings.heightScale = scale, x->displacementSettings.bakeLimit = 1e30f;
+	for (BVH_Displaced* x : { &b8, &cp, &ex, &cx, &cc }) x->displacementSettings.level = level, x->displacementSettings.heightScale = scale, x->displacementSettings.bakeLimit = 1e30f;
 	cp.displacementSettings.compactBoxes = true, ex.displacementSettings.exactBoxes = true;
 	cx.displacementSettings.compactBoxes = true, cx.displacementSettings.exactBoxes = true;
+	cc.displacementSettings.cpuCompactBoxes = true; // the CPU walk reads the compact records
 	const uint32_t triCount = (uint32_t)(m.idx.size() / 3);
-	for (BVH_Displaced* x : { &b8, &cp, &ex, &cx }) x->Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), triCount, map.data(), w, w );
+	for (BVH_Displaced* x : { &b8, &cp, &ex, &cx, &cc }) x->Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), triCount, map.data(), w, w );
 	const uint64_t perFace = cp.GPUBoxesPerFace(), recs = (uint64_t)triCount * perFace;
 	const uint32_t rb = planar ? 32 : 16, U8 = b8.GPUBoxRecordBytes() / 4;
 	Check( !strcmp( cp.Report().boxes, "compact" ) && cp.GPUCompactBoxes() && cp.GPUBoxRecordBytes() == rb && cp.GPUBoxBytes() == rb * recs + (recs + 3) / 4 * 4
 		&& !strcmp( b8.Report().boxes, "8-bit" ) && !b8.GPUCompactBoxes() && !strcmp( ex.Report().boxes, "exact" ) && !strcmp( cx.Report().boxes, "exact" )
-		&& cx.GPUBoxRecordBytes() == 96 && cp.Bytes() == b8.Bytes() - b8.GPUBoxBytes() + cp.GPUBoxBytes() && cp.Report().slabBytes == b8.Report().slabBytes,
+		&& cx.GPUBoxRecordBytes() == 96 && cc.Bytes() == b8.Bytes() - b8.GPUBoxBytes() + cp.GPUBoxBytes() && cp.Report().slabBytes == b8.Report().slabBytes
+		&& cp.Bytes() == cc.Bytes() + 40 * recs, // the CPU's own 8-bit copy: 40 bytes per record, no slab words
 		"compact: record size, GPU bytes, Report().boxes; exactBoxes wins" );
+	Check( !strcmp( cp.Report().cpuBoxes, "8-bit" ) && !strcmp( cc.Report().cpuBoxes, "compact" ) && !strcmp( b8.Report().cpuBoxes, "8-bit" )
+		&& !strcmp( cx.Report().cpuBoxes, "exact" ) && cc.GPUBoxBytes() == cp.GPUBoxBytes() && !memcmp( cc.GetGPUBoxes(), cp.GetGPUBoxes(), (size_t)cp.GPUBoxBytes() )
+		&& std::string( cc.GPUOptions() ) == cp.GPUOptions(), "cpuCompactBoxes: Report().cpuBoxes; the same GPU records and options" );
 	const std::string opt = cp.GPUOptions();
 	Check( opt.find( " -DDISP_COMPACT_BOXES" ) != std::string::npos && std::string( b8.GPUOptions() ).find( "COMPACT" ) == std::string::npos
 		&& std::string( cx.GPUOptions() ).find( "COMPACT" ) == std::string::npos && (opt.find( " -DDISP_SLAB" ) != std::string::npos) == planar,
@@ -851,7 +856,7 @@ static void TestCompact( const char* name, const Mesh& m, const std::vector<floa
 	Check( held, "compact records: every child box holds the exact box" );
 	Check( slopes, "compact records: the slope bytes are the 8-bit records'" );
 	// the CPU walk: the nearest t and occlusion as with the 8-bit records; shadow rays with their origin too
-	uint32_t differ = 0, occDiffer = 0, hits = 0, shadows = 0;
+	uint32_t differ = 0, occDiffer = 0, hits = 0, shadows = 0, differC = 0, occDifferC = 0;
 	bvhvec3 lo( 1e30f ), hi( -1e30f );
 	for (const bvhvec4& p : m.P) lo = tinybvh_min( lo, bvhvec3( p ) ), hi = tinybvh_max( hi, bvhvec3( p ) );
 	const bvhvec3 c = (lo + hi) * 0.5f;
@@ -861,21 +866,27 @@ static void TestCompact( const char* name, const Mesh& m, const std::vector<floa
 	{
 		const bvhvec3 dir = tinybvh_normalize( bvhvec3( Rand() - 0.5f, Rand() - 0.5f, Rand() - 0.5f ) ), tgt = lo + (hi - lo) * bvhvec3( Rand(), Rand(), Rand() );
 		const Ray r0( c + dir * rad, tinybvh_normalize( tgt - (c + dir * rad) ) );
-		Ray r1 = r0, r2 = r0;
-		b8.Intersect( r1 ), cp.Intersect( r2 );
+		Ray r1 = r0, r2 = r0, r3 = r0;
+		b8.Intersect( r1 ), cp.Intersect( r2 ), cc.Intersect( r3 );
 		hits += r1.hit.t < BVH_FAR;
-		differ += memcmp( &r1.hit.t, &r2.hit.t, 4 ) != 0;
-		occDiffer += b8.IsOccluded( r0 ) != cp.IsOccluded( r0 );
+		differ += memcmp( &r1.hit, &r2.hit, sizeof( r1.hit ) ) != 0, differC += memcmp( &r1.hit.t, &r3.hit.t, 4 ) != 0;
+		occDiffer += b8.IsOccluded( r0 ) != cp.IsOccluded( r0 ), occDifferC += b8.IsOccluded( r0 ) != cc.IsOccluded( r0 );
 		if (r1.hit.t >= BVH_FAR) continue;
 		const bvhvec3 p = r1.O + r1.D * r1.hit.t + b8.GetNormal( r1 ) * off, L2 = light - p;
 		const float dist = tinybvh_length( L2 );
 		const Ray sh( p, L2 * (1 / dist), dist );
 		shadows++, occDiffer += b8.IsOccluded( sh, r1 ) != cp.IsOccluded( sh, r1 ), occDiffer += b8.IsOccluded( sh ) != cp.IsOccluded( sh );
+		occDifferC += b8.IsOccluded( sh, r1 ) != cc.IsOccluded( sh, r1 ), occDifferC += b8.IsOccluded( sh ) != cc.IsOccluded( sh );
 	}
-	printf( "  %u rays (%u hits, %u shadow rays): nearest t differs %u, occlusion %u\n", 4000u, hits, shadows, differ, occDiffer );
-	Check( (differ == 0 || LooseFloats()) && occDiffer == 0 && hits > 400, "CPU walk with compact records: the same nearest t and occlusion as 8-bit" );
+	printf( "  %u rays (%u hits, %u shadow rays): default hit differs %u, occlusion %u; cpuCompactBoxes nearest t differs %u, occlusion %u\n", 4000u, hits, shadows, differ, occDiffer, differC, occDifferC );
+	Check( differ == 0 && occDiffer == 0 && hits > 400, "CPU walk with compact GPU records (its own 8-bit copy): the 8-bit hits and occlusion, bit for bit" );
+	Check( (differC == 0 || LooseFloats()) && occDifferC == 0, "CPU walk with cpuCompactBoxes: the same nearest t and occlusion as 8-bit" );
 	BVH_Displaced moved( std::move( cp ) );
-	Check( !strcmp( moved.Report().boxes, "compact" ) && moved.GPUBoxRecordBytes() == rb && std::string( moved.GPUOptions() ) == opt, "compact state after a move" );
+	Check( !strcmp( moved.Report().boxes, "compact" ) && !strcmp( moved.Report().cpuBoxes, "8-bit" ) && moved.GPUBoxRecordBytes() == rb && std::string( moved.GPUOptions() ) == opt
+		&& moved.Bytes() == cc.Bytes() + 40 * recs, "compact state after a move" );
+	Ray rm( c + bvhvec3( 0, 0, rad ), bvhvec3( 0, 0, -1 ) ), rb8 = rm;
+	moved.Intersect( rm ), b8.Intersect( rb8 );
+	Check( !memcmp( &rm.hit, &rb8.hit, sizeof( rm.hit ) ), "compact: the moved BVH walks its 8-bit copy" );
 	seed = seed0;
 }
 
