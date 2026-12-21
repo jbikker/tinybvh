@@ -28,6 +28,15 @@
 #ifndef CWBVH_NV_UNPACK
 #define CWBVH_NV_UNPACK CWBVH_NV_DEFAULT
 #endif
+// CWBVH_NV_PRMT: dequantize each box byte with one prmt into bits 8..15 of 1.0f, then subtract 1.0 exactly (q 2^-15,
+// no bias), instead of shift, and, or per byte. Keeping the 1.0 as a bias instead loses hits on rays that graze box
+// faces. The nearest kernel needs 64 registers, 56 with -cl-nv-maxrregcount=56.
+#ifndef CWBVH_NV_PRMT
+#define CWBVH_NV_PRMT CWBVH_NV_DEFAULT
+#endif
+#if CWBVH_NV_PRMT && !defined( ISNVIDIA )
+#error CWBVH_NV_PRMT needs NVIDIA (prmt in inline PTX)
+#endif
 // CWBVH_TRI_BRANCHLESS: the nearest-hit triangle test of traverse_bvh2.cl's NVIDIA path (native_recip, the hit
 // update as a select instead of early-outs).
 #ifndef CWBVH_TRI_BRANCHLESS
@@ -146,7 +155,14 @@ inline float fmax_fmax( const float a, const float b, const float c )
 	return fmax( fmax( a, b ), c );
 }
 
-#ifdef CWBVH_COMPRESSED_TRIS
+// CWBVH_SHARED_VERTS: the triangle data of BVH8_CWBVH::sharedVertices (an 8-byte record per triangle, then the
+// node's unique vertices as packed float3s; the node's n1.y and the triangle address count 4-byte words).
+#if defined( CWBVH_SHARED_VERTS ) && defined( CWBVH_COMPRESSED_TRIS )
+#error "CWBVH_SHARED_VERTS and CWBVH_COMPRESSED_TRIS do not combine"
+#endif
+#ifdef CWBVH_SHARED_VERTS
+#define TRI_STRIDE 2
+#elif defined( CWBVH_COMPRESSED_TRIS )
 #define TRI_STRIDE 4 // must match the tiny_bvh.h build define
 #else
 #define TRI_STRIDE 3
@@ -194,7 +210,10 @@ inline float fmax_fmax( const float a, const float b, const float c )
 #define QUNPACK_BITTRICK 1
 #endif
 #endif
-#if QUNPACK_BITTRICK
+#if CWBVH_NV_PRMT
+#define QUNPACK_SCALE	32768.0f
+#define QUNPACK_BIAS	0.0f
+#elif QUNPACK_BITTRICK
 #define QUNPACK_SCALE	256.0f
 #define QUNPACK_BIAS	1.0f
 #else
@@ -202,9 +221,22 @@ inline float fmax_fmax( const float a, const float b, const float c )
 #define QUNPACK_BIAS	0.0f
 #endif
 
+#if CWBVH_NV_PRMT
+inline uint nv_prmt( const uint a, const uint b, const uint s )
+{
+	uint d;
+	asm( "prmt.b32 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(s) );
+	return d;
+}
+#endif
+
 inline float4 unpack_q8x4( const uint w )
 {
-#if QUNPACK_BITTRICK
+#if CWBVH_NV_PRMT
+	// selector nibbles pick bytes of { w, 0x3F800000 } (0-3: w, 4-7: 1.0f): 0x76k4 is 0x3F, 0x80, byte k of w, 0x00
+	return as_float4( (uint4)( nv_prmt( w, 0x3F800000u, 0x7604u ), nv_prmt( w, 0x3F800000u, 0x7614u ),
+		nv_prmt( w, 0x3F800000u, 0x7624u ), nv_prmt( w, 0x3F800000u, 0x7634u ) ) ) - (float4)( 1.0f );
+#elif QUNPACK_BITTRICK
 	const uint m = 0x007F8000u, b = 0x3F800000u; // mantissa slot 22..15, exponent 0
 #if !CWBVH_NV_UNPACK
 	return as_float4( ((uint4)(w << 15, w << 7, w >> 1, w >> 9) & m) | b );
@@ -464,9 +496,18 @@ float4 traverse_cwbvh( global const float4* cwbvhNodes, global const float4* cwb
 		#else
 			// Moeller-Trumbore, iquilezles.org version. Tris are stored as 3x16 bytes:
 			// two edges plus vertex 0, whose w holds the original primitive index.
+		#ifdef CWBVH_SHARED_VERTS
+			const uint2 cw_dsc = vload2( 0, (global const uint*)cwbvhTris + triAddr );
+			global const float* cw_vl = (global const float*)cwbvhTris + tgroup.x + ((cw_dsc.y >> 21) & 31) * 2;
+			const float3 cw_V0 = vload3( cw_dsc.y & 127, cw_vl );
+			const float3 e1 = vload3( (cw_dsc.y >> 14) & 127, cw_vl ) - cw_V0;
+			const float3 e2 = vload3( (cw_dsc.y >> 7) & 127, cw_vl ) - cw_V0;
+			const float4 v0 = (float4)(cw_V0, as_float( cw_dsc.x ));
+		#else
 			const float3 e1 = cwbvhTris[triAddr].xyz;
 			const float3 e2 = cwbvhTris[triAddr + 1].xyz;
 			const float4 v0 = cwbvhTris[triAddr + 2];
+		#endif
 			const float3 r = cross( D.xyz, e1 );
 			const float a = dot( e2, r );
 		#if CWBVH_TRI_BRANCHLESS
@@ -720,9 +761,18 @@ bool isoccluded_cwbvh( global const float4* cwbvhNodes, global const float4* cwb
 		#else
 			// Moeller-Trumbore, iquilezles.org version. Tris are stored as 3x16 bytes:
 			// two edges plus vertex 0, whose w holds the original primitive index.
+		#ifdef CWBVH_SHARED_VERTS
+			const uint2 cw_dsc = vload2( 0, (global const uint*)cwbvhTris + triAddr );
+			global const float* cw_vl = (global const float*)cwbvhTris + tgroup.x + ((cw_dsc.y >> 21) & 31) * 2;
+			const float3 cw_V0 = vload3( cw_dsc.y & 127, cw_vl );
+			const float3 e1 = vload3( (cw_dsc.y >> 14) & 127, cw_vl ) - cw_V0;
+			const float3 e2 = vload3( (cw_dsc.y >> 7) & 127, cw_vl ) - cw_V0;
+			const float3 v0 = cw_V0;
+		#else
 			const float3 e1 = cwbvhTris[triAddr].xyz;
 			const float3 e2 = cwbvhTris[triAddr + 1].xyz;
 			const float3 v0 = cwbvhTris[triAddr + 2].xyz;
+		#endif
 			const float3 r = cross( D.xyz, e1 );
 			const float a = dot( e2, r );
 			const float f = 1 / a;
@@ -732,7 +782,11 @@ bool isoccluded_cwbvh( global const float4* cwbvhNodes, global const float4* cwb
 			const float v = f * dot( D.xyz, q );
 			if (!(u >= 0 && v >= 0 && u + v <= 1 TINYBVH_AND_FACING( a ))) continue;
 			const float d = f * dot( e1, q );
+		#ifdef CWBVH_SHARED_VERTS
+			if (d > 0 && d < tmax TINYBVH_AND_ACCEPT( O, D, cw_dsc.x, d, u, v )) return true;
+		#else
 			if (d > 0 && d < tmax TINYBVH_AND_ACCEPT( O, D, as_uint( cwbvhTris[triAddr + 2].w ), d, u, v )) return true;
+		#endif
 		#endif
 		}
 		if (ngroup.y <= 0x00FFFFFF)
