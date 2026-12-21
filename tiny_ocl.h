@@ -154,6 +154,11 @@ public:
 	inline static OpenCL* ocl = 0;
 };
 
+// The CWBVH kernels' node argument for a raw buffer of the given size (kernels/traverse_cwbvh.cl, CWBVH_TEX): on NVIDIA
+// a new image1d_buffer_t view of it, which the caller releases; elsewhere the buffer itself. Buffer::CWBVHNodes does
+// the same for a Buffer and keeps the view.
+cl_mem CWBVHNodeView( cl_mem buffer, size_t bytes );
+
 // OpenCL buffer
 class Buffer
 {
@@ -174,13 +179,18 @@ public:
 	void CopyFromDevice( const int offset, const int size, const bool blocking = true );
 	void CopyTo( Buffer* buffer );
 	void Clear();
+	// An image1d_buffer_t view of the buffer (CL_RGBA, CL_UNSIGNED_INT32: one texel per 16 bytes), made on first use
+	// and released with the buffer. CWBVHNodes: what the CWBVH kernels take as their node argument, the view on NVIDIA
+	// and the buffer elsewhere (kernels/traverse_cwbvh.cl, CWBVH_TEX).
+	cl_mem* ImageView();
+	cl_mem* CWBVHNodes();
 private:
 	// data members
 public:
 	// note: all members are initialized here; a default-constructed Buffer used
 	// to leave size/type/ownData indeterminate, which the destructor then read.
 	unsigned int* hostBuffer = 0;
-	cl_mem deviceBuffer = 0;
+	cl_mem deviceBuffer = 0, imageView = 0;
 	unsigned int type = DEFAULT, size = 0 /* in bytes */, textureID = 0;
 	bool ownData = false;
 };
@@ -692,12 +702,36 @@ Buffer::~Buffer()
 		OpenCL::GetInstance()->AlignedFree( hostBuffer );
 		hostBuffer = 0;
 	}
+	if (imageView) clReleaseMemObject( imageView ), imageView = 0; // before the buffer it views
 	if (deviceBuffer)
 	{
 	clReleaseMemObject( deviceBuffer );
 	deviceBuffer = 0;
 	}
 }
+
+// Image view of a buffer
+// ----------------------------------------------------------------------------
+static cl_mem MakeImageView( cl_mem buffer, size_t bytes ) // CL_RGBA, CL_UNSIGNED_INT32: one texel per 16 bytes
+{
+	size_t maxTexels = 0;
+	clGetDeviceInfo( Kernel::GetDevice(), CL_DEVICE_IMAGE_MAX_BUFFER_SIZE, sizeof( maxTexels ), &maxTexels, 0 );
+	if (bytes / 16 > maxTexels) FatalError( "Image view: %zu bytes exceed the device's image buffer size (%zu texels).", bytes, maxTexels );
+	cl_image_format format = { CL_RGBA, CL_UNSIGNED_INT32 };
+	cl_image_desc desc = {};
+	desc.image_type = CL_MEM_OBJECT_IMAGE1D_BUFFER, desc.image_width = bytes / 16, desc.buffer = buffer;
+	cl_int error = 0;
+	cl_mem view = clCreateImage( Kernel::GetContext(), CL_MEM_READ_ONLY, &format, &desc, 0, &error );
+	CHECKCL( error );
+	return view;
+}
+cl_mem* Buffer::ImageView()
+{
+	if (!imageView) imageView = MakeImageView( deviceBuffer, size );
+	return &imageView;
+}
+cl_mem* Buffer::CWBVHNodes() { return Kernel::isNVidia ? ImageView() : &deviceBuffer; }
+cl_mem tinyocl::CWBVHNodeView( cl_mem buffer, size_t bytes ) { return Kernel::isNVidia ? MakeImageView( buffer, bytes ) : buffer; }
 
 // GetHostPtr method
 // ----------------------------------------------------------------------------
