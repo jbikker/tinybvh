@@ -1196,7 +1196,7 @@ int main()
 	// start timer and start kernel on gpu
 	t.reset();
 	traceTime = 0;
-	cwbvh_kernel.SetArguments( &cwbvhNodes, &cwbvhTris, &rayData );
+	cwbvh_kernel.SetArguments( cwbvhNodes.CWBVHNodes(), &cwbvhTris, &rayData );
 	for (int pass = 0; pass < 9; pass++)
 	{
 		cwbvh_kernel.Run( Nfull, 64, 0, &event ); // for now, todo.
