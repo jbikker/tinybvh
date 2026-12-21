@@ -510,6 +510,11 @@ public:
 	bool ownBVH8 = true;			// false when ConvertFrom receives an external bvh8.
 	uint32_t usedTriBlocks = 0;		// 16-byte blocks actually used in bvh8Tris
 	uint32_t allocatedTris = 0;		// 16-byte blocks allocated for bvh8Tris
+	// Set before Build or ConvertFrom: one vertex list per 8-wide node instead of 48 bytes per triangle, about half
+	// the triangle data, same hits. bvh8Tris then holds per node an 8-byte record per triangle (primIdx; three 7-bit
+	// vertex indices and the node's triangle count) followed by the node's unique vertices as packed float3s;
+	// n1.y addresses it in 4-byte words. GPU kernels need CWBVH_SHARED_VERTS. Not with CWBVH_COMPRESSED_TRIS.
+	bool sharedVertices = false;
 	// settings.autoOrient: the tree is in orientation * world space (see BVH_GPU::orientation); Intersect takes
 	// world space, GPU kernels rotate O and D by the top 3x3 first (batch_cwbvh_*_rotated_packed).
 	Mat4 orientation;
@@ -517,6 +522,7 @@ public:
 private:
 	bool oriented = false;
 	int32_t Traverse( Ray& ray ) const;
+	uint32_t WriteSharedVertices( const uint32_t* triPrim, const uint32_t nodeBlocks );
 	BVH8_CWBVH& operator=( const BVH8_CWBVH& ) = default;
 };
 
@@ -2592,6 +2598,9 @@ TEMPLATED void BVH8_CWBVH<Float, Index>::ConvertFrom( const MBVH<8, Float, Index
 {
 	// get a copy of the original bvh8
 	if (&original != &bvh8) ownBVH8 = false; // bvh isn't ours; don't delete in destructor.
+#ifdef CWBVH_COMPRESSED_TRIS
+	BVH_FATAL_ERROR_IF( sharedVertices, "BVH8_CWBVH::ConvertFrom( .. ), sharedVertices does not combine with CWBVH_COMPRESSED_TRIS." );
+#endif
 	bvh8.ReferenceFrom( original );
 	BVH_FATAL_ERROR_IF( bvh8.mbvhNode[0].isLeaf(), "BVH8_CWBVH::ConvertFrom( .. ), converting a single-node bvh." );
 	oriented = bvh8.bvh.isOriented(), orientation = bvh8.bvh.orientation; // the identity when not oriented
@@ -2708,6 +2717,8 @@ TEMPLATED void BVH8_CWBVH<Float, Index>::ConvertFrom( const MBVH<8, Float, Index
 	// Triangle data, in output order. Pulled out of the walk: there the vertex
 	// fetch sits behind a second scattered load and has nothing to overlap with,
 	// here it is one flat loop that keeps many misses in flight.
+	if (sharedVertices) triDataPtr = WriteSharedVertices( triPrim, nodeDataPtr );
+	else
 	{
 		const int8_t* const vbase = bvh8.bvh.verts.data;
 		const size_t vstride = bvh8.bvh.verts.stride;
@@ -2743,6 +2754,13 @@ TEMPLATED void BVH8_CWBVH<Float, Index>::ConvertFrom( const MBVH<8, Float, Index
 		AlignedFree( bvh8Data );
 		bvh8Data = trimmed, allocatedBlocks = usedBlocks;
 	}
+	if (compact && sharedVertices && allocatedTris > usedTriBlocks)
+	{
+		bvhvec4* trimmed = (bvhvec4*)AlignedAlloc( (size_t)tinybvh_max( 1u, usedTriBlocks ) * 16 );
+		memcpy( trimmed, bvh8Tris, (size_t)usedTriBlocks * 16 );
+		AlignedFree( bvh8Tris );
+		bvh8Tris = trimmed, allocatedTris = tinybvh_max( 1u, usedTriBlocks );
+	}
 #ifdef CWBVH_REPORT_FULLNESS
 	// The two fullness numbers Haydel et al. report for every build: how much of
 	// each 8-slot node block and each 3-triangle leaf the collapse actually filled.
@@ -2753,6 +2771,71 @@ TEMPLATED void BVH8_CWBVH<Float, Index>::ConvertFrom( const MBVH<8, Float, Index
 #else
 	(void)slotsUsed, (void)nodeBlocks, (void)leafPrims, (void)leafBlocks;
 #endif
+}
+
+// sharedVertices: the triangle data of each node as its triangle records (8 bytes: primIdx; vertex indices 0..2 in
+// 7 bits each and the node's triangle count in bits 21..25) followed by its unique vertices (3 floats each, equal
+// bit for bit counts as equal). A node's data starts at an even word, so the records are 8-byte aligned. n1.y
+// becomes the start word. Edges come from the same float subtractions as the default records, so hits are the
+// same bit for bit. Returns the used 16-byte blocks; the tail of the last one is zeroed.
+TEMPLATED uint32_t BVH8_CWBVH<Float, Index>::WriteSharedVertices( const uint32_t* triPrim, const uint32_t nodeBlocks )
+{
+	uint32_t* const out = (uint32_t*)bvh8Tris;
+	const size_t capWords = (size_t)allocatedTris * 4;
+	const int8_t* const vbase = bvh8.bvh.verts.data;
+	const size_t vstride = bvh8.bvh.verts.stride;
+	// nodes with triangles, in triangle order: the default layout's order
+	const uint32_t nodeCount = nodeBlocks / 5;
+	uint64_t* order = (uint64_t*)AlignedAlloc( (size_t)tinybvh_max( 1u, nodeCount ) * 8 );
+	uint32_t withTris = 0;
+	for (uint32_t i = 0; i < nodeCount; i++)
+	{
+		const uint8_t* meta = ((const uint8_t*)&bvh8Data[i * 5 + 1]) + 8;
+		const uint8_t imask = ((const uint8_t*)&bvh8Data[i * 5])[15];
+		uint32_t n = 0;
+		for (uint32_t j = 0; j < 8; j++) if (!(imask & (1 << j))) n += tinybvh_popc( (uint32_t)meta[j] >> 5 );
+		if (n) order[withTris++] = ((uint64_t)tinybvh_as_uint( bvh8Data[i * 5 + 1].y ) << 32) | i;
+	}
+	std::sort( order, order + withTris );
+	size_t w = 0;
+	float vl[72 * 3];
+	for (uint32_t k = 0; k < withTris; k++)
+	{
+		const uint32_t node = (uint32_t)order[k], first = (uint32_t)(order[k] >> 32) / 3;
+		const uint8_t* meta = ((const uint8_t*)&bvh8Data[node * 5 + 1]) + 8;
+		const uint8_t imask = ((const uint8_t*)&bvh8Data[node * 5])[15];
+		uint32_t n = 0;
+		for (uint32_t j = 0; j < 8; j++) if (!(imask & (1 << j))) n += tinybvh_popc( (uint32_t)meta[j] >> 5 );
+		w = (w + 1) & ~(size_t)1;
+		BVH_FATAL_ERROR_IF( w + (size_t)n * 11 > capWords, "BVH8_CWBVH::ConvertFrom( .. ), shared vertex data overflow." );
+		bvh8Data[node * 5 + 1].y = tinybvh_as_float( (uint32_t)w );
+		uint32_t u = 0;
+		for (uint32_t t = 0; t < n; t++)
+		{
+			const uint32_t primIdx = triPrim[first + t];
+			Index i0, i1, i2;
+			GET_PRIM_INDICES_I0_I1_I2( bvh8.bvh, primIdx );
+			const Index vi[3] = { i0, i1, i2 };
+			uint32_t idx[3];
+			for (int c = 0; c < 3; c++)
+			{
+				float v[3];
+				memcpy( v, vbase + (size_t)vi[c] * vstride, 12 );
+				uint32_t f = 0;
+				while (f < u && memcmp( vl + f * 3, v, 12 ) != 0) f++;
+				if (f == u) memcpy( vl + u++ * 3, v, 12 );
+				idx[c] = f;
+			}
+			out[w + t * 2] = primIdx;
+			out[w + t * 2 + 1] = idx[0] | (idx[1] << 7) | (idx[2] << 14) | (n << 21);
+		}
+		memcpy( out + w + n * 2, vl, (size_t)u * 12 );
+		w += n * 2 + u * 3;
+	}
+	AlignedFree( order );
+	const size_t blocks = (w + 3) / 4;
+	for (size_t i = w; i < blocks * 4; i++) out[i] = 0;
+	return (uint32_t)blocks;
 }
 
 // Intersect_CWBVH:
@@ -2891,12 +2974,28 @@ TEMPLATED int32_t BVH8_CWBVH<Float, Index>::Traverse( Ray& ray ) const
 			// Moeller-Trumbore intersection.
 			uint32_t triangleIndex = tinybvh_bfind( tgroup.y );
 			tgroup.y -= 1 << triangleIndex;
-			int32_t triAddr = tgroup.x + triangleIndex * 3;
-			const Vec3 e2 = tinybvh_xyz( blasTris[triAddr + 0] ), e1 = tinybvh_xyz( blasTris[triAddr + 1] );
-			const Vec3 v0 = tinybvh_xyz( blasTris[triAddr + 2] );
+			Vec3 e2, e1, v0;
+			uint32_t prim;
+			if (sharedVertices)
+			{
+				const uint32_t* words = (const uint32_t*)blasTris + tgroup.x;
+				const uint32_t d = words[triangleIndex * 2 + 1];
+				const float* vl = (const float*)(words + ((d >> 21) & 31) * 2);
+				const float* p0 = vl + (d & 127) * 3, * p1 = vl + ((d >> 7) & 127) * 3, * p2 = vl + ((d >> 14) & 127) * 3;
+				const bvhvec3 V0( p0[0], p0[1], p0[2] ), V1( p1[0], p1[1], p1[2] ), V2( p2[0], p2[1], p2[2] );
+				e2 = V2 - V0, e1 = V1 - V0, v0 = V0;
+				prim = words[triangleIndex * 2];
+			}
+			else
+			{
+				const int32_t triAddr = tgroup.x + triangleIndex * 3;
+				e2 = tinybvh_xyz( blasTris[triAddr + 0] ), e1 = tinybvh_xyz( blasTris[triAddr + 1] );
+				v0 = tinybvh_xyz( blasTris[triAddr + 2] );
+				prim = as_uint( blasTris[triAddr + 2].w );
+			}
 			MOLLER_TRUMBORE_TEST( tmax, continue );
 			triangleuv = bvhvec2( u, v ), tmax = t;
-			hitAddr = as_uint( blasTris[triAddr + 2].w );
+			hitAddr = prim;
 		#endif
 		}
 		if (ngroup.y > 0x00FFFFFF) continue;
