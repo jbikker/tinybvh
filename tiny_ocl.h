@@ -929,6 +929,18 @@ Kernel::Kernel( const char* file, const char* entryPoint, const char* defines )
 	std::string buildString = "-cl-std=CL2.0 -cl-strict-aliasing -cl-fast-relaxed-math -cl-single-precision-constant ";
 	// not used: -cl-uniform-work-group-size, -cl-no-subgroup-ifp, -cl-nv-maxrregcount=32
 	if (isNVidia) buildString += "-cl-nv-opt-level=9 ";
+	// "#define TINYOCL_NV_MAXRREGCOUNT n" in the program file or the defines caps registers on NVIDIA.
+	if (isNVidia) for (size_t p = csText.find( "#define TINYOCL_NV_MAXRREGCOUNT " ); p != std::string::npos;
+		p = csText.find( "#define TINYOCL_NV_MAXRREGCOUNT ", p + 1 ))
+	{
+		size_t q = p; // only a define at the start of a line, so a commented-out one is ignored
+		while (q > 0 && (csText[q - 1] == ' ' || csText[q - 1] == '\t')) q--;
+		if (q > 0 && csText[q - 1] != '\n') continue;
+		char opt[48];
+		const int n = atoi( csText.c_str() + p + 32 );
+		if (n > 0) snprintf( opt, sizeof( opt ), "-cl-nv-maxrregcount=%i ", n ), buildString += opt;
+		break;
+	}
 	error = clBuildProgram( program, 0, NULL, buildString.c_str(), NULL, NULL );
 	// handle errors
 	if (error == CL_SUCCESS)
