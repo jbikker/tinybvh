@@ -1527,6 +1527,7 @@ public:
 	// collapse settings, consumed by ConvertFrom
 	Index leafPrimLimit = 0;		// max prims the collapse may merge into one leaf; 0 disables merging
 	Float leafCostScale = 1;		// a leaf's price in the collapse, as a fraction of c_int; see bvh_traits
+	Float leafFixedCost = Float( 0.8 );	// a leaf's fixed cost in the collapse, on top of its prims, as a fraction of one prim's price
 	// Visit probability per node, replacing SAH in the collapse cost model. SAH is used if 0.
 	const Float* nodeProb = 0;
 private:
@@ -7219,7 +7220,7 @@ TEMPLATED_M void MBVH<M, Float, Index>::ConvertFrom( BVH& original, bool compact
 	// the cost of node n, from those of its children: bottom-up dynamic programming.
 	// a leaf's prims, and the fixed cost on top of them, at the price leafCostScale sets.
 	const Float c_prim = c_int * leafCostScale;
-	const Float c_leaf = Float( 0.8 ) * c_prim; // fixed cost of a leaf, on top of its primitives
+	const Float c_leaf = leafFixedCost * c_prim; // fixed cost of a leaf, on top of its primitives
 	// costL and costR: the M costs of the left and right child; the node's own go to 'cost'. Likewise
 	// 'terms': per slot count, the subtrees the decode turns this one into, as DecodeWalk finds them.
 	auto collapseNode = [&]( const Index n, const Float* costL, const Float* costR, Float* cost,

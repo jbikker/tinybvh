@@ -2775,7 +2775,7 @@ static const TargetInfo g_target[TGT_COUNT] =
 	{ "bvh4cpu",     4, 4, false, true  },
 	{ "bvh8cpu",     4, 4, false, true  },
 	{ "bvh4gpu",     4, 0, false, true  },
-	{ "bvh8cwbvh",   3, 3, false, false },	// SplitLeafs( 3 ), as BVH8_CWBVH::Build and Load
+	{ "bvh8cwbvh",   3, 3, false, false },	// SplitLeafs( 3 ), BVH8_CWBVH's collapse before collapseSplit 1, its default now
 	{ "bvh4amdhw",   1, 0, false, false },
 	{ "cwbvh8amdhw", 2, 2, false, false }
 };

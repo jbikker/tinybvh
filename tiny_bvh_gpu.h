@@ -515,6 +515,15 @@ public:
 	// vertex indices and the node's triangle count) followed by the node's unique vertices as packed float3s;
 	// n1.y addresses it in 4-byte words. GPU kernels need CWBVH_SHARED_VERTS. Not with CWBVH_COMPRESSED_TRIS.
 	bool sharedVertices = false;
+	// Collapse settings, read by Build, Load (when it converts a plain BVH file) and GPUTracer's CWBVH: the binary
+	// tree's leaves are split to collapseSplit prims (1-3) first; the collapse then prices a wide node at collapseNodeCost
+	// and a leaf at collapseLeafCost on top of its prims, both relative to one triangle test (c_int). These trace about
+	// 5% faster on an R9700 than 3, 1 and 0.8 (the settings before), for a 6-10% larger tree and twice the collapse time.
+	uint32_t collapseSplit = 1;
+	float collapseNodeCost = 0.5f;
+	float collapseLeafCost = 0.0f;
+	// Split the leaves of bvh8.bvh, collapse it into bvh8 with the settings above, and convert to this layout.
+	void CollapseOwnBVH();
 	// settings.autoOrient: the tree is in orientation * world space (see BVH_GPU::orientation); Intersect takes
 	// world space, GPU kernels rotate O and D by the top 3x3 first (batch_cwbvh_*_rotated_packed).
 	Mat4 orientation;
@@ -2491,13 +2500,22 @@ TEMPLATED void BVH8_CWBVH<Float, Index>::Build( const Slice& vertices, const Ind
 	bvh8.bvh.settings.autoOrient = settings.autoOrient, bvh8.acceptOriented = true; // the rotation is carried here
 	// build underlying layout
 	bvh8.bvh.Build( vertices, indices, prims );
-	// split leaves larger than a leaf slot; the collapse decides which small subtrees become leaves,
-	// rather than FitLeafs taking each one that fits. Not keepSplitting, unlike BVH4_CPU: leaves
-	// here are priced per prim, and from one-prim leaves the collapse makes leaves too small to pay.
-	bvh8.bvh.SplitLeafs( 3 );
-	// convert to BVH8_CWBVH layout
+	// split the leaves, collapse to 8 wide, convert to this layout
+	CollapseOwnBVH();
+}
+
+// The collapse decides which small subtrees become leaves (of at most 3 prims, a leaf slot), rather than FitLeafs
+// taking each one that fits; from single-prim leaves (collapseSplit 1) it has the most choice.
+TEMPLATED void BVH8_CWBVH<Float, Index>::CollapseOwnBVH()
+{
+	BVH_FATAL_ERROR_IF( collapseSplit < 1 || collapseSplit > 3, "BVH8_CWBVH::CollapseOwnBVH( .. ), collapseSplit must be 1, 2 or 3." );
+	bvh8.bvh.SplitLeafs( collapseSplit );
 	bvh8.leafPrimLimit = 3; // a cwbvh leaf slot holds at most 3 prims
+	bvh8.leafFixedCost = collapseLeafCost;
+	const float travCost = bvh8.c_trav;
+	bvh8.c_trav = collapseNodeCost * bvh8.c_int;
 	bvh8.ConvertFrom( bvh8.bvh, true );
+	bvh8.c_trav = travCost; // SAHCost reports with the tree's own prices
 	ConvertFrom( bvh8, true );
 }
 
@@ -3068,10 +3086,8 @@ TEMPLATED BVH8_CWBVH<Float, Index> BVH8_CWBVH<Float, Index>::Load( const char* f
 	BVH8_CWBVH result( ctx );
 	Base::LoadLayout( fileName, ctx, result, result.bvh8, [&]
 	{
-	result.bvh8.bvh.SplitLeafs( 3 ); // a cwbvh leaf slot holds at most 3 prims; as in Build
-	result.bvh8.leafPrimLimit = 3, result.bvh8.acceptOriented = true; // the rotation is carried here
-	result.bvh8.ConvertFrom( result.bvh8.bvh, true );
-	result.ConvertFrom( result.bvh8, true );
+		result.bvh8.acceptOriented = true; // the rotation is carried here
+		result.CollapseOwnBVH(); // as in Build
 	} );
 	return result;
 }

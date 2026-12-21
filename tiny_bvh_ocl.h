@@ -211,10 +211,7 @@ bool GPUTracer::Upload( const BVH& bvh, const BVHType layout, Query& q, const bo
 			cwbvh.bvh8.bvh.ConvertFrom( verbose, false );
 		}
 		cwbvh.bvh8.bvh.vertIdx = bvh.vertIdx;
-		cwbvh.bvh8.bvh.SplitLeafs( 3 ); // a CWBVH leaf slot holds at most 3 triangles
-		cwbvh.bvh8.leafPrimLimit = 3;
-		cwbvh.bvh8.ConvertFrom( cwbvh.bvh8.bvh, true );
-		cwbvh.ConvertFrom( cwbvh.bvh8, true );
+		cwbvh.CollapseOwnBVH(); // as BVH8_CWBVH::Build
 		q.nodes = TinyBVHDeviceBuffer( cwbvh.usedBlocks * sizeof( bvhvec4 ), cwbvh.bvh8Data );
 	#ifdef CWBVH_COMPRESSED_TRIS
 		q.tris = TinyBVHDeviceBuffer( cwbvh.idxCount * 4 * sizeof( bvhvec4 ), cwbvh.bvh8Tris );

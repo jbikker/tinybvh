@@ -534,7 +534,8 @@ public:
 		bool compactBoxes = true;		// the GPU's stored child boxes as 16-byte records (GetGPUBoxes; 17 bytes per cell with the
 										// slope byte, about 0.6x the GPU data of the 8-bit records): z as the 8-bit record, x and
 										// y from the cell lattice plus a shift and a pad. false: the 8-bit records (40 bytes per
-										// cell). If a cell's lateral offset does not fit (degenerate faces), Build uses exact boxes.
+										// cell). If a cell's lateral offset does not fit (deep levels, degenerate faces), Build uses
+										// the 8-bit records for the whole mesh (Report().boxes says so).
 		bool cpuCompactBoxes = false;	// with compactBoxes: the CPU walk reads the compact records too (one copy, least memory).
 										// false: the CPU walk gets its own 8-bit copy (40 bytes per cell, written in the same pass),
 										// 1.4-1.9x faster on the CPU than the compact records. The GPU data is the same either way.
@@ -624,10 +625,11 @@ public:
 	// creases, or on a coarse cage), and the hint says to raise subdivLevels.
 	// slab: whether the affine slab is on and why ("on", "off", "auto-on: planar base", "auto-off: curved base", "off: exact
 	// boxes"); slabBytes: the bytes it adds to the GPU data (16 per record).
-	// boxes: the record format of GetGPUBoxes ("8-bit", "compact", "exact", or "exact: compact records do not fit").
+	// boxes: the record format of GetGPUBoxes ("8-bit", "compact", "exact", or "8-bit: compact records do not fit"); then
+	// compactMisses: the cells whose compact record did not fit, compactMissFaces: the faces that hold them.
 	// cpuBoxes: the records the CPU walk reads ("8-bit": its own copy with compact GPU records; else as boxes).
 	struct BuildReport { uint32_t fineFaces, autoLevel; bool heightsBaked; const char* hint; float lateralMax = 0, lateralRms = 0, surfaceMax = 0, surfaceRms = 0, surfaceMaxRel = 0, normalErrorRms = 0;
-		const char* slab = "off"; uint64_t slabBytes = 0; const char* boxes = "8-bit"; const char* cpuBoxes = "8-bit"; };
+		const char* slab = "off"; uint64_t slabBytes = 0; const char* boxes = "8-bit"; const char* cpuBoxes = "8-bit"; uint64_t compactMisses = 0; uint32_t compactMissFaces = 0; };
 	BuildReport Report() const;
 	// Unit geometric normal of the micro-triangle at the hit (after Intersect), turned to face the ray.
 	bvhvec3 GetNormal( const Ray& ray ) const;
@@ -835,6 +837,8 @@ private:
 	GPUFace* gpuFace = 0;
 	uint32_t* gpuBox = 0;				// the cells' child boxes (GetGPUBoxes), boxU uints per record
 	uint32_t* cpuBox = 0, cpuU = 0;		// the records the CPU walk reads: gpuBox, or its own 8-bit copy (10 uints, no slab words)
+	uint64_t compactMisses = 0;			// cells whose compact record did not fit (then the 8-bit records), and their faces
+	uint32_t compactMissFaces = 0;
 	uint32_t boxU = 0, gpuNodes = 0, gpuStack = 0, gpuMeta[8] = {};
 	const char* slabWhy = "off";		// Report().slab
 	const char* boxesWhy = "8-bit";		// Report().boxes
@@ -3362,7 +3366,7 @@ void BVH_Displaced::Release()
 	cpuBox = 0, cpuU = 0;
 	corner = 0, mapData = 0, microH = 0, microH16 = 0, curve = 0, h16Lo = h16Step = 0, lateralMax = lateralRms = surfaceMax = surfaceRms = 0, surfaceMaxWorld = normalErrorRms = 0;
 	gpuNode = 0, gpuFaceList = 0, gpuFace = 0, gpuBox = 0, boxU = gpuNodes = gpuStack = 0, gpuOptions[0] = 0, slabWhy = "off", boxesWhy = "8-bit";
-	gpuItem = 0, gpuItemNode = 0, gpuItems = gpuItemNodes = itemLevel = 0;
+	gpuItem = 0, gpuItemNode = 0, gpuItems = gpuItemNodes = itemLevel = 0, compactMisses = 0, compactMissFaces = 0;
 	memset( gpuMeta, 0, sizeof( gpuMeta ) );
 	mapW = mapH = 0, gridLevel = 0, gridN = 1, mapLogW = 0;
 	triCount = idxCount = usedNodes = allocatedNodes = 0;
@@ -3378,7 +3382,7 @@ BVH_Displaced::BVH_Displaced( BVH_Displaced&& other ) noexcept
 	lateralMax = other.lateralMax, lateralRms = other.lateralRms, surfaceMax = other.surfaceMax, surfaceRms = other.surfaceRms;
 	surfaceMaxWorld = other.surfaceMaxWorld, normalErrorRms = other.normalErrorRms;
 	gpuNode = other.gpuNode, gpuFaceList = other.gpuFaceList, gpuFace = other.gpuFace, gpuBox = other.gpuBox, boxU = other.boxU, slabWhy = other.slabWhy, boxesWhy = other.boxesWhy;
-	cpuBox = other.cpuBox, cpuU = other.cpuU;
+	cpuBox = other.cpuBox, cpuU = other.cpuU, compactMisses = other.compactMisses, compactMissFaces = other.compactMissFaces;
 	gpuNodes = other.gpuNodes, gpuStack = other.gpuStack, memcpy( gpuMeta, other.gpuMeta, sizeof( gpuMeta ) );
 	gpuItem = other.gpuItem, gpuItemNode = other.gpuItemNode, gpuItems = other.gpuItems, gpuItemNodes = other.gpuItemNodes, itemLevel = other.itemLevel;
 	memcpy( gpuOptions, other.gpuOptions, sizeof( gpuOptions ) );
@@ -4355,6 +4359,7 @@ BVH_Displaced::BuildReport BVH_Displaced::Report() const
 	}
 	r.slab = slabWhy, r.slabBytes = (boxU == 14 || boxU == 8) ? 16ull * triCount * GPUBoxesPerFace() : 0, r.boxes = boxesWhy;
 	r.cpuBoxes = cpuBox != gpuBox ? "8-bit" : boxesWhy;
+	r.compactMisses = compactMisses, r.compactMissFaces = compactMissFaces;
 	const double cells = (double)gridN * gridN, texelArea = 1.0 / ((double)mapW * mapH);
 	for (uint32_t f = 0; f < triCount; f++)
 	{
@@ -5078,25 +5083,32 @@ void BVH_Displaced::BuildTree()
 	const uint64_t upGroups = QOff( L - B ) + 1;
 	const uint32_t perTask = L >= 7 ? 1 : 1u << (14 - 2 * L);
 	const uint32_t slices = TaskCount( PoolAvailable(), triCount, perTask, MT_PREP_MAX_TASKS );
-	uint32_t* misses = (uint32_t*)AlignedAlloc( (size_t)slices * 4 ); // compact records that do not fit, per slice
+	uint32_t* misses = (uint32_t*)AlignedAlloc( (size_t)slices * 8 ), * missFaces = misses + slices; // compact records that do not fit, and their faces, per slice
+	compactMisses = 0, compactMissFaces = 0;
 	for (int pass = 0; pass < 2; pass++)
 	{
-		memset( misses, 0, (size_t)slices * 4 );
+		memset( misses, 0, (size_t)slices * 8 );
 		ParallelFor( PoolAvailable(), slices, [&]( uint32_t sl )
 		{
 			float* hUp = (float*)AlignedAlloc( (size_t)up * 2 * sizeof( float ) );
 			float* bUp = itemLevel ? (float*)AlignedAlloc( (size_t)up * 6 * sizeof( float ) ) : 0;
 			uint16_t* q = (uint16_t*)AlignedAlloc( (size_t)upGroups * 16 ); // the upper cells' ranges: 4 (Pl, Ph) per cell of levels 0 .. L - B - 1
 			for (uint32_t f = SliceStart( triCount, sl, slices ); f < SliceStart( triCount, sl + 1, slices ); f++)
-				memset( q, 0, (size_t)upGroups * 16 ), misses[sl] += BuildTreeFace( f, hUp, bUp, q );
+			{
+				memset( q, 0, (size_t)upGroups * 16 );
+				const uint32_t m = BuildTreeFace( f, hUp, bUp, q );
+				misses[sl] += m, missFaces[sl] += m > 0;
+			}
 			AlignedFree( hUp ), AlignedFree( bUp ), AlignedFree( q );
 		} );
-		uint64_t total = 0;
-		for (uint32_t sl = 0; sl < slices; sl++) total += misses[sl];
+		uint64_t total = 0, faces = 0;
+		for (uint32_t sl = 0; sl < slices; sl++) total += misses[sl], faces += missFaces[sl];
 		if (!total) break;
-		// a compact record does not fit (a lateral offset beyond 127 x 64 cell sides): exact boxes for the whole mesh
+		// a compact record does not fit (a lateral offset beyond 127 x 64 cell sides): the 8-bit records for the whole mesh
+		// (they always fit; the slab stays as it was), shared by the CPU walk
+		compactMisses = total, compactMissFaces = (uint32_t)faces;
 		if (cpuBox != gpuBox) AlignedFree( cpuBox );
-		AlignedFree( gpuBox ), boxU = cpuU = 24, slabOn = false, slabWhy = "off: exact boxes", boxesWhy = "exact: compact records do not fit";
+		AlignedFree( gpuBox ), boxU = cpuU = slabOn ? 14 : 10, boxesWhy = "8-bit: compact records do not fit";
 		allocBoxes();
 	}
 	AlignedFree( misses );
