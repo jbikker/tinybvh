@@ -518,8 +518,12 @@ void GPUTracer::Launch( const uint32_t s, const uint32_t count, const bool anyHi
 	cl_event uploaded = nullptr, traced = nullptr;
 	clEnqueueWriteBuffer( upload, sl.device[0], CL_FALSE, 0, (size_t)n * sizeof( GPURay ), sl.rays, 0, 0, &uploaded );
 	if (q.layout == LAYOUT_BVH6_INTEL_HW) q.kernel->SetArguments( q.nodes, &sl.device[0], out, &rtGlobals, &rtStacks );
-	else if (filtered) q.kernel->SetArguments( q.nodes, q.tris, &sl.device[0], out, settings.filterData, firstRay );
-	else if (q.tris) q.kernel->SetArguments( q.nodes, q.tris, &sl.device[0], out ); else q.kernel->SetArguments( q.nodes, &sl.device[0], out );
+	else
+	{
+		cl_mem* nodes = q.layout == LAYOUT_CWBVH ? q.nodes->CWBVHNodes() : q.nodes->GetDevicePtr(); // an image view on NVIDIA
+		if (filtered) q.kernel->SetArguments( nodes, q.tris, &sl.device[0], out, settings.filterData, firstRay );
+		else if (q.tris) q.kernel->SetArguments( nodes, q.tris, &sl.device[0], out ); else q.kernel->SetArguments( nodes, &sl.device[0], out );
+	}
 	q.kernel->Run( n, TINYBVH_OCL_GROUP, &uploaded, &traced );
 	const size_t bytes = anyHit ? (size_t)count : (size_t)count * sizeof( GPUHit );
 	clEnqueueReadBuffer( readBack, *out, CL_FALSE, 0, bytes, anyHit ? (void*)sl.occluded : (void*)sl.hits, 1, &traced, &sl.done );
