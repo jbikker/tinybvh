@@ -101,6 +101,7 @@ global float4* IBL;					// IBL data
 // traversal kernels.
 #define STACK_SIZE 32
 #define TINYOCL_NV_MAXRREGCOUNT 56 // NVIDIA register cap, applied by tiny_ocl
+#define CWBVH_TEX 0 // the BLAS nodes are a program-scope pointer (traverse_tlas.cl)
 #include "tools.cl"
 #include "traverse_bvh2.cl"
 #include "traverse_cwbvh.cl"

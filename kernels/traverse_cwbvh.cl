@@ -8,6 +8,26 @@
 
 #define CWBVH_STACK 24
 
+// CWBVH_TEX 1: node loads through the texture path. The functions and kernels in this file then take the node
+// buffer as an image1d_buffer_t view (CL_RGBA, CL_UNSIGNED_INT32, one texel per 16 bytes), which the host binds
+// instead of the buffer (tinyocl::Buffer::CWBVHNodes). Default: on for NVIDIA (faster there), off elsewhere (slightly
+// slower on AMD, untested on Intel). Callers that keep node pointers in program-scope variables build with 0: an
+// image cannot be one (raytracer.cl, wavefront2.cl).
+#ifndef CWBVH_TEX
+#ifdef ISNVIDIA
+#define CWBVH_TEX 1
+#else
+#define CWBVH_TEX 0
+#endif
+#endif
+#if CWBVH_TEX
+#define CWBVH_NODES_T read_only image1d_buffer_t
+#define CWBVH_NODE( i ) as_float4( read_imageui( cwbvhNodes, (int)(i) ) )
+#else
+#define CWBVH_NODES_T global const float4*
+#define CWBVH_NODE( i ) cwbvhNodes[i]
+#endif
+
 // tom-013: the NVIDIA-specific paths, each on its own switch (default: on for NVIDIA, as before). BITS: bfind and
 // popc in inline PTX; FMA: fma.rz in inline PTX; VSHL: the hitmask update with the vshl video instruction; UNPACK:
 // scalar instead of vector dequantization.
@@ -259,9 +279,9 @@ inline float4 unpack_q8x4( const uint w )
 // cwbvh kernel - based on CUDA code by AlanWBFT https://github.com/AlanIWBFT
 
 #ifdef SIMD_AABBTEST
-float4 traverse_cwbvh( global const float4* cwbvhNodes, global const float4* cwbvhTris, const float4 O, const float4 D, const float4 rD, const float t CWBVH_LSTACK_PARAM TINYBVH_FILTER_PARAMS )
+float4 traverse_cwbvh( CWBVH_NODES_T cwbvhNodes, global const float4* cwbvhTris, const float4 O, const float4 D, const float4 rD, const float t CWBVH_LSTACK_PARAM TINYBVH_FILTER_PARAMS )
 #else
-float4 traverse_cwbvh( global const float4* cwbvhNodes, global const float4* cwbvhTris, const float3 O, const float3 D, const float3 rD, const float t CWBVH_LSTACK_PARAM TINYBVH_FILTER_PARAMS )
+float4 traverse_cwbvh( CWBVH_NODES_T cwbvhNodes, global const float4* cwbvhTris, const float3 O, const float3 D, const float3 rD, const float t CWBVH_LSTACK_PARAM TINYBVH_FILTER_PARAMS )
 #endif
 {
 	// prepare traversal
@@ -291,8 +311,8 @@ float4 traverse_cwbvh( global const float4* cwbvhNodes, global const float4* cwb
 			uint entry; CW_POP( entry );
 			parentNode = entry >> 8;
 			const uint parentAddr = parentNode * 5;
-			ngroup.x = as_uint( cwbvhNodes[parentAddr + 1].x );
-			ngroup.y = ((entry & 255) << 24) | (as_uint( cwbvhNodes[parentAddr].w ) >> 24);
+			ngroup.x = as_uint( CWBVH_NODE( parentAddr + 1 ).x );
+			ngroup.y = ((entry & 255) << 24) | (as_uint( CWBVH_NODE( parentAddr ).w ) >> 24);
 		#endif
 		}
 		if (tgroup.y == 0)
@@ -315,14 +335,14 @@ float4 traverse_cwbvh( global const float4* cwbvhNodes, global const float4* cwb
 			const unsigned relative_index = __popc( imask & ~(0xFFFFFFFF << slot_index) );
 			const unsigned nodeIndex = child_node_base_index + relative_index;
 			const unsigned child_node_index = nodeIndex * 5;
-		#ifdef USE_VLOAD_VSTORE
+		#if defined( USE_VLOAD_VSTORE ) && !CWBVH_TEX
 			const global float* p = (const global float*)&cwbvhNodes[child_node_index + 0];
 			float4 n0 = vload4( 0, p ), n1 = vload4( 1, p ), n2 = vload4( 2, p );
 			float4 n3 = vload4( 3, p ), n4 = vload4( 4, p );
 		#else
-			float4 n0 = cwbvhNodes[child_node_index + 0], n1 = cwbvhNodes[child_node_index + 1];
-			float4 n2 = cwbvhNodes[child_node_index + 2], n3 = cwbvhNodes[child_node_index + 3];
-			float4 n4 = cwbvhNodes[child_node_index + 4];
+			float4 n0 = CWBVH_NODE( child_node_index + 0 ), n1 = CWBVH_NODE( child_node_index + 1 );
+			float4 n2 = CWBVH_NODE( child_node_index + 2 ), n3 = CWBVH_NODE( child_node_index + 3 );
+			float4 n4 = CWBVH_NODE( child_node_index + 4 );
 		#endif
 			// n0.w packs three 127-biased quantization exponents plus imask, so each
 			// byte is already an IEEE-754 exponent field: (b << 23) is 2^e directly.
@@ -556,8 +576,8 @@ float4 traverse_cwbvh( global const float4* cwbvhNodes, global const float4* cwb
 			uint entry; CW_POP( entry );
 			parentNode = entry >> 8;
 			const uint parentAddr = parentNode * 5;
-			ngroup.x = as_uint( cwbvhNodes[parentAddr + 1].x );
-			ngroup.y = ((entry & 255) << 24) | (as_uint( cwbvhNodes[parentAddr].w ) >> 24);
+			ngroup.x = as_uint( CWBVH_NODE( parentAddr + 1 ).x );
+			ngroup.y = ((entry & 255) << 24) | (as_uint( CWBVH_NODE( parentAddr ).w ) >> 24);
 		#endif
 		}
 	#endif
@@ -566,9 +586,9 @@ float4 traverse_cwbvh( global const float4* cwbvhNodes, global const float4* cwb
 }
 
 #ifdef SIMD_AABBTEST
-bool isoccluded_cwbvh( global const float4* cwbvhNodes, global const float4* cwbvhTris, const float4 O, const float4 D, const float4 rD, const float t CWBVH_LSTACK_PARAM TINYBVH_FILTER_PARAMS )
+bool isoccluded_cwbvh( CWBVH_NODES_T cwbvhNodes, global const float4* cwbvhTris, const float4 O, const float4 D, const float4 rD, const float t CWBVH_LSTACK_PARAM TINYBVH_FILTER_PARAMS )
 #else
-bool isoccluded_cwbvh( global const float4* cwbvhNodes, global const float4* cwbvhTris, const float3 O, const float3 D, const float3 rD, const float t CWBVH_LSTACK_PARAM TINYBVH_FILTER_PARAMS )
+bool isoccluded_cwbvh( CWBVH_NODES_T cwbvhNodes, global const float4* cwbvhTris, const float3 O, const float3 D, const float3 rD, const float t CWBVH_LSTACK_PARAM TINYBVH_FILTER_PARAMS )
 #endif
 {
 	// prepare traversal
@@ -598,14 +618,14 @@ bool isoccluded_cwbvh( global const float4* cwbvhNodes, global const float4* cwb
 			const unsigned relative_index = __popc( imask & ~(0xFFFFFFFF << slot_index) );
 			const unsigned nodeIndex = child_node_base_index + relative_index;
 			const unsigned child_node_index = nodeIndex * 5;
-		#ifdef USE_VLOAD_VSTORE
+		#if defined( USE_VLOAD_VSTORE ) && !CWBVH_TEX
 			const global float* p = (const global float*)&cwbvhNodes[child_node_index + 0];
 			float4 n0 = vload4( 0, p ), n1 = vload4( 1, p ), n2 = vload4( 2, p );
 			float4 n3 = vload4( 3, p ), n4 = vload4( 4, p );
 		#else
-			float4 n0 = cwbvhNodes[child_node_index + 0], n1 = cwbvhNodes[child_node_index + 1];
-			float4 n2 = cwbvhNodes[child_node_index + 2], n3 = cwbvhNodes[child_node_index + 3];
-			float4 n4 = cwbvhNodes[child_node_index + 4];
+			float4 n0 = CWBVH_NODE( child_node_index + 0 ), n1 = CWBVH_NODE( child_node_index + 1 );
+			float4 n2 = CWBVH_NODE( child_node_index + 2 ), n3 = CWBVH_NODE( child_node_index + 3 );
+			float4 n4 = CWBVH_NODE( child_node_index + 4 );
 		#endif
 			// n0.w packs three 127-biased quantization exponents plus imask, so each
 			// byte is already an IEEE-754 exponent field: (b << 23) is 2^e directly.
@@ -799,15 +819,15 @@ bool isoccluded_cwbvh( global const float4* cwbvhNodes, global const float4* cwb
 			uint entry; CW_POP( entry );
 			parentNode = entry >> 8;
 			const uint parentAddr = parentNode * 5;
-			ngroup.x = as_uint( cwbvhNodes[parentAddr + 1].x );
-			ngroup.y = ((entry & 255) << 24) | (as_uint( cwbvhNodes[parentAddr].w ) >> 24);
+			ngroup.x = as_uint( CWBVH_NODE( parentAddr + 1 ).x );
+			ngroup.y = ((entry & 255) << 24) | (as_uint( CWBVH_NODE( parentAddr ).w ) >> 24);
 		#endif
 		}
 	} while (true);
 	return false; // no occlusion found.
 }
 
-void CWBVH_KERNEL_ATTR kernel batch_cwbvh( global const float4* cwbvhNodes, global const float4* cwbvhTris, global struct Ray* rayData TINYBVH_FILTER_KERNEL_PARAMS )
+void CWBVH_KERNEL_ATTR kernel batch_cwbvh( CWBVH_NODES_T cwbvhNodes, global const float4* cwbvhTris, global struct Ray* rayData TINYBVH_FILTER_KERNEL_PARAMS )
 {
 	CWBVH_LSTACK_DECL
 	// initialize ray
@@ -828,7 +848,7 @@ void CWBVH_KERNEL_ATTR kernel batch_cwbvh( global const float4* cwbvhNodes, glob
 	rayData[threadId].hit = hit;
 }
 
-void CWBVH_KERNEL_ATTR kernel batch_cwbvh_any( global const float4* cwbvhNodes, global const float4* cwbvhTris, global struct Ray* rayData TINYBVH_FILTER_KERNEL_PARAMS )
+void CWBVH_KERNEL_ATTR kernel batch_cwbvh_any( CWBVH_NODES_T cwbvhNodes, global const float4* cwbvhTris, global struct Ray* rayData TINYBVH_FILTER_KERNEL_PARAMS )
 {
 	CWBVH_LSTACK_DECL
 	// initialize ray
@@ -852,7 +872,7 @@ void CWBVH_KERNEL_ATTR kernel batch_cwbvh_any( global const float4* cwbvhNodes, 
 	rayData[threadId].hit = hit;
 }
 
-void CWBVH_KERNEL_ATTR kernel batch_cwbvh_packed( global const float4* cwbvhNodes, global const float4* cwbvhTris, const global float4* rays, global float4* hits TINYBVH_FILTER_KERNEL_PARAMS )
+void CWBVH_KERNEL_ATTR kernel batch_cwbvh_packed( CWBVH_NODES_T cwbvhNodes, global const float4* cwbvhTris, const global float4* rays, global float4* hits TINYBVH_FILTER_KERNEL_PARAMS )
 {
 	CWBVH_LSTACK_DECL
 	const unsigned threadId = get_global_id( 0 );
@@ -868,7 +888,7 @@ void CWBVH_KERNEL_ATTR kernel batch_cwbvh_packed( global const float4* cwbvhNode
 #ifndef OCCLUDED_T
 #define OCCLUDED_T uint // the packed any-hit output; tiny_bvh_ocl.h compiles these kernels with uchar
 #endif
-void CWBVH_KERNEL_ATTR kernel batch_cwbvh_any_packed( global const float4* cwbvhNodes, global const float4* cwbvhTris, const global float4* rays, global OCCLUDED_T* occluded TINYBVH_FILTER_KERNEL_PARAMS )
+void CWBVH_KERNEL_ATTR kernel batch_cwbvh_any_packed( CWBVH_NODES_T cwbvhNodes, global const float4* cwbvhTris, const global float4* rays, global OCCLUDED_T* occluded TINYBVH_FILTER_KERNEL_PARAMS )
 {
 	CWBVH_LSTACK_DECL
 	const unsigned threadId = get_global_id( 0 );
@@ -882,7 +902,7 @@ void CWBVH_KERNEL_ATTR kernel batch_cwbvh_any_packed( global const float4* cwbvh
 }
 
 // BVH8_CWBVH built with settings.autoOrient: r0..r2 are the top three rows of BVH8_CWBVH::orientation.
-void CWBVH_KERNEL_ATTR kernel batch_cwbvh_rotated_packed( global const float4* cwbvhNodes, global const float4* cwbvhTris, const global float4* rays, global float4* hits, const float4 r0, const float4 r1, const float4 r2 TINYBVH_FILTER_KERNEL_PARAMS )
+void CWBVH_KERNEL_ATTR kernel batch_cwbvh_rotated_packed( CWBVH_NODES_T cwbvhNodes, global const float4* cwbvhTris, const global float4* rays, global float4* hits, const float4 r0, const float4 r1, const float4 r2 TINYBVH_FILTER_KERNEL_PARAMS )
 {
 	CWBVH_LSTACK_DECL
 	const unsigned threadId = get_global_id( 0 );
@@ -897,7 +917,7 @@ void CWBVH_KERNEL_ATTR kernel batch_cwbvh_rotated_packed( global const float4* c
 #endif
 }
 
-void CWBVH_KERNEL_ATTR kernel batch_cwbvh_any_rotated_packed( global const float4* cwbvhNodes, global const float4* cwbvhTris, const global float4* rays, global OCCLUDED_T* occluded, const float4 r0, const float4 r1, const float4 r2 TINYBVH_FILTER_KERNEL_PARAMS )
+void CWBVH_KERNEL_ATTR kernel batch_cwbvh_any_rotated_packed( CWBVH_NODES_T cwbvhNodes, global const float4* cwbvhTris, const global float4* rays, global OCCLUDED_T* occluded, const float4 r0, const float4 r1, const float4 r2 TINYBVH_FILTER_KERNEL_PARAMS )
 {
 	CWBVH_LSTACK_DECL
 	const unsigned threadId = get_global_id( 0 );
