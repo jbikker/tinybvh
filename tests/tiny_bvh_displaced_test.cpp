@@ -890,6 +890,59 @@ static void TestCompact( const char* name, const Mesh& m, const std::vector<floa
 	seed = seed0;
 }
 
+// Compact records that do not fit: a UV sphere whose pole rows are degenerate triangles (both pole corners at one point)
+// has cells whose lateral offset exceeds a compact record's range. Build then uses the 8-bit records for the whole
+// mesh: Report() says so and counts the cells and faces; the GPU data, options and CPU hits are those of compactBoxes
+// false, bit for bit; exactBoxes still gives exact boxes.
+static void TestCompactFallback( const std::vector<float>& map, const uint32_t w )
+{
+	printf( "compact fallback: UV sphere with degenerate pole triangles\n" );
+	const uint32_t seed0 = seed;
+	Mesh m;
+	const uint32_t n = 12;
+	for (uint32_t i = 0; i <= n; i++) for (uint32_t j = 0; j <= n; j++)
+	{
+		const float u = i / (float)n, v = j / (float)n, th = u * 3.14159265f, ph = v * 6.2831853f;
+		const bvhvec3 d( sinf( th ) * cosf( ph ), cosf( th ), sinf( th ) * sinf( ph ) );
+		m.P.push_back( bvhvec4( d * 2, 0 ) ), m.N.push_back( d ), m.UV.push_back( bvhvec2( u, v ) );
+	}
+	for (uint32_t i = 0; i < n; i++) for (uint32_t j = 0; j < n; j++)
+	{
+		const uint32_t a = i * (n + 1) + j, b = a + 1, c = a + n + 1, d = c + 1;
+		m.idx.insert( m.idx.end(), { a, c, b, b, c, d } );
+	}
+	const uint32_t triCount = (uint32_t)(m.idx.size() / 3);
+	BVH_Displaced cp, b8, ex;
+	b8.displacementSettings.compactBoxes = false, ex.displacementSettings.exactBoxes = true;
+	for (BVH_Displaced* x : { &cp, &b8, &ex })
+	{
+		x->displacementSettings.level = 5, x->displacementSettings.heightScale = 0.15f, x->displacementSettings.bakeLimit = 1e30f;
+		x->Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), triCount, map.data(), w, w );
+	}
+	const BVH_Displaced::BuildReport r = cp.Report();
+	printf( "  %u faces: %llu cells in %u faces do not fit a compact record\n", triCount, (unsigned long long)r.compactMisses, r.compactMissFaces );
+	Check( !strcmp( r.boxes, "8-bit: compact records do not fit" ) && !strcmp( r.cpuBoxes, r.boxes ) && r.compactMisses > 0 && r.compactMissFaces > 0
+		&& r.compactMissFaces <= triCount && !cp.GPUCompactBoxes() && b8.Report().compactMisses == 0 && !strcmp( ex.Report().boxes, "exact" ),
+		"compact fallback: 8-bit records, Report() counts the cells and faces" );
+	Check( cp.GPUBoxBytes() == b8.GPUBoxBytes() && !memcmp( cp.GetGPUBoxes(), b8.GetGPUBoxes(), (size_t)b8.GPUBoxBytes() ) && std::string( cp.GPUOptions() ) == b8.GPUOptions()
+		&& cp.Bytes() == b8.Bytes() && !strcmp( cp.Report().slab, b8.Report().slab ), "compact fallback: the GPU data, options and memory of compactBoxes false" );
+	uint32_t differ = 0, hits = 0;
+	for (int i = 0; i < 4000; i++)
+	{
+		const bvhvec3 dir = tinybvh_normalize( bvhvec3( Rand() - 0.5f, Rand() - 0.5f, Rand() - 0.5f ) ), tgt( Rand() * 4 - 2, Rand() * 4 - 2, Rand() * 4 - 2 );
+		const Ray r0( dir * 6, tinybvh_normalize( tgt - dir * 6 ) );
+		Ray r1 = r0, r2 = r0;
+		cp.Intersect( r1 ), b8.Intersect( r2 );
+		hits += r1.hit.t < BVH_FAR;
+		differ += memcmp( &r1.hit.t, &r2.hit.t, 4 ) || r1.hit.u != r2.hit.u || r1.hit.v != r2.hit.v || r1.hit.prim != r2.hit.prim || cp.IsOccluded( r0 ) != b8.IsOccluded( r0 );
+	}
+	printf( "  4000 rays, %u hits, %u differ from compactBoxes false\n", hits, differ );
+	Check( differ == 0 && hits > 400, "compact fallback: CPU hits as compactBoxes false, bit for bit" );
+	BVH_Displaced moved( std::move( cp ) );
+	Check( moved.Report().compactMisses == r.compactMisses && moved.Report().compactMissFaces == r.compactMissFaces && !strcmp( moved.Report().boxes, r.boxes ), "compact fallback: state after a move" );
+	seed = seed0;
+}
+
 // The GPU items (displacementSettings.gpuItemLevel = k): the face data and the CPU's tree as with k = 0, bit for bit;
 // per face its level-k cells once, each box holding the cell's micro-vertices, each interval its range; the
 // tree over the items as the base tree over faces; options, stack, memory, the clamp to Level() - 1, a move
@@ -1573,6 +1626,7 @@ int main()
 	TestCompact( "grid 2 x 2, 128 x 128 map, level 5", Grid( 2 ), map128, 128, 0.2f, 5, true );
 	TestCompact( "sphere 16 x 8, 64 x 64 map, level 5", Sphere( 16, 8 ), map64, 64, 0.1f, 5, false );
 	TestCompact( "cube with bent normals, 64 x 64 map, level 4", Cube(), map64, 64, 1.5f, 4, false );
+	TestCompactFallback( map64, 64 );
 	// the GPU items: k = 1 and 2 on the sphere (level 5), k = 1 at level 2 (blocks of one level), k = 3 at level 4
 	TestItems( "sphere 16 x 8, 64 x 64 map, level 5", Sphere( 16, 8 ), map64, 64, 64, 0.1f, 5, 1 );
 	TestItems( "sphere 16 x 8, 64 x 64 map, level 5", Sphere( 16, 8 ), map64, 64, 64, 0.1f, 5, 2 );
