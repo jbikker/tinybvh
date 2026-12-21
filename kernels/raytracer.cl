@@ -100,6 +100,7 @@ global float4* IBL;					// IBL data
 
 // traversal kernels.
 #define STACK_SIZE 32
+#define TINYOCL_NV_MAXRREGCOUNT 56 // NVIDIA register cap, applied by tiny_ocl
 #include "tools.cl"
 #include "traverse_bvh2.cl"
 #include "traverse_cwbvh.cl"

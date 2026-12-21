@@ -22,6 +22,9 @@ struct Ray
 // BVH traversal stack size 
 #define STACK_SIZE 32
 
+// Register cap on NVIDIA (applied by tiny_ocl): the CWBVH box decode is faster at 56.
+#define TINYOCL_NV_MAXRREGCOUNT 56
+
 // Low-level optimizations for specific platforms
 #ifdef ISINTEL // Iris Xe, Arc, ..
 // #define USE_VLOAD_VSTORE
