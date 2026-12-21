@@ -809,6 +809,13 @@ static void TestSlab( const char* name, const Mesh& m, const std::vector<float>&
 	seed = seed0;
 }
 
+// The hit fields a walk writes (t, u, v, prim), bit for bit. Not memcmp of the whole Intersection: its auxData and user
+// bytes are not written by Intersect, and a struct copy need not copy them (clang 21 does not), so they can differ.
+static bool SameHit( const Ray& a, const Ray& b )
+{
+	return !memcmp( &a.hit.t, &b.hit.t, 4 ) && !memcmp( &a.hit.u, &b.hit.u, 4 ) && !memcmp( &a.hit.v, &b.hit.v, 4 ) && a.hit.prim == b.hit.prim;
+}
+
 // Compact records (displacementSettings.compactBoxes): 16-byte records (32 with the slab) whose child boxes
 // hold the exact boxes; the slope bytes after the records equal the 8-bit records'; the CPU walk's nearest t and
 // occlusion, with and without the shadow ray's origin, as with the 8-bit records (bit for bit with its own 8-bit copy,
@@ -869,7 +876,7 @@ static void TestCompact( const char* name, const Mesh& m, const std::vector<floa
 		Ray r1 = r0, r2 = r0, r3 = r0;
 		b8.Intersect( r1 ), cp.Intersect( r2 ), cc.Intersect( r3 );
 		hits += r1.hit.t < BVH_FAR;
-		differ += memcmp( &r1.hit, &r2.hit, sizeof( r1.hit ) ) != 0, differC += memcmp( &r1.hit.t, &r3.hit.t, 4 ) != 0;
+		differ += !SameHit( r1, r2 ), differC += memcmp( &r1.hit.t, &r3.hit.t, 4 ) != 0;
 		occDiffer += b8.IsOccluded( r0 ) != cp.IsOccluded( r0 ), occDifferC += b8.IsOccluded( r0 ) != cc.IsOccluded( r0 );
 		if (r1.hit.t >= BVH_FAR) continue;
 		const bvhvec3 p = r1.O + r1.D * r1.hit.t + b8.GetNormal( r1 ) * off, L2 = light - p;
@@ -886,7 +893,7 @@ static void TestCompact( const char* name, const Mesh& m, const std::vector<floa
 		&& moved.Bytes() == cc.Bytes() + 40 * recs, "compact state after a move" );
 	Ray rm( c + bvhvec3( 0, 0, rad ), bvhvec3( 0, 0, -1 ) ), rb8 = rm;
 	moved.Intersect( rm ), b8.Intersect( rb8 );
-	Check( !memcmp( &rm.hit, &rb8.hit, sizeof( rm.hit ) ), "compact: the moved BVH walks its 8-bit copy" );
+	Check( SameHit( rm, rb8 ), "compact: the moved BVH walks its 8-bit copy" );
 	seed = seed0;
 }
 
