@@ -133,6 +133,26 @@ int main( int argc, char** argv )
 			Check( b.usedTriBlocks * 10 < a.usedTriBlocks * 6, what );
 		}
 	}
+	// Optimize collapses with the settings Build used: collapsing its binary tree once more changes nothing
+	for (const Mesh& m : meshes)
+	{
+		BVH8_CWBVH a, b;
+		Build( a, m, false ), Build( b, m, false );
+		b.Optimize( 5 );
+		const std::vector<bvhvec4> nodes( b.bvh8Data, b.bvh8Data + b.usedBlocks );
+		b.CollapseOwnBVH();
+		const bool same = nodes.size() == b.usedBlocks && memcmp( nodes.data(), b.bvh8Data, nodes.size() * 16 ) == 0;
+		uint32_t bad = 0;
+		for (const Ray& r : rays)
+		{
+			Ray ra = r, rb = r;
+			a.Intersect( ra ), b.Intersect( rb );
+			bad += fabsf( ra.hit.t - rb.hit.t ) > 1e-4f * ra.hit.t;
+		}
+		char what[128];
+		snprintf( what, sizeof( what ), "%s: Optimize keeps the collapse settings (%u hits differ)", m.name, bad );
+		Check( same && bad == 0, what );
+	}
 	// Save and Load keep the layout
 	{
 		BVH8_CWBVH a, b, c;
