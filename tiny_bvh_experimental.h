@@ -742,8 +742,8 @@ public:
 	// box, face, node reference; 32 bytes), in the leaf order of GetGPUItemNodes(), a tree over them as GetGPUNodes() is over faces.
 	// GPUOptions(): the kernel's build options for this data (DISP_COMPACT_BOXES or DISP_EXACT_BOXES, DISP_SLAB with the slab). On an NVIDIA device append
 	// GPUOptionsNVIDIA() (e.g. when tinyocl::Kernel::isNVidia): an 8-byte stack entry, bytes to float through PTX prmt, and
-	// a register cap per thread: 64 (GPU_OPTIONS_NVIDIA), 80 with the slab, which spills under 64. Other vendors build
-	// without it (on AMD the stack entry is slower).
+	// with the slab a register cap per thread of 80 (it spills under that; without the slab no cap is fastest on the
+	// RTX 5080, 64 and 72 lose). Other vendors build without it (on AMD the stack entry is slower).
 	struct GPUFace
 	{
 		bvhvec3 DA; float epsU; bvhvec3 DEi; float epsV; bvhvec3 DEj; float epsW;
@@ -778,7 +778,7 @@ public:
 	uint32_t GPUItemNodeCount() const { return gpuItemNodes; }
 	uint64_t GPUItemNodeBytes() const { return (uint64_t)gpuItemNodes * sizeof( Node ); }
 	const char* GPUOptions() const { return gpuOptions; }
-	static constexpr const char* GPU_OPTIONS_NVIDIA = " -DDISP_NVIDIA -cl-nv-maxrregcount=64";
+	static constexpr const char* GPU_OPTIONS_NVIDIA = " -DDISP_NVIDIA";
 	static constexpr const char* GPU_OPTIONS_NVIDIA_SLAB = " -DDISP_NVIDIA -cl-nv-maxrregcount=80";
 	const char* GPUOptionsNVIDIA() const { return (boxU == 14 || boxU == 8) ? GPU_OPTIONS_NVIDIA_SLAB : GPU_OPTIONS_NVIDIA; }
 	uint32_t GPUStackSize() const { return gpuStack; } // the kernel's stack entries needed (DISP_TREE_STACK)
