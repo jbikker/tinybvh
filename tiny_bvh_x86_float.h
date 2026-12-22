@@ -1072,11 +1072,12 @@ template <> PER_OCTANT int32_t impl::BVH4_CPU<float, uint32_t>::IntersectOctantF
 
 #undef SSE_PUSH
 
-// BVH4_CPU any hit for one octant; FILTER: with the filter hook and ray flags.
+// BVH4_CPU any hit for one octant; FILTER: with the filter hook, ray flags and the opacity map (bvh). The default kernel
+// applies no opacity map: IsOccludedOctant sends a tree with one to the filter variant (tom-070, as tom-069 for BVH8_CPU).
 template <bool posX, bool posY, bool posZ, bool FILTER> static TINYBVH_FORCEINLINE bool tinybvh_bvh4_occluded(
-	BVH4_CPU::CacheLine* const bvh4Data, const Ray& ray, const uint32_t* opmap, const uint32_t opmapN, const BVH4_CPU* bvh = 0 )
+	BVH4_CPU::CacheLine* const bvh4Data, const Ray& ray, const BVH4_CPU* bvh = 0 )
 {
-	(void)opmap, (void)opmapN, (void)bvh; // each variant uses some of these
+	(void)bvh; // the filter variant uses it
 	using BVHNode = BVH4_CPU::BVHNode;
 	constexpr uint32_t LEAF_BIT = BVH4_CPU::LEAF_BIT;
 	ALIGNED( 64 ) uint32_t nodeStack[TINYBVH_STACK_SIZE * 2 /* wide trees push more nodes per step */];
@@ -1145,7 +1146,7 @@ template <bool posX, bool posY, bool posZ, bool FILTER> static TINYBVH_FORCEINLI
 			ALIGNED( 32 ) float hitT[8], hitU[8], hitV[8], hitDet[8];
 			if (tinybvh_leaf_pick_any( *bvh, leaf, ray, tinybvh_leaf_hits( leaf, leafRay, ray.hit.t, hitT, hitU, hitV, hitDet ), hitT, hitU, hitV, hitDet )) return true;
 		}
-		else if (tinybvh_leaf_occluded( leaf, leafRay, ray, opmap, opmapN )) return true;
+		else if (tinybvh_leaf_occluded( leaf, leafRay, ray, nullptr, 0 )) return true;
 		// we continue.
 		if (!stackPtr) return false;
 		nodeIdx = nodeStack[--stackPtr];
@@ -1154,11 +1155,13 @@ template <bool posX, bool posY, bool posZ, bool FILTER> static TINYBVH_FORCEINLI
 
 template <> PER_OCTANT bool impl::BVH4_CPU<float, uint32_t>::IsOccludedOctant( const Ray& ray ) const
 {
-	return tinybvh_bvh4_occluded<posX, posY, posZ, false>( bvh4Data, ray, opmap, opmapN );
+	// an opacity map takes the filter variant, which applies it, so the default kernel carries no map
+	if (opmap) ISUNLIKELY return tinybvh_bvh4_occluded<posX, posY, posZ, true>( bvh4Data, ray, this );
+	return tinybvh_bvh4_occluded<posX, posY, posZ, false>( bvh4Data, ray );
 }
 template <> PER_OCTANT bool impl::BVH4_CPU<float, uint32_t>::IsOccludedOctantFiltered( const Ray& ray ) const
 {
-	return tinybvh_bvh4_occluded<posX, posY, posZ, true>( bvh4Data, ray, opmap, opmapN, this );
+	return tinybvh_bvh4_occluded<posX, posY, posZ, true>( bvh4Data, ray, this );
 }
 
 #undef SSE_HIT
