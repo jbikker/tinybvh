@@ -515,7 +515,7 @@ public:
 	// vertex indices and the node's triangle count) followed by the node's unique vertices as packed float3s;
 	// n1.y addresses it in 4-byte words. GPU kernels need CWBVH_SHARED_VERTS. Not with CWBVH_COMPRESSED_TRIS.
 	bool sharedVertices = false;
-	// Collapse settings, read by Build, Load (when it converts a plain BVH file) and GPUTracer's CWBVH: the binary
+	// Collapse settings, read by Build, Optimize, Load (when it converts a plain BVH file) and GPUTracer's CWBVH: the binary
 	// tree's leaves are split to collapseSplit prims (1-3) first; the collapse then prices a wide node at collapseNodeCost
 	// and a leaf at collapseLeafCost on top of its prims, both relative to one triangle test (c_int). These trace about
 	// 5% faster on an R9700 than 3, 1 and 0.8 (the settings before), for a 6-10% larger tree and twice the collapse time.
@@ -2521,6 +2521,8 @@ TEMPLATED void BVH8_CWBVH<Float, Index>::CollapseOwnBVH()
 
 TEMPLATED void BVH8_CWBVH<Float, Index>::Optimize( const uint32_t iterations, uint32_t mu )
 {
+	// our own tree collapses with our settings, as in Build; one received through ConvertFrom with those of its MBVH.
+	if (ownBVH8) { bvh8.bvh.Optimize( iterations, mu ), CollapseOwnBVH(); return; }
 	bvh8.Optimize( iterations, mu );
 	ConvertFrom( bvh8, true );
 }
