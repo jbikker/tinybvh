@@ -4,7 +4,7 @@
 // micro-triangle formula, RGBA texels, alpha > 2), on a grid of quads with wrapping, sheared uv's over an alpha map with
 // round holes: the RGBA texels through stride 4, and the alpha bytes alone with threshold 128. Then traversal: rays at
 // points inside micro-triangles (away from their edges) hit exactly where the bit is set, for BVH, BVH4_CPU and BVH8_CPU
-// (BVH8_CPU's IsOccluded takes the filter path for a tree with a map, tom-069).
+// (their IsOccluded take the filter path for a tree with a map: BVH8_CPU since tom-069, BVH4_CPU since tom-070).
 
 #define TINYBVH_IMPLEMENTATION
 #include "tiny_bvh.h"
@@ -100,7 +100,7 @@ int main()
 		BVH8_CPU bvh8;
 		bvh8.Build( tris.data(), triCount );
 		bvh8.SetOpacityMicroMaps( got.data(), N );
-		uint32_t rays = 0, wrong = 0, wrong4 = 0, occWrong = 0, wrong8 = 0, occWrong8 = 0;
+		uint32_t rays = 0, wrong = 0, wrong4 = 0, occWrong = 0, occWrong4 = 0, wrong8 = 0, occWrong8 = 0;
 		const float e = 0.02f / N;
 		for (uint32_t i = 0; i < triCount; i++) for (int k = 0; k < 60; k++)
 		{
@@ -117,11 +117,12 @@ int main()
 			rays++, wrong += (r.hit.t < 2) != opaque || (opaque && r.hit.prim != i), wrong4 += (r4.hit.t < 2) != opaque;
 			wrong8 += (r8.hit.t < 2) != opaque;
 			occWrong += bvh.IsOccluded( Ray( P + bvhvec3( 0, 0, 1 ), bvhvec3( 0, 0, -1 ), 2 ) ) != opaque;
+			occWrong4 += bvh4.IsOccluded( Ray( P + bvhvec3( 0, 0, 1 ), bvhvec3( 0, 0, -1 ), 2 ) ) != opaque;
 			occWrong8 += bvh8.IsOccluded( Ray( P + bvhvec3( 0, 0, 1 ), bvhvec3( 0, 0, -1 ), 2 ) ) != opaque;
 		}
-		printf( "N %2u: %u rays, BVH %u wrong (IsOccluded %u), BVH4_CPU %u wrong, BVH8_CPU %u wrong (IsOccluded %u)\n", N, rays, wrong, occWrong, wrong4, wrong8, occWrong8 );
+		printf( "N %2u: %u rays, BVH %u wrong (IsOccluded %u), BVH4_CPU %u wrong (IsOccluded %u), BVH8_CPU %u wrong (IsOccluded %u)\n", N, rays, wrong, occWrong, wrong4, occWrong4, wrong8, occWrong8 );
 		snprintf( what, sizeof( what ), "N %u: traversal hits exactly the opaque micro-triangles", N );
-		Check( rays > triCount * 10 && wrong == 0 && wrong4 == 0 && occWrong == 0 && wrong8 == 0 && occWrong8 == 0, what );
+		Check( rays > triCount * 10 && wrong == 0 && wrong4 == 0 && occWrong == 0 && occWrong4 == 0 && wrong8 == 0 && occWrong8 == 0, what );
 	}
 	printf( failures ? "%d tests FAILED\n" : "all tests passed\n", failures );
 	return failures ? 1 : 0;
