@@ -64,7 +64,7 @@
 #endif
 // CWBVH_IFIF 1: nearest-hit loop with one node or one triangle per iteration (as traverse_bvh2.cl), so a lane with
 // triangles left does not hold up the lanes that want the next node. CWBVH_IFIF 2 (NVIDIA, needs CWBVH_GSTACK 1):
-// Ylitie et al.'s triangle postponing; a lane pushes its triangle group when fewer than 20% of the warp's active
+// Ylitie et al.'s triangle postponing; a lane pushes its triangle group when fewer than 10% of the warp's active
 // lanes test triangles, and pops it later as a group without child nodes.
 #ifndef CWBVH_IFIF
 #ifdef ISNVIDIA
@@ -486,7 +486,8 @@ float4 traverse_cwbvh( CWBVH_NODES_T cwbvhNodes, global const float4* cwbvhTris,
 		{
 		#if CWBVH_IFIF == 2
 			const uint m_ = cw_activemask();
-			if (popcount( m_ ) * 5 < activeLanes && stackPtr < CWBVH_STACK) { CW_PUSH( tgroup ); break; }
+			// Ylitie et al. use 20%; on an RTX 5080, 10% is 1.03x that on primary and 1.01x on bounce rays.
+			if (popcount( m_ ) * 10 < activeLanes && stackPtr < CWBVH_STACK) { CW_PUSH( tgroup ); break; }
 		#endif
 			const unsigned triangleIndex = __bfind( tgroup.y );
 			const unsigned triAddr = tgroup.x + triangleIndex * TRI_STRIDE;
