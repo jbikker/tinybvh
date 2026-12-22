@@ -1855,11 +1855,12 @@ template <> PER_OCTANT int32_t impl::BVH8_CPU<float, uint32_t>::IntersectOctantF
 }
 
 // BVH8_CPU any hit for one octant; farFirst: farthest hit child next, else highest hit lane next. IsOccludedOctant picks per ray.
-// FILTER: with the filter hook and ray flags.
+// FILTER: with the filter hook, ray flags and the opacity map (bvh). The default kernel applies no opacity map: IsOccluded
+// sends a tree with one to the filter path (tom-069: without the two map arguments live in its loop, 1-9% faster).
 template <bool posX, bool posY, bool posZ, bool farFirst, bool FILTER> static TINYBVH_FORCEINLINE bool tinybvh_bvh8_occluded(
-	const BVH8_CPU::CacheLine* bvh8Data, const Ray& ray, const uint32_t* opmap, const uint32_t opmapN, const BVH8_CPU* bvh = 0 )
+	const BVH8_CPU::CacheLine* bvh8Data, const Ray& ray, const BVH8_CPU* bvh = 0 )
 {
-	(void)opmap, (void)opmapN, (void)bvh; // each variant uses some of these
+	(void)bvh; // the filter variant uses it
 	ALIGNED( 64 ) uint32_t nodeStack[TINYBVH_STACK_SIZE * 4 /* wide trees push more nodes per step */ + 8];
 	int32_t stackPtr = 0;
 	uint32_t nodeIdx = 0;
@@ -1953,7 +1954,7 @@ template <bool posX, bool posY, bool posZ, bool farFirst, bool FILTER> static TI
 			ALIGNED( 32 ) float hitT[8], hitU[8], hitV[8], hitDet[8];
 			if (tinybvh_leaf_pick_any( *bvh, leaf, ray, tinybvh_leaf_hits_nodiv( leaf, leafRay, ray.hit.t, hitT, hitU, hitV, hitDet ), hitT, hitU, hitV, hitDet )) return true;
 		}
-		else if (tinybvh_leaf_occluded_nodiv( leaf, leafRay, ray, opmap, opmapN )) return true;
+		else if (tinybvh_leaf_occluded_nodiv( leaf, leafRay, ray, nullptr, 0 )) return true;
 		// continue
 		if (!stackPtr) ISUNLIKELY return false;
 		nodeIdx = nodeStack[--stackPtr];
@@ -1968,8 +1969,8 @@ template <> PER_OCTANT bool impl::BVH8_CPU<float, uint32_t>::IsOccludedOctant( c
 	if (tclamp * tclamp * 100.0f > tinybvh_dot( extent, extent ) &&
 		ray.O.x >= this->aabbMin.x && ray.O.y >= this->aabbMin.y && ray.O.z >= this->aabbMin.z &&
 		ray.O.x <= this->aabbMax.x && ray.O.y <= this->aabbMax.y && ray.O.z <= this->aabbMax.z)
-		return tinybvh_bvh8_occluded<posX, posY, posZ, true, false>( bvh8Data, ray, opmap, opmapN );
-	return tinybvh_bvh8_occluded<posX, posY, posZ, false, false>( bvh8Data, ray, opmap, opmapN );
+		return tinybvh_bvh8_occluded<posX, posY, posZ, true, false>( bvh8Data, ray );
+	return tinybvh_bvh8_occluded<posX, posY, posZ, false, false>( bvh8Data, ray );
 }
 template <> PER_OCTANT bool impl::BVH8_CPU<float, uint32_t>::IsOccludedOctantFiltered( const Ray& ray ) const
 {
@@ -1979,8 +1980,8 @@ template <> PER_OCTANT bool impl::BVH8_CPU<float, uint32_t>::IsOccludedOctantFil
 	if (tclamp * tclamp * 100.0f > tinybvh_dot( extent, extent ) &&
 		ray.O.x >= this->aabbMin.x && ray.O.y >= this->aabbMin.y && ray.O.z >= this->aabbMin.z &&
 		ray.O.x <= this->aabbMax.x && ray.O.y <= this->aabbMax.y && ray.O.z <= this->aabbMax.z)
-		return tinybvh_bvh8_occluded<posX, posY, posZ, true, true>( bvh8Data, ray, opmap, opmapN, this );
-	return tinybvh_bvh8_occluded<posX, posY, posZ, false, true>( bvh8Data, ray, opmap, opmapN, this );
+		return tinybvh_bvh8_occluded<posX, posY, posZ, true, true>( bvh8Data, ray, this );
+	return tinybvh_bvh8_occluded<posX, posY, posZ, false, true>( bvh8Data, ray, this );
 }
 
 // WiVeC bundle traversal, AVX2. Fuetterling et al., HPG 2017, section 4, and
