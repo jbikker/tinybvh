@@ -3,7 +3,8 @@
 // The bits are compared with a copy of the builder tiny_scene.h had before it called BuildOpacityMicroMaps (its own
 // micro-triangle formula, RGBA texels, alpha > 2), on a grid of quads with wrapping, sheared uv's over an alpha map with
 // round holes: the RGBA texels through stride 4, and the alpha bytes alone with threshold 128. Then traversal: rays at
-// points inside micro-triangles (away from their edges) hit exactly where the bit is set, for BVH and BVH4_CPU.
+// points inside micro-triangles (away from their edges) hit exactly where the bit is set, for BVH, BVH4_CPU and BVH8_CPU
+// (BVH8_CPU's IsOccluded takes the filter path for a tree with a map, tom-069).
 
 #define TINYBVH_IMPLEMENTATION
 #include "tiny_bvh.h"
@@ -96,7 +97,10 @@ int main()
 		BVH4_CPU bvh4;
 		bvh4.Build( tris.data(), triCount );
 		bvh4.SetOpacityMicroMaps( got.data(), N );
-		uint32_t rays = 0, wrong = 0, wrong4 = 0, occWrong = 0;
+		BVH8_CPU bvh8;
+		bvh8.Build( tris.data(), triCount );
+		bvh8.SetOpacityMicroMaps( got.data(), N );
+		uint32_t rays = 0, wrong = 0, wrong4 = 0, occWrong = 0, wrong8 = 0, occWrong8 = 0;
 		const float e = 0.02f / N;
 		for (uint32_t i = 0; i < triCount; i++) for (int k = 0; k < 60; k++)
 		{
@@ -108,14 +112,16 @@ int main()
 			if (edge) continue;
 			const bvhvec3 P = bvhvec3( tris[3 * i] ) * (1 - u - v) + bvhvec3( tris[3 * i + 1] ) * u + bvhvec3( tris[3 * i + 2] ) * v;
 			const bool opaque = (got[i * words + (idx >> 5)] >> (idx & 31)) & 1;
-			Ray r( P + bvhvec3( 0, 0, 1 ), bvhvec3( 0, 0, -1 ), 2 ), r4 = r;
-			bvh.Intersect( r ), bvh4.Intersect( r4 );
+			Ray r( P + bvhvec3( 0, 0, 1 ), bvhvec3( 0, 0, -1 ), 2 ), r4 = r, r8 = r;
+			bvh.Intersect( r ), bvh4.Intersect( r4 ), bvh8.Intersect( r8 );
 			rays++, wrong += (r.hit.t < 2) != opaque || (opaque && r.hit.prim != i), wrong4 += (r4.hit.t < 2) != opaque;
+			wrong8 += (r8.hit.t < 2) != opaque;
 			occWrong += bvh.IsOccluded( Ray( P + bvhvec3( 0, 0, 1 ), bvhvec3( 0, 0, -1 ), 2 ) ) != opaque;
+			occWrong8 += bvh8.IsOccluded( Ray( P + bvhvec3( 0, 0, 1 ), bvhvec3( 0, 0, -1 ), 2 ) ) != opaque;
 		}
-		printf( "N %2u: %u rays, BVH %u wrong (IsOccluded %u), BVH4_CPU %u wrong\n", N, rays, wrong, occWrong, wrong4 );
+		printf( "N %2u: %u rays, BVH %u wrong (IsOccluded %u), BVH4_CPU %u wrong, BVH8_CPU %u wrong (IsOccluded %u)\n", N, rays, wrong, occWrong, wrong4, wrong8, occWrong8 );
 		snprintf( what, sizeof( what ), "N %u: traversal hits exactly the opaque micro-triangles", N );
-		Check( rays > triCount * 10 && wrong == 0 && wrong4 == 0 && occWrong == 0, what );
+		Check( rays > triCount * 10 && wrong == 0 && wrong4 == 0 && occWrong == 0 && wrong8 == 0 && occWrong8 == 0, what );
 	}
 	printf( failures ? "%d tests FAILED\n" : "all tests passed\n", failures );
 	return failures ? 1 : 0;
