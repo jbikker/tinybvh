@@ -7942,7 +7942,8 @@ TEMPLATED int32_t BVH8_CPU<Float, Index>::Intersect( Ray& ray ) const
 TEMPLATED bool BVH8_CPU<Float, Index>::IsOccluded( const Ray& ray ) const
 {
 	VALIDATE_RAY( ray );
-	if (UsesFilter( ray )) ISUNLIKELY return IsOccludedFiltered( ray );
+	// an opacity map takes the filter path, which applies it, so the default kernel carries no map (tom-069)
+	if (UsesFilter( ray ) || opmap) ISUNLIKELY return IsOccludedFiltered( ray );
 	if (!oriented) { OCTANT_DISPATCH( IsOccludedOctant, ray ) }
 	const Ray local = tinybvh_rotated_ray( ray, orientation );
 	OCTANT_DISPATCH( IsOccludedOctant, local )
