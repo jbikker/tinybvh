@@ -827,6 +827,10 @@ bool isoccluded_cwbvh( CWBVH_NODES_T cwbvhNodes, global const float4* cwbvhTris,
 	return false; // no occlusion found.
 }
 
+// CWBVH_FUNCTIONS_ONLY: the walk functions above without the batch kernels below, for a program with its own Ray
+// struct (tlasblas.cl includes this file for its CWBVH BLASses).
+#ifndef CWBVH_FUNCTIONS_ONLY
+
 void CWBVH_KERNEL_ATTR kernel batch_cwbvh( CWBVH_NODES_T cwbvhNodes, global const float4* cwbvhTris, global struct Ray* rayData TINYBVH_FILTER_KERNEL_PARAMS )
 {
 	CWBVH_LSTACK_DECL
@@ -931,3 +935,5 @@ void CWBVH_KERNEL_ATTR kernel batch_cwbvh_any_rotated_packed( CWBVH_NODES_T cwbv
 	occluded[threadId] = isoccluded_cwbvh( cwbvhNodes, cwbvhTris, O, D, rD, O4.w CWBVH_LSTACK_ARG TINYBVH_FILTER_KERNEL_ARGS ) ? 1 : 0;
 #endif
 }
+
+#endif // CWBVH_FUNCTIONS_ONLY
