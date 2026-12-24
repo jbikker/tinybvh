@@ -25,6 +25,16 @@
 // form of every hair BLAS. BLASDesc: nodeOffset into the node pool, primOffset into the capsule pool (explicit),
 // dummy[0] into the piece table pool, dummy[1] into the curve pool; all in 16-byte blocks.
 //
+// BVH_Displaced BLASses (BLAS_DISPLACED 1, traverse_displaced.cl): the primitive index is the base triangle, hit.y and
+// hit.z are its barycentrics; displaced_normal and displaced_shading_normal give the normals at a hit, in BLAS space.
+// Objects may differ in level, size and heights. One set of build options holds for all of them: DISP_TREE_STACK (the
+// largest GPUStackSize()), and from GPUOptions() DISP_ITEMS, DISP_BAND, DISP_SLAB, DISP_COMPACT_BOXES, DISP_EXACT_BOXES;
+// so set displacementSettings' band, gpuItemLevel, slab and boxes alike, and keep the heights baked (bakeLimitMB).
+// DISP_REF64 when an object has more than 2^(29 - 2 level) base triangles, or 2^(26 - 2 DISP_ITEMS).
+// All data is in one pool. BLASDesc, in 16-byte blocks: nodeOffset GetGPUItemNodes() (GetGPUNodes() without items),
+// primOffset GetGPUFaces(), dummy[0] GetGPUItems() (GetGPUFaceList()), dummy[1] GetGPUBoxes(), dummy[2] a header block
+// (Level(), base triangles, H16Step(), H16Lo()) with GetGPUHeights() after it, dummy[3] GetGPUCorners() (normals only).
+//
 // VoxelSet BLASses (BLAS_VOXELSET 1): a hit stores the voxel value instead of
 // a primitive index (masked to PRIM_IDX_MASK, like tinybvh's CPU TLAS), and
 // hit.y, hit.z are zero; the face follows from the hit point, as in
@@ -70,6 +80,9 @@
 #ifndef BLAS_HAIR
 #define BLAS_HAIR 0 // tinybvh::BVH_Hair (kernels/traverse_hair.cl); adds four pool arguments to the kernels.
 #endif
+#ifndef BLAS_DISPLACED
+#define BLAS_DISPLACED 0 // tinybvh::BVH_Displaced (kernels/traverse_displaced.cl); adds one pool argument to the kernels.
+#endif
 
 // Software traversal stack size, used by the TLAS and by the BVH_GPU BLAS. On AMD, a value above 16
 // also enables the local-memory stack of the BVH_GPU BLAS (see traverse_bvh2).
@@ -86,13 +99,14 @@
 #endif
 
 // BLAS layout identifiers, stored in BLASDesc::blasType. Keep these in sync
-// with the host; values 5 and up are free for new layouts.
+// with the host; values 7 and up are free for new layouts.
 #define BLASTYPE_AILALAINE		0
 #define BLASTYPE_CWBVH			1
 #define BLASTYPE_AMD_HW_BVH4	2
 #define BLASTYPE_AMD_HW_CWBVH8	3
 #define BLASTYPE_VOXELSET		4
 #define BLASTYPE_HAIR			5
+#define BLASTYPE_DISPLACED		6
 
 // Low-level optimizations for specific platforms.
 #ifdef ISINTEL // Iris Xe, Arc, ..
@@ -946,12 +960,49 @@ float4 hair_blas( const global struct BLASDesc* desc BLAS_HAIR_PARAMS, const flo
 #define BLAS_HAIR_ARGS
 #endif
 
+#if BLAS_DISPLACED
+#define DISP_MIXED
+#include "traverse_displaced.cl"
+// one pool at the end of the list, only when enabled
+#define BLAS_DISPLACED_PARAMS , const global float4* dispPool
+#define BLAS_DISPLACED_ARGS , dispPool
+DispMesh displaced_mesh( const global struct BLASDesc* desc, const global float4* dispPool )
+{
+	const uint heights = desc->dummy[2];
+	return disp_mesh_mixed( dispPool, desc->nodeOffset, desc->dummy[0], desc->primOffset, desc->dummy[1], heights + 1, desc->dummy[3], as_uint4( dispPool[heights] ) );
+}
+// in BLAS space; the direction need not be of unit length, t is in units of it. A miss leaves t at tmax.
+DISP_WALK float4 displaced_blas( const global struct BLASDesc* desc, const global float4* dispPool, const float3 O, const float3 D, const float tmax, const bool anyHit )
+{
+	const DispMesh m = displaced_mesh( desc, dispPool );
+	return disp_trace( &m, O, D, tmax, anyHit );
+}
+// For shading: the unit normal of the micro-triangle at a hit, and the smoothed normal, in BLAS space, facing against D.
+// hit: a TLAS hit with only the primitive index in w (hit.w & PRIM_IDX_MASK); D: the ray direction in BLAS space. To world
+// space: multiply by the transpose of the instance's inv0..inv2 rows and normalize.
+float3 displaced_normal( const global struct BLASDesc* desc, const global float4* dispPool, const float4 hit, const float3 D )
+{
+	const DispMesh m = displaced_mesh( desc, dispPool );
+	return disp_normal( &m, hit, D );
+}
+float3 displaced_shading_normal( const global struct BLASDesc* desc, const global float4* dispPool, const float4 hit, const float3 D )
+{
+	const DispMesh m = displaced_mesh( desc, dispPool );
+	return disp_shading_normal( &m, hit, D );
+}
+#define BLAS_INLINE DISP_WALK // the compiler makes calls of these otherwise, with 145 to 229 VGPRs on RDNA4
+#else
+#define BLAS_INLINE
+#define BLAS_DISPLACED_PARAMS
+#define BLAS_DISPLACED_ARGS
+#endif
+
 #define BLAS_POOL_PARAMS \
 	const global float4* alNodes, const global float4* alTris, \
 	const global float4* cwNodes, const global float4* cwTris, \
-	const global float4* amd4Nodes, const global float4* amd8Nodes BLAS_VOXEL_PARAMS BLAS_HAIR_PARAMS
+	const global float4* amd4Nodes, const global float4* amd8Nodes BLAS_VOXEL_PARAMS BLAS_HAIR_PARAMS BLAS_DISPLACED_PARAMS
 
-#define BLAS_POOL_ARGS alNodes, alTris, cwNodes, cwTris, amd4Nodes, amd8Nodes BLAS_VOXEL_ARGS BLAS_HAIR_ARGS
+#define BLAS_POOL_ARGS alNodes, alTris, cwNodes, cwTris, amd4Nodes, amd8Nodes BLAS_VOXEL_ARGS BLAS_HAIR_ARGS BLAS_DISPLACED_ARGS
 
 #if BLAS_HW_STACK
 #define BLAS_STACK_PARAM , __local uint* hwStack
@@ -970,7 +1021,7 @@ float4 hair_blas( const global struct BLASDesc* desc BLAS_HAIR_PARAMS, const flo
 
 // IntersectBLAS: 'find nearest' against a single BLAS, in BLAS space.
 // Returns (t, u, v, as_float( primIdx )); t is tmax when nothing was hit.
-float4 IntersectBLAS( const global struct BLASDesc* desc, BLAS_POOL_PARAMS,
+BLAS_INLINE float4 IntersectBLAS( const global struct BLASDesc* desc, BLAS_POOL_PARAMS,
 	const float3 O, const float3 D, const float3 rD, const float tmax BLAS_STACK_PARAM )
 {
 	const uint blasType = desc->blasType;
@@ -1015,11 +1066,14 @@ float4 IntersectBLAS( const global struct BLASDesc* desc, BLAS_POOL_PARAMS,
 #if BLAS_HAIR
 	if (blasType == BLASTYPE_HAIR) return hair_blas( desc BLAS_HAIR_ARGS, O, D, tmax, false );
 #endif
+#if BLAS_DISPLACED
+	if (blasType == BLASTYPE_DISPLACED) return displaced_blas( desc BLAS_DISPLACED_ARGS, O, D, tmax, false );
+#endif
 	return (float4)(tmax, 0, 0, 0); // unsupported layout: report a miss.
 }
 
 // IsOccludedBLAS: 'any hit' against a single BLAS, in BLAS space.
-bool IsOccludedBLAS( const global struct BLASDesc* desc, BLAS_POOL_PARAMS,
+BLAS_INLINE bool IsOccludedBLAS( const global struct BLASDesc* desc, BLAS_POOL_PARAMS,
 	const float3 O, const float3 D, const float3 rD, const float tmax BLAS_STACK_PARAM )
 {
 	const uint blasType = desc->blasType;
@@ -1060,6 +1114,9 @@ bool IsOccludedBLAS( const global struct BLASDesc* desc, BLAS_POOL_PARAMS,
 #if BLAS_HAIR
 	if (blasType == BLASTYPE_HAIR) return hair_blas( desc BLAS_HAIR_ARGS, O, D, tmax, true ).x < tmax;
 #endif
+#if BLAS_DISPLACED
+	if (blasType == BLASTYPE_DISPLACED) return as_uint( displaced_blas( desc BLAS_DISPLACED_ARGS, O, D, tmax, true ).w ) != ~0u;
+#endif
 	return false; // unsupported layout: report a miss.
 }
 
@@ -1073,7 +1130,7 @@ bool IsOccludedBLAS( const global struct BLASDesc* desc, BLAS_POOL_PARAMS,
 // proposed by Aila & Laine, chosen for its balance between efficient
 // construction - it is rebuilt whenever an instance moves - and traversal.
 
-float4 traverse_tlas(
+BLAS_INLINE float4 traverse_tlas(
 	const global struct BVHNode* tlasNodes,
 	const global struct Instance* instances, const global struct BLASDesc* blasDesc,
 	BLAS_POOL_PARAMS, const float3 O, const float3 D, const float3 rD,
@@ -1140,7 +1197,7 @@ float4 traverse_tlas(
 	return hit;
 }
 
-bool isoccluded_tlas(
+BLAS_INLINE bool isoccluded_tlas(
 	const global struct BVHNode* tlasNodes,
 	const global struct Instance* instances, const global struct BLASDesc* blasDesc,
 	BLAS_POOL_PARAMS, const float3 O, const float3 D, const float3 rD,
