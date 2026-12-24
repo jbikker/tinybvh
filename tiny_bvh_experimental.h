@@ -513,18 +513,21 @@ class BVH_Displaced : public BVHBase
 public:
 	static constexpr uint32_t SLAB_OFF = 0, SLAB_ON = 1, SLAB_AUTO = 2; // displacementSettings.slab
 	static constexpr float SLAB_AUTO_COS = 0.98480775f; // cos 10 degrees: SLAB_AUTO's planarity limit for the base face normals
+	static constexpr uint32_t BAND_OFF = 0, BAND_ON = 1, BAND_AUTO = 2; // displacementSettings.band
+	static constexpr float BAND_AUTO_GAIN = 0.25f; // BAND_AUTO's limit for Report().bandGain
+	static constexpr uint32_t ITEMS_AUTO = ~0u; // displacementSettings.gpuItemLevel
 	struct DisplacementSettings
 	{
 		uint32_t level = 0;				// r, 1..12: 4^r micro-triangles per base triangle; 0: about one texel each (mean)
 		float heightScale = 1;			// height = heightOffset + heightScale * map value, along N_i / c_i
 		float heightOffset = 0;
 		float creaseCos = 0.08715574f;	// cos 85 degrees: N_i . N_g is clamped to at least this (0.01 .. 1)
-		float bakeLimit = 2;			// Build stores every micro-vertex's height (GetMicroHeights) when that table holds at most
-										// bakeLimit x the map's texel count floats; 0: never. Heights are 16-bit codes, within
-										// 1e-5 of their range (GetMicroHeights16); faster vertices.
-		uint32_t gpuItemLevel = 1;		// k: the GPU kernel's base tree is over each face's level-k cells (GetGPUItems), so a
-										// ray skips the levels above k; 0: over whole faces (GetGPUNodes), can be faster for
-										// meshes with few large faces. At most Level() - 1. The CPU walks whole faces.
+		float bakeLimitMB = 128;		// Build stores every micro-vertex's height (GetMicroHeights) when the GPU table, 2 bytes
+										// each, takes at most this many MB, or no more than the map it replaces; 0: never. 16-bit
+										// codes, within 1e-5 of their range (GetMicroHeights16); faster vertices.
+		uint32_t gpuItemLevel = ITEMS_AUTO;	// k: the GPU kernel's base tree is over each face's level-k cells (GetGPUItems), so a
+										// ray skips the levels above k; 0: over whole faces. At most Level() - 1. ITEMS_AUTO: 0
+										// with the height band (below), else 1. The CPU walks whole faces.
 		bool curvedBase = false;		// displace from a smooth base surface: every micro-vertex height gets a cubic over the
 										// base triangle added (GetCurve), so a coarse mesh looks round. Crack-free.
 		uint32_t subdivLevels = 1;		// Build( SubdivMesh ): k, the uniform refinements of the cage that give the base mesh
@@ -545,6 +548,12 @@ public:
 										// height fields, not on curved meshes. SLAB_AUTO: on when every base face's
 										// normal is within 10 degrees of their area-weighted mean (SLAB_AUTO_COS), else off.
 										// Ignored with exactBoxes. The CPU walk reads the wider records but does not test the slab.
+		uint32_t band = BAND_AUTO;		// the height band: the GPU's base tree gets one face (or level-1 cell) per leaf, with the two
+										// parallel planes around its surface; the kernel (-DDISP_BAND) skips a leaf whose band the ray
+										// misses. It pays where tilted faces fill little of their boxes (curved or turned meshes), and
+										// costs a little elsewhere. BAND_AUTO: on when the slab is off and at least a quarter
+										// of the random lines through the leaves' boxes miss the bands (Report().bandGain, BAND_AUTO_GAIN).
+										// Needs gpuItemLevel 0, 1 or ITEMS_AUTO. The CPU walk does not use it.
 	} displacementSettings;
 	static constexpr uint32_t MAX_LEVEL = 12;
 	static constexpr float SEAM_SLACK = 16; // TestBlock: neighbouring faces overlap by this x the float epsilon x frame size
@@ -564,7 +573,7 @@ public:
 	// Each micro-vertex at level r = displacementSettings.level (1..12, required) gets the height that brings it nearest
 	// its limit point S along D: h = (S - P) . D / |D|^2; the rest of S - P, across D, is the lateral error, and its part
 	// along the limit normal the surface error (Report()).
-	// Heights are always baked (bakeLimit is ignored). An optional height map (with the mesh's uvs) adds displacement on
+	// Heights are always baked (bakeLimitMB is ignored). An optional height map (with the mesh's uvs) adds displacement on
 	// top: heightOffset + heightScale x map, as with the triangle Build. curvedBase must be off. Crack-free: neighbouring
 	// faces get the same S, P and D on a shared edge. Memory: Build refines the cage to level k, then blocks of base
 	// faces with their neighbours to level k + r, one block per thread, in std::vector scratch on the C++
@@ -578,11 +587,12 @@ public:
 	int32_t Intersect( Ray& ray ) const;
 	bool IsOccluded( const Ray& ray ) const;
 	// IsOccluded for a shadow ray that starts on this surface: originFace and originMicro are its primary hit's face
-	// (hit.prim) and micro-triangle (HitMicro). Same result; faster where the ray climbs more steeply than the surface
-	// around its origin, which then skips its origin's cells (the records' slope bytes, GetGPUBoxes; exactBoxes: no
+	// (hit.prim) and micro-triangle (HitMicro). Same result, fewer steps where the ray climbs more steeply than the
+	// surface around its origin, which then skips its origin's cells (the records' slope bytes, GetGPUBoxes; exactBoxes: no
 	// slope bytes), and where it goes into its origin micro-triangle (the light behind it): occluded without a
 	// walk, on any mesh, open or closed. On the GPU: batch_displaced_any_origin with ShadowOrigin's values, computed for
-	// the rays as uploaded.
+	// the rays as uploaded. There it rarely pays when only surfaces that face the light trace a shadow ray: use
+	// batch_displaced_any (disp_trace), and time this one before you use it.
 	bool IsOccluded( const Ray& ray, const uint32_t originFace, const uint32_t originMicro ) const;
 	// A shadow ray's origin for batch_displaced_any_origin (kernels/traverse_displaced.cl): origin[0] = originFace,
 	// origin[1] = the origin's leaf square (originMicro >> 1) | the ray's slope threshold << 24 (0: no skip), or ~0u when
@@ -625,11 +635,14 @@ public:
 	// creases, or on a coarse cage), and the hint says to raise subdivLevels.
 	// slab: whether the affine slab is on and why ("on", "off", "auto-on: planar base", "auto-off: curved base", "off: exact
 	// boxes"); slabBytes: the bytes it adds to the GPU data (16 per record).
+	// band: the height band ("on", "off", "auto-on", "auto-off: little gain", "auto-off: slab", "off: gpuItemLevel above 1");
+	// bandGain: the share of random lines through the leaves' boxes that miss the bands, weighted by box area (0: not computed).
 	// boxes: the record format of GetGPUBoxes ("8-bit", "compact", "exact", or "8-bit: compact records do not fit"); then
 	// compactMisses: the cells whose compact record did not fit, compactMissFaces: the faces that hold them.
 	// cpuBoxes: the records the CPU walk reads ("8-bit": its own copy with compact GPU records; else as boxes).
 	struct BuildReport { uint32_t fineFaces, autoLevel; bool heightsBaked; const char* hint; float lateralMax = 0, lateralRms = 0, surfaceMax = 0, surfaceRms = 0, surfaceMaxRel = 0, normalErrorRms = 0;
-		const char* slab = "off"; uint64_t slabBytes = 0; const char* boxes = "8-bit"; const char* cpuBoxes = "8-bit"; uint64_t compactMisses = 0; uint32_t compactMissFaces = 0; };
+		const char* slab = "off"; uint64_t slabBytes = 0; const char* boxes = "8-bit"; const char* cpuBoxes = "8-bit"; uint64_t compactMisses = 0; uint32_t compactMissFaces = 0;
+		const char* band = "off"; float bandGain = 0; };
 	BuildReport Report() const;
 	// Unit geometric normal of the micro-triangle at the hit (after Intersect), turned to face the ray.
 	bvhvec3 GetNormal( const Ray& ray ) const;
@@ -669,7 +682,7 @@ public:
 		else memcpy( dst, mapData, (size_t)h * 4 );
 		if (curve) memcpy( dst + h, curve, (size_t)CurveFloats() * 4 );
 	}
-	// Baked heights (displacementSettings.bakeLimit), 0 when Build did not store them: per base triangle f,
+	// Baked heights (displacementSettings.bakeLimitMB), 0 when Build did not store them: per base triangle f,
 	// MicroHeightsPerFace() = (n + 1)(n + 2) / 2 floats (n = 2^Level()), micro-vertex (i, j), i + j <= n, at
 	// f * MicroHeightsPerFace() + i (2n + 3 - i) / 2 + j (64-bit index). Each holds the height h (after heightScale and
 	// heightOffset) of that micro-vertex, the vertex is P + h D with P and D as MicroTriangle computes them (on a base
@@ -740,7 +753,12 @@ public:
 	// GetGPUNodes(): a tree over whole faces in Node's format; a leaf's faces are GetGPUFaceList()[first .. first + count - 1].
 	// GetGPUItems() (gpuItemLevel = k > 0, else 0): per face its cells of level k as GPUItems (world box padded as a root
 	// box, face, node reference; 32 bytes), in the leaf order of GetGPUItemNodes(), a tree over them as GetGPUNodes() is over faces.
-	// GPUOptions(): the kernel's build options for this data (DISP_COMPACT_BOXES or DISP_EXACT_BOXES, DISP_SLAB with the slab). On an NVIDIA device append
+	// With the height band (Report().band) GetGPUItems() holds GPUBandItems instead (16 bytes), for whole faces too (k = 0), one
+	// per leaf of GetGPUItemNodes(): face | level-1 cell << 30 (2a + b), the band's direction d as two snorm16 (x in the low
+	// bits, z = 1 - |x| - |y|, not normalized), and lo <= d . p <= hi for the item's points p, padded by 4e-6 x their largest
+	// |coordinate|. d is the thinnest of the face normal, the normal through the item's corners and the mean micro-triangle normal.
+	// A host binds GetGPUItemNodes() and GetGPUItems() when GPUItemCount() > 0, else GetGPUNodes() and GetGPUFaceList().
+	// GPUOptions(): the kernel's build options for this data (DISP_COMPACT_BOXES or DISP_EXACT_BOXES, DISP_SLAB with the slab, DISP_BAND with the band). On an NVIDIA device append
 	// GPUOptionsNVIDIA() (e.g. when tinyocl::Kernel::isNVidia): an 8-byte stack entry, bytes to float through PTX prmt, and
 	// with the slab a register cap per thread of 80 (it spills under that; without the slab no cap is fastest on the
 	// RTX 5080, 64 and 72 lose). Other vendors build without it (on AMD the stack entry is slower).
@@ -770,10 +788,11 @@ public:
 	static uint64_t QIndex( const uint32_t l, const uint32_t a, const uint32_t b ) { const uint64_t m = 1ull << l; return QOff( l ) + a * (2 * m + 1 - a) / 2 + b; }
 	static uint64_t Group( const uint32_t l, const uint32_t a, const uint32_t b ) { return l ? QIndex( l, a, b ) + 1 : 0; }
 	struct GPUItem { bvhvec3 bmin; uint32_t face; bvhvec3 bmax; uint32_t node; }; // 32 bytes
+	struct GPUBandItem { uint32_t face, dir; float lo, hi; }; // 16 bytes
 	uint32_t GPUItemLevel() const { return itemLevel; }
-	const GPUItem* GetGPUItems() const { return gpuItem; }
+	const void* GetGPUItems() const { return gpuBand ? (const void*)gpuBand : gpuItem; } // GPUItem, with the band GPUBandItem
 	uint32_t GPUItemCount() const { return gpuItems; }
-	uint64_t GPUItemBytes() const { return (uint64_t)gpuItems * sizeof( GPUItem ); }
+	uint64_t GPUItemBytes() const { return (uint64_t)gpuItems * (gpuBand ? sizeof( GPUBandItem ) : sizeof( GPUItem )); }
 	const Node* GetGPUItemNodes() const { return gpuItemNode; }
 	uint32_t GPUItemNodeCount() const { return gpuItemNodes; }
 	uint64_t GPUItemNodeBytes() const { return (uint64_t)gpuItemNodes * sizeof( Node ); }
@@ -781,7 +800,15 @@ public:
 	static constexpr const char* GPU_OPTIONS_NVIDIA = " -DDISP_NVIDIA";
 	static constexpr const char* GPU_OPTIONS_NVIDIA_SLAB = " -DDISP_NVIDIA -cl-nv-maxrregcount=80";
 	const char* GPUOptionsNVIDIA() const { return (boxU == 14 || boxU == 8) ? GPU_OPTIONS_NVIDIA_SLAB : GPU_OPTIONS_NVIDIA; }
-	uint32_t GPUStackSize() const { return gpuStack; } // the kernel's stack entries needed (DISP_TREE_STACK)
+	uint32_t GPUStackSize() const { return gpuStack; } // the kernel's stack entries (DISP_TREE_STACK): what the tree needs, padded
+	// AMD: a lane's private memory is 8 bytes per entry + 4. Just under 512 and 1,024 bytes the kernel ran at 0.25-0.6x on an
+	// R9700 (60-63 and 124-127 entries; 59, 64, 123 and 128 were normal). A stack of references alone (4 bytes per entry)
+	// would reach the last 32 bytes below 512 at 120-127 entries, so up to 8 entries short of 64, 128, .. are rounded up.
+	static uint32_t PadGPUStack( const uint32_t entries )
+	{
+		for (uint32_t p = 64; p <= 1024; p *= 2) if (entries < p && entries + 8 >= p) return p;
+		return entries;
+	}
 private:
 	float Height( const bvhvec2& uv ) const;
 	bvhvec3 Pos( const uint32_t c ) const { return tinybvh_xyz( corner[2 * c] ); }
@@ -811,6 +838,7 @@ private:
 	void BuildFrame( const uint32_t f, const float eps );
 	bool PlanarBase() const; // SLAB_AUTO: every base face normal within SLAB_AUTO_COS of their area-weighted mean
 	void BuildSlabFace( const uint32_t f, float* hv, float* nrm ); // the slab words of face f's records
+	void BuildBands( const uint32_t k ); // the height bands of the faces (k = 0) or their level-1 cells, and their gain
 	// traversal: a face node visit tests its 16 grandchildren's boxes at once; a node of side 2 or 4 tests micro-triangles
 	struct WalkEntry { uint32_t a, m, cell; float t; }; // a base node: m = ~0u; a face node: a = face, m = level, cell = ca | cb << 16
 	static constexpr uint32_t WALK_STACK = 512;
@@ -845,7 +873,10 @@ private:
 	GPUItem* gpuItem = 0;				// gpuItemLevel > 0: the level-k nodes and the tree over them
 	Node* gpuItemNode = 0;
 	uint32_t gpuItems = 0, gpuItemNodes = 0, itemLevel = 0;
-	char gpuOptions[256] = {};
+	GPUBandItem* gpuBand = 0;			// the height band: the items of gpuItemNode, instead of gpuItem
+	const char* bandWhy = "off";		// Report().band
+	float bandGain = 0;
+	char gpuOptions[320] = {};
 };
 
 #endif
@@ -3362,11 +3393,12 @@ void BVH_Displaced::Release()
 	AlignedFree( corner ), AlignedFree( mapData ), AlignedFree( microH ), AlignedFree( microH16 ), AlignedFree( curve );
 	if (cpuBox != gpuBox) AlignedFree( cpuBox );
 	AlignedFree( gpuNode ), AlignedFree( gpuFaceList ), AlignedFree( gpuFace ), AlignedFree( gpuBox );
-	AlignedFree( gpuItem ), AlignedFree( gpuItemNode );
+	AlignedFree( gpuItem ), AlignedFree( gpuItemNode ), AlignedFree( gpuBand );
 	cpuBox = 0, cpuU = 0;
 	corner = 0, mapData = 0, microH = 0, microH16 = 0, curve = 0, h16Lo = h16Step = 0, lateralMax = lateralRms = surfaceMax = surfaceRms = 0, surfaceMaxWorld = normalErrorRms = 0;
 	gpuNode = 0, gpuFaceList = 0, gpuFace = 0, gpuBox = 0, boxU = gpuNodes = gpuStack = 0, gpuOptions[0] = 0, slabWhy = "off", boxesWhy = "8-bit";
 	gpuItem = 0, gpuItemNode = 0, gpuItems = gpuItemNodes = itemLevel = 0, compactMisses = 0, compactMissFaces = 0;
+	gpuBand = 0, bandWhy = "off", bandGain = 0;
 	memset( gpuMeta, 0, sizeof( gpuMeta ) );
 	mapW = mapH = 0, gridLevel = 0, gridN = 1, mapLogW = 0;
 	triCount = idxCount = usedNodes = allocatedNodes = 0;
@@ -3385,9 +3417,10 @@ BVH_Displaced::BVH_Displaced( BVH_Displaced&& other ) noexcept
 	cpuBox = other.cpuBox, cpuU = other.cpuU, compactMisses = other.compactMisses, compactMissFaces = other.compactMissFaces;
 	gpuNodes = other.gpuNodes, gpuStack = other.gpuStack, memcpy( gpuMeta, other.gpuMeta, sizeof( gpuMeta ) );
 	gpuItem = other.gpuItem, gpuItemNode = other.gpuItemNode, gpuItems = other.gpuItems, gpuItemNodes = other.gpuItemNodes, itemLevel = other.itemLevel;
+	gpuBand = other.gpuBand, bandWhy = other.bandWhy, bandGain = other.bandGain;
 	memcpy( gpuOptions, other.gpuOptions, sizeof( gpuOptions ) );
 	other.corner = 0, other.mapData = 0, other.microH = 0, other.microH16 = 0, other.curve = 0;
-	other.gpuNode = 0, other.gpuFaceList = 0, other.gpuFace = 0, other.gpuBox = 0, other.gpuItem = 0, other.gpuItemNode = 0, other.cpuBox = 0;
+	other.gpuNode = 0, other.gpuFaceList = 0, other.gpuFace = 0, other.gpuBox = 0, other.gpuItem = 0, other.gpuItemNode = 0, other.gpuBand = 0, other.cpuBox = 0;
 	other.Release();
 }
 
@@ -3460,13 +3493,14 @@ TINYBVH_NOINLINE bvhvec4 BVH_Displaced::MicroVertex( const uint32_t f, const uin
 	return bvhvec4( p + h * d, 0 );
 }
 
-// displacementSettings.bakeLimit: every micro-vertex's height, by MicroVertex itself (before the table is attached),
+// displacementSettings.bakeLimitMB: every micro-vertex's height, by MicroVertex itself (before the table is attached),
 // when the table is small enough.
 void BVH_Displaced::BakeHeights()
 {
 	const uint32_t n = gridN, perFace = (n + 1) * (n + 2) / 2;
 	const double floats = (double)triCount * perFace;
-	if (!triCount || (!subdivS && !(floats <= (double)displacementSettings.bakeLimit * mapW * mapH))) return;
+	const double limit = tinybvh_max( (double)displacementSettings.bakeLimitMB * 1048576, 4.0 * mapW * mapH ); // bytes
+	if (!triCount || (!subdivS && !(displacementSettings.bakeLimitMB > 0 && 2 * floats <= limit))) return;
 	float* table = (float*)AlignedAlloc( (size_t)triCount * perFace * sizeof( float ) + 4 );
 	const uint32_t slices = TaskCount( PoolAvailable(), triCount, 256, MT_PREP_MAX_TASKS );
 	double latSum[MT_PREP_MAX_TASKS] = {}, surfSum[MT_PREP_MAX_TASKS] = {};
@@ -4358,7 +4392,7 @@ BVH_Displaced::BuildReport BVH_Displaced::Report() const
 		r.surfaceMaxRel = diag > 0 ? surfaceMaxWorld / diag : 0.0f;
 	}
 	r.slab = slabWhy, r.slabBytes = (boxU == 14 || boxU == 8) ? 16ull * triCount * GPUBoxesPerFace() : 0, r.boxes = boxesWhy;
-	r.cpuBoxes = cpuBox != gpuBox ? "8-bit" : boxesWhy;
+	r.cpuBoxes = cpuBox != gpuBox ? "8-bit" : boxesWhy, r.band = bandWhy, r.bandGain = bandGain;
 	r.compactMisses = compactMisses, r.compactMissFaces = compactMissFaces;
 	const double cells = (double)gridN * gridN, texelArea = 1.0 / ((double)mapW * mapH);
 	for (uint32_t f = 0; f < triCount; f++)
@@ -4512,7 +4546,7 @@ uint64_t BVH_Displaced::Bytes() const
 	return (uint64_t)triCount * (3 * 2 * sizeof( bvhvec4 ) + 4 + sizeof( GPUFace ))
 		+ (uint64_t)mapW * mapH * 4 + (uint64_t)triCount * MicroHeightsPerFace() * 4 + (uint64_t)gpuNodes * sizeof( Node ) + GPUBoxBytes()
 		+ (cpuBox != gpuBox ? 4ull * cpuU * triCount * GPUBoxesPerFace() : 0)
-		+ (uint64_t)gpuItems * sizeof( GPUItem ) + (uint64_t)gpuItemNodes * sizeof( Node ) + (uint64_t)CurveFloats() * 4
+		+ GPUItemBytes() + (uint64_t)gpuItemNodes * sizeof( Node ) + (uint64_t)CurveFloats() * 4
 		+ (microH16 ? (uint64_t)triCount * MicroHeightsPerFace() * 2 : 0);
 }
 
@@ -5070,7 +5104,20 @@ void BVH_Displaced::BuildTree()
 		memset( cpuBox, 0, (size_t)cw * 4 );
 	};
 	allocBoxes();
-	itemLevel = DispMinU( displacementSettings.gpuItemLevel, L - 1 );
+	// the height band, over whole faces or, when gpuItemLevel asks for them, level-1 cells
+	const uint32_t bs = displacementSettings.band, il = displacementSettings.gpuItemLevel;
+	const uint32_t bandLevel = DispMinU( il == ITEMS_AUTO ? 0 : il, L - 1 );
+	if (bs == BAND_OFF) bandWhy = "off";
+	else if (bandLevel > 1) bandWhy = "off: gpuItemLevel above 1";
+	else if (bs == BAND_AUTO && slabOn) bandWhy = "auto-off: slab";
+	else
+	{
+		BuildBands( bandLevel );
+		bandWhy = bs == BAND_ON ? "on" : bandGain >= BAND_AUTO_GAIN ? "auto-on" : "auto-off: little gain";
+		if (bs == BAND_AUTO && bandGain < BAND_AUTO_GAIN) AlignedFree( gpuBand ), gpuBand = 0;
+	}
+	itemLevel = gpuBand ? bandLevel : DispMinU( il == ITEMS_AUTO ? 1 : il, L - 1 );
+	gpuItems = gpuBand ? triCount : 0; // whole faces; with items their count (below)
 	const uint64_t perItem = itemLevel ? ((1ull << (2 * itemLevel)) + (1ull << itemLevel)) / 2 : 0;
 	if (itemLevel)
 	{
@@ -5136,17 +5183,19 @@ void BVH_Displaced::BuildTree()
 	for (uint32_t i = 0; i < tree.idxCount; i++) gpuFaceList[i] = tree.primIdx[i];
 	EmitNodes( tree, gpuNode, gpuNodes );
 	usedNodes = gpuNodes, aabbMin = tree.aabbMin, aabbMax = tree.aabbMax;
-	// the GPU's tree over the items, the items in its leaf order
-	if (itemLevel)
+	// the GPU's tree over the items, the items in its leaf order; with the band one item (or whole face) per leaf
+	if (gpuItems)
 	{
 		BVH itree( context );
-		itree.settings = settings, itree.settings.keepSplitting = true, itree.hqLeafPrims = 4;
-		itree.customUserdata = gpuItem;
-		itree.Build( DispItemAABB, gpuItems );
-		itree.SplitLeafs( 16 );
-		GPUItem* sorted = (GPUItem*)AlignedAlloc( (size_t)gpuItems * sizeof( GPUItem ) );
-		for (uint32_t i = 0; i < gpuItems; i++) sorted[i] = gpuItem[itree.primIdx[i]];
-		AlignedFree( gpuItem ), gpuItem = sorted;
+		itree.settings = settings, itree.settings.keepSplitting = true, itree.hqLeafPrims = gpuBand ? 1 : 4;
+		itree.customUserdata = itemLevel ? (void*)gpuItem : gpuFace;
+		itree.Build( itemLevel ? DispItemAABB : DispRootAABB, gpuItems );
+		itree.SplitLeafs( gpuBand ? 1 : 16 );
+		const size_t size = gpuBand ? sizeof( GPUBandItem ) : sizeof( GPUItem );
+		uint8_t* from = gpuBand ? (uint8_t*)gpuBand : (uint8_t*)gpuItem, * sorted = (uint8_t*)AlignedAlloc( gpuItems * size );
+		for (uint32_t i = 0; i < gpuItems; i++) memcpy( sorted + i * size, from + itree.primIdx[i] * size, size );
+		AlignedFree( gpuItem ), gpuItem = 0;
+		if (gpuBand) AlignedFree( gpuBand ), gpuBand = (GPUBandItem*)sorted; else gpuItem = (GPUItem*)sorted;
 		EmitNodes( itree, gpuItemNode, gpuItemNodes );
 	}
 	// the stack: a base node popped with e entries on the stack leaves e - 1 + its pushes (inner slots and the faces or
@@ -5170,7 +5219,7 @@ void BVH_Displaced::BuildTree()
 		return most;
 	};
 	const uint32_t most = deepest( gpuNode, gpuNodes );
-	gpuStack = itemLevel ? deepest( gpuItemNode, gpuItemNodes ) + 3 * (L - itemLevel) : most + 3 * L;
+	gpuStack = PadGPUStack( gpuItems ? deepest( gpuItemNode, gpuItemNodes ) + 3 * (L - itemLevel) : most + 3 * L );
 	BVH_FATAL_ERROR_IF( most + 15 * (L > 1 ? (L - 1) / 2 : 0) > WALK_STACK, "BVH_Displaced::Build( .. ), traversal stack too small." );
 	int w = snprintf( gpuOptions, sizeof( gpuOptions ), "-DDISP_TREE_L=%u -DDISP_TREE_STACK=%u -DDISP_FACES=%u", L, gpuStack, triCount );
 	if (itemLevel) w += snprintf( gpuOptions + w, sizeof( gpuOptions ) - w, " -DDISP_ITEMS=%u", itemLevel );
@@ -5179,7 +5228,103 @@ void BVH_Displaced::BuildTree()
 	if (curve) w += snprintf( gpuOptions + w, sizeof( gpuOptions ) - w, " -DDISP_CURVED=%uu", (uint32_t)(GPUHeightFloats() - CurveFloats()) );
 	if (boxU == 24) w += snprintf( gpuOptions + w, sizeof( gpuOptions ) - w, " -DDISP_EXACT_BOXES" );
 	if (GPUCompactBoxes()) w += snprintf( gpuOptions + w, sizeof( gpuOptions ) - w, " -DDISP_COMPACT_BOXES" );
-	if (boxU == 14 || boxU == 8) snprintf( gpuOptions + w, sizeof( gpuOptions ) - w, " -DDISP_SLAB" );
+	if (boxU == 14 || boxU == 8) w += snprintf( gpuOptions + w, sizeof( gpuOptions ) - w, " -DDISP_SLAB" );
+	if (gpuBand) snprintf( gpuOptions + w, sizeof( gpuOptions ) - w, " -DDISP_BAND" );
+}
+
+// The height band of every face (k = 0) or level-1 cell (k = 1), as GetGPUItems() describes it, in item order; and bandGain:
+// what the bands would save, as SAH weighs a visit: the share of random lines that hit an item's box and miss its band,
+// over the items weighted by box area. The same 256 lines for every item: uniform over the box's surface, cosine directions
+// (16 or more of them per item on large meshes).
+void BVH_Displaced::BuildBands( const uint32_t k )
+{
+	const uint32_t n = gridN, s = n >> k, per = k ? 3 : 1;
+	BVH_FATAL_ERROR_IF( (uint64_t)triCount * per > MAX_FACES, "BVH_Displaced::Build( .. ), too many items (gpuItemLevel)." );
+	const uint32_t items = triCount * per;
+	gpuBand = (GPUBandItem*)AlignedAlloc( (size_t)items * sizeof( GPUBandItem ) );
+	float* area = (float*)AlignedAlloc( (size_t)items * 2 * sizeof( float ) ), * miss = area + items;
+	struct Line { float pick, u, v, da, du, dv; bool top; } line[256];
+	uint32_t seed = 0x12345678;
+	auto rnd = [&]() { seed ^= seed << 13, seed ^= seed >> 17, seed ^= seed << 5; return (float)(seed >> 8) * (1.0f / 16777216.0f); };
+	for (Line& l : line)
+	{
+		l.pick = rnd(), l.top = rnd() >= 0.5f, l.u = rnd(), l.v = rnd();
+		const float phi = 6.2831853f * rnd(), r = rnd();
+		l.da = sqrtf( 1 - r ) * (l.top ? -1.0f : 1.0f), l.du = sqrtf( r ) * cosf( phi ), l.dv = sqrtf( r ) * sinf( phi );
+	}
+	const uint32_t lines = tinybvh_max( 16u, tinybvh_min( 256u, (1u << 22) / items ) );
+	const uint32_t slices = TaskCount( PoolAvailable(), triCount, gridLevel >= 7 ? 1 : 1u << (14 - 2 * gridLevel), MT_PREP_MAX_TASKS );
+	ParallelFor( PoolAvailable(), slices, [&]( uint32_t sl )
+	{
+		for (uint32_t it = SliceStart( triCount, sl, slices ) * per; it < SliceStart( triCount, sl + 1, slices ) * per; it++)
+		{
+			const uint32_t f = it / per, cell = it % per, i0 = (cell >> 1) * s, j0 = (cell & 1) * s; // cells (0, 0), (0, 1), (1, 0)
+			const bool square = k && !cell;
+			auto at = [&]( const uint32_t i, const uint32_t j ) { return tinybvh_xyz( MicroVertex( f, i0 + i, j0 + j ) ); };
+			// the directions; the sum of the micro-triangles' normals is a sum over the boundary
+			const bvhvec3 c = at( 0, 0 ), ci = at( s, 0 ) - c, cj = at( 0, s ) - c;
+			bvhvec3 sum( 0 ), last( 0 );
+			for (uint32_t e = 1; e <= (square ? 4 : 3) * s; e++)
+			{
+				const uint32_t side = (e - 1) / s, x = e - side * s;
+				const bvhvec3 q = (side == 0 ? at( x, 0 ) : side == 1 ? at( square ? s : s - x, x ) : side == 2 && square ? at( s - x, s ) : at( 0, s - x )) - c;
+				sum += tinybvh_cross( last, q ), last = q;
+			}
+			const bvhvec3 dirs[3] = { tinybvh_cross( Pos( f * 3 + 1 ) - Pos( f * 3 ), Pos( f * 3 + 2 ) - Pos( f * 3 ) ), tinybvh_cross( ci, cj ), sum };
+			bvhvec3 d[3];
+			float lo[3] = { 1e30f, 1e30f, 1e30f }, hi[3] = { -1e30f, -1e30f, -1e30f };
+			uint32_t code[3] = {}, count = 0;
+			for (const bvhvec3& v : dirs)
+			{
+				const float l1 = fabsf( v.x ) + fabsf( v.y ) + fabsf( v.z );
+				if (!(l1 > 0)) continue;
+				const float m = (v.z < 0 ? -32767.0f : 32767.0f) / l1;
+				int x = (int)roundf( v.x * m ), y = (int)roundf( v.y * m );
+				if (abs( x ) + abs( y ) > 32767) { if (abs( x ) > abs( y )) x -= x > 0 ? 1 : -1; else y -= y > 0 ? 1 : -1; } // keeps z >= 0
+				const float dx = (float)x * (1.0f / 32767.0f), dy = (float)y * (1.0f / 32767.0f); // as the kernel decodes them
+				code[count] = ((uint32_t)x & 0xffff) | (uint32_t)y << 16, d[count++] = bvhvec3( dx, dy, 1 - fabsf( dx ) - fabsf( dy ) );
+			}
+			bvhvec3 bmin( 1e30f ), bmax( -1e30f );
+			for (uint32_t i = 0; i <= s; i++) for (uint32_t j = 0; j <= (square ? s : s - i); j++)
+			{
+				const bvhvec3 p = at( i, j );
+				bmin = tinybvh_min( bmin, p ), bmax = tinybvh_max( bmax, p );
+				for (uint32_t x = 0; x < count; x++) { const float w = tinybvh_dot( d[x], p ); lo[x] = DispMin( lo[x], w ), hi[x] = DispMax( hi[x], w ); }
+			}
+			float pad = 0, thin = 1e30f;
+			for (int x = 0; x < 3; x++) pad = DispMax( pad, 4e-6f * DispMax( fabsf( bmin[x] ), fabsf( bmax[x] ) ) );
+			uint32_t best = 0;
+			for (uint32_t x = 0; x < count; x++)
+			{
+				lo[x] -= pad, hi[x] += pad;
+				const float w = (hi[x] - lo[x]) / tinybvh_length( d[x] );
+				if (w < thin) thin = w, best = x;
+			}
+			if (!count) d[0] = bvhvec3( 0, 0, 1 ), lo[0] = -1e30f, hi[0] = 1e30f; // a point: never missed
+			gpuBand[it] = { f | cell << 30, code[best], lo[best], hi[best] };
+			// the lines
+			const bvhvec3 e = bmax - bmin;
+			const float A[3] = { e.y * e.z, e.z * e.x, e.x * e.y }, half = A[0] + A[1] + A[2];
+			uint32_t missed = 0;
+			if (half > 0) for (uint32_t x = 0; x < lines; x++)
+			{
+				const Line& l = line[(it * lines + x) & 255];
+				const float pick = l.pick * half;
+				const int a = pick < A[0] ? 0 : pick < A[0] + A[1] ? 1 : 2, u = (a + 1) % 3, v = (a + 2) % 3;
+				bvhvec3 o, D;
+				o[a] = l.top ? bmax[a] : bmin[a], o[u] = bmin[u] + l.u * e[u], o[v] = bmin[v] + l.v * e[v], D[a] = l.da, D[u] = l.du, D[v] = l.dv;
+				float t = 1e30f; // where the line leaves the box
+				for (int q = 0; q < 3; q++) if (D[q] != 0) t = DispMin( t, ((D[q] > 0 ? bmax[q] : bmin[q]) - o[q]) / D[q] );
+				const float w0 = tinybvh_dot( d[best], o ), w1 = w0 + t * tinybvh_dot( d[best], D );
+				missed += DispMax( w0, w1 ) < lo[best] || DispMin( w0, w1 ) > hi[best];
+			}
+			area[it] = half, miss[it] = half * (float)missed / (float)lines;
+		}
+	} );
+	double sa = 0, sm = 0;
+	for (uint32_t i = 0; i < items; i++) sa += area[i], sm += miss[i];
+	bandGain = sa > 0 ? (float)(sm / sa) : 0.0f;
+	AlignedFree( area );
 }
 
 // SLAB_AUTO: the base mesh is close to a flat plane when every face's normal is within 10 degrees of the faces'
