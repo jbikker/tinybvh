@@ -270,6 +270,34 @@ inline float4 unpack_q8x4( const uint w )
 #endif
 }
 
+// CWBVH_DIST: nearest hit in true distance order (NVIDIA; default on). A child's 16-bit key is its entry distance as a
+// half float rounded toward zero, with the slot in the low 3 bits; 0x7C00 and up for a miss, a leaf or an empty slot. A
+// stacked group keeps the key of its next child in bits 8..23 of the mask word, and is dropped when that child lies
+// behind the hit. All its keys go on the stack only while two or more children wait: more stack traffic costs more than
+// the order saves. RTX 5080: 1.08x octant order; on an R9700 the result is mixed, so AMD keeps the octant order.
+#ifndef CWBVH_DIST
+#if defined( ISNVIDIA ) && CWBVH_GSTACK && !CWBVH_LDS && CWBVH_IFIF != 1 && !defined( SIMD_AABBTEST )
+#define CWBVH_DIST 1
+#else
+#define CWBVH_DIST 0
+#endif
+#endif
+#if CWBVH_DIST
+#if !defined( ISNVIDIA ) || !CWBVH_GSTACK || CWBVH_LDS || CWBVH_IFIF == 1 || defined( SIMD_AABBTEST )
+#error CWBVH_DIST needs NVIDIA, CWBVH_GSTACK 1, CWBVH_LDS 0, CWBVH_IFIF 0 or 2 and no SIMD_AABBTEST
+#endif
+// two floats to half, toward zero; minimum and sum of two 16-bit pairs
+inline uint cw_half2( const uint lo, const uint hi ) { uint r; asm( "cvt.rz.f16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(as_float( hi )), "f"(as_float( lo )) ); return r; }
+inline uint cw_min2( const uint a, const uint b ) { uint r; asm( "min.u16x2 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(b) ); return r; }
+inline uint cw_add2( const uint a, const uint b ) { uint r; asm( "add.u16x2 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(b) ); return r; }
+// the hit bits of child k of a half, 0 on a miss; an interior child's bit is one of the top 8
+#define CW_HITBITS( n, k ) (n.x <= n.y ? ((child_bits4 >> (8 * k)) & 255) << ((bit_index4 >> (8 * k)) & 31) : 0)
+// the keys of two children, a in the lower slot: 0x7C00 and up unless an interior child is hit
+#define CW_KEY_T( n, bits ) (bits > 0x00FFFFFF ? as_uint( n.x ) : 0x7F800000u)
+#define CW_KEYS( a, bitsa, b, bitsb, slots ) ((cw_half2( CW_KEY_T( a, bitsa ), CW_KEY_T( b, bitsb ) ) & 0x7FF87FF8u) | slots)
+#define CW_HITKEY( t ) (cw_half2( as_uint( t ), 0 ) | 7)
+#endif
+
 #ifdef SIMD_AABBTEST
 #define float3or4 float4
 #else
@@ -289,14 +317,30 @@ float4 traverse_cwbvh( CWBVH_NODES_T cwbvhNodes, global const float4* cwbvhTris,
 	uint hitAddr = 0, stackPtr = 0;
 	float2 uv = (float2)(0);
 	float tmax = t;
+#if CWBVH_DIST
+	uint4 keys = (uint4)(0);
+	uint slot = 0; // the next child; 8: ngroup is a postponed triangle group; 9: done
+	const uint octinv4 = 0; // interior hit bits by slot: the keys give the order
+	uint4 keyStack[CWBVH_STACK];
+	uint hitKey = CW_HITKEY( tmax );
+#else
 	const uint octinv4 = (7 - ((D.x < 0 ? 4 : 0) | (D.y < 0 ? 2 : 0) | (D.z < 0 ? 1 : 0))) * 0x1010101;
+#endif
 	const float3or4 rDs = rD * QUNPACK_SCALE; // per-ray, hoisted out of the node loop.
+#if CWBVH_DIST
+	uint2 ngroup = (uint2)(0), tgroup = (uint2)(0);
+#else
 	uint2 ngroup = (uint2)(0, 0x80000000), tgroup = (uint2)(0);
+#endif
 	uint parentNode = 0;
 	do
 	{
 	#if CWBVH_IFIF == 2
+	#if CWBVH_DIST
+		if (slot == 8) tgroup = ngroup, ngroup = (uint2)(0); // a postponed triangle group
+	#else
 		if (ngroup.y <= 0x00FFFFFF) tgroup = ngroup, ngroup = (uint2)(0); // a postponed triangle group
+	#endif
 		else
 		{
 	#endif
@@ -319,6 +363,9 @@ float4 traverse_cwbvh( CWBVH_NODES_T cwbvhNodes, global const float4* cwbvhTris,
 		{
 	#endif
 		const unsigned imask = ngroup.y;
+	#if CWBVH_DIST
+		const unsigned child_node_base_index = ngroup.x; // the child was picked and its group pushed at the end of the loop
+	#else
 		const unsigned child_bit_index = __bfind( ngroup.y );
 		const unsigned child_node_base_index = ngroup.x;
 		ngroup.y &= ~(1 << child_bit_index);
@@ -330,8 +377,13 @@ float4 traverse_cwbvh( CWBVH_NODES_T cwbvhNodes, global const float4* cwbvhTris,
 			CW_PUSH( (parentNode << 8) | (ngroup.y >> 24) );
 		#endif
 		}
+	#endif
 		{
+		#if CWBVH_DIST
+			const unsigned slot_index = slot;
+		#else
 			const unsigned slot_index = (child_bit_index - 24) ^ (octinv4 & 255);
+		#endif
 			const unsigned relative_index = __popc( imask & ~(0xFFFFFFFF << slot_index) );
 			const unsigned nodeIndex = child_node_base_index + relative_index;
 			const unsigned child_node_index = nodeIndex * 5;
@@ -400,8 +452,15 @@ float4 traverse_cwbvh( CWBVH_NODES_T cwbvhNodes, global const float4* cwbvhTris,
 					n0.y = fmin( fmin_fmin( tmaxx0, tmaxy0, tmaxz0 ), tmax );
 					n1.x = fmax( fmax_fmax( tminx1, tminy1, tminz1 ), 0 );
 					n1.y = fmin( fmin_fmin( tmaxx1, tmaxy1, tmaxz1 ), tmax );
+				#if CWBVH_DIST
+					{
+						const uint b0 = CW_HITBITS( n0, 0 ), b1 = CW_HITBITS( n1, 1 );
+						hitmask |= b0 | b1, keys.x = CW_KEYS( n0, b0, n1, b1, 0x00010000u );
+					}
+				#else
 					if (n0.x <= n0.y) UPDATE_HITMASK;
 					if (n1.x <= n1.y) UPDATE_HITMASK1;
+				#endif
 					tminx0 = _native_fma( lox4.z, idirx, origx ), tminx1 = _native_fma( lox4.w, idirx, origx );
 					tminy0 = _native_fma( loy4.z, idiry, origy ), tminy1 = _native_fma( loy4.w, idiry, origy );
 					tminz0 = _native_fma( loz4.z, idirz, origz ), tminz1 = _native_fma( loz4.w, idirz, origz );
@@ -412,8 +471,15 @@ float4 traverse_cwbvh( CWBVH_NODES_T cwbvhNodes, global const float4* cwbvhTris,
 					n0.y = fmin( fmin_fmin( tmaxx0, tmaxy0, tmaxz0 ), tmax );
 					n1.x = fmax( fmax_fmax( tminx1, tminy1, tminz1 ), 0 );
 					n1.y = fmin( fmin_fmin( tmaxx1, tmaxy1, tmaxz1 ), tmax );
+				#if CWBVH_DIST
+					{
+						const uint b0 = CW_HITBITS( n0, 2 ), b1 = CW_HITBITS( n1, 3 );
+						hitmask |= b0 | b1, keys.y = CW_KEYS( n0, b0, n1, b1, 0x00030002u );
+					}
+				#else
 					if (n0.x <= n0.y) UPDATE_HITMASK2;
 					if (n1.x <= n1.y) UPDATE_HITMASK3;
+				#endif
 				#endif
 				}
 			}
@@ -453,8 +519,15 @@ float4 traverse_cwbvh( CWBVH_NODES_T cwbvhNodes, global const float4* cwbvhTris,
 					n0.y = fmin( fmin_fmin( tmaxx0, tmaxy0, tmaxz0 ), tmax );
 					n1.x = fmax( fmax_fmax( tminx1, tminy1, tminz1 ), 0 );
 					n1.y = fmin( fmin_fmin( tmaxx1, tmaxy1, tmaxz1 ), tmax );
+				#if CWBVH_DIST
+					{
+						const uint b0 = CW_HITBITS( n0, 0 ), b1 = CW_HITBITS( n1, 1 );
+						hitmask |= b0 | b1, keys.z = CW_KEYS( n0, b0, n1, b1, 0x00050004u );
+					}
+				#else
 					if (n0.x <= n0.y) UPDATE_HITMASK0;
 					if (n1.x <= n1.y) UPDATE_HITMASK1;
+				#endif
 					tminx0 = _native_fma( lox4.z, idirx, origx ), tminx1 = _native_fma( lox4.w, idirx, origx );
 					tminy0 = _native_fma( loy4.z, idiry, origy ), tminy1 = _native_fma( loy4.w, idiry, origy );
 					tminz0 = _native_fma( loz4.z, idirz, origz ), tminz1 = _native_fma( loz4.w, idirz, origz );
@@ -465,8 +538,15 @@ float4 traverse_cwbvh( CWBVH_NODES_T cwbvhNodes, global const float4* cwbvhTris,
 					n0.y = fmin( fmin_fmin( tmaxx0, tmaxy0, tmaxz0 ), tmax );
 					n1.x = fmax( fmax_fmax( tminx1, tminy1, tminz1 ), 0 );
 					n1.y = fmin( fmin_fmin( tmaxx1, tmaxy1, tmaxz1 ), tmax );
+				#if CWBVH_DIST
+					{
+						const uint b0 = CW_HITBITS( n0, 2 ), b1 = CW_HITBITS( n1, 3 );
+						hitmask |= b0 | b1, keys.w = CW_KEYS( n0, b0, n1, b1, 0x00070006u );
+					}
+				#else
 					if (n0.x <= n0.y) UPDATE_HITMASK2;
 					if (n1.x <= n1.y) UPDATE_HITMASK3;
+				#endif
 				#endif
 				}
 			}
@@ -510,6 +590,9 @@ float4 traverse_cwbvh( CWBVH_NODES_T cwbvhNodes, global const float4* cwbvhTris,
 			const float v = T1.x * I.x + T1.y * I.y + T1.z * I.z + T1.w;
 			if (!(u >= 0 && v >= 0 && u + v < 1 TINYBVH_AND_ACCEPT( O, D, as_uint( cwbvhTris[triAddr + 3].w ), d, u, v ))) continue;
 			uv = (float2)(u, v), tmax = d;
+		#if CWBVH_DIST
+			hitKey = CW_HITKEY( d );
+		#endif
 			hitAddr = as_uint( cwbvhTris[triAddr + 3].w );
 		#ifdef TINYBVH_FIRST_HIT
 			break; // RAY_FLAG_FIRST_HIT: the first accepted hit ends the query
@@ -548,6 +631,9 @@ float4 traverse_cwbvh( CWBVH_NODES_T cwbvhNodes, global const float4* cwbvhTris,
 		#endif
 			uv = valid ? (float2)(u, v) : uv, tmax = valid ? d : tmax;
 			hitAddr = valid ? as_uint( v0.w ) : hitAddr;
+		#if CWBVH_DIST
+			hitKey = CW_HITKEY( tmax );
+		#endif
 		#ifdef TINYBVH_FIRST_HIT
 			if (valid) break; // RAY_FLAG_FIRST_HIT: the first accepted hit ends the query
 		#endif
@@ -556,6 +642,9 @@ float4 traverse_cwbvh( CWBVH_NODES_T cwbvhNodes, global const float4* cwbvhTris,
 			const float d = f * dot( e1, q );
 			if (!(d > 0 && d < tmax TINYBVH_AND_ACCEPT( O, D, as_uint( v0.w ), d, u, v ))) continue;
 			uv = (float2)(u, v), tmax = d;
+		#if CWBVH_DIST
+			hitKey = CW_HITKEY( d );
+		#endif
 			hitAddr = as_uint( v0.w );
 		#ifdef TINYBVH_FIRST_HIT
 			break; // RAY_FLAG_FIRST_HIT: the first accepted hit ends the query
@@ -566,7 +655,45 @@ float4 traverse_cwbvh( CWBVH_NODES_T cwbvhNodes, global const float4* cwbvhTris,
 	#ifdef TINYBVH_FIRST_HIT
 		if (tmax < t) break; // an accepted hit shortened the ray
 	#endif
-	#if CWBVH_IFIF != 1
+	#if CWBVH_DIST
+		{
+			bool fresh = true; // the keys are this node's; a popped group's are on the stack
+			while (true)
+			{
+				if (ngroup.y <= 0x00FFFFFF)
+				{
+					if (stackPtr == 0) { slot = 9; break; } // done
+					ngroup = stack[--stackPtr], fresh = false;
+				#if CWBVH_IFIF == 2
+					slot = 8;
+					if (ngroup.y <= 0x00FFFFFF) break;
+				#endif
+				}
+				uint key;
+				if (fresh)
+				{
+					const uint m = cw_min2( cw_min2( keys.x, keys.y ), cw_min2( keys.z, keys.w ) );
+					key = cw_min2( m, m >> 16 ) & 0xFFFF;
+				}
+				else key = (ngroup.y >> 8) & 0xFFFF;
+				if (key > hitKey) { ngroup.y = 0; continue; } // the nearest child left is behind the hit: so are the others
+				slot = key & 7;
+				ngroup.y &= 0xFF0000FFu ^ (0x1000000u << slot);
+				if (ngroup.y > 0x00FFFFFF && stackPtr < CWBVH_STACK)
+				{
+					if (!fresh) keys = keyStack[stackPtr];
+					else if ((ngroup.y & (ngroup.y - 0x1000000u)) > 0x00FFFFFF) keyStack[stackPtr] = keys;
+					// the smallest key above this one: adding its complement wraps the visited keys to the top
+					const uint back = (key ^ 0xFFFF) * 0x10001u;
+					const uint m = cw_min2( cw_min2( cw_add2( keys.x, back ), cw_add2( keys.y, back ) ), cw_min2( cw_add2( keys.z, back ), cw_add2( keys.w, back ) ) );
+					ngroup.y |= ((cw_min2( m, m >> 16 ) - back) & 0xFFFF) << 8;
+					stack[stackPtr++] = ngroup;
+				}
+				break;
+			}
+		}
+		if (slot == 9) break;
+	#elif CWBVH_IFIF != 1
 		if (ngroup.y <= 0x00FFFFFF)
 		{
 			if (stackPtr == 0) break;
