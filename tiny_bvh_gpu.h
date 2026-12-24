@@ -519,6 +519,8 @@ public:
 	// tree's leaves are split to collapseSplit prims (1-3) first; the collapse then prices a wide node at collapseNodeCost
 	// and a leaf at collapseLeafCost on top of its prims, both relative to one triangle test (c_int). These trace about
 	// 5% faster on an R9700 than 3, 1 and 0.8 (the settings before), for a 6-10% larger tree and twice the collapse time.
+	// Faster builds: set settings.keepSplitting, so that the builder makes the single-prim leaves. Builds take 9-27% less
+	// time, but rays trace about 1% slower on Sponza and Bistro, up to 7% on some ray sets.
 	uint32_t collapseSplit = 1;
 	float collapseNodeCost = 0.5f;
 	float collapseLeafCost = 0.0f;
@@ -714,7 +716,7 @@ TEMPLATED void BVH_GPU<Float, Index>::ConvertFrom( const BVH& original, bool com
 		root.left = LeafRef( LeafRef, (uint32_t)leaf.leftFirst, (uint32_t)leaf.triCount, leaf.aabbMin, leaf.aabbMax );
 		root.right = 0x80000000u; // triCount 0, firstTri 0
 	}
-	// depth-first conversion
+	// depth-first conversion; the left child of a node directly follows it, so that it often shares its cache line
 	else while (1)
 	{
 		const typename BVH::BVHNode& orig = original.bvhNode[nodeIdx];
@@ -731,16 +733,15 @@ TEMPLATED void BVH_GPU<Float, Index>::ConvertFrom( const BVH& original, bool com
 		node.rmin = right.aabbMin, node.rmax = right.aabbMax;
 		node.triCount = 0, node.firstTri = 0; // unused: leaves live in left / right
 		const bool leftLeaf = left.isLeaf(), rightLeaf = right.isLeaf();
-		uint32_t leftSlot = 0, rightSlot = 0;
 		if (leftLeaf) node.left = LeafRef( LeafRef, (uint32_t)left.leftFirst, (uint32_t)left.triCount, left.aabbMin, left.aabbMax );
-		else node.left = leftSlot = newNodePtr++;
+		else node.left = newNodePtr++;
+		// defer the right subtree, then descend into the left one; the right child gets its slot when its turn comes
 		if (rightLeaf) node.right = LeafRef( LeafRef, (uint32_t)right.leftFirst, (uint32_t)right.triCount, right.aabbMin, right.aabbMax );
-		else node.right = rightSlot = newNodePtr++;
-		// defer the right subtree, then descend into the left one
-		if (!rightLeaf) stack[stackPtr++] = rightIdx, stack[stackPtr++] = rightSlot;
-		if (!leftLeaf) { nodeIdx = leftIdx, slot = leftSlot; continue; }
+		else stack[stackPtr++] = rightIdx, stack[stackPtr++] = slot;
+		if (!leftLeaf) { nodeIdx = leftIdx, slot = node.left; continue; }
 		if (!stackPtr) break;
-		slot = stack[--stackPtr], nodeIdx = stack[--stackPtr];
+		const uint32_t parent = stack[--stackPtr];
+		nodeIdx = stack[--stackPtr], slot = this->bvhNode[parent].right = newNodePtr++;
 	}
 	usedNodes = newNodePtr;
 	// reorder triangle data to avoid the idx array indirection - release the buffer from a previous
