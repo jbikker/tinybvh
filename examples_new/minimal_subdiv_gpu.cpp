@@ -93,7 +93,7 @@ static void InitGPU()
 		gpu[i].render = new tinyocl::Kernel( program, (char*)"render" );
 		// BVH_Displaced's GPU data, read-only on the GPU, as in minimal_displaced_gpu.cpp: the trees, the corners, the faces,
 		// the cells' child boxes, the heights (for a subdivision surface always the baked table) and the sizes.
-		// The kernel's base tree is over each face's level-1 cells (displacementSettings.gpuItemLevel, 1 by default).
+		// The kernel's base tree is over the GPU items (displacementSettings.gpuItemLevel and band).
 		auto upload = [&]( uint64_t bytes, const void* data ) { return new tinyocl::Buffer( (unsigned)bytes, (void*)data, ro ); };
 		tinyocl::Buffer** gpuData = gpu[i].data;
 		gpuData[0] = upload( bvh.GPUItemNodeBytes(), bvh.GetGPUItemNodes() );

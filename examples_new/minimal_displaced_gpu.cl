@@ -1,6 +1,6 @@
 // The OpenCL side of minimal_displaced_gpu.cpp: one thread per pixel traces a primary ray and a shadow ray through a
 // BVH_Displaced and shades the pixel as minimal_displaced.cpp does. The traversal is kernels/traverse_displaced.cl
-// (disp_trace, disp_trace_shadow, disp_normal, disp_shading_normal and the DispMesh with the class's GPU data); the
+// (disp_trace, disp_normal, disp_shading_normal and the DispMesh with the class's GPU data); the
 // host compiles that file first and this one after it, as one program, with BVH_Displaced::GPUOptions().
 
 // The ball spins around the y axis: the rays turn the other way, into the ball's space (c, s: of minus the angle).
@@ -29,7 +29,7 @@ kernel void render( global const float4* nodes, global const uint* faceList, glo
 	const uint c = as_uint( hit.w ) * 3;
 	const float b0 = 1 - hit.y - hit.z;
 	float light = fmax( 0.0f, disp_dot( Ns, L ) ), highlight = 0;
-	if (light > 0 && as_uint( disp_trace_shadow( m, hit, P + 0.0001f * Nm, L, 1e30f ).w ) != ~0u) light = 0; // from the primary hit
+	if (light > 0 && as_uint( disp_trace( m, P + 0.0001f * Nm, L, 1e30f, true ).w ) != ~0u) light = 0; // true: any hit will do
 	if (light > 0) highlight = pow( fmax( 0.0f, disp_dot( Ns, disp_normalize( L - D ) ) ), 60.0f );
 	// the colour texture at the hit
 	float2 uv = b0 * disp_UV( m, c ) + hit.y * disp_UV( m, c + 1 ) + hit.z * disp_UV( m, c + 2 );

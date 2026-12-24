@@ -115,7 +115,7 @@ static void InitGPU()
 	const std::string text = source.str();
 	const char* src = text.c_str();
 	// GPUOptions() tells the kernel the data's sizes and variant: the levels of the per-triangle trees, its stack size,
-	// where the baked heights start (when Build stored every micro-vertex's height, displacementSettings.bakeLimit) and
+	// where the baked heights start (when Build stored every micro-vertex's height, displacementSettings.bakeLimitMB) and
 	// where the curved base's data starts (DISP_CURVED, curvedBase). They differ per BVH_Displaced, so each sphere
 	// gets its own program, from the same source. On an NVIDIA GPU GPUOptionsNVIDIA() adds a few NVIDIA-only kernel paths.
 	const unsigned ro = tinyocl::Buffer::READONLY | tinyocl::Buffer::DEVICEONLY; // the data: copied to the GPU here, once
@@ -133,7 +133,7 @@ static void InitGPU()
 		}
 		gpu[i].render = new tinyocl::Kernel( program, (char*)"render" );
 		// BVH_Displaced's GPU data, read-only on the GPU: the 4-wide tree over the base triangles and the triangle list its
-		// leaves index (with displacementSettings.gpuItemLevel > 0: the tree over the items, and the items), per triangle
+		// leaves index (or the tree over the items and the items: see displacementSettings.gpuItemLevel and band), per triangle
 		// its box and frame, its cells' child boxes, the corners, the heights, and the sizes and settings.
 		auto upload = [&]( uint64_t bytes, const void* data ) { return new tinyocl::Buffer( (unsigned)bytes, (void*)data, ro ); };
 		const bool items = bvh.GPUItemCount() > 0;
