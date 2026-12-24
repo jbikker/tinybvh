@@ -286,7 +286,9 @@ static void Classify( Budget& bg, const BVH_Displaced& d, const Reference& ref, 
 	}
 	if (aimed) return;
 	Ray s( r0.O, r0.D, segment );
-	bg.occRays++, bg.occFlips += d.IsOccluded( s ) != (b.hit.t < segment);
+	bg.occRays++;
+	// where the reference disagrees, a watertight one decides: a random ray can pass through an edge gap of the reference
+	if (const bool occ = d.IsOccluded( s ); occ != (b.hit.t < segment)) bg.occFlips += occ != (ref.Exact( r0 ) < segment);
 }
 
 // rays from outside towards the mesh, and rays aimed exactly at micro-vertices and micro-edge midpoints
@@ -367,7 +369,7 @@ static void TestScene( const char* name, const Mesh& m, const std::vector<float>
 	// surfaces differ; the other build's walk against its own tessellation, on the random rays
 	{
 		BVH_Displaced o;
-		o.displacementSettings = d.displacementSettings, o.displacementSettings.bakeLimit = d.GetMicroHeights() ? 0.0f : 1e30f;
+		o.displacementSettings = d.displacementSettings, o.displacementSettings.bakeLimitMB = d.GetMicroHeights() ? 0.0f : 1e30f;
 		o.Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), (uint32_t)(m.idx.size() / 3), map.data(), w, w );
 		const Reference ro( o );
 		Budget bg;
@@ -458,7 +460,7 @@ static void TestAccessors( const char* name, const Mesh& m, const std::vector<fl
 {
 	printf( "accessors: %s\n", name );
 	BVH_Displaced d;
-	d.displacementSettings.level = level, d.displacementSettings.heightScale = scale, d.displacementSettings.bakeLimit = 1e30f;
+	d.displacementSettings.level = level, d.displacementSettings.heightScale = scale, d.displacementSettings.bakeLimitMB = 1e30f;
 	const uint32_t triCount = (uint32_t)(m.idx.size() / 3);
 	d.Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), triCount, map.data(), w, h );
 	// baked heights: (n + 1)(n + 2) / 2 per face, (i, j) at i (2n + 3 - i) / 2 + j; vertex = P + h D (within rounding);
@@ -466,7 +468,7 @@ static void TestAccessors( const char* name, const Mesh& m, const std::vector<fl
 	// unbaked build's
 	{
 		BVH_Displaced u;
-		u.displacementSettings = d.displacementSettings, u.displacementSettings.bakeLimit = 0;
+		u.displacementSettings = d.displacementSettings, u.displacementSettings.bakeLimitMB = 0;
 		u.Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), triCount, map.data(), w, h );
 		const uint32_t n = 1u << d.Level(), V = (n + 1) * (n + 2) / 2;
 		bool baked = d.GetMicroHeights() != 0 && u.GetMicroHeights() == 0 && d.MicroHeightsPerFace() == V && u.MicroHeightsPerFace() == 0;
@@ -505,14 +507,19 @@ static void TestAccessors( const char* name, const Mesh& m, const std::vector<fl
 		}
 		baked &= worst <= 1e-5f * span && qworst <= quant + 1e-5f * span;
 		Check( baked, "baked heights: layout, P + h D, 16-bit codes, micro-vertices as unbaked within the quantization" );
-		BVH_Displaced none;
-		none.displacementSettings = d.displacementSettings, none.displacementSettings.bakeLimit = 1;
-		none.Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), triCount, map.data(), w, h );
-		Check( (none.GetMicroHeights() != 0) == ((uint64_t)triCount * V <= (uint64_t)w * h), "bakeLimit 1: baked only when the table is no larger than the map" );
-		BVH_Displaced def; // the default bakeLimit (2)
-		def.displacementSettings = d.displacementSettings, def.displacementSettings.bakeLimit = BVH_Displaced().displacementSettings.bakeLimit;
+		const uint64_t tableBytes = (uint64_t)triCount * V * 2, mapBytes = (uint64_t)w * h * 4;
+		const float limits[3] = { (float)tableBytes / 1048576, (float)(tableBytes - 2) / 1048576, 1e-6f };
+		for (int k = 0; k < 3; k++) // at the limit; just over it; far over it
+		{
+			BVH_Displaced lim;
+			lim.displacementSettings = d.displacementSettings, lim.displacementSettings.bakeLimitMB = limits[k];
+			lim.Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), triCount, map.data(), w, h );
+			Check( (lim.GetMicroHeights() != 0) == (k == 0 || tableBytes <= mapBytes), "bakeLimitMB: baked up to the limit, or when the table is no larger than the map" );
+		}
+		BVH_Displaced def; // the default bakeLimitMB (128)
+		def.displacementSettings = d.displacementSettings, def.displacementSettings.bakeLimitMB = BVH_Displaced().displacementSettings.bakeLimitMB;
 		def.Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), triCount, map.data(), w, h );
-		Check( def.displacementSettings.bakeLimit == 2 && (def.GetMicroHeights() != 0) == ((uint64_t)triCount * V <= 2ull * w * h), "default bakeLimit 2: baked when the table is at most twice the map" );
+		Check( def.displacementSettings.bakeLimitMB == 128 && (def.GetMicroHeights() != 0) == (tableBytes <= 128ull << 20 || tableBytes <= mapBytes), "default bakeLimitMB 128" );
 		Check( rd.fineFaces <= triCount && (rd.fineFaces * 2 > triCount) == (rd.hint[0] != 0), "build report: counts and hint" );
 	}
 	// corners: 2 float4 per corner of the base triangles, in index order: (P, u), (D, v), D = N / c, |D| in [1, 1 / creaseCos]
@@ -569,12 +576,12 @@ static void TestGPU( const char* name, const Mesh& m, const std::vector<float>& 
 {
 	printf( "zero tree: %s%s\n", name, curved ? ", curved base" : "" );
 	BVH_Displaced d, u, x8;
-	d.displacementSettings.level = level, d.displacementSettings.heightScale = scale, d.displacementSettings.bakeLimit = 1e30f;
+	d.displacementSettings.level = level, d.displacementSettings.heightScale = scale, d.displacementSettings.bakeLimitMB = 1e30f;
 	d.displacementSettings.curvedBase = curved;
-	d.displacementSettings.gpuItemLevel = 0; // the tree over whole faces (TestItems checks k > 0)
+	d.displacementSettings.gpuItemLevel = 0, d.displacementSettings.band = BVH_Displaced::BAND_OFF; // the tree over whole faces (TestItems, TestBand: the others)
 	d.displacementSettings.exactBoxes = true; // d: exact boxes; x8: the same with 8-bit boxes (compactBoxes false)
 	d.displacementSettings.slab = BVH_Displaced::SLAB_OFF; // the 40-byte records (TestSlab checks the slab's)
-	u.displacementSettings = d.displacementSettings, u.displacementSettings.bakeLimit = 0;
+	u.displacementSettings = d.displacementSettings, u.displacementSettings.bakeLimitMB = 0;
 	x8.displacementSettings = d.displacementSettings, x8.displacementSettings.exactBoxes = false, x8.displacementSettings.compactBoxes = false;
 	const uint32_t triCount = (uint32_t)(m.idx.size() / 3);
 	for (BVH_Displaced* x : { &d, &u, &x8 }) x->Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), triCount, map.data(), w, h );
@@ -712,6 +719,10 @@ static void TestGPU( const char* name, const Mesh& m, const std::vector<float>& 
 	const std::string opt = d.GPUOptions(), optU = u.GPUOptions();
 	Check( opt.rfind( expect, 0 ) == 0 && opt.find( "-DDISP_TREE_STACK=" ) != std::string::npos && opt.find( "-DDISP_FACES=" ) != std::string::npos && opt.find( "-DDISP_BAKED=" ) != std::string::npos
 		&& optU.find( "-DDISP_BAKED" ) == std::string::npos && d.GPUStackSize() > 3 * L, "GPUOptions: level, stack, faces, baked" );
+	const auto slowStack = []( const uint32_t n ) { return ((n >= 60 && n <= 63) || (n >= 120 && n <= 127)); }; // PadGPUStack
+	bool pad = true;
+	for (uint32_t e = 1; e < 200; e++) { const uint32_t q = BVH_Displaced::PadGPUStack( e ); pad &= q >= e && q <= e + 8 && !slowStack( q ) && (q == e || q == 64 || q == 128); }
+	Check( pad && !slowStack( d.GPUStackSize() ) && opt.find( "-DDISP_TREE_STACK=" + std::to_string( d.GPUStackSize() ) + " " ) != std::string::npos, "GPUStackSize: no slow private memory size" );
 	Check( opt.find( "-DDISP_EXACT_BOXES" ) != std::string::npos && std::string( x8.GPUOptions() ).find( "-DDISP_EXACT_BOXES" ) == std::string::npos, "GPUOptions: DISP_EXACT_BOXES with exactBoxes only" );
 	const uint64_t mapFloats = (uint64_t)d.MapWidth() * d.MapHeight();
 	const uint64_t treeBytes = (uint64_t)d.GPUNodeCount() * sizeof( BVH_Displaced::Node ) + (uint64_t)triCount * (4 + 144) + d.GPUBoxBytes() + (uint64_t)d.CurveFloats() * 4;
@@ -740,7 +751,7 @@ static void TestSlab( const char* name, const Mesh& m, const std::vector<float>&
 	const uint32_t seed0 = seed; // restored at the end: the later cases keep their rays
 	BVH_Displaced off, on, au, ex;
 	Check( au.displacementSettings.slab == BVH_Displaced::SLAB_AUTO, "slab defaults to SLAB_AUTO" );
-	for (BVH_Displaced* x : { &off, &on, &au, &ex }) x->displacementSettings.level = level, x->displacementSettings.heightScale = scale, x->displacementSettings.bakeLimit = 1e30f;
+	for (BVH_Displaced* x : { &off, &on, &au, &ex }) x->displacementSettings.level = level, x->displacementSettings.heightScale = scale, x->displacementSettings.bakeLimitMB = 1e30f, x->displacementSettings.band = BVH_Displaced::BAND_OFF; // auto: not with the slab
 	for (BVH_Displaced* x : { &off, &on, &au }) x->displacementSettings.compactBoxes = false; // the 8-bit records' slab (TestCompact: compact)
 	off.displacementSettings.slab = BVH_Displaced::SLAB_OFF, on.displacementSettings.slab = BVH_Displaced::SLAB_ON;
 	ex.displacementSettings.slab = BVH_Displaced::SLAB_ON, ex.displacementSettings.exactBoxes = true;
@@ -827,7 +838,7 @@ static void TestCompact( const char* name, const Mesh& m, const std::vector<floa
 	BVH_Displaced b8, cp, ex, cx, cc;
 	Check( cp.displacementSettings.compactBoxes && !cp.displacementSettings.cpuCompactBoxes, "compactBoxes defaults to true, cpuCompactBoxes to false" );
 	b8.displacementSettings.compactBoxes = false; // the 8-bit records
-	for (BVH_Displaced* x : { &b8, &cp, &ex, &cx, &cc }) x->displacementSettings.level = level, x->displacementSettings.heightScale = scale, x->displacementSettings.bakeLimit = 1e30f;
+	for (BVH_Displaced* x : { &b8, &cp, &ex, &cx, &cc }) x->displacementSettings.level = level, x->displacementSettings.heightScale = scale, x->displacementSettings.bakeLimitMB = 1e30f;
 	cp.displacementSettings.compactBoxes = true, ex.displacementSettings.exactBoxes = true;
 	cx.displacementSettings.compactBoxes = true, cx.displacementSettings.exactBoxes = true;
 	cc.displacementSettings.cpuCompactBoxes = true; // the CPU walk reads the compact records
@@ -923,7 +934,7 @@ static void TestCompactFallback( const std::vector<float>& map, const uint32_t w
 	b8.displacementSettings.compactBoxes = false, ex.displacementSettings.exactBoxes = true;
 	for (BVH_Displaced* x : { &cp, &b8, &ex })
 	{
-		x->displacementSettings.level = 5, x->displacementSettings.heightScale = 0.15f, x->displacementSettings.bakeLimit = 1e30f;
+		x->displacementSettings.level = 5, x->displacementSettings.heightScale = 0.15f, x->displacementSettings.bakeLimitMB = 1e30f;
 		x->Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), triCount, map.data(), w, w );
 	}
 	const BVH_Displaced::BuildReport r = cp.Report();
@@ -961,7 +972,7 @@ static void TestOrigin( const char* name, const Mesh& m, const std::vector<float
 	BVH_Displaced d;
 	d.displacementSettings.level = level, d.displacementSettings.heightScale = scale, d.displacementSettings.exactBoxes = exact;
 	d.displacementSettings.compactBoxes = compact;
-	d.displacementSettings.bakeLimit = 1e9f; // the heights (GetMicroHeights) for the slope check
+	d.displacementSettings.bakeLimitMB = 1e9f; // the heights (GetMicroHeights) for the slope check
 	d.Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), (uint32_t)(m.idx.size() / 3), map.data(), w, w );
 	const uint32_t L = d.Level(), n = 1u << L;
 	const float* hb = d.GetMicroHeights();
@@ -1070,6 +1081,7 @@ static void TestItems( const char* name, const Mesh& m, const std::vector<float>
 	printf( "GPU items, level %u: %s\n", k, name );
 	BVH_Displaced d, z;
 	z.displacementSettings.level = level, z.displacementSettings.heightScale = scale, z.displacementSettings.gpuItemLevel = 0;
+	z.displacementSettings.band = BVH_Displaced::BAND_OFF;
 	d.displacementSettings = z.displacementSettings, d.displacementSettings.gpuItemLevel = k;
 	const uint32_t triCount = (uint32_t)(m.idx.size() / 3);
 	for (BVH_Displaced* x : { &d, &z }) x->Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), triCount, map.data(), w, h );
@@ -1087,7 +1099,7 @@ static void TestItems( const char* name, const Mesh& m, const std::vector<float>
 	uint32_t loaded = ~0u;
 	for (uint32_t x = 0; items && x < d.GPUItemCount(); x++)
 	{
-		const BVH_Displaced::GPUItem& it = d.GetGPUItems()[x];
+		const BVH_Displaced::GPUItem& it = ((const BVH_Displaced::GPUItem*)d.GetGPUItems())[x];
 		// the node reference: 1 << 2l | a << l | b
 		uint32_t l = 0;
 		while (l < 15 && (it.node >> (2 * l + 2)) != 0) l++;
@@ -1130,7 +1142,7 @@ static void TestItems( const char* name, const Mesh& m, const std::vector<float>
 			{
 				tree &= x < d.GPUItemCount();
 				if (!tree) break;
-				const BVH_Displaced::GPUItem& it = d.GetGPUItems()[x];
+				const BVH_Displaced::GPUItem& it = ((const BVH_Displaced::GPUItem*)d.GetGPUItems())[x];
 				tree &= inside( &it.bmin.x, &it.bmax.x ), once[x]++;
 			}
 			else
@@ -1157,10 +1169,88 @@ static void TestItems( const char* name, const Mesh& m, const std::vector<float>
 	c.displacementSettings = d.displacementSettings, c.displacementSettings.gpuItemLevel = 99;
 	c.Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), triCount, map.data(), w, h );
 	Check( c.GPUItemLevel() == L - 1 && c.GPUItemCount() == triCount * (((1u << (2 * (L - 1))) + (1u << (L - 1))) / 2), "gpuItemLevel above Level() - 1 is clamped" );
-	Check( BVH_Displaced().displacementSettings.gpuItemLevel == 1, "gpuItemLevel defaults to 1" );
+	Check( BVH_Displaced().displacementSettings.gpuItemLevel == BVH_Displaced::ITEMS_AUTO, "gpuItemLevel defaults to ITEMS_AUTO" );
 	const uint32_t count = d.GPUItemCount();
 	BVH_Displaced moved( std::move( d ) );
 	Check( d.GetGPUItems() == 0 && d.GetGPUItemNodes() == 0 && d.GPUItemCount() == 0 && moved.GPUItemCount() == count && moved.GetGPUItems() != 0, "items after a move" );
+}
+
+// The height band's data in a built d (Report().band on): every item once, one per leaf, its band and its leaf's box holding
+// its micro-vertices (the band decoded as kernels/traverse_displaced.cl does); GPUOptions, the item level, memory.
+static void CheckBand( const BVH_Displaced& d, const uint32_t k, const char* what )
+{
+	const uint32_t n = 1u << d.Level(), s = n >> k, per = k ? 3 : 1, items = d.triCount * per;
+	const BVH_Displaced::GPUBandItem* band = (const BVH_Displaced::GPUBandItem*)d.GetGPUItems();
+	bool ok = d.GPUItemLevel() == k && d.GPUItemCount() == items && d.GPUItemBytes() == 16ull * items && band && d.GetGPUItemNodes();
+	std::vector<uint8_t> seen( items, 0 );
+	uint32_t leaves = 0;
+	double thick = 0, diag = 0;
+	for (uint32_t c = 0; ok && c < d.GPUItemNodeCount(); c++) for (uint32_t lane = 0; ok && lane < 4; lane++)
+	{
+		const BVH_Displaced::Node& nd = d.GetGPUItemNodes()[c];
+		const uint32_t ch = nd.child[lane], x = ch & 0x7ffffff;
+		if (!(ch >> 31)) continue;
+		ok &= ((ch >> 27) & 15) == 0 && x < items; // one item per leaf
+		if (!ok) break;
+		const BVH_Displaced::GPUBandItem& b = band[x];
+		const uint32_t f = b.face & 0x3fffffff, cell = b.face >> 30;
+		ok &= f < d.triCount && cell < per;
+		if (!ok) break;
+		seen[f * per + cell]++, leaves++;
+		const float dx = (float)(int16_t)(b.dir & 0xffff) * (1.0f / 32767.0f), dy = (float)(int16_t)(b.dir >> 16) * (1.0f / 32767.0f), dz = 1 - fabsf( dx ) - fabsf( dy );
+		ok &= dz > -1e-6f; // z >= 0, up to the rounding of the two products
+		bvhvec3 lo( 1e30f ), hi( -1e30f );
+		for (uint32_t i = 0; i < n; i++) for (uint32_t j = 0; i + j < n; j++)
+		{
+			if (i < (cell >> 1) * s || i >= (cell >> 1) * s + s || j < (cell & 1) * s || j >= (cell & 1) * s + s) continue;
+			for (uint32_t t = 0; t < (i + j + 2 <= n ? 2u : 1u); t++)
+			{
+				bvhvec4 v[3];
+				d.MicroTriangle( f, 2 * (i * n + j) + t, v[0], v[1], v[2] );
+				for (const bvhvec4& p : v)
+				{
+					const float w = dx * p.x + dy * p.y + dz * p.z;
+					ok &= w >= b.lo && w <= b.hi && p.x >= nd.xmin[lane] && p.y >= nd.ymin[lane] && p.z >= nd.zmin[lane] && p.x <= nd.xmax[lane] && p.y <= nd.ymax[lane] && p.z <= nd.zmax[lane];
+					lo = tinybvh_min( lo, bvhvec3( p ) ), hi = tinybvh_max( hi, bvhvec3( p ) );
+				}
+			}
+		}
+		thick += (b.hi - b.lo) / sqrtf( dx * dx + dy * dy + dz * dz ), diag += tinybvh_length( hi - lo );
+	}
+	for (uint32_t x = 0; ok && x < items; x++) ok = seen[x] == 1;
+	const std::string opt = d.GPUOptions();
+	ok &= opt.find( " -DDISP_BAND" ) != std::string::npos && (opt.find( " -DDISP_ITEMS=1" ) != std::string::npos) == (k == 1);
+	printf( "  %s: %u leaves, bands %.2f of the items' box diagonals, gain %.3f\n", what, leaves, thick / diag, d.Report().bandGain );
+	Check( ok && leaves == items, what );
+}
+// The height band (displacementSettings.band): BAND_AUTO's choice, the data over whole faces and level-1 cells, after a second
+// Build and a move; the CPU's data and tree as without it; off with larger gpuItemLevels and, for auto, with the slab.
+static void TestBand( const char* name, const Mesh& m, const std::vector<float>& map, const uint32_t w, const float scale, const uint32_t level, const bool expectOn )
+{
+	printf( "height band: %s\n", name );
+	const uint32_t triCount = (uint32_t)(m.idx.size() / 3);
+	auto build = [&]( BVH_Displaced& x ) { x.Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), triCount, map.data(), w, w ); };
+	BVH_Displaced au, on, cells, off, k2, slab;
+	Check( au.displacementSettings.band == BVH_Displaced::BAND_AUTO, "band defaults to BAND_AUTO" );
+	for (BVH_Displaced* x : { &au, &on, &cells, &off, &k2, &slab }) x->displacementSettings.level = level, x->displacementSettings.heightScale = scale, x->displacementSettings.slab = BVH_Displaced::SLAB_OFF;
+	on.displacementSettings.band = cells.displacementSettings.band = k2.displacementSettings.band = BVH_Displaced::BAND_ON, off.displacementSettings.band = BVH_Displaced::BAND_OFF;
+	cells.displacementSettings.gpuItemLevel = 1, k2.displacementSettings.gpuItemLevel = 2, slab.displacementSettings.slab = BVH_Displaced::SLAB_ON;
+	for (BVH_Displaced* x : { &au, &on, &cells, &off, &k2, &slab }) build( *x );
+	const BVH_Displaced::BuildReport r = au.Report();
+	Check( !strcmp( r.band, expectOn ? "auto-on" : "auto-off: little gain" ) && (r.bandGain >= BVH_Displaced::BAND_AUTO_GAIN) == expectOn && r.bandGain == on.Report().bandGain, expectOn ? "auto: on" : "auto: off" );
+	const BVH_Displaced& same = expectOn ? on : off; // auto gives the data of the setting it picks
+	Check( !strcmp( au.GPUOptions(), same.GPUOptions() ) && au.GPUItemBytes() == same.GPUItemBytes() && !memcmp( au.GetGPUItems(), same.GetGPUItems(), (size_t)au.GPUItemBytes() ), "auto: the data of the setting it picks" );
+	Check( !strcmp( off.Report().band, "off" ) && off.Report().bandGain == 0 && off.GPUItemLevel() == 1 && std::string( off.GPUOptions() ).find( "DISP_BAND" ) == std::string::npos, "band off: the tree over level-1 cells" );
+	Check( !strcmp( k2.Report().band, "off: gpuItemLevel above 1" ) && k2.GPUItemLevel() == 2 && !strcmp( slab.Report().band, "auto-off: slab" ) && slab.GPUItemLevel() == 1, "band off: gpuItemLevel 2, and auto with the slab" );
+	CheckBand( on, 0, "whole faces" ), CheckBand( cells, 1, "level-1 cells" );
+	Check( on.GPUNodeCount() == off.GPUNodeCount() && !memcmp( on.GetGPUNodes(), off.GetGPUNodes(), (size_t)off.GPUNodeBytes() ) && !memcmp( on.GetGPUFaceList(), off.GetGPUFaceList(), (size_t)off.GPUFaceListBytes() )
+		&& !memcmp( on.GetGPUFaces(), off.GetGPUFaces(), (size_t)off.GPUFaceBytes() ) && on.GPUBoxBytes() == off.GPUBoxBytes() && !memcmp( on.GetGPUBoxes(), off.GetGPUBoxes(), (size_t)off.GPUBoxBytes() ), "the CPU's tree, the faces and the boxes as without the band" );
+	Check( on.Bytes() - on.GPUItemBytes() - on.GPUItemNodeBytes() == off.Bytes() - off.GPUItemBytes() - off.GPUItemNodeBytes(), "Bytes(): the bands and their tree" );
+	on.displacementSettings.heightScale = scale * 3, build( on ); // new heights: Build makes new bands
+	CheckBand( on, 0, "built again with 3x the heights" );
+	BVH_Displaced moved( std::move( on ) );
+	Check( on.GetGPUItems() == 0 && on.GPUItemBytes() == 0 && !strcmp( on.Report().band, "off" ) && !strcmp( moved.Report().band, "on" ), "band state after a move" );
+	CheckBand( moved, 0, "after a move" );
 }
 
 // GetShadingNormal: with all heights zero exactly the normalized blend of the corner normals (the directions of D_k),
@@ -1219,7 +1309,7 @@ static void TestCurved( const char* name, const Mesh& m, const uint32_t level, c
 	BVH_Displaced flat, cur, unbaked;
 	flat.displacementSettings.level = cur.displacementSettings.level = level;
 	cur.displacementSettings.curvedBase = true;
-	unbaked.displacementSettings = cur.displacementSettings, unbaked.displacementSettings.bakeLimit = 0;
+	unbaked.displacementSettings = cur.displacementSettings, unbaked.displacementSettings.bakeLimitMB = 0;
 	for (BVH_Displaced* x : { &flat, &cur, &unbaked }) x->Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), triCount, zero.data(), 64, 64 );
 	char baked[64], mapOnly[64];
 	const uint64_t codeFloats = ((uint64_t)triCount * cur.MicroHeightsPerFace() + 1) / 2; // 16-bit codes, two per float
@@ -1456,8 +1546,10 @@ static void TestSubdivV1( const char* name, const Cage& c, const SubdivMesh::Sch
 {
 	BVH_Displaced d;
 	d.displacementSettings.level = r, d.displacementSettings.subdivLevels = k, d.displacementSettings.heightScale = 0.05f;
+	d.displacementSettings.band = BVH_Displaced::BAND_ON;
 	d.Build( c.Get( scheme ), map ? map->data() : 0, map ? 64 : 0, map ? 64 : 0 );
 	const BVH_Displaced::BuildReport rep = d.Report();
+	CheckBand( d, 0, "the height band on a subdivision surface" );
 	std::vector<bvhvec4> tris;
 	for (uint32_t f = 0; f < d.triCount; f++) for (uint32_t l = 0; l < d.MicroSlots(); l++) if (d.MicroValid( l ))
 	{
@@ -1639,6 +1731,10 @@ int main()
 	TestItems( "sphere 16 x 8, 64 x 64 map, level 5", Sphere( 16, 8 ), map64, 64, 64, 0.1f, 5, 2 );
 	TestItems( "grid 2 x 2, 128 x 128 map, level 2", Grid( 2 ), map128, 128, 128, 0.2f, 2, 1 );
 	TestItems( "cube with bent normals, 64 x 64 map, level 4", Cube(), map64, 64, 64, 1.5f, 4, 3 );
+	// the height band: auto on for the sphere and the cube, off for the grids and a single level-1 face pair
+	TestBand( "sphere 16 x 8, 64 x 64 map, level 5", Sphere( 16, 8 ), map64, 64, 0.02f, 5, true );
+	TestBand( "grid 2 x 2, 128 x 128 map, level 3", Grid( 2 ), map128, 128, 0.2f, 3, false );
+	TestBand( "grid 1 x 1, 64 x 64 map, level 4", Grid( 1 ), map64, 64, 0.2f, 4, false );
 	// the smoothed shading normal
 	TestShading( "shading, sphere 16 x 8, level 3", Sphere( 16, 8 ), map64, 64, 0.1f, 3, false );
 	TestShading( "shading, cube with bent normals, level 4", Cube(), map64, 64, 1.5f, 4, false );
