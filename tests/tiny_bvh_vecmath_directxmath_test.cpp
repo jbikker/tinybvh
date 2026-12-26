@@ -1,4 +1,4 @@
-// TinyBVH with DirectXMath. One source, built twice; tools/research/tom024_check.py compares the two outputs.
+// TinyBVH with DirectXMath. One source, built twice; the two outputs should match.
 // - Default build: TinyBVH's own vector types; DirectXMath only at the API boundary (XMStoreFloat3 into a Ray through a
 //   cast, XMStoreFloat4x4 into a BLASInstance transform). Layouts match, so the casts are exact.
 // - -DVECMATH_DXMATH: TINYBVH_USE_CUSTOM_VECTOR_TYPES with types derived from the DirectXMath storage types. Aliasing

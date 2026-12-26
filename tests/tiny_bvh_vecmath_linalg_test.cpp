@@ -1,5 +1,4 @@
-// TinyBVH with linalg.h (v2.2, external/linalg). One source, built twice; tools/research/tom024_check.py compares
-// the two outputs (python tools/research/tom024_check.py tests/tiny_bvh_vecmath_linalg_test.cpp VECMATH_LINALG .).
+// TinyBVH with linalg.h (v2.2, external/linalg). One source, built twice; the two outputs should match.
 // - Default build: TinyBVH's own vector types; linalg's converter extension point gives implicit conversions between
 //   linalg::vec<float,3/4> and bvhvec3/bvhvec4, so linalg vectors go into Ray and come out of it without casts.
 // - -DVECMATH_LINALG: TINYBVH_USE_CUSTOM_VECTOR_TYPES with linalg's types. A plain alias of every type fails: TinyBVH
