@@ -4,7 +4,7 @@
 // micro-triangle formula, RGBA texels, alpha > 2), on a grid of quads with wrapping, sheared uv's over an alpha map with
 // round holes: the RGBA texels through stride 4, and the alpha bytes alone with threshold 128. Then traversal: rays at
 // points inside micro-triangles (away from their edges) hit exactly where the bit is set, for BVH, BVH4_CPU and BVH8_CPU
-// (their IsOccluded take the filter path for a tree with a map: BVH8_CPU since tom-069, BVH4_CPU since tom-070).
+// (IsOccluded of the last two takes the filter path for a tree with a map).
 
 #define TINYBVH_IMPLEMENTATION
 #include "tiny_bvh.h"
@@ -21,7 +21,7 @@ static float Rand() { seed ^= seed << 13, seed ^= seed >> 17, seed ^= seed << 5;
 static int failures = 0;
 static void Check( const bool ok, const char* what ) { printf( "%-72s %s\n", what, ok ? "ok" : "FAILED" ); if (!ok) failures++; }
 
-// tiny_scene.h's CreateOpacityMicroMap before fred-050, for one triangle; minAlpha 3 is its alpha > 2
+// the reference: an independent copy of the micro-triangle formula, for one triangle; minAlpha 3 is alpha > 2
 static void Reference( uint32_t* map, const int N, const bvhvec2* uv, const uint32_t* texels, const int iw, const int ih, const uint32_t minAlpha )
 {
 	const float fN = (float)N;

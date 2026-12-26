@@ -241,7 +241,7 @@ int main( int argc, char** argv )
 		Validate<BVH, bvhvec3>( "oriented city, BuildHQ", h, city, cq );
 	}
 
-	// long slivers (50-100 units long, 0.01-0.3 wide): Ericson's products of dots cancel there (ruben-013)
+	// long slivers (50-100 units long, 0.01-0.3 wide): Ericson's products of dots cancel there
 	{
 		Scene sl;
 		for (int i = 0; i < 3000; i++)

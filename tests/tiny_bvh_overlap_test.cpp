@@ -369,7 +369,7 @@ int main( int argc, char** argv )
 		Validate<BVH, bvhvec3, uint32_t>( "oriented city, BuildHQ", h, cq, h.idxCount == city.tris() && h.isRefittable() );
 	}
 
-	// long slivers (50-100 units long, 0.01-0.3 wide): the point-triangle distance used to cancel there (ruben-013)
+	// long slivers (50-100 units long, 0.01-0.3 wide): where products of dots cancel in the point-triangle distance
 	{
 		Scene sl;
 		for (int i = 0; i < 3000; i++)

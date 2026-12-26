@@ -361,7 +361,7 @@ int main( int argc, char** argv )
 		Validate( "oriented city, BuildHQ", h, city, cq, ctol );
 	}
 
-	// long slivers (50-100 units long, 0.01-0.3 wide): the start test and the contact point there (ruben-013)
+	// long slivers (50-100 units long, 0.01-0.3 wide): the start test and the contact point there
 	{
 		Scene sl;
 		for (int i = 0; i < 3000; i++)

@@ -2,8 +2,7 @@
 // and GPUOptions()) against BVH_Displaced::Intersect / IsOccluded on the CPU: primary rays and shadow rays on three
 // scenes, a 16 x 16 grid with a 4096 x 4096 height map, a two-triangle grid (a base tree that is one leaf) and a
 // sphere; each with baked heights where Build bakes them, and with heights from the map (a build with bakeLimitMB 0), with
-// the default compact child boxes (displacementSettings.compactBoxes) and on the grid and the sphere also with
-// exactBoxes; the affine slab (displacementSettings.slab) as SLAB_AUTO picks it (on for the grids, off for the
+// the default compact child boxes (displacementSettings.compactBoxes); the affine slab (displacementSettings.slab) as SLAB_AUTO picks it (on for the grids, off for the
 // spheres) and forced the other way on one build each; the 8-bit records (compactBoxes false) on the grid and the
 // sphere, with and without the slab; the height band (displacementSettings.band) as BAND_AUTO picks it (on for the
 // spheres, off for the grids) over whole faces and level-1 cells, and forced the other way. The
@@ -112,9 +111,7 @@ static void Fbm( Mesh& m, const int size, const uint32_t seed )
 }
 
 // ---- rays: a pinhole camera that sees the whole mesh, res x res; shadow rays from the CPU's hits to a point light ----
-// origin: per shadow ray ShadowOrigin's two uints; fm: its primary hit's face, micro-triangle; hit: that hit as
-// batch_displaced writes it (t, u, v, face as uint)
-struct Rays { std::vector<Ray> r; std::vector<bvhvec4> packed, hit; std::vector<uint32_t> origin, fm; };
+struct Rays { std::vector<Ray> r; std::vector<bvhvec4> packed; };
 static void Pack( Rays& rs )
 {
 	for (const Ray& r : rs.r) rs.packed.push_back( bvhvec4( r.O, r.hit.t ) ), rs.packed.push_back( bvhvec4( r.D, 0 ) );
@@ -147,26 +144,7 @@ static Rays Shadow( const Mesh& m, const BVH_Displaced& bvh, const Rays& from, c
 	{
 		const bvhvec3 p = r.O + r.D * r.hit.t + bvh.GetNormal( r ) * off, L = light - p;
 		const float dist = tinybvh_length( L );
-		rs.r.push_back( Ray( p, L * (1 / dist), dist ) ), rs.origin.resize( rs.origin.size() + 2 );
-		bvh.ShadowOrigin( rs.r.back(), r.hit.prim, bvh.HitMicro( r ), &rs.origin[rs.origin.size() - 2] );
-		rs.fm.push_back( r.hit.prim ), rs.fm.push_back( bvh.HitMicro( r ) );
-		float w;
-		memcpy( &w, &r.hit.prim, 4 ), rs.hit.push_back( bvhvec4( r.hit.t, r.hit.u, r.hit.v, w ) );
-	}
-	return rs;
-}
-
-// reflection rays from the hits of 'from' (mirror about GetNormal), with their primary hits as batch_displaced writes them
-static Rays Reflect( const BVH_Displaced& bvh, const Rays& from )
-{
-	const float off = tinybvh_length( bvh.aabbMax - bvh.aabbMin ) * 1e-5f;
-	Rays rs;
-	for (const Ray& r : from.r) if (r.hit.t < BVH_FAR)
-	{
-		const bvhvec3 N = bvh.GetNormal( r ), p = r.O + r.D * r.hit.t + N * off;
-		rs.r.push_back( Ray( p, r.D - N * (2 * tinybvh_dot( r.D, N )) ) );
-		float w;
-		memcpy( &w, &r.hit.prim, 4 ), rs.hit.push_back( bvhvec4( r.hit.t, r.hit.u, r.hit.v, w ) );
+		rs.r.push_back( Ray( p, L * (1 / dist), dist ) );
 	}
 	return rs;
 }
@@ -235,85 +213,20 @@ struct GpuDisplaced
 		delete rays, delete occ;
 		return out;
 	}
-	std::vector<uint32_t> OccludedOrigin( const Rays& rs ) // batch_displaced_any_origin
-	{
-		const uint32_t n = (uint32_t)rs.r.size();
-		Buffer* rays = Upload( rs.packed.data(), rs.packed.size() * 16 ), * org = Upload( rs.origin.data(), std::max( n, 1u ) * 8 ), * occ = new Buffer( std::max( n, 4u ) * 4 );
-		Kernel k( prog, (char*)"batch_displaced_any_origin" );
-		k.SetArguments( buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], rays, org, occ, n );
-		k.Run( (size_t)((n + 63) / 64 * 64), 64 );
-		occ->CopyFromDevice();
-		std::vector<uint32_t> out( occ->GetHostPtr(), occ->GetHostPtr() + n );
-		delete rays, delete org, delete occ;
-		return out;
-	}
-	std::vector<bvhvec4> IntersectFrom( const Rays& rs, const std::vector<bvhvec4>& primary ) // batch_displaced_from
-	{
-		const uint32_t n = (uint32_t)rs.r.size();
-		Buffer* rays = Upload( rs.packed.data(), rs.packed.size() * 16 ), * ph = Upload( primary.data(), std::max( n, 1u ) * 16 ), * hits = new Buffer( std::max( n, 1u ) * 16 );
-		Kernel k( prog, (char*)"batch_displaced_from" );
-		k.SetArguments( buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], rays, ph, hits, n );
-		k.Run( (size_t)((n + 63) / 64 * 64), 64 );
-		hits->CopyFromDevice();
-		std::vector<bvhvec4> out( (bvhvec4*)hits->GetHostPtr(), (bvhvec4*)hits->GetHostPtr() + n );
-		delete rays, delete ph, delete hits;
-		return out;
-	}
-	std::vector<uint32_t> OccludedHit( const Rays& rs, const std::vector<bvhvec4>& hits ) // batch_displaced_any_hit
-	{
-		const uint32_t n = (uint32_t)rs.r.size();
-		Buffer* rays = Upload( rs.packed.data(), rs.packed.size() * 16 ), * hit = Upload( hits.data(), std::max( n, 1u ) * 16 ), * occ = new Buffer( std::max( n, 4u ) * 4 );
-		Kernel k( prog, (char*)"batch_displaced_any_hit" );
-		k.SetArguments( buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], rays, hit, occ, n );
-		k.Run( (size_t)((n + 63) / 64 * 64), 64 );
-		occ->CopyFromDevice();
-		std::vector<uint32_t> out( occ->GetHostPtr(), occ->GetHostPtr() + n );
-		delete rays, delete hit, delete occ;
-		return out;
-	}
-	std::vector<uint32_t> OccludedDeviceOrigin( const Rays& rs, std::vector<uint32_t>& origins ) // disp_shadow_origin (test kernel)
-	{
-		const uint32_t n = (uint32_t)rs.r.size();
-		Buffer* rays = Upload( rs.packed.data(), rs.packed.size() * 16 ), * fm = Upload( rs.fm.data(), std::max( n, 1u ) * 8 );
-		Buffer* org = new Buffer( std::max( n, 2u ) * 8 ), * occ = new Buffer( std::max( n, 4u ) * 4 );
-		Kernel k( prog, (char*)"test_shadow_origin" );
-		k.SetArguments( buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], rays, fm, org, occ, n );
-		k.Run( (size_t)((n + 63) / 64 * 64), 64 );
-		occ->CopyFromDevice(), org->CopyFromDevice();
-		std::vector<uint32_t> out( occ->GetHostPtr(), occ->GetHostPtr() + n );
-		origins.assign( org->GetHostPtr(), org->GetHostPtr() + 2 * n );
-		delete rays, delete fm, delete org, delete occ;
-		return out;
-	}
 };
-// the shadow rays' origins computed on the GPU (disp_shadow_origin), as a shading kernel would, then traced with them
-static const char* testKernel = R"(
-void kernel test_shadow_origin( global const float4* nodes, global const uint* faceList, global const float4* corners, global const float4* faces,
-	global const uint* boxes, global const float* map, global const uint* meta, global const float4* rays, global const uint2* fm, global uint2* origins,
-	global uint* occluded, const uint count )
-{
-	const uint i = get_global_id( 0 );
-	if (i >= count) return;
-	const DispMesh m = disp_mesh( nodes, faceList, corners, faces, boxes, map, meta );
-	const float4 O4 = rays[2 * i], D4 = rays[2 * i + 1];
-	const uint2 o = disp_shadow_origin( &m, fm[i].x, fm[i].y, O4.xyz, D4.xyz, O4.w );
-	origins[i] = o;
-	occluded[i] = as_uint( disp_trace_origin( &m, O4.xyz, D4.xyz, O4.w, o ).w ) != ~0u ? 1 : 0;
-}
-)";
 
 // ---- one scene: nearest hits on the primary rays, occlusion on the shadow rays ----------------------------------------
 static void ScenePass( const char* name, const BVH_Displaced& bvh, GpuDisplaced& gpu, const Rays& prim, const Rays& shadow, const std::vector<bool>& oc,
 	const uint32_t occluded, const int fixedRay, const uint32_t fixedPrim );
 // one build: bakeLimit < 0 keeps the default; returns true when Build baked the heights
-static bool SceneBuild( const char* name, const Mesh& m, const float heightScale, const bvhvec3 eyeDir, const bvhvec3 light, const int fixedRay, const uint32_t fixedPrim, const uint32_t items, const bool curved, const float bakeLimit, const bool exact,
+static bool SceneBuild( const char* name, const Mesh& m, const float heightScale, const bvhvec3 eyeDir, const bvhvec3 light, const int fixedRay, const uint32_t fixedPrim, const uint32_t items, const bool curved, const float bakeLimit,
 	const int slab, const bool compact, const int band )
 {
 	BVH_Displaced bvh;
 	if (band >= 0) bvh.displacementSettings.band = (uint32_t)band; // else BAND_AUTO
 	if (slab >= 0) bvh.displacementSettings.slab = (uint32_t)slab; // else SLAB_AUTO
 	bvh.displacementSettings.heightScale = heightScale, bvh.displacementSettings.gpuItemLevel = items, bvh.displacementSettings.curvedBase = curved;
-	bvh.displacementSettings.exactBoxes = exact, bvh.displacementSettings.compactBoxes = compact;
+	bvh.displacementSettings.compactBoxes = compact;
 	if (bakeLimit >= 0) bvh.displacementSettings.bakeLimitMB = bakeLimit;
 	std::vector<uint32_t> idx( m.F * 3 );
 	for (uint32_t i = 0; i < m.F * 3; i++) idx[i] = i;
@@ -329,8 +242,8 @@ static bool SceneBuild( const char* name, const Mesh& m, const float heightScale
 	for (size_t i = 0; i < shadow.r.size(); i++) oc[i] = bvh.IsOccluded( shadow.r[i] ), occluded += oc[i] ? 1 : 0;
 	const bool baked = bvh.GetMicroHeights() != 0;
 	char name2[192];
-	snprintf( name2, sizeof( name2 ), "%s, %s heights%s, slab %s, band %s", name, baked ? "baked" : "map", exact ? ", exact boxes" : compact ? ", compact boxes" : ", 8-bit boxes", bvh.Report().slab, bvh.Report().band );
-	if (compact && !exact && !bvh.GPUCompactBoxes()) { failures++, printf( "%s: compact records expected (Report().boxes: %s) FAILED\n", name2, bvh.Report().boxes ); }
+	snprintf( name2, sizeof( name2 ), "%s, %s heights%s, slab %s, band %s", name, baked ? "baked" : "map", compact ? ", compact boxes" : ", 8-bit boxes", bvh.Report().slab, bvh.Report().band );
+	if (compact && !bvh.GPUCompactBoxes()) { failures++, printf( "%s: compact records expected (Report().boxes: %s) FAILED\n", name2, bvh.Report().boxes ); }
 	// as an application builds it: GPUOptions(), plus GPUOptionsNVIDIA() on an NVIDIA device
 	const std::string options = std::string( bvh.GPUOptions() ) + (Kernel::isNVidia ? bvh.GPUOptionsNVIDIA() : "");
 	const cl_program prog = BuildProgram( options );
@@ -342,13 +255,12 @@ static bool SceneBuild( const char* name, const Mesh& m, const float heightScale
 	clReleaseProgram( prog );
 	return baked;
 }
-// the default build; when it baked the heights, again with heights from the map (bakeLimitMB 0); exact: exactBoxes;
-// compact: compactBoxes (false: the 8-bit records)
+// the default build; when it baked the heights, again with heights from the map (bakeLimitMB 0); compact: compactBoxes (false: the 8-bit records)
 static void Scene( const char* name, const Mesh& m, const float heightScale, const bvhvec3 eyeDir, const bvhvec3 light, const int fixedRay = -1, const uint32_t fixedPrim = 0,
-	const uint32_t items = BVH_Displaced::ITEMS_AUTO, const bool curved = false, const bool exact = false, const int slab = -1, const bool compact = true, const int band = -1 )
+	const uint32_t items = BVH_Displaced::ITEMS_AUTO, const bool curved = false, const int slab = -1, const bool compact = true, const int band = -1 )
 {
-	if (SceneBuild( name, m, heightScale, eyeDir, light, fixedRay, fixedPrim, items, curved, -1, exact, slab, compact, band ))
-		SceneBuild( name, m, heightScale, eyeDir, light, fixedRay, fixedPrim, items, curved, 0, exact, slab, compact, band );
+	if (SceneBuild( name, m, heightScale, eyeDir, light, fixedRay, fixedPrim, items, curved, -1, slab, compact, band ))
+		SceneBuild( name, m, heightScale, eyeDir, light, fixedRay, fixedPrim, items, curved, 0, slab, compact, band );
 }
 // SLAB_AUTO's and BAND_AUTO's choices for a mesh: the slab on for a planar base, the band for a curved one
 static void AutoSlab( const char* name, const Mesh& m, const bool planar )
@@ -404,64 +316,13 @@ static void ScenePass( const char* name, const BVH_Displaced& bvh, GpuDisplaced&
 	printf( "%s: %u of %zu shadow rays occluded; GPU: %u flips\n", name, occluded, shadow.r.size(), oflips );
 	snprintf( what, sizeof( what ), "%s: occlusion on the shadow rays", name );
 	Check( occluded * 20 > shadow.r.size() && occluded * 20 < shadow.r.size() * 19 && (uint64_t)oflips * 10000 <= shadow.r.size(), what );
-	// with origins (batch_displaced_any_origin): the same answers as batch_displaced_any, ray for ray
-	const std::vector<uint32_t> oo = gpu.OccludedOrigin( shadow );
-	uint32_t odiff = 0;
-	uint32_t skips = 0, own = 0; // own: the ray hits its origin micro-triangle (~0u, no walk)
-	for (size_t i = 0; i < shadow.r.size(); i++)
-	{
-		const uint32_t y = shadow.origin[2 * i + 1];
-		odiff += (oo[i] != 0) != (o[i] != 0), own += y == ~0u, skips += y != ~0u && (y >> 24) > 0;
-	}
-	printf( "%s: with origins (threshold above 0 on %u rays, origin hit on %u): %u differ\n", name, skips, own, odiff );
-	snprintf( what, sizeof( what ), "%s: occlusion with origins as without", name );
-	Check( odiff == 0, what );
-	// with origins computed on the GPU (disp_shadow_origin): the same answers; its thresholds against the host's
-	std::vector<uint32_t> dorg;
-	const std::vector<uint32_t> od = gpu.OccludedDeviceOrigin( shadow, dorg );
-	uint32_t ddiff = 0, dskips = 0, higher = 0, lower = 0, bad = 0, down = 0, ownDiff = 0;
-	for (size_t i = 0; i < shadow.r.size(); i++)
-	{
-		const uint32_t yh = shadow.origin[2 * i + 1], yd = dorg[2 * i + 1];
-		ddiff += (od[i] != 0) != (o[i] != 0), bad += dorg[2 * i] != shadow.origin[2 * i];
-		down += yd == ~0u, ownDiff += (yd == ~0u) != (yh == ~0u); // origin hits (the margins are the same, floats against doubles)
-		if (yd == ~0u || yh == ~0u) continue;
-		const uint32_t th = yh >> 24, td = yd >> 24;
-		dskips += td > 0, higher += td > th, lower += td < th, bad += (yd & 0xffffff) != (yh & 0xffffff);
-	}
-	printf( "%s: with GPU origins (threshold above 0 on %u rays; above the host's on %u, below on %u; origin hit on %u, %u not as the host): %u differ\n",
-		name, dskips, higher, lower, down, ownDiff, ddiff );
-	snprintf( what, sizeof( what ), "%s: occlusion with GPU origins as without", name );
-	Check( ddiff == 0 && bad == 0, what );
-	// with the primary hits (batch_displaced_any_hit, disp_trace_shadow); and with every hit a miss: no origin
-	static const uint32_t noFace = ~0u;
-	std::vector<bvhvec4> miss( shadow.hit );
-	for (bvhvec4& h : miss) memcpy( &h.w, &noFace, 4 );
-	const std::vector<uint32_t> oh = gpu.OccludedHit( shadow, shadow.hit ), om = gpu.OccludedHit( shadow, miss );
-	uint32_t hdiff = 0, mdiff = 0;
-	for (size_t i = 0; i < shadow.r.size(); i++) hdiff += (oh[i] != 0) != (o[i] != 0), mdiff += (om[i] != 0) != (o[i] != 0);
-	printf( "%s: with the primary hits: %u differ; with missed primary hits: %u differ\n", name, hdiff, mdiff );
-	snprintf( what, sizeof( what ), "%s: occlusion with the primary hits as without", name );
-	Check( hdiff == 0 && mdiff == 0, what );
-	// reflection rays (batch_displaced_from, disp_trace_from): the same hits as batch_displaced, bit for bit
-	Rays refl = Reflect( bvh, prim );
-	Pack( refl );
-	std::vector<bvhvec4> rmiss( refl.hit );
-	for (bvhvec4& h : rmiss) memcpy( &h.w, &noFace, 4 );
-	const std::vector<bvhvec4> rg = gpu.Intersect( refl ), rf = gpu.IntersectFrom( refl, refl.hit ), rm = gpu.IntersectFrom( refl, rmiss );
-	uint32_t rhits = 0, fdiff = 0, fmdiff = 0;
-	for (size_t i = 0; i < refl.r.size(); i++)
-		rhits += rg[i].x < 1e30f, fdiff += memcmp( &rg[i], &rf[i], 16 ) != 0, fmdiff += memcmp( &rg[i], &rm[i], 16 ) != 0;
-	printf( "%s: %u of %zu reflection rays hit; from the primary hits: %u differ; with missed primary hits: %u differ\n", name, rhits, refl.r.size(), fdiff, fmdiff );
-	snprintf( what, sizeof( what ), "%s: reflection hits from the primary hits as without", name );
-	Check( fdiff == 0 && fmdiff == 0, what );
 }
 
 // ---- BVH_Displaced objects of several levels in one TLAS: kernels/tlasblas.cl with BLAS_DISPLACED, against the CPU TLAS --------
-struct GPUInstance { bvhvec4 inv[3]; uint32_t blasIdx, mask, instIdx, dummy; }; // struct Instance in tlasblas.cl
+struct GPUInstance { bvhvec4 inv[3]; uint32_t blasIdx, mask, instIdx, dummy; }; // struct Instance in common.cl
 struct BLASDesc { uint32_t blasType, nodeOffset, primOffset, dummy[5]; };
-static_assert( sizeof( GPUInstance ) == 64 && sizeof( BLASDesc ) == 32, "the records of tlasblas.cl" );
-// The GPU data of all objects in one pool of 16-byte blocks, as the head of tlasblas.cl describes it
+static_assert( sizeof( GPUInstance ) == 64 && sizeof( BLASDesc ) == 32, "the records of common.cl" );
+// The GPU data of all objects in one pool of 16-byte blocks, as traverse_displaced.cl describes it
 struct DisplacedPool
 {
 	std::vector<bvhvec4> data;
@@ -603,15 +464,9 @@ static void TlasScene( const char* name, const uint32_t items, const uint32_t ba
 	const uint32_t mask = ~0u, SHIFT = 24, n = (uint32_t)prim.r.size(), ns = (uint32_t)shadow.r.size();
 	for (size_t i = 1; i < prim.packed.size(); i += 2) memcpy( &prim.packed[i].w, &mask, 4 );
 	for (size_t i = 1; i < shadow.packed.size(); i += 2) memcpy( &shadow.packed[i].w, &mask, 4 );
-	// the program: tlasblas.cl with the displaced kernel in place of its #include (not every driver finds it), and the test's kernel
-	std::stringstream f, g;
-	f << std::ifstream( "kernels/tlasblas.cl" ).rdbuf(), g << std::ifstream( "kernels/traverse_displaced.cl" ).rdbuf();
-	std::string source = f.str();
-	const std::string include = "#include \"traverse_displaced.cl\"";
-	const size_t at = source.find( include );
+	// the program: tlasblas.cl and the test's kernel
+	const std::string source = Kernel::ReadSource( "kernels/tlasblas.cl" ) + tlasTestKernel;
 	snprintf( what, sizeof( what ), "TLAS, %s: the kernel builds", name );
-	if (at == source.npos) { Check( false, what ); return; }
-	source.replace( at, include.size(), g.str() ), source += tlasTestKernel;
 	options = "-DBLAS_CWBVH=0 -DBLAS_DISPLACED=1 -DDISP_TREE_STACK=" + std::to_string( stackSize ) + options + (ref64 ? " -DDISP_REF64" : "") +
 		(Kernel::isNVidia ? " -DISNVIDIA" : Kernel::isAMD ? " -DISAMD" : Kernel::isIntel ? " -DISINTEL" : "") + " " + buildOptions;
 	const cl_program prog = BuildProgram( options, source );
@@ -712,7 +567,7 @@ int main( int argc, char** argv ) // argv[1]: a vendor for Kernel::InitCL, e.g. 
 	}
 	std::stringstream src;
 	src << std::ifstream( "kernels/traverse_displaced.cl" ).rdbuf();
-	kernelSource = src.str() + testKernel;
+	kernelSource = src.str();
 	if (kernelSource.empty()) { printf( "kernels/traverse_displaced.cl: not found\n1 tests FAILED\n" ); return 1; }
 	// the camera looks at the grids from below (view = -eyeDir); the lights are on its side, low, so that the shadow
 	// rays are a mix of lit and shadowed
@@ -723,11 +578,10 @@ int main( int argc, char** argv ) // argv[1]: a vendor for Kernel::InitCL, e.g. 
 		Grid( m, 16 ), Fbm( m, 4096, 1 );
 		Scene( "grid 16x16, 4K map", m, 0.05f, eyeDir, light, 41678, 487 );
 		Scene( "grid 16x16, 4K map, items of level 2", m, 0.05f, eyeDir, light, 41678, 487, 2 );
-		Scene( "grid 16x16, 4K map", m, 0.05f, eyeDir, light, 41678, 487, 1, false, true );
-		Scene( "grid 16x16, 4K map", m, 0.05f, eyeDir, light, 41678, 487, 1, false, false, (int)BVH_Displaced::SLAB_OFF );
-		Scene( "grid 16x16, 4K map", m, 0.05f, eyeDir, light, 41678, 487, 1, false, false, -1, false ); // the 8-bit records, the slab on
-		Scene( "grid 16x16, 4K map", m, 0.05f, eyeDir, light, 41678, 487, 1, false, false, (int)BVH_Displaced::SLAB_OFF, false ); // the 8-bit records
-		Scene( "grid 16x16, 4K map", m, 0.05f, eyeDir, light, 41678, 487, BVH_Displaced::ITEMS_AUTO, false, false, -1, true, (int)BVH_Displaced::BAND_ON ); // the band with the slab
+		Scene( "grid 16x16, 4K map", m, 0.05f, eyeDir, light, 41678, 487, 1, false, (int)BVH_Displaced::SLAB_OFF );
+		Scene( "grid 16x16, 4K map", m, 0.05f, eyeDir, light, 41678, 487, 1, false, -1, false ); // the 8-bit records, the slab on
+		Scene( "grid 16x16, 4K map", m, 0.05f, eyeDir, light, 41678, 487, 1, false, (int)BVH_Displaced::SLAB_OFF, false ); // the 8-bit records
+		Scene( "grid 16x16, 4K map", m, 0.05f, eyeDir, light, 41678, 487, BVH_Displaced::ITEMS_AUTO, false, -1, true, (int)BVH_Displaced::BAND_ON ); // the band with the slab
 		AutoSlab( "grid 16x16", m, true );
 	}
 	{
@@ -735,21 +589,20 @@ int main( int argc, char** argv ) // argv[1]: a vendor for Kernel::InitCL, e.g. 
 		Mesh m;
 		Grid( m, 1 ), Fbm( m, 512, 1 );
 		Scene( "grid 1x1, 512 map", m, 0.05f, eyeDir, light );
-		Scene( "grid 1x1, 512 map", m, 0.05f, eyeDir, light, -1, 0, BVH_Displaced::ITEMS_AUTO, false, false, -1, true, (int)BVH_Displaced::BAND_ON );
+		Scene( "grid 1x1, 512 map", m, 0.05f, eyeDir, light, -1, 0, BVH_Displaced::ITEMS_AUTO, false, -1, true, (int)BVH_Displaced::BAND_ON );
 		AutoSlab( "grid 1x1", m, true );
 	}
 	{
 		Mesh m;
 		Sphere( m, 24, 12 ), Fbm( m, 1024, 2 );
 		Scene( "sphere, 1K map", m, 0.05f, bvhvec3( 0.4f, -0.3f, 0.85f ), bvhvec3( 6, -1, 0.5f ) );
-		Scene( "sphere, 1K map, the tree over whole faces (gpuItemLevel 0)", m, 0.05f, bvhvec3( 0.4f, -0.3f, 0.85f ), bvhvec3( 6, -1, 0.5f ), -1, 0, 0, false, false, -1, true, (int)BVH_Displaced::BAND_OFF );
+		Scene( "sphere, 1K map, the tree over whole faces (gpuItemLevel 0)", m, 0.05f, bvhvec3( 0.4f, -0.3f, 0.85f ), bvhvec3( 6, -1, 0.5f ), -1, 0, 0, false, -1, true, (int)BVH_Displaced::BAND_OFF );
 		Scene( "sphere, 1K map", m, 0.05f, bvhvec3( 0.4f, -0.3f, 0.85f ), bvhvec3( 6, -1, 0.5f ), -1, 0, 1 ); // the band over level-1 cells
-		Scene( "sphere, 1K map", m, 0.05f, bvhvec3( 0.4f, -0.3f, 0.85f ), bvhvec3( 6, -1, 0.5f ), -1, 0, BVH_Displaced::ITEMS_AUTO, false, false, -1, true, (int)BVH_Displaced::BAND_OFF );
+		Scene( "sphere, 1K map", m, 0.05f, bvhvec3( 0.4f, -0.3f, 0.85f ), bvhvec3( 6, -1, 0.5f ), -1, 0, BVH_Displaced::ITEMS_AUTO, false, -1, true, (int)BVH_Displaced::BAND_OFF );
 		Scene( "sphere, 1K map, curved base", m, 0.05f, bvhvec3( 0.4f, -0.3f, 0.85f ), bvhvec3( 6, -1, 0.5f ), -1, 0, 1, true );
-		Scene( "sphere, 1K map", m, 0.05f, bvhvec3( 0.4f, -0.3f, 0.85f ), bvhvec3( 6, -1, 0.5f ), -1, 0, 1, false, true );
-		Scene( "sphere, 1K map", m, 0.05f, bvhvec3( 0.4f, -0.3f, 0.85f ), bvhvec3( 6, -1, 0.5f ), -1, 0, 1, false, false, (int)BVH_Displaced::SLAB_ON );
-		Scene( "sphere, 1K map", m, 0.05f, bvhvec3( 0.4f, -0.3f, 0.85f ), bvhvec3( 6, -1, 0.5f ), -1, 0, 1, false, false, -1, false ); // the 8-bit records
-		Scene( "sphere, 1K map", m, 0.05f, bvhvec3( 0.4f, -0.3f, 0.85f ), bvhvec3( 6, -1, 0.5f ), -1, 0, 1, false, false, (int)BVH_Displaced::SLAB_ON, false ); // the 8-bit records
+		Scene( "sphere, 1K map", m, 0.05f, bvhvec3( 0.4f, -0.3f, 0.85f ), bvhvec3( 6, -1, 0.5f ), -1, 0, 1, false, (int)BVH_Displaced::SLAB_ON );
+		Scene( "sphere, 1K map", m, 0.05f, bvhvec3( 0.4f, -0.3f, 0.85f ), bvhvec3( 6, -1, 0.5f ), -1, 0, 1, false, -1, false ); // the 8-bit records
+		Scene( "sphere, 1K map", m, 0.05f, bvhvec3( 0.4f, -0.3f, 0.85f ), bvhvec3( 6, -1, 0.5f ), -1, 0, 1, false, (int)BVH_Displaced::SLAB_ON, false ); // the 8-bit records
 		AutoSlab( "sphere 24x12", m, false );
 	}
 	{

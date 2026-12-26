@@ -1,7 +1,7 @@
 // BVH_Hair on the GPU against BVH_Hair::Intersect / IsOccluded on the CPU, both storage forms: kernels/traverse_hair.cl
 // (nearest and any hit), the hair demo's primary rays (kernels/hairviewer.cl Trace, HAIR_LIB 1), and BVH_Hair BLASses
 // in a BVH_GPU TLAS (kernels/tlasblas.cl, BLAS_HAIR 1). The GPU and CPU leaf tests are different float code, so a few
-// grazing rays differ; the limits below are far above what tom-011 and ruben-007 measured. Synthetic curves; skipped
+// grazing rays differ; the limits below are far above what was measured. Synthetic curves; skipped
 // when no OpenCL device is found.
 
 #define TINYBVH_IMPLEMENTATION
@@ -48,7 +48,7 @@ static std::vector<bvhvec4> Strands( const uint32_t count )
 	return c;
 }
 
-// 64-byte GPU instance record, matching 'struct Instance' in kernels/tlasblas.cl (tom-037): rows 0-2 of
+// 64-byte GPU instance record, matching 'struct Instance' in kernels/common.cl: rows 0-2 of
 // BLASInstance::invTransform (affine: the fourth row must be 0, 0, 0, w), BLAS index, mask, instance index. One record per TLAS leaf slot, in leaf
 // order, so the kernel reads no index array and touches a third of the 192 bytes of a BLASInstance.
 struct GPUInstance

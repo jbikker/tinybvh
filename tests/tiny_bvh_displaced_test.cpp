@@ -379,27 +379,6 @@ static void TestScene( const char* name, const Mesh& m, const std::vector<float>
 		bg.Print( "built the other way" );
 		Check( bg.Pass() && (d.GetMicroHeights() != 0) != (o.GetMicroHeights() != 0), "built the other way: error budget against its tessellation" );
 	}
-	// exactBoxes: the same surface with tighter boxes, so the same nearest t and occlusion as the default 8-bit boxes,
-	// except on a grazing micro-triangle (as above: its t can lie before the entry of a box that holds it; seen with
-	// clang on Windows, where the computed boxes miss the same ray)
-	{
-		BVH_Displaced x;
-		x.displacementSettings = d.displacementSettings, x.displacementSettings.exactBoxes = true;
-		x.Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), (uint32_t)(m.idx.size() / 3), map.data(), w, w );
-		uint32_t differ = 0, grazing = 0, occDiffer = 0, visits8 = 0, visitsX = 0;
-		for (const Ray& r0 : rays)
-		{
-			Ray a = r0, b = r0;
-			visits8 += (uint32_t)d.Intersect( a ), visitsX += (uint32_t)x.Intersect( b );
-			occDiffer += d.IsOccluded( r0 ) != x.IsOccluded( r0 );
-			if (!memcmp( &a.hit.t, &b.hit.t, 4 )) continue;
-			const Ray bh = ref.BruteHit( r0 );
-			if (bh.hit.t < 1e30f && fabsf( tinybvh_dot( ref.Normal( bh.hit.prim ), r0.D ) ) < 1e-2f) grazing++; else differ++;
-		}
-		printf( "  exact boxes: %u of %zu nearest t differ (and %u on a grazing micro-triangle), %u occlusion; visits 8-bit / exact %.3f\n",
-			differ, rays.size(), grazing, occDiffer, visitsX ? (double)visits8 / visitsX : 0.0 );
-		Check( (differ == 0 || LooseFloats()) && occDiffer == 0, "exactBoxes: the same nearest t and occlusion as 8-bit boxes" );
-	}
 	// move
 	{
 		std::vector<Ray> before( rays.begin(), rays.begin() + 500 );
@@ -558,38 +537,80 @@ static bool CellHolds( const uint32_t n, const ZeroCell& c, const uint32_t i, co
 	if (i < i0 || j < j0 || i > i0 + S || j > j0 + S) return false;
 	return c.a + c.b + 1 < (1u << c.l) || (i - i0) + (j - j0) <= S; // a square, or the diagonal cell's lower triangle
 }
-// Child k's box of cell record grp of face f (GetGPUBoxes): exact floats, or 8-bit origin + byte x 2^e per plane
+// Child k's box of 8-bit record grp of face f (GetGPUBoxes): origin + byte x 2^e per plane
 static void RecordBox( const BVH_Displaced& d, const uint32_t f, const uint64_t grp, const uint32_t k, float lo[3], float hi[3] )
 {
-	const uint32_t U = d.GPUBoxRecordBytes() / 4;
-	const uint32_t* r = d.GetGPUBoxes() + ((size_t)f * d.GPUBoxesPerFace() + grp) * U;
+	const uint32_t* r = d.GetGPUBoxes() + ((size_t)f * d.GPUBoxesPerFace() + grp) * (d.GPUBoxRecordBytes() / 4);
 	for (uint32_t a = 0; a < 3; a++)
 	{
-		if (U == 24) { memcpy( lo + a, r + 8 * a + k, 4 ), memcpy( hi + a, r + 8 * a + 4 + k, 4 ); continue; }
 		const uint32_t eb = ((r[3] >> (8 * a)) & 255) << 23;
 		float o, sc;
 		memcpy( &o, r + a, 4 ), memcpy( &sc, &eb, 4 );
 		lo[a] = o + (float)((r[4 + 2 * a] >> (8 * k)) & 255) * sc, hi[a] = o + (float)((r[5 + 2 * a] >> (8 * k)) & 255) * sc;
 	}
 }
+static constexpr double BOX_MARGIN = 0.5; // the share of the padding that rounding must leave
+// How far the stored child boxes (GPUCellBoxes, any record format) reach past their cells' micro-vertices in the face's frame
+// (as the kernel computes these), in units of the face's padding: the least over all planes. The padding covers the walks'
+// rounding, so a plane rounded inwards shows here even where it still holds the vertices. Needs baked heights.
+static void CheckBoxMargin( const BVH_Displaced& d, const char* what )
+{
+	const uint32_t L = d.Level(), n = 1u << L, V = d.MicroHeightsPerFace();
+	std::vector<bvhvec3> grid( (size_t)(n + 1) * (n + 1) );
+	double least = 1e30;
+	uint64_t boxes = 0;
+	for (uint32_t f = 0; f < d.triCount && V; f++)
+	{
+		const BVH_Displaced::GPUFace& g = d.GetGPUFaces()[f];
+		const float* h = d.GetMicroHeights() + (size_t)f * V;
+		for (uint32_t i = 0; i <= n; i++) for (uint32_t j = 0; i + j <= n; j++, h++)
+		{
+			const float fi = (float)i, fj = (float)j;
+			const bvhvec3 D( fmaf( fj, g.DEj.x, fmaf( fi, g.DEi.x, g.DA.x ) ), fmaf( fj, g.DEj.y, fmaf( fi, g.DEi.y, g.DA.y ) ), fmaf( fj, g.DEj.z, fmaf( fi, g.DEi.z, g.DA.z ) ) );
+			grid[i * (n + 1) + j] = bvhvec3( fmaf( *h, D.x, fi ), fmaf( *h, D.y, fj ), *h * D.z );
+		}
+		const double eps[3] = { g.epsU, g.epsV, g.epsW };
+		for (uint32_t l = 0; l < L; l++) for (uint32_t a = 0, side = 1u << l; a < side; a++) for (uint32_t b = 0; a + b < side; b++)
+		{
+			float lo[3][4], hi[3][4];
+			d.GPUCellBoxes( f, l, a, b, lo, hi );
+			const uint32_t S = n >> (l + 1);
+			for (uint32_t k = 0; k < 4; k++)
+			{
+				const uint32_t i0 = (2 * a + (k >> 1)) * S, j0 = (2 * b + (k & 1)) * S;
+				if (i0 + j0 >= n) continue; // empty
+				for (uint32_t i = i0; i <= i0 + S; i++) for (uint32_t j = j0; j <= j0 + S && i + j <= n; j++)
+				{
+					const bvhvec3& v = grid[i * (n + 1) + j];
+					const double c[3] = { v.x, v.y, v.z };
+					for (int x = 0; x < 3; x++) least = std::min( least, std::min( c[x] - lo[x][k], hi[x][k] - c[x] ) / eps[x] );
+				}
+				boxes++;
+			}
+		}
+	}
+	char text[96];
+	snprintf( text, sizeof( text ), "%s: child boxes keep their padding", what );
+	printf( "  %s, %u-byte records: %llu child boxes, least margin %.3f of the padding\n", what, d.GPUBoxRecordBytes(), (unsigned long long)boxes, least );
+	Check( boxes == d.triCount * BVH_Displaced::QOff( L + 1 ) && boxes > 0 && least >= BOX_MARGIN, text );
+}
 static void TestGPU( const char* name, const Mesh& m, const std::vector<float>& map, const uint32_t w, const uint32_t h, const float scale, const uint32_t level, const bool curved = false )
 {
 	printf( "zero tree: %s%s\n", name, curved ? ", curved base" : "" );
-	BVH_Displaced d, u, x8;
+	BVH_Displaced d, u, cp; // 8-bit records with baked heights, with heights from the map; compact records
 	d.displacementSettings.level = level, d.displacementSettings.heightScale = scale, d.displacementSettings.bakeLimitMB = 1e30f;
 	d.displacementSettings.curvedBase = curved;
 	d.displacementSettings.gpuItemLevel = 0, d.displacementSettings.band = BVH_Displaced::BAND_OFF; // the tree over whole faces (TestItems, TestBand: the others)
-	d.displacementSettings.exactBoxes = true; // d: exact boxes; x8: the same with 8-bit boxes (compactBoxes false)
-	d.displacementSettings.slab = BVH_Displaced::SLAB_OFF; // the 40-byte records (TestSlab checks the slab's)
+	d.displacementSettings.compactBoxes = false, d.displacementSettings.slab = BVH_Displaced::SLAB_OFF; // the 40-byte records (TestSlab: the slab's)
 	u.displacementSettings = d.displacementSettings, u.displacementSettings.bakeLimitMB = 0;
-	x8.displacementSettings = d.displacementSettings, x8.displacementSettings.exactBoxes = false, x8.displacementSettings.compactBoxes = false;
+	cp.displacementSettings = d.displacementSettings, cp.displacementSettings.compactBoxes = true;
 	const uint32_t triCount = (uint32_t)(m.idx.size() / 3);
-	for (BVH_Displaced* x : { &d, &u, &x8 }) x->Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), triCount, map.data(), w, h );
+	for (BVH_Displaced* x : { &d, &u, &cp }) x->Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), triCount, map.data(), w, h );
 	const uint32_t L = d.Level(), n = 1u << L;
 	const uint64_t perFace = d.GPUBoxesPerFace();
 	// cells: per level the non-empty cells in rows of a, levels one after another (QIndex), the node reference packing
 	// (side hoisted: with a < (1u << l) in the loop conditions MSVC 18 /O2 ran only half the rows here)
-	bool cells = perFace > 0 && BVH_Displaced::QOff( 1 ) == 0 && BVH_Displaced::QOff( L ) + 1 == perFace && x8.GPUBoxesPerFace() == perFace;
+	bool cells = perFace > 0 && BVH_Displaced::QOff( 1 ) == 0 && BVH_Displaced::QOff( L ) + 1 == perFace && cp.GPUBoxesPerFace() == perFace;
 	for (uint32_t l = 1; l <= L; l++)
 	{
 		uint64_t next = BVH_Displaced::QOff( l );
@@ -600,14 +621,14 @@ static void TestGPU( const char* name, const Mesh& m, const std::vector<float>& 
 	// records: one per cell of levels 0 .. L - 1, at its Group
 	{
 		std::vector<uint8_t> slot( perFace, 0 );
-		bool grouped = d.GPUBoxRecordBytes() == 96 && x8.GPUBoxRecordBytes() == 40;
+		bool grouped = d.GPUBoxRecordBytes() == 40 && cp.GPUBoxRecordBytes() == 16;
 		for (uint32_t l = 0; l < L; l++) for (uint32_t a = 0, side = 1u << l; a < side; a++) for (uint32_t b = 0; a + b < side; b++)
 		{
 			const uint64_t r = BVH_Displaced::Group( l, a, b );
 			grouped &= r < perFace && slot[r < perFace ? r : 0]++ == 0;
 		}
 		for (uint64_t r = 0; r < perFace; r++) grouped &= slot[r] == 1;
-		Check( grouped, "records: one per cell of levels 0 .. L - 1 (Group), 96 bytes exact, 40 bytes 8-bit" );
+		Check( grouped, "records: one per cell of levels 0 .. L - 1 (Group), 40 bytes 8-bit, 16 bytes compact" );
 	}
 	// micro-vertices and heights (baked)
 	const uint32_t V = (n + 1) * (n + 2) / 2;
@@ -623,9 +644,8 @@ static void TestGPU( const char* name, const Mesh& m, const std::vector<float>& 
 		for (uint32_t i = 0; i <= n; i++) for (uint32_t j = 0; i + j <= n; j++) hgt[i * (n + 1) + j] = d.GetMicroHeights()[(size_t)f * V + i * (2 * n + 3 - i) / 2 + j];
 	};
 	// face records, then each face's tree
-	bool records = !memcmp( d.GetGPUFaces(), x8.GetGPUFaces(), (size_t)triCount * sizeof( BVH_Displaced::GPUFace ) ), held8 = true;
-	uint64_t children = 0, uncovered = 0, uncovered8 = 0;
-	double growth = 0, growthMax = 0;
+	bool records = !memcmp( d.GetGPUFaces(), cp.GetGPUFaces(), (size_t)triCount * sizeof( BVH_Displaced::GPUFace ) ), decoded = true;
+	uint64_t children = 0, uncovered = 0, uncoveredC = 0;
 	for (uint32_t f = 0; f < triCount; f++)
 	{
 		Load( f );
@@ -648,37 +668,37 @@ static void TestGPU( const char* name, const Mesh& m, const std::vector<float>& 
 		};
 		const bvhvec3 q1 = frame( P1 ), q2 = frame( P2 ); // the sheared frame: the corners at (n, 0, 0) and (0, n, 0)
 		records &= fabsf( q1.x - n ) <= g.epsU && fabsf( q1.y ) <= g.epsV && fabsf( q1.z ) <= g.epsW && fabsf( q2.x ) <= g.epsU && fabsf( q2.y - n ) <= g.epsV && fabsf( q2.z ) <= g.epsW;
-		// the micro-vertices in the face's frame, where the stored boxes are; every cell's children, exact and 8-bit
+		// the micro-vertices in the face's frame, where the stored boxes are; every cell's children, 8-bit and compact
 		for (uint32_t i = 0; i <= n; i++) for (uint32_t j = 0; i + j <= n; j++) grid[i * (n + 1) + j] = frame( grid[i * (n + 1) + j] );
 		for (uint32_t l = 0; l < L; l++) for (uint32_t a = 0, side = 1u << l; a < side; a++) for (uint32_t b = 0; a + b < side; b++)
+		{
+			float dlo[3][4], dhi[3][4], clo[3][4], chi[3][4];
+			d.GPUCellBoxes( f, l, a, b, dlo, dhi ), cp.GPUCellBoxes( f, l, a, b, clo, chi );
 			for (uint32_t k = 0; k < 4; k++)
 			{
 				const ZeroCell cs = { l + 1, 2 * a + (k >> 1), 2 * b + (k & 1) };
 				if (cs.a + cs.b >= (1u << cs.l)) continue; // empty
-				float lo[3], hi[3], lo8[3], hi8[3];
+				float lo[3], hi[3];
 				RecordBox( d, f, BVH_Displaced::Group( l, a, b ), k, lo, hi );
-				RecordBox( x8, f, BVH_Displaced::Group( l, a, b ), k, lo8, hi8 );
-				bool in = true, in8 = true;
+				for (int c = 0; c < 3; c++) decoded &= lo[c] == dlo[c][k] && hi[c] == dhi[c][k];
+				bool in = true, inC = true;
 				for (uint32_t i = cs.a * (n >> cs.l); i <= (cs.a + 1) * (n >> cs.l); i++) for (uint32_t j = cs.b * (n >> cs.l); j <= (cs.b + 1) * (n >> cs.l); j++)
 				{
 					if (i + j > n || !CellHolds( n, cs, i, j )) continue;
 					const bvhvec3& v = grid[i * (n + 1) + j];
 					in &= v.x >= lo[0] && v.y >= lo[1] && v.z >= lo[2] && v.x <= hi[0] && v.y <= hi[1] && v.z <= hi[2];
-					in8 &= v.x >= lo8[0] && v.y >= lo8[1] && v.z >= lo8[2] && v.x <= hi8[0] && v.y <= hi8[1] && v.z <= hi8[2];
+					inC &= v.x >= clo[0][k] && v.y >= clo[1][k] && v.z >= clo[2][k] && v.x <= chi[0][k] && v.y <= chi[1][k] && v.z <= chi[2][k];
 				}
-				for (int c = 0; c < 3; c++) held8 &= lo8[c] <= lo[c] && hi8[c] >= hi[c];
-				const double e0[3] = { (double)hi[0] - lo[0], (double)hi[1] - lo[1], (double)hi[2] - lo[2] }, e8[3] = { (double)hi8[0] - lo8[0], (double)hi8[1] - lo8[1], (double)hi8[2] - lo8[2] };
-				const double a0 = e0[0] * e0[1] + e0[1] * e0[2] + e0[2] * e0[0], a8 = e8[0] * e8[1] + e8[1] * e8[2] + e8[2] * e8[0], ratio = a0 > 0 ? a8 / a0 : 1;
-				growth += ratio, growthMax = std::max( growthMax, ratio );
-				uncovered += !in, uncovered8 += !in8, children++;
+				uncovered += !in, uncoveredC += !inC, children++;
 			}
+		}
 	}
-	Check( records, "face records: root box holds the micro-vertices, eps, sheared frame, heights; the same for both box settings" );
-	printf( "  %llu child boxes; uncovered exact %llu, 8-bit %llu; 8-bit box surface area over exact: mean %.3f, max %.3f\n", (unsigned long long)children,
-		(unsigned long long)uncovered, (unsigned long long)uncovered8, children ? growth / (double)children : 0.0, growthMax );
-	Check( uncovered == 0 && uncovered8 == 0 && children == (uint64_t)triCount * BVH_Displaced::QOff( L + 1 ), "every stored child box holds its micro-vertices (exact and 8-bit)" );
-	Check( held8, "every 8-bit box holds the exact box" );
-	Check( d.GPUBoxBytes() == 96ull * triCount * perFace && x8.GPUBoxBytes() == 40ull * triCount * perFace, "box memory: 96 bytes per cell exact, 40 bytes 8-bit" );
+	Check( records, "face records: root box holds the micro-vertices, eps, sheared frame, heights; the same for both record formats" );
+	printf( "  %llu child boxes; uncovered 8-bit %llu, compact %llu\n", (unsigned long long)children, (unsigned long long)uncovered, (unsigned long long)uncoveredC );
+	Check( uncovered == 0 && uncoveredC == 0 && children == (uint64_t)triCount * BVH_Displaced::QOff( L + 1 ), "every stored child box holds its micro-vertices (8-bit and compact)" );
+	Check( decoded, "GPUCellBoxes: the 8-bit records' planes" );
+	CheckBoxMargin( d, "8-bit" ), CheckBoxMargin( cp, "compact" );
+	Check( d.GPUBoxBytes() == 40ull * triCount * perFace && cp.GPUBoxBytes() == 16ull * triCount * perFace, "box memory: 40 bytes per cell 8-bit, 16 bytes compact" );
 	// base tree: every face once; leaf slot boxes hold their faces' root boxes; inner slots hold their child's slots
 	bool base = d.GPUNodeCount() > 0;
 	std::vector<uint32_t> seen( triCount, 0 );
@@ -717,13 +737,12 @@ static void TestGPU( const char* name, const Mesh& m, const std::vector<float>& 
 	char expect[64];
 	snprintf( expect, sizeof( expect ), "-DDISP_TREE_L=%u ", L );
 	const std::string opt = d.GPUOptions(), optU = u.GPUOptions();
-	Check( opt.rfind( expect, 0 ) == 0 && opt.find( "-DDISP_TREE_STACK=" ) != std::string::npos && opt.find( "-DDISP_FACES=" ) != std::string::npos && opt.find( "-DDISP_BAKED=" ) != std::string::npos
+	Check( opt.rfind( expect, 0 ) == 0 && opt.find( "-DDISP_TREE_STACK=" ) != std::string::npos && opt.find( "-DDISP_FACES=" ) != std::string::npos && opt.find( "-DDISP_BAKED16=" ) != std::string::npos
 		&& optU.find( "-DDISP_BAKED" ) == std::string::npos && d.GPUStackSize() > 3 * L, "GPUOptions: level, stack, faces, baked" );
 	const auto slowStack = []( const uint32_t n ) { return ((n >= 60 && n <= 63) || (n >= 120 && n <= 127)); }; // PadGPUStack
 	bool pad = true;
 	for (uint32_t e = 1; e < 200; e++) { const uint32_t q = BVH_Displaced::PadGPUStack( e ); pad &= q >= e && q <= e + 8 && !slowStack( q ) && (q == e || q == 64 || q == 128); }
 	Check( pad && !slowStack( d.GPUStackSize() ) && opt.find( "-DDISP_TREE_STACK=" + std::to_string( d.GPUStackSize() ) + " " ) != std::string::npos, "GPUStackSize: no slow private memory size" );
-	Check( opt.find( "-DDISP_EXACT_BOXES" ) != std::string::npos && std::string( x8.GPUOptions() ).find( "-DDISP_EXACT_BOXES" ) == std::string::npos, "GPUOptions: DISP_EXACT_BOXES with exactBoxes only" );
 	const uint64_t mapFloats = (uint64_t)d.MapWidth() * d.MapHeight();
 	const uint64_t treeBytes = (uint64_t)d.GPUNodeCount() * sizeof( BVH_Displaced::Node ) + (uint64_t)triCount * (4 + 144) + d.GPUBoxBytes() + (uint64_t)d.CurveFloats() * 4;
 	Check( d.Bytes() == (uint64_t)triCount * (3 * 32 + (uint64_t)d.MicroHeightsPerFace() * 6) + mapFloats * 4 + treeBytes, "Bytes(): corners, map, baked heights, the tree" );
@@ -744,27 +763,25 @@ static void TestGPU( const char* name, const Mesh& m, const std::vector<float>& 
 // The affine slab (displacementSettings.slab): SLAB_AUTO (the default) picks on for a planar base mesh and off
 // for a curved one; on: 56-byte records whose first 40 bytes are the 8-bit records bit for bit (the bands use the
 // record's z step), each child's band planes holding its micro-vertices in the face frame as the kernel builds them; the CPU walk's
-// hits bit for bit as without; Report(), GPUOptions(), memory; off with exactBoxes; a move.
+// hits bit for bit as without; Report(), GPUOptions(), memory; a move.
 static void TestSlab( const char* name, const Mesh& m, const std::vector<float>& map, const uint32_t w, const float scale, const uint32_t level, const bool planar )
 {
 	printf( "slab: %s\n", name );
 	const uint32_t seed0 = seed; // restored at the end: the later cases keep their rays
-	BVH_Displaced off, on, au, ex;
+	BVH_Displaced off, on, au;
 	Check( au.displacementSettings.slab == BVH_Displaced::SLAB_AUTO, "slab defaults to SLAB_AUTO" );
-	for (BVH_Displaced* x : { &off, &on, &au, &ex }) x->displacementSettings.level = level, x->displacementSettings.heightScale = scale, x->displacementSettings.bakeLimitMB = 1e30f, x->displacementSettings.band = BVH_Displaced::BAND_OFF; // auto: not with the slab
+	for (BVH_Displaced* x : { &off, &on, &au }) x->displacementSettings.level = level, x->displacementSettings.heightScale = scale, x->displacementSettings.bakeLimitMB = 1e30f, x->displacementSettings.band = BVH_Displaced::BAND_OFF; // auto: not with the slab
 	for (BVH_Displaced* x : { &off, &on, &au }) x->displacementSettings.compactBoxes = false; // the 8-bit records' slab (TestCompact: compact)
 	off.displacementSettings.slab = BVH_Displaced::SLAB_OFF, on.displacementSettings.slab = BVH_Displaced::SLAB_ON;
-	ex.displacementSettings.slab = BVH_Displaced::SLAB_ON, ex.displacementSettings.exactBoxes = true;
 	const uint32_t triCount = (uint32_t)(m.idx.size() / 3);
-	for (BVH_Displaced* x : { &off, &on, &au, &ex }) x->Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), triCount, map.data(), w, w );
+	for (BVH_Displaced* x : { &off, &on, &au }) x->Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), triCount, map.data(), w, w );
 	const uint64_t perFace = on.GPUBoxesPerFace();
 	Check( !strcmp( au.Report().slab, planar ? "auto-on: planar base" : "auto-off: curved base" ) && au.GPUBoxRecordBytes() == (planar ? 56u : 40u)
 		&& (std::string( au.GPUOptions() ).find( "-DDISP_SLAB" ) != std::string::npos) == planar, planar ? "auto: on for a planar base" : "auto: off for a curved base" );
-	Check( !strcmp( on.Report().slab, "on" ) && !strcmp( off.Report().slab, "off" ) && !strcmp( ex.Report().slab, "off: exact boxes" ) && ex.GPUBoxRecordBytes() == 96
-		&& on.Report().slabBytes == 16ull * triCount * perFace && off.Report().slabBytes == 0 && ex.Report().slabBytes == 0, "Report(): slab state, reason and bytes" );
+	Check( !strcmp( on.Report().slab, "on" ) && !strcmp( off.Report().slab, "off" )
+		&& on.Report().slabBytes == 16ull * triCount * perFace && off.Report().slabBytes == 0, "Report(): slab state, reason and bytes" );
 	Check( on.GPUBoxRecordBytes() == 56 && off.GPUBoxRecordBytes() == 40 && on.GPUBoxBytes() == 56ull * triCount * perFace && on.Bytes() == off.Bytes() + on.Report().slabBytes
-		&& std::string( on.GPUOptions() ).find( " -DDISP_SLAB" ) != std::string::npos && std::string( off.GPUOptions() ).find( "DISP_SLAB" ) == std::string::npos
-		&& std::string( ex.GPUOptions() ).find( "DISP_SLAB" ) == std::string::npos, "slab on: 56-byte records, memory, GPUOptions DISP_SLAB" );
+		&& std::string( on.GPUOptions() ).find( " -DDISP_SLAB" ) != std::string::npos && std::string( off.GPUOptions() ).find( "DISP_SLAB" ) == std::string::npos, "slab on: 56-byte records, memory, GPUOptions DISP_SLAB" );
 	// the records: the 8-bit part as without the slab; the bands hold the children's micro-vertices in the face frame
 	const uint32_t L = on.Level(), n = 1u << L, V = (n + 1) * (n + 2) / 2;
 	const float* hb = on.GetMicroHeights();
@@ -827,53 +844,36 @@ static bool SameHit( const Ray& a, const Ray& b )
 	return !memcmp( &a.hit.t, &b.hit.t, 4 ) && !memcmp( &a.hit.u, &b.hit.u, 4 ) && !memcmp( &a.hit.v, &b.hit.v, 4 ) && a.hit.prim == b.hit.prim;
 }
 
-// Compact records (displacementSettings.compactBoxes): 16-byte records (32 with the slab) whose child boxes
-// hold the exact boxes; the slope bytes after the records equal the 8-bit records'; the CPU walk's nearest t and
-// occlusion, with and without the shadow ray's origin, as with the 8-bit records (bit for bit with its own 8-bit copy,
-// the default; cpuCompactBoxes: the compact records, same GPU data); Report(), GPUOptions(), memory; exactBoxes wins; a move.
+// Compact records (displacementSettings.compactBoxes): 16-byte records (32 with the slab) whose child boxes keep their
+// padding; the CPU walk's hits as with the 8-bit records (bit for bit with its own 8-bit copy, the default; with
+// cpuCompactBoxes it reads the compact ones, same GPU data); Report(), GPUOptions(), memory; a move.
 static void TestCompact( const char* name, const Mesh& m, const std::vector<float>& map, const uint32_t w, const float scale, const uint32_t level, const bool planar )
 {
 	printf( "compact boxes: %s\n", name );
 	const uint32_t seed0 = seed; // restored at the end: the later cases keep their rays
-	BVH_Displaced b8, cp, ex, cx, cc;
+	BVH_Displaced b8, cp, cc;
 	Check( cp.displacementSettings.compactBoxes && !cp.displacementSettings.cpuCompactBoxes, "compactBoxes defaults to true, cpuCompactBoxes to false" );
 	b8.displacementSettings.compactBoxes = false; // the 8-bit records
-	for (BVH_Displaced* x : { &b8, &cp, &ex, &cx, &cc }) x->displacementSettings.level = level, x->displacementSettings.heightScale = scale, x->displacementSettings.bakeLimitMB = 1e30f;
-	cp.displacementSettings.compactBoxes = true, ex.displacementSettings.exactBoxes = true;
-	cx.displacementSettings.compactBoxes = true, cx.displacementSettings.exactBoxes = true;
+	for (BVH_Displaced* x : { &b8, &cp, &cc }) x->displacementSettings.level = level, x->displacementSettings.heightScale = scale, x->displacementSettings.bakeLimitMB = 1e30f;
 	cc.displacementSettings.cpuCompactBoxes = true; // the CPU walk reads the compact records
 	const uint32_t triCount = (uint32_t)(m.idx.size() / 3);
-	for (BVH_Displaced* x : { &b8, &cp, &ex, &cx, &cc }) x->Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), triCount, map.data(), w, w );
+	for (BVH_Displaced* x : { &b8, &cp, &cc }) x->Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), triCount, map.data(), w, w );
 	const uint64_t perFace = cp.GPUBoxesPerFace(), recs = (uint64_t)triCount * perFace;
-	const uint32_t rb = planar ? 32 : 16, U8 = b8.GPUBoxRecordBytes() / 4;
-	Check( !strcmp( cp.Report().boxes, "compact" ) && cp.GPUCompactBoxes() && cp.GPUBoxRecordBytes() == rb && cp.GPUBoxBytes() == rb * recs + (recs + 3) / 4 * 4
-		&& !strcmp( b8.Report().boxes, "8-bit" ) && !b8.GPUCompactBoxes() && !strcmp( ex.Report().boxes, "exact" ) && !strcmp( cx.Report().boxes, "exact" )
-		&& cx.GPUBoxRecordBytes() == 96 && cc.Bytes() == b8.Bytes() - b8.GPUBoxBytes() + cp.GPUBoxBytes() && cp.Report().slabBytes == b8.Report().slabBytes
+	const uint32_t rb = planar ? 32 : 16;
+	Check( !strcmp( cp.Report().boxes, "compact" ) && cp.GPUCompactBoxes() && cp.GPUBoxRecordBytes() == rb && cp.GPUBoxBytes() == rb * recs
+		&& !strcmp( b8.Report().boxes, "8-bit" ) && !b8.GPUCompactBoxes()
+		&& cc.Bytes() == b8.Bytes() - b8.GPUBoxBytes() + cp.GPUBoxBytes() && cp.Report().slabBytes == b8.Report().slabBytes
 		&& cp.Bytes() == cc.Bytes() + 40 * recs, // the CPU's own 8-bit copy: 40 bytes per record, no slab words
-		"compact: record size, GPU bytes, Report().boxes; exactBoxes wins" );
+		"compact: record size, GPU bytes, Report().boxes" );
 	Check( !strcmp( cp.Report().cpuBoxes, "8-bit" ) && !strcmp( cc.Report().cpuBoxes, "compact" ) && !strcmp( b8.Report().cpuBoxes, "8-bit" )
-		&& !strcmp( cx.Report().cpuBoxes, "exact" ) && cc.GPUBoxBytes() == cp.GPUBoxBytes() && !memcmp( cc.GetGPUBoxes(), cp.GetGPUBoxes(), (size_t)cp.GPUBoxBytes() )
+		&& cc.GPUBoxBytes() == cp.GPUBoxBytes() && !memcmp( cc.GetGPUBoxes(), cp.GetGPUBoxes(), (size_t)cp.GPUBoxBytes() )
 		&& std::string( cc.GPUOptions() ) == cp.GPUOptions(), "cpuCompactBoxes: Report().cpuBoxes; the same GPU records and options" );
 	const std::string opt = cp.GPUOptions();
 	Check( opt.find( " -DDISP_COMPACT_BOXES" ) != std::string::npos && std::string( b8.GPUOptions() ).find( "COMPACT" ) == std::string::npos
-		&& std::string( cx.GPUOptions() ).find( "COMPACT" ) == std::string::npos && (opt.find( " -DDISP_SLAB" ) != std::string::npos) == planar,
+		&& (opt.find( " -DDISP_SLAB" ) != std::string::npos) == planar,
 		"GPUOptions: DISP_COMPACT_BOXES (and DISP_SLAB on a planar base)" );
-	// the boxes hold the exact boxes; the slope bytes are the 8-bit records'
-	bool held = true, slopes = true;
-	const uint8_t* sb = (const uint8_t*)(cp.GetGPUBoxes() + recs * (rb / 4));
-	for (uint32_t f = 0; f < triCount; f++) for (uint32_t l = 0; l < cp.Level(); l++)
-		for (uint32_t a = 0, side = 1u << l; a < side; a++) for (uint32_t b = 0; a + b < side; b++)
-		{
-			float cl[3][4], ch[3][4], el[3][4], eh[3][4];
-			cp.GPUCellBoxes( f, l, a, b, cl, ch ), ex.GPUCellBoxes( f, l, a, b, el, eh );
-			for (uint32_t k = 0; k < 4; k++) if (2 * a + (k >> 1) + 2 * b + (k & 1) < 2 * side)
-				for (uint32_t ax = 0; ax < 3; ax++) held &= cl[ax][k] <= el[ax][k] && ch[ax][k] >= eh[ax][k];
-			const uint64_t g = (uint64_t)f * perFace + BVH_Displaced::Group( l, a, b );
-			slopes &= sb[g] == (b8.GetGPUBoxes()[g * U8 + 3] >> 24);
-		}
-	Check( held, "compact records: every child box holds the exact box" );
-	Check( slopes, "compact records: the slope bytes are the 8-bit records'" );
-	// the CPU walk: the nearest t and occlusion as with the 8-bit records; shadow rays with their origin too
+	CheckBoxMargin( cp, "compact" ), CheckBoxMargin( b8, "8-bit" );
+	// the CPU walk: the nearest t and occlusion as with the 8-bit records, on random and on shadow rays
 	uint32_t differ = 0, occDiffer = 0, hits = 0, shadows = 0, differC = 0, occDifferC = 0;
 	bvhvec3 lo( 1e30f ), hi( -1e30f );
 	for (const bvhvec4& p : m.P) lo = tinybvh_min( lo, bvhvec3( p ) ), hi = tinybvh_max( hi, bvhvec3( p ) );
@@ -893,8 +893,8 @@ static void TestCompact( const char* name, const Mesh& m, const std::vector<floa
 		const bvhvec3 p = r1.O + r1.D * r1.hit.t + b8.GetNormal( r1 ) * off, L2 = light - p;
 		const float dist = tinybvh_length( L2 );
 		const Ray sh( p, L2 * (1 / dist), dist );
-		shadows++, occDiffer += b8.IsOccluded( sh, r1 ) != cp.IsOccluded( sh, r1 ), occDiffer += b8.IsOccluded( sh ) != cp.IsOccluded( sh );
-		occDifferC += b8.IsOccluded( sh, r1 ) != cc.IsOccluded( sh, r1 ), occDifferC += b8.IsOccluded( sh ) != cc.IsOccluded( sh );
+		shadows++, occDiffer += b8.IsOccluded( sh ) != cp.IsOccluded( sh );
+		occDifferC += b8.IsOccluded( sh ) != cc.IsOccluded( sh );
 	}
 	printf( "  %u rays (%u hits, %u shadow rays): default hit differs %u, occlusion %u; cpuCompactBoxes nearest t differs %u, occlusion %u\n", 4000u, hits, shadows, differ, occDiffer, differC, occDifferC );
 	Check( differ == 0 && occDiffer == 0 && hits > 400, "CPU walk with compact GPU records (its own 8-bit copy): the 8-bit hits and occlusion, bit for bit" );
@@ -911,7 +911,7 @@ static void TestCompact( const char* name, const Mesh& m, const std::vector<floa
 // Compact records that do not fit: a UV sphere whose pole rows are degenerate triangles (both pole corners at one point)
 // has cells whose lateral offset exceeds a compact record's range. Build then uses the 8-bit records for the whole
 // mesh: Report() says so and counts the cells and faces; the GPU data, options and CPU hits are those of compactBoxes
-// false, bit for bit; exactBoxes still gives exact boxes.
+// false, bit for bit.
 static void TestCompactFallback( const std::vector<float>& map, const uint32_t w )
 {
 	printf( "compact fallback: UV sphere with degenerate pole triangles\n" );
@@ -930,9 +930,9 @@ static void TestCompactFallback( const std::vector<float>& map, const uint32_t w
 		m.idx.insert( m.idx.end(), { a, c, b, b, c, d } );
 	}
 	const uint32_t triCount = (uint32_t)(m.idx.size() / 3);
-	BVH_Displaced cp, b8, ex;
-	b8.displacementSettings.compactBoxes = false, ex.displacementSettings.exactBoxes = true;
-	for (BVH_Displaced* x : { &cp, &b8, &ex })
+	BVH_Displaced cp, b8;
+	b8.displacementSettings.compactBoxes = false;
+	for (BVH_Displaced* x : { &cp, &b8 })
 	{
 		x->displacementSettings.level = 5, x->displacementSettings.heightScale = 0.15f, x->displacementSettings.bakeLimitMB = 1e30f;
 		x->Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), triCount, map.data(), w, w );
@@ -940,10 +940,11 @@ static void TestCompactFallback( const std::vector<float>& map, const uint32_t w
 	const BVH_Displaced::BuildReport r = cp.Report();
 	printf( "  %u faces: %llu cells in %u faces do not fit a compact record\n", triCount, (unsigned long long)r.compactMisses, r.compactMissFaces );
 	Check( !strcmp( r.boxes, "8-bit: compact records do not fit" ) && !strcmp( r.cpuBoxes, r.boxes ) && r.compactMisses > 0 && r.compactMissFaces > 0
-		&& r.compactMissFaces <= triCount && !cp.GPUCompactBoxes() && b8.Report().compactMisses == 0 && !strcmp( ex.Report().boxes, "exact" ),
+		&& r.compactMissFaces <= triCount && !cp.GPUCompactBoxes() && b8.Report().compactMisses == 0,
 		"compact fallback: 8-bit records, Report() counts the cells and faces" );
 	Check( cp.GPUBoxBytes() == b8.GPUBoxBytes() && !memcmp( cp.GetGPUBoxes(), b8.GetGPUBoxes(), (size_t)b8.GPUBoxBytes() ) && std::string( cp.GPUOptions() ) == b8.GPUOptions()
 		&& cp.Bytes() == b8.Bytes() && !strcmp( cp.Report().slab, b8.Report().slab ), "compact fallback: the GPU data, options and memory of compactBoxes false" );
+	CheckBoxMargin( cp, "8-bit fallback" );
 	uint32_t differ = 0, hits = 0;
 	for (int i = 0; i < 4000; i++)
 	{
@@ -964,118 +965,6 @@ static void TestCompactFallback( const std::vector<float>& map, const uint32_t w
 // The GPU items (displacementSettings.gpuItemLevel = k): the face data and the CPU's tree as with k = 0, bit for bit;
 // per face its level-k cells once, each box holding the cell's micro-vertices, each interval its range; the
 // tree over the items as the base tree over faces; options, stack, memory, the clamp to Level() - 1, a move
-// The slope bytes bound every pair of micro-vertices of their cell (levels L - 2 and L - 1, in the face's
-// frame as the kernel computes them); shadow rays from primary hits: IsOccluded with origin gives IsOccluded's answer
-static void TestOrigin( const char* name, const Mesh& m, const std::vector<float>& map, const uint32_t w, const float scale, const uint32_t level, const bool exact = false, const bool compact = true )
-{
-	printf( "origin skip: %s%s\n", name, exact ? ", exact boxes" : compact ? ", compact records" : ", 8-bit records" );
-	BVH_Displaced d;
-	d.displacementSettings.level = level, d.displacementSettings.heightScale = scale, d.displacementSettings.exactBoxes = exact;
-	d.displacementSettings.compactBoxes = compact;
-	d.displacementSettings.bakeLimitMB = 1e9f; // the heights (GetMicroHeights) for the slope check
-	d.Build( m.P.data(), m.N.data(), m.UV.data(), (uint32_t)m.P.size(), m.idx.data(), (uint32_t)(m.idx.size() / 3), map.data(), w, w );
-	const uint32_t L = d.Level(), n = 1u << L;
-	const float* hb = d.GetMicroHeights();
-	if (!exact && hb && L >= 2)
-	{
-		uint32_t pairs = 0, bad = 0, bounded = 0, cells = 0;
-		for (uint32_t f = 0; f < d.triCount; f += 7)
-		{
-			const BVH_Displaced::GPUFace& g = d.GetGPUFaces()[f];
-			auto vtx = [&]( const uint32_t i, const uint32_t j ) {
-				const float h = hb[(size_t)f * ((n + 1) * (n + 2) / 2) + i * (2 * n + 3 - i) / 2 + j], fi = (float)i, fj = (float)j;
-				const bvhvec3 Dv( fmaf( fj, g.DEj.x, fmaf( fi, g.DEi.x, g.DA.x ) ), fmaf( fj, g.DEj.y, fmaf( fi, g.DEi.y, g.DA.y ) ), fmaf( fj, g.DEj.z, fmaf( fi, g.DEi.z, g.DA.z ) ) );
-				return bvhvec3( fmaf( h, Dv.x, fi ), fmaf( h, Dv.y, fj ), h * Dv.z );
-			};
-			for (uint32_t l = L - 2; l < L; l++) for (uint32_t a = 0, mc = 1u << l; a < mc; a++) for (uint32_t b = 0; a + b < mc; b++)
-			{
-				const uint64_t rec = (uint64_t)f * d.GPUBoxesPerFace() + BVH_Displaced::Group( l, a, b ), recs = (uint64_t)d.triCount * d.GPUBoxesPerFace();
-				const uint32_t U = d.GPUBoxRecordBytes() / 4, S = n >> l; // compact: the slope bytes follow the records
-				const uint32_t code = d.GPUCompactBoxes() ? ((const uint8_t*)(d.GetGPUBoxes() + recs * U))[rec] : d.GetGPUBoxes()[rec * U + 3] >> 24;
-				cells++;
-				if (code >= 255) continue;
-				bounded++;
-				const double c = code / 255.0, sl = c / (1 - c);
-				std::vector<bvhvec3> v;
-				for (uint32_t x = 0; x <= S; x++) for (uint32_t y = 0; y <= S; y++)
-					if (a * S + x + b * S + y <= n) v.push_back( vtx( a * S + x, b * S + y ) );
-				for (size_t p = 0; p < v.size(); p++) for (size_t q = p + 1; q < v.size(); q++)
-				{
-					const double dz = fabs( (double)v[q].z - v[p].z ), dxy = sqrt( ((double)v[q].x - v[p].x) * ((double)v[q].x - v[p].x) + ((double)v[q].y - v[p].y) * ((double)v[q].y - v[p].y) );
-					pairs++, bad += dz > sl * dxy * (1 + 1e-5) + 1e-6;
-				}
-			}
-		}
-		printf( "  %u cells of levels %u and %u, %u with a slope byte, %u vertex pairs\n", cells, L - 2, L - 1, bounded, pairs );
-		Check( bad == 0, "slope bytes bound their cells' micro-vertex pairs" );
-	}
-	// primary rays from a few eyes, shadow rays to a light above, offset along the normal (as the examples do)
-	bvhvec3 lo( 1e30f ), hi( -1e30f );
-	for (const bvhvec4& p : m.P) lo = tinybvh_min( lo, bvhvec3( p ) ), hi = tinybvh_max( hi, bvhvec3( p ) );
-	const bvhvec3 c = (lo + hi) * 0.5f;
-	const float rad = tinybvh_length( hi - lo ), off = rad * 1e-5f;
-	uint32_t shadows = 0, occluded = 0, differ = 0, differPrimary = 0, skips = 0, own = 0, ownFree = 0;
-	std::vector<Ray> sr, pr; // shadow rays and their primary rays, for IsOccludedBatch; a missed primary ray: plain walk
-	std::vector<bool> plain;
-	// reflection rays from the same hits (Intersect( ray, primaryRay )); rr: as traced, rh: plain Intersect's hits
-	uint32_t reflections = 0, reflHits = 0, reflDiffer = 0, reflSkips = 0;
-	uint64_t visitsPlain = 0, visitsOrigin = 0;
-	std::vector<Ray> rr, rp, rh;
-	auto sameHit = []( const Ray& a, const Ray& b ) { return a.hit.t == b.hit.t && a.hit.u == b.hit.u && a.hit.v == b.hit.v && a.hit.prim == b.hit.prim; };
-	for (int e = 0; e < 4; e++)
-	{
-		const bvhvec3 eye = c + tinybvh_normalize( bvhvec3( Rand() - 0.5f, 0.6f + Rand(), Rand() - 0.5f ) ) * rad * 1.5f;
-		const bvhvec3 light = c + tinybvh_normalize( bvhvec3( Rand() - 0.5f, 0.2f + 0.8f * Rand(), Rand() - 0.5f ) ) * rad * 3;
-		for (int k = 0; k < 2000; k++)
-		{
-			const bvhvec3 target = lo + (hi - lo) * bvhvec3( Rand(), Rand(), Rand() );
-			Ray r( eye, tinybvh_normalize( target - eye ) );
-			d.Intersect( r );
-			if (r.hit.t >= 1e30f)
-			{
-				sr.push_back( Ray( eye, r.D ) ), pr.push_back( r ), plain.push_back( d.IsOccluded( sr.back() ) );
-				Ray q( eye, r.D );
-				rr.push_back( q ), rp.push_back( r ), d.Intersect( q ), rh.push_back( q );
-				continue;
-			}
-			const bvhvec3 p = r.O + r.D * r.hit.t + d.GetNormal( r ) * off, L2 = light - p;
-			const float dist = tinybvh_length( L2 );
-			const Ray s( p, L2 * (1 / dist), dist );
-			const bool o0 = d.IsOccluded( s ), o1 = d.IsOccluded( s, r.hit.prim, d.HitMicro( r ) ), o2 = d.IsOccluded( s, r );
-			sr.push_back( s ), pr.push_back( r ), plain.push_back( o0 );
-			uint32_t org[2];
-			d.ShadowOrigin( s, r.hit.prim, d.HitMicro( r ), org );
-			shadows++, occluded += o0, differ += o0 != o1, differPrimary += o0 != o2, skips += org[1] != ~0u && (org[1] >> 24) > 0;
-			own += org[1] == ~0u, ownFree += org[1] == ~0u && !o0; // the ray hits its origin micro-triangle
-			const bvhvec3 N = d.GetNormal( r ), R = r.D - N * (2 * tinybvh_dot( r.D, N ));
-			Ray q0( p, R ), q1( p, R );
-			visitsPlain += d.Intersect( q0 ), visitsOrigin += d.Intersect( q1, r );
-			d.ShadowOrigin( q1, r.hit.prim, d.HitMicro( r ), org );
-			rr.push_back( Ray( p, R ) ), rp.push_back( r ), rh.push_back( q0 );
-			reflections++, reflHits += q0.hit.t < 1e30f, reflDiffer += !sameHit( q0, q1 ), reflSkips += org[1] != ~0u && (org[1] >> 24) > 0;
-		}
-	}
-	bool* batch = new bool[sr.size()];
-	d.IsOccludedBatch( sr.data(), pr.data(), (uint32_t)sr.size(), batch );
-	uint32_t differBatch = 0;
-	for (size_t i = 0; i < sr.size(); i++) differBatch += batch[i] != plain[i];
-	delete[] batch;
-	printf( "  %u shadow rays, %u occluded, %u with a threshold above 0, %u hit their origin micro-triangle; with origin: %u differ;"
-		" with the primary ray: %u differ, batch (%zu, missed primaries included): %u differ\n", shadows, occluded, skips, own, differ, differPrimary,
-		sr.size(), differBatch );
-	Check( differ == 0 && shadows > 1000, "IsOccluded with origin agrees with IsOccluded" );
-	Check( own > 0 && ownFree == 0, "shadow rays into their origin micro-triangle: some, all occluded" );
-	Check( differPrimary == 0 && differBatch == 0 && sr.size() >= shadows, "IsOccluded( shadowRay, primaryRay ) and its batch agree with IsOccluded" );
-	Check( exact ? skips == 0 : true, "exact boxes: threshold 0 (no slope bytes)" );
-	std::vector<Ray> rb = rr;
-	d.IntersectBatch( rb.data(), rp.data(), (uint32_t)rb.size() );
-	uint32_t reflBatch = 0;
-	for (size_t i = 0; i < rb.size(); i++) reflBatch += !sameHit( rb[i], rh[i] );
-	printf( "  %u reflection rays, %u hit, %u with a threshold above 0, nodes %llu plain, %llu with origin; with the primary ray: %u differ,"
-		" batch (%zu): %u differ\n", reflections, reflHits, reflSkips, (unsigned long long)visitsPlain, (unsigned long long)visitsOrigin, reflDiffer, rb.size(), reflBatch );
-	Check( reflDiffer == 0 && reflBatch == 0 && reflections > 1000 && reflHits > 0, "Intersect( ray, primaryRay ) and its batch: the same hits as Intersect" );
-}
-
 static void TestItems( const char* name, const Mesh& m, const std::vector<float>& map, const uint32_t w, const uint32_t h, const float scale, const uint32_t level, const uint32_t k )
 {
 	printf( "GPU items, level %u: %s\n", k, name );
@@ -1317,7 +1206,7 @@ static void TestCurved( const char* name, const Mesh& m, const uint32_t level, c
 	snprintf( mapOnly, sizeof( mapOnly ), " -DDISP_CURVED=%uu", unbaked.MapFloats() );
 	Check( !flat.GetCurve() && flat.CurveFloats() == 0 && std::string( flat.GPUOptions() ).find( "DISP_CURVED" ) == std::string::npos && cur.CurveFloats() == 8 * triCount
 		&& cur.GetMicroHeights() && std::string( cur.GPUOptions() ).find( baked ) != std::string::npos && std::string( unbaked.GPUOptions() ).find( mapOnly ) != std::string::npos
-		&& std::string( cur.GPUOptions() ).find( " -DDISP_BAKED=0u" ) != std::string::npos && cur.GPUHeightFloats() == codeFloats + cur.CurveFloats()
+		&& std::string( cur.GPUOptions() ).find( " -DDISP_BAKED16=" ) != std::string::npos && cur.GPUHeightFloats() == codeFloats + cur.CurveFloats()
 		&& unbaked.GPUHeightFloats() == (uint64_t)unbaked.MapFloats() + unbaked.CurveFloats(),
 		"curved base: data and DISP_CURVED (after the baked heights, or the map without them) only when on" );
 	const uint32_t n = 1u << cur.Level();
@@ -1747,15 +1636,6 @@ int main()
 	TestGPU( "sphere 16 x 8, 64 x 64 map, level 5", Sphere( 16, 8 ), map64, 64, 64, 0.1f, 5, true );
 	TestGPU( "cube with bent normals, 64 x 64 map, level 6", Cube(), map64, 64, 64, 1.5f, 6, true );
 	// subdivision surfaces: the reference refiner, then V1
-	TestOrigin( "sphere 16 x 8, 64 x 64 map, level 5", Sphere( 16, 8 ), map64, 64, 0.1f, 5 );
-	{	// compact records and 8-bit records on the same rays
-		const uint32_t s0 = seed;
-		TestOrigin( "grid 2 x 2, 128 x 128 map, level 6", Grid( 2 ), map128, 128, 0.8f, 6 );
-		seed = s0;
-		TestOrigin( "grid 2 x 2, 128 x 128 map, level 6", Grid( 2 ), map128, 128, 0.8f, 6, false, false );
-	}
-	TestOrigin( "cube with bent normals, 64 x 64 map, level 4", Cube(), map64, 64, 1.5f, 4 );
-	TestOrigin( "sphere 16 x 8, 64 x 64 map, level 5", Sphere( 16, 8 ), map64, 64, 0.1f, 5, true );
 	TestSubdivReference();
 	{
 		const Cage torus = TorusCage( 8, 6 ), sphere = SphereCage( 12, 6 );
