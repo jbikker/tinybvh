@@ -135,8 +135,8 @@
     </ClCompile>
     <Link>
       <SubSystem>Console</SubSystem>
-      <AdditionalLibraryDirectories>../external/zlib</AdditionalLibraryDirectories>
-      <AdditionalDependencies>%(AdditionalDependencies);libz-static.lib</AdditionalDependencies>
+      <AdditionalLibraryDirectories>../external/zlib;../external/OpenCL/lib</AdditionalLibraryDirectories>
+      <AdditionalDependencies>%(AdditionalDependencies);libz-static.lib;OpenCL.lib</AdditionalDependencies>
       <GenerateDebugInformation>true</GenerateDebugInformation>
     </Link>
   </ItemDefinitionGroup>
@@ -158,8 +158,8 @@
     </ClCompile>
     <Link>
       <SubSystem>Console</SubSystem>
-      <AdditionalLibraryDirectories>../external/zlib</AdditionalLibraryDirectories>
-      <AdditionalDependencies>%(AdditionalDependencies);libz-static.lib</AdditionalDependencies>
+      <AdditionalLibraryDirectories>../external/zlib;../external/OpenCL/lib</AdditionalLibraryDirectories>
+      <AdditionalDependencies>%(AdditionalDependencies);libz-static.lib;OpenCL.lib</AdditionalDependencies>
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
       <GenerateDebugInformation>true</GenerateDebugInformation>

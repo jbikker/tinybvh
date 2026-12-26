@@ -26,6 +26,9 @@ Overview of changes to TinyBVH on the `main` branch.
   takes the mesh as its first argument.
 
 ### Changed
+- `tiny_ocl.h` no longer links `OpenCL.lib` on Windows: add it to your project's
+  linker input (it is in `external/OpenCL/lib`). All projects in this repository
+  that use `tiny_ocl.h` link it.
 - `tiny_ocl.h` pastes included files itself for every vendor, not only AMD:
   nested includes work, a name is relative to the including file, and errors name
   the right file and line. A `TINYOCL_NV_MAXRREGCOUNT` in an included file has no
