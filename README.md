@@ -5,7 +5,7 @@ This is the **development branch** of TinyBVH. Please submit your PRs here.
 
 High-performance header-only BVH construction and traversal library, written in C++14 / "Sane C++" (or "C with classes"), with C++17 for threading. A C API is also provided. **This library has no dependencies.**
 
-Current version: **1.9.3**.
+Current version: **2.0.0**.
 
 TinyBVH is _fast_. Here is, in a nutshell, how it compares to [Intel's Embree](https://www.embree.org) and [Madmann91's BVH library](https://github.com/madmann91/bvh):
 
@@ -298,7 +298,7 @@ The development of this library is supported by an AMD hardware grant.
 
 # AI-use Statement
 
-The development of TinyBVH involves the use of AI tools. Specifically, AI is used to steer refactoring, where it recommends improvements which are then manually processed. AI is also occasionally used to translate between ISAs and APIs, e.g. between x86-64 and NEON and between DirectX12 and Vulkan.
+Since version 1.9.0, the development of TinyBVH involves the use of AI tools. Feel free to contact me for more information on this topic.
 
 <br><br>
 

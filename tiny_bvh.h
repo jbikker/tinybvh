@@ -109,9 +109,9 @@ THE SOFTWARE.
 #define TINY_BVH_H_
 
 // Library version:
-#define TINY_BVH_VERSION_MAJOR	1
-#define TINY_BVH_VERSION_MINOR	9
-#define TINY_BVH_VERSION_SUB	3
+#define TINY_BVH_VERSION_MAJOR	2
+#define TINY_BVH_VERSION_MINOR	0
+#define TINY_BVH_VERSION_SUB	0
 
 // Cached BVH file version - increases only when file layout changes.
 #define TINY_BVH_CACHE_VERSION	19307

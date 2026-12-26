@@ -4,7 +4,7 @@ Overview of changes to TinyBVH on the `main` branch.
 
 ---
 
-## Unreleased
+## 2.0.0 (unreleased)
 
 ### Added
 - `kernels/tinybvh.cl`: one file to load or include for all OpenCL traversal
