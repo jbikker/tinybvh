@@ -1,7 +1,6 @@
-// Displacement mapping demo: the Sibenik cathedral, with real stone and marble relief from the model's own bump maps, a
-// low-poly tree trunk with scanned bark, and a gold plate of two triangles with 150 spheres on it, in a wooden frame.
-// Every displaced surface is a BVH_Displaced in one TLAS. Rendered on the CPU with rays only: primary rays, shadow rays,
-// ambient occlusion rays, and mirror rays for the gold. SPACE shows the next view; an image gets sharper for 16 frames.
+// Displacement mapping demo: the Sibenik cathedral, a low-poly tree with scanned bark, and a gold plate of two triangles
+// with 150 spheres on it. Every displaced surface is a BVH_Displaced in one TLAS. Rendered on the CPU with rays only.
+// SPACE shows the next view; an image gets sharper for 16 frames.
 // Needs testdata/sibenik (by Marko Dabrovic, CC BY-NC: not part of TinyBVH) and testdata/bark_willow (CC0).
 // Build using:
 // Windows: cl /O2 /EHsc /std:c++17 /arch:AVX2 /I. /I.. demo_displacement.cpp user32.lib gdi32.lib
@@ -94,8 +93,8 @@ static float Noise( const float x, const float y, const int nx, const int ny )
 		+ sy * ((1 - sx) * h( ix, iy + 1 ) + sx * h( ix + 1, iy + 1 ));
 }
 
-// One bark map for a whole trunk, from a small scan: four shifted copies, two of them mirrored; noise picks one per
-// spot and the higher bark wins near a border. The scan repeats 'around' times around the trunk and 'along' along it.
+// A bark map for a whole trunk: noise picks one of four shifted copies of a small scan per spot, two of them mirrored.
+// The scan repeats 'around' times around the trunk and 'along' times along it.
 static Texture BakeBark( const Texture& scan, const int w, const int h, const int around, const int along )
 {
 	Texture t;
@@ -115,7 +114,7 @@ static Texture BakeBark( const Texture& scan, const int w, const int h, const in
 		bvhvec3 color( 0 );
 		for (int i = 0; i < 4; i++)
 		{
-			const float k = tinybvh_max( 0.0f, weight[i] - best + 0.12f );
+			const float k = tinybvh_max( 0.0f, weight[i] - best + 0.12f ); // near a border the higher bark wins
 			if (k > 0) sum += k, blend += k * height[i], color += k * scan.Color( U( i ), V( i ) );
 		}
 		const float bumps = Noise( 2 * u, 2 * v, 2 * around, 2 * along ); // larger bumps than the scan has
@@ -207,9 +206,7 @@ static Object& AddObject( Mesh&& mesh, const Texture* texture )
 	return objects.back();
 }
 
-// Add a displaced mesh. A BVH_Displaced has one level for all its triangles, so there is one per level. The level follows
-// from the size of the triangle on the height map: the micro-triangles have edges of two to four texels, but not below 3 mm
-// (a few triangles have badly stretched texture coordinates). A needle goes one level lower, so its boxes stay compact.
+// Add a displaced mesh. A BVH_Displaced has one level for all its triangles, so there is one per level.
 static void AddDisplaced( const Mesh& mesh, const Texture* texture, const float scale, const float offset )
 {
 	Mesh levels[BVH_Displaced::MAX_LEVEL + 1];
@@ -223,7 +220,9 @@ static void AddDisplaced( const Mesh& mesh, const Texture* texture, const float 
 			longest = tinybvh_max( longest, sqrtf( d.x * d.x * texture->w * texture->w + d.y * d.y * texture->h * texture->h ) );
 		}
 		const bvhvec3 cross = tinybvh_cross( bvhvec3( mesh.P[i + 1] - mesh.P[i] ), bvhvec3( mesh.P[i + 2] - mesh.P[i] ) );
-		const int needle = metres * metres > 1e5f * tinybvh_length( cross ) ? 1 : 0; // 100,000 times as long as it is wide
+		// A needle, 100,000 times as long as it is wide, goes one level lower: then its boxes stay compact.
+		const int needle = metres * metres > 1e5f * tinybvh_length( cross ) ? 1 : 0;
+		// Edges of two to four texels, but not below 3 mm: some triangles have badly stretched texture coordinates.
 		const int level = tinybvh_clamp( (int)log2f( tinybvh_min( longest / 2, metres / 0.003f ) + 1e-6f ) - needle, 4, 10 );
 		for (int k = 0; k < 3; k++) AddCorner( levels[level], mesh, i + k );
 	}
@@ -247,13 +246,12 @@ static void AddDisplaced( const Mesh& mesh, const Texture* texture, const float 
 
 // ---- Texel-aligned walls ----
 
-// The mortar joints follow the texels, but the model's triangles do not: micro-triangles across a joint make it jagged. So
-// flat walls are cut again, into squares of 2^n x 2^n texels with their corners on texel centres. A wall is a plane with
-// one mapping: the point at texel (x, y) is O + x A + y B.
+// Micro-triangles across a mortar joint make it jagged, so flat walls are cut again, into squares of 2^n x 2^n texels.
+// A wall is a plane with one mapping: the point at texel (x, y) is O + x A + y B.
 struct Wall { bvhvec3 O, A, B, N; float area; std::vector<size_t> triangles; };
 typedef std::vector<bvhvec2> Piece; // in texels
 static const float MINAREA = 0.5f; // square metres: smaller walls are not cut
-static const float SMALLEST = 32; // texels: the smallest square; at the border of a wall the pieces in it stay as they are
+static const float SMALLEST = 32; // texels: the smallest square
 
 static float Area( const Piece& p )
 {
@@ -375,8 +373,7 @@ static void AddCathedral()
 	}
 	for (auto& [name, m] : meshes)
 	{
-		// Each wall moves along its own normal, so small gaps open where walls meet: 0.2 to 0.4% of the rays leave there. The
-		// outside walls stay out: seen through a gap they are brightly lit lines, without them a gap is as dark as a joint.
+		// Not the outside walls: they would show as bright lines through the small gaps between displaced walls.
 		if (name == "zid_vani") continue;
 		AddNormals( m, 0.8f );
 		if (name == "pod") printf( "marble floor\n" ), AddDisplaced( m, &marble, 0.03f, -0.03f );
@@ -532,7 +529,6 @@ static bvhvec3 Trace( const bvhvec3& eye, const bvhvec3& direction, const int pa
 		const float s = N.z >= 0 ? 1.0f : -1.0f, a = -1 / (s + N.z), b = N.x * N.y * a; // the tangent frame around N
 		const bvhvec3 T( 1 + s * N.x * N.x * a, s * b, -s * N.x ), B( b, s + N.y * N.y * a, -N.y );
 		// Ambient light, where the way is free for 5 metres: 2 of 16 fixed directions, on 4 rings around the normal.
-		// 16 frames use each direction twice.
 		for (int ring = firstRing; ring < 4; ring += 2)
 		{
 			const float angle = (((pattern + ring) & 3) + ring / 4.0f) * PI / 2, r2 = (ring + 0.5f) / 4, r = sqrtf( r2 );

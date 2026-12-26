@@ -1,12 +1,8 @@
-// Displacement mapping demo on the GPU, with OpenCL. In the Sibenik cathedral, the tree and the gold plate have displacement
-// maps: they are BVH_Displaced BLASses. Everything flat is one BVH_GPU BLAS, with normal maps on the stones and the floor.
-// The CPU loads the scene and builds the BVHs; the GPU traces and shades, one kernel run per frame. Rays only: primary rays,
-// mirror rays for the gold, and shadow rays to a point light and to a spotlight behind the round window, which has the colours
-// of its glass and shines through a light haze. The lamps along the walls have an IES profile that keeps their light on the wall
-// above them, so they need no shadow rays. The indirect light comes from lightmaps, calculated before by tools/bake_sibenik.cpp:
-// build and run that first. The kernel adds moss and water to the bark, and light that shines through the leaves.
+// Displacement mapping demo on the GPU, with OpenCL, in the Sibenik cathedral. The tree and the gold plate are BVH_Displaced
+// BLASses; everything flat is one BVH_GPU BLAS, with normal maps. The CPU loads the scene and builds the BVHs; the GPU traces
+// and shades. The indirect light comes from lightmaps: build and run tools/bake_sibenik.cpp first.
 // The camera circles the tree; SPACE switches to four fixed views, which get sharper for 16 frames, and back.
-// Kernel code: demo_displacement_gpu.cl, kernels/tlasblas.cl and kernels/traverse_displaced.cl.
+// Kernel code: demo_displacement_gpu.cl and kernels/tlasblas.cl, which includes kernels/traverse_displaced.cl.
 // Needs testdata/sibenik (by Marko Dabrovic, CC BY-NC: not part of TinyBVH) and testdata/bark_willow (CC0).
 // Build using:
 // Windows: cl /O2 /EHsc /std:c++17 /arch:AVX2 /I. /I.. /I../external/OpenCL/inc demo_displacement_gpu.cpp user32.lib gdi32.lib ../external/OpenCL/lib/OpenCL.lib
@@ -17,7 +13,7 @@
 #include "tiny_bvh.h"
 #define STB_IMAGE_IMPLEMENTATION // stb_image loads the images.
 #include "external/stb_image.h"
-#include <cmath> // sinf, cosf, powf, expf, sqrtf, floorf, lroundf
+#include <cmath> // sinf, cosf, powf, sqrtf, floorf, roundf, lroundf
 #include <cstdio> // printf
 #include <cstdlib> // exit, atoi
 #include <cstring> // memcpy, strstr
@@ -81,7 +77,7 @@ static Texture LoadTexture( const std::string& colorFile, const std::string& hei
 	return t;
 }
 
-// Turn a height map into a normal map. scale: from the lowest to the highest point, metres: the size of the map on a wall.
+// Turn a height map into a normal map. scale: its height range, metres: its size on a wall, both in metres.
 static void AddNormalMap( Texture& t, const float scale, const float metres )
 {
 	auto h = [&]( int x, int y ) { return t.heights[(x + t.w) % t.w + (y + t.h) % t.h * t.w]; };
@@ -109,8 +105,8 @@ static float Noise( const float x, const float y, const int nx, const int ny )
 		+ sy * ((1 - sx) * h( ix, iy + 1 ) + sx * h( ix + 1, iy + 1 ));
 }
 
-// One bark map for a whole trunk, from a small scan: four shifted copies, two of them mirrored; noise picks one per
-// spot and the higher bark wins near a border. The scan repeats 'around' times around the trunk and 'along' along it.
+// A bark map for a whole trunk: noise picks one of four shifted copies of a small scan per spot, two of them mirrored.
+// The scan repeats 'around' times around the trunk and 'along' times along it.
 static Texture BakeBark( const Texture& scan, const int w, const int h, const int around, const int along )
 {
 	Texture t;
@@ -130,7 +126,7 @@ static Texture BakeBark( const Texture& scan, const int w, const int h, const in
 		bvhvec3 color( 0 );
 		for (int i = 0; i < 4; i++)
 		{
-			const float k = tinybvh_max( 0.0f, weight[i] - best + 0.12f );
+			const float k = tinybvh_max( 0.0f, weight[i] - best + 0.12f ); // near a border the higher bark wins
 			if (k > 0) sum += k, blend += k * height[i], color += k * scan.Color( U( i ), V( i ) );
 		}
 		const float bumps = Noise( 2 * u, 2 * v, 2 * around, 2 * along ); // larger bumps than the scan has
@@ -159,15 +155,13 @@ static Texture MakeWood() // the grain runs along u
 
 // The gold plate: a square with 13 rows of 12 or 11 spheres, sunk into the plate: 40% of the diameter sticks out.
 static const float PLATE = 2.2f, PITCH = PLATE / 12.4f, RADIUS = 0.39f * PITCH; // in metres
-static bvhvec3 PlateNormal( const float u, const float v, float* height = 0 ) // height: 0 on the plate, 1 at a top
+static float PlateHeight( const float u, const float v ) // 0 on the plate, 1 at a top
 {
 	const float x = (u - 0.5f) * PLATE / PITCH, y = (v - 0.5f) * PLATE / PITCH; // in pitches
 	const float row = roundf( y / 0.93f ), shift = ((int)row & 1) ? 0.0f : 0.5f, column = roundf( x - shift ) + shift;
 	const float dx = (x - column) * PITCH / RADIUS, dy = (y - row * 0.93f) * PITCH / RADIUS, d2 = dx * dx + dy * dy;
 	const bool sphere = fabsf( column ) < 5.6f && fabsf( row ) < 6.5f && d2 < 0.96f; // 0.96: 1 - 0.2 * 0.2
-	const bvhvec3 N = sphere ? bvhvec3( dx, dy, sqrtf( 1 - d2 ) ) : bvhvec3( 0, 0, 1 );
-	if (height) *height = sphere ? (N.z - 0.2f) / 0.8f : 0;
-	return N;
+	return sphere ? (sqrtf( 1 - d2 ) - 0.2f) / 0.8f : 0;
 }
 
 // ---- Geometry ----
@@ -215,7 +209,7 @@ static void AddNormals( Mesh& m, const float cosLimit )
 	}
 }
 
-// Everything flat is one object, with a material per triangle: many overlapping objects in a TLAS are much slower.
+// Everything flat is one object, with a material per triangle: faster than many overlapping objects in a TLAS.
 static void AddTo( Object& o, const Mesh& mesh, const Material& material )
 {
 	for (size_t i = 0; i < mesh.P.size(); i++) AddCorner( o, mesh, i );
@@ -282,7 +276,8 @@ static void AddSprout( const bvhvec3& base )
 	auto ring = [&]( int side, int j )
 	{
 		const float t = j / 5.0f, a = 2 * PI * side / 6, r = 0.012f - 0.0075f * t;
-		AddVertex( stem, base + height * t * axis + 0.75f * t * t * bend + bvhvec3( r * cosf( a ), 0, -r * sinf( a ) ), bvhvec2( 0, 0 ) );
+		AddVertex( stem, base + height * t * axis + 0.75f * t * t * bend + bvhvec3( r * cosf( a ), 0, -r * sinf( a ) ),
+			bvhvec2( 0, 0 ) );
 	};
 	for (int j = 0; j < 5; j++) for (int i = 0; i < 6; i++)
 		ring( i, j ), ring( i + 1, j ), ring( i + 1, j + 1 ), ring( i, j ), ring( i + 1, j + 1 ), ring( i, j + 1 );
@@ -335,8 +330,7 @@ static bvhvec4 PathPoint( const std::vector<bvhvec4>& p, const float t ) // a sm
 	return 0.5f * ((2 * f2 - f3 - f) * a + (2 - 5 * f2 + 3 * f3) * p[i] + (f + 4 * f2 - 3 * f3) * p[i + 1] + (f3 - f2) * d);
 }
 
-// The mesh of one limb: a tube around its path, pushed out to the surface of the whole tree. The map covers it once;
-// each limb has its own part of it, as the map repeats every 1: the lightmap needs that.
+// The mesh of one limb: a tube around its path, pushed out to the surface of the whole tree.
 static void AddLimb( Mesh& m, const Limb& limb, const int seed )
 {
 	float length = 0;
@@ -355,9 +349,11 @@ static void AddLimb( Mesh& m, const Limb& limb, const int seed )
 		float r = 0;
 		for (int k = 0; k < 24; k++) r = tinybvh_min( r - 0.9f * TreeDistance( C + r * D ), 1.6f * c.w );
 		const float b = a + limb.twist * t * length + seed; // folds that wind around the limb
-		r *= 1 + (trunk ? 0.12f * sinf( 5 * b ) + 0.05f * sinf( 9 * b + 1 ) : 0.07f * sinf( 3 * b )) + 0.08f * (Hash( i + 31 * j, seed ) - 0.5f);
+		r *= 1 + (trunk ? 0.12f * sinf( 5 * b ) + 0.05f * sinf( 9 * b + 1 ) : 0.07f * sinf( 3 * b )) +
+			0.08f * (Hash( i + 31 * j, seed ) - 0.5f);
 		const float h = j == limb.rings ? limb.broken * (Hash( i, seed + 7 ) - 0.4f) : 0;
 		const float shrink[] = { 1, 0.74f, 0.45f }, sink[] = { 0, 0.1f, 1.2f };
+		// Each limb has its own part of the map, which repeats every 1: the lightmap needs that.
 		AddVertex( m, C + (h * (deep ? 0.6f : 1.0f) - sink[deep] * c.w) * Z + shrink[deep] * r * D,
 			bvhvec2( 2.0f * seed + (float)side / limb.sides, t + 0.06f * deep ) );
 	};
@@ -381,21 +377,23 @@ static void AddRoot( const float angle, const float reach, const float radius, c
 
 static void AddTree() // a tree that leans and winds, on raised roots, snapped by a storm
 {
-	bvhvec3 sprout;
 	limbs.push_back( { { { -3.5f, -15.2f, -0.55f, 0.5f }, { -3.5f, -14.4f, -0.45f, 0.56f }, { -3.75f, -13.2f, -0.05f, 0.47f },
 		{ -3.8f, -12.1f, 0.45f, 0.45f }, { -3.55f, -11.1f, 0.55f, 0.38f }, { -3.4f, -10, 0.35f, 0.3f } }, 22, 20, 0.9f, 1.3f } );
 	for (int i = 0; i < 7; i++)
-		AddRoot( 1.6f + 0.9f * i + 0.4f * Hash( i, 13 ), 1.5f + 0.8f * Hash( i, 14 ), 0.15f + 0.07f * Hash( i, 5 ), 0.2f + 0.2f * Hash( i, 6 ) );
+		AddRoot( 1.6f + 0.9f * i + 0.4f * Hash( i, 13 ), 1.5f + 0.8f * Hash( i, 14 ), 0.15f + 0.07f * Hash( i, 5 ),
+			0.2f + 0.2f * Hash( i, 6 ) );
 	limbs.push_back( { { { -3.8f, -12.3f, 0.35f, 0.32f }, { -4.15f, -11.95f, 1.05f, 0.25f }, { -4.55f, -11.6f, 1.65f, 0.2f },
-		{ -4.55f, -11, 2.15f, 0.16f }, { -4.4f, -10.5f, 2.25f, 0.13f } }, 12, 11, 0.9f, 0.2f } ), sprout = bvhvec3( -4.42f, -10.6f, 2.24f );
-	limbs.push_back( { { { -3.55f, -11.3f, 0.5f, 0.25f }, { -3.8f, -10.8f, -0.15f, 0.17f }, { -3.75f, -10.1f, -0.55f, 0.11f } }, 10, 7, 0.8f, 0.25f } );
-	limbs.push_back( { { { -3.7f, -13.2f, 0, 0.25f }, { -3.1f, -12.75f, -0.25f, 0.17f }, { -2.9f, -12.5f, -0.3f, 0.15f } }, 10, 5, 0.8f, 0.2f } );
+		{ -4.55f, -11, 2.15f, 0.16f }, { -4.4f, -10.5f, 2.25f, 0.13f } }, 12, 11, 0.9f, 0.2f } );
+	limbs.push_back( { { { -3.55f, -11.3f, 0.5f, 0.25f }, { -3.8f, -10.8f, -0.15f, 0.17f },
+		{ -3.75f, -10.1f, -0.55f, 0.11f } }, 10, 7, 0.8f, 0.25f } );
+	limbs.push_back( { { { -3.7f, -13.2f, 0, 0.25f }, { -3.1f, -12.75f, -0.25f, 0.17f },
+		{ -2.9f, -12.5f, -0.3f, 0.15f } }, 10, 5, 0.8f, 0.2f } );
 	Mesh trunk, others;
-	for (size_t i = 0; i < limbs.size(); i++) if (limbs[i].rings) AddLimb( i ? others : trunk, limbs[i], (int)i );
+	for (size_t i = 0; i < limbs.size(); i++) AddLimb( i ? others : trunk, limbs[i], (int)i );
 	AddNormals( trunk, 0.3f ), AddNormals( others, 0.3f );
 	AddDisplaced( trunk, { &bark, 0, 0, false }, 6, 0.15f, -0.075f );
 	AddDisplaced( others, { &twig, 0, 0, false }, 6, 0.08f, -0.04f );
-	AddSprout( sprout );
+	AddSprout( bvhvec3( -4.42f, -10.6f, 2.24f ) );
 }
 
 static void AddPlate( const bvhvec3 center )
@@ -427,12 +425,12 @@ static void AddPlate( const bvhvec3 center )
 // ---- The lights ----
 
 struct Light { bvhvec4 position, color, direction; }; // struct Light in our kernel file
-static Light lights[3]; // a point light, a spotlight that shines through the round window with the coloured glass, and the wall lamps
+static Light lights[3]; // a point light, the spotlight behind the round window, the wall lamps
 
-// Lamps on the floor along both side walls, that shine straight up. lights[2] is the whole row: the x of the first, y, z and the
-// distance between them; the colour and their number per wall; and the x of the gold plate, that has no lamp under it.
-// Their IES profile: the intensity at 0, 3, 6 .. 45 degrees from straight up. This one is a narrow beam with a softer wing on each side.
+// The wall lamps' IES profile, a narrow beam with two wings: the intensity at 0, 3, 6 .. 45 degrees from straight up.
 static const float profile[16] = { 1, 0.8f, 0.45f, 0.18f, 0.07f, 0.04f, 0.05f, 0.1f, 0.17f, 0.15f, 0.06f, 0.01f };
+// Lamps on the floor along both side walls, that shine straight up; none under the gold plate, at x = plateX.
+// row: the x of the first lamp, y, z, and the distance between them. count: per wall.
 static void AddWallLamps( const bvhvec4& row, const bvhvec3& color, const int count, const float plateX )
 {
 	Mesh ring, glow;
@@ -453,19 +451,21 @@ static void AddWallLamps( const bvhvec4& row, const bvhvec3& color, const int co
 	AddNormals( ring, 0.6f ), AddNormals( glow, 0.6f );
 	AddTo( objects[0], ring, { 0, bvhvec3( 0.05f ), 0, false } );
 	AddTo( objects[0], glow, { 0, 0, color * (2.5f / color.x), false } );
+	// One light for the whole row; color.w: the number per wall, direction.x: where the plate is.
 	lights[2] = { row, bvhvec4( color, (float)count ), bvhvec4( plateX, 0, 0, 0 ) };
 }
 
-// The lamp is 'before' metres outside a round window. Its light has the colours of the glass, seen from the lamp: a small
-// texture. It starts just inside the window, so shadow rays never see the glass or anything outside.
-static void AddSpotLight( const bvhvec3& window, const float radius, const bvhvec3& target, const bvhvec3& color, const float before )
+// A spotlight, 'before' metres outside a round window, with the colours of its glass.
+static void AddSpotLight( const bvhvec3& window, const float radius, const bvhvec3& target, const bvhvec3& color,
+	const float before )
 {
-	const bvhvec3 D = tinybvh_normalize( target - window ), X = tinybvh_normalize( bvhvec3( -D.z, 0, D.x ) ), Y = tinybvh_cross( X, D );
+	const bvhvec3 D = tinybvh_normalize( target - window ); // X, Y: the axes of ConeUV in our kernel
+	const bvhvec3 X = tinybvh_normalize( bvhvec3( -D.z, 0, D.x ) ), Y = tinybvh_cross( X, D );
 	const bvhvec3 lamp = window - before * D;
-	const float start = before + 0.5f * radius;
+	const float start = before + 0.5f * radius; // just inside the window: shadow rays never see the glass or anything outside
 	BVH bvh;
 	bvh.Build( objects[0].P.data(), (uint32_t)objects[0].P.size() / 3 );
-	glass.w = glass.h = 32;
+	glass.w = glass.h = 32; // the colours of the glass, seen from the lamp
 	for (int i = 0; i < 32 * 32; i++)
 	{
 		bvhvec3 sum( 0 );
@@ -480,8 +480,9 @@ static void AddSpotLight( const bvhvec3& window, const float radius, const bvhve
 		}
 		glass.colors.push_back( Pack( bvhvec3( sqrtf( sum.x ), sqrtf( sum.y ), sqrtf( sum.z ) ) ) );
 	}
-	// The w's: the material with that texture, where the light starts, and the cosine at the edge of the cone.
-	lights[1] = { bvhvec4( lamp, (float)materials.size() ), bvhvec4( color, start ), bvhvec4( D, before / sqrtf( before * before + radius * radius ) ) };
+	lights[1] = { bvhvec4( lamp, (float)materials.size() ), // w: the material with that texture
+		bvhvec4( color, start ), // w: where the light starts
+		bvhvec4( D, before / sqrtf( before * before + radius * radius ) ) }; // w: the cosine at the edge of the cone
 	materials.push_back( { &glass, 0, 0, false } );
 }
 
@@ -501,11 +502,13 @@ static void LoadScene()
 	bark = BakeBark( scan, 2048, 4096, 2, 4 ), twig = BakeBark( scan, 1024, 1024, 1, 2 ), wood = MakeWood();
 	plate.w = plate.h = 2048, plate.heights.resize( plate.w * plate.h );
 	for (int i = 0; i < plate.w * plate.h; i++)
-		PlateNormal( (i % plate.w + 0.5f) / plate.w, (i / plate.w + 0.5f) / plate.h, &plate.heights[i] );
+		plate.heights[i] = PlateHeight( (i % plate.w + 0.5f) / plate.w, (i / plate.w + 0.5f) / plate.h );
 	AddCathedral(), AddTree(), AddPlate( bvhvec3( -0.8f, -12.2f, -7.27f ) );
 	lights[0] = { bvhvec4( 5.5f, -6, -2.5f, -1 ), bvhvec4( 13, 12, 13, 0 ), bvhvec4( 0, 0, 0, -2 ) };
-	AddSpotLight( bvhvec3( -19.7f, -2.6f, 0 ), 1.8f, bvhvec3( -4.42f, -10.4f, 0.7f ), bvhvec3( 8200, 4900, 2500 ), 40 ); // its ring of clear glass is on the sprout
-	for (Material& m : materials) m.glow = m.glow * bvhvec3( 0.38f, 0.46f, 0.72f ); // dusk; after the spotlight, which has the colours of the glass by day
+	// The spotlight: its ring of clear glass is on the sprout.
+	AddSpotLight( bvhvec3( -19.7f, -2.6f, 0 ), 1.8f, bvhvec3( -4.42f, -10.4f, 0.7f ), bvhvec3( 8200, 4900, 2500 ), 40 );
+	// Dusk; after the spotlight, which has the colours of the glass by day.
+	for (Material& m : materials) m.glow = m.glow * bvhvec3( 0.38f, 0.46f, 0.72f );
 	AddWallLamps( bvhvec4( -15.8f, -15.1f, 6.95f, 3.7f ), bvhvec3( 48, 27, 12 ), 6, -0.8f );
 }
 
@@ -532,8 +535,8 @@ static BVH_Displaced* BuildDisplaced( const Object& o )
 
 #ifndef BAKING // tools/bake_sibenik.cpp includes this file for the scene above, and does without the rest
 #define FENSTER_APP_IMPLEMENTATION // fenster opens the window and calls Init, Tick and Shutdown.
-#define SCRWIDTH 960
-#define SCRHEIGHT 540
+#define SCRWIDTH 1600
+#define SCRHEIGHT 1024
 #include "external/fenster.h" // Header-only, cross-platform graphics.
 #define TINY_OCL_IMPLEMENTATION // The same for tinyocl, the small OpenCL wrapper that comes with TinyBVH.
 #include "tiny_ocl.h"
@@ -544,13 +547,13 @@ static std::vector<BLASInstance> instances;
 static std::vector<BVHBase*> blasses; // one per object: a BVH_GPU if it is flat, else a BVH_Displaced
 static BVH_GPU tlas;
 
-struct Instance { bvhvec4 rows[3]; uint32_t blas, mask, index, dummy; }; // struct Instance in kernels/tlasblas.cl
+struct Instance { bvhvec4 rows[3]; uint32_t blas, mask, index, dummy; }; // struct Instance in kernels/common.cl
 struct BLASDesc { uint32_t type, nodes, prims, dummy[5]; }; // struct BLASDesc there; offsets in blocks of 16 bytes
 struct GPUMaterial { bvhvec4 color, glow; uint32_t texels, width, height, normals; }; // struct Material in our kernel file
 struct GPUTriangle { float corners[3][7], tangent[3], side; uint32_t material; }; // struct Triangle there
 struct Size { uint32_t x, y; }; // an OpenCL uint2 argument
 static tinyocl::Kernel* render = 0;
-static const int SHADOWMAP = 1024; // texels along each side of the spotlight's shadow map, for the haze: 5 mm each at the tree
+static const int SHADOWMAP = 1024; // texels along each side of the spotlight's shadow map, for the haze
 static tinyocl::Buffer* gpuData[12], * gpuSums = 0, * gpuImage = 0;
 static std::vector<uint32_t> image( SCRWIDTH * SCRHEIGHT );
 
@@ -587,8 +590,7 @@ static uint32_t Append( std::vector<bvhvec4>& pool, const void* data, const uint
 
 static void InitGPU()
 {
-	// All objects of one BLAS type share their buffers: 'displaced' holds the data of every BVH_Displaced, 'nodes' and
-	// 'triangles' that of the plain objects. A BLASDesc says where an object's data starts (see kernels/tlasblas.cl).
+	// Objects of one BLAS type share their buffers; a BLASDesc says where an object's data starts (see kernels/common.cl).
 	std::vector<bvhvec4> displaced, nodes, triangles;
 	std::vector<BLASDesc> descs;
 	std::vector<GPUTriangle> shading; // what the kernel needs of a triangle to shade it, for all objects
@@ -606,7 +608,7 @@ static void InitGPU()
 			d.type = 6, d.nodes = Append( displaced, b.GetGPUItemNodes(), b.GPUItemNodeBytes() );
 			d.prims = Append( displaced, b.GetGPUFaces(), b.GPUFaceBytes() );
 			d.dummy[0] = Append( displaced, b.GetGPUItems(), b.GPUItemBytes() );
-			d.dummy[1] = Append( displaced, b.GetGPUBoxes(), 16ull * b.triCount * b.GPUBoxesPerFace() ); // without the slope bytes
+			d.dummy[1] = Append( displaced, b.GetGPUBoxes(), b.GPUBoxBytes() );
 			d.dummy[2] = Append( displaced, &head, 16 ), Append( displaced, heights.data(), b.GPUHeightBytes() );
 			d.dummy[3] = Append( displaced, b.GetGPUCorners(), b.GPUCornerBytes() );
 			stack = tinybvh_max( stack, b.GPUStackSize() );
@@ -681,11 +683,11 @@ static void InitGPU()
 	upload( tlasNodes ), upload( records ), upload( descs ), upload( nodes ), upload( triangles ), upload( displaced );
 	upload( surfaces ), upload( shading ), upload( texels ), upload( std::vector<Light>( lights, lights + 3 ) );
 	upload( lightTexels );
-	gpuData[count] = new tinyocl::Buffer( SHADOWMAP * SHADOWMAP * 4, 0, tinyocl::Buffer::DEVICEONLY ), total += SHADOWMAP * SHADOWMAP * 4;
+	gpuData[count] = new tinyocl::Buffer( SHADOWMAP * SHADOWMAP * 4, 0, tinyocl::Buffer::DEVICEONLY );
+	total += SHADOWMAP * SHADOWMAP * 4;
 	printf( "on the GPU: %.0f MB, of which %.0f MB for the displaced surfaces\n", total * 1e-6, displaced.size() * 16e-6 );
 	gpuSums = new tinyocl::Buffer( SCRWIDTH * SCRHEIGHT * 16 );
 	gpuImage = new tinyocl::Buffer( SCRWIDTH * SCRHEIGHT * 4, image.data() );
-	// The kernel: tlasblas.cl, the traversal it includes, and our own file, as one program.
 	auto read = [&]( const char* file )
 	{
 		std::stringstream s;
@@ -693,15 +695,14 @@ static void InitGPU()
 		if (s.str().empty()) printf( "%s: not found\n", file ), exit( 1 );
 		return s.str() + "\n";
 	};
-	std::string source = read( "kernels/tlasblas.cl" );
-	const std::string include = "#include \"traverse_displaced.cl\"";
-	source.replace( source.find( include ), include.size(), read( "kernels/traverse_displaced.cl" ) );
+	std::string source = tinyocl::Kernel::ReadSource( (root + "kernels/tlasblas.cl").c_str() );
 	source += "constant float profile[16] = {";
 	for (float f : profile) source += " " + std::to_string( f ) + "f,";
 	source += " };\n" + read( "examples_new/demo_displacement_gpu.cl" );
 	const char* text = source.c_str();
 	const std::string options = "-DBLAS_CWBVH=0 -DBLAS_DISPLACED=1 -DDISP_COMPACT_BOXES -DDISP_BAND -DDISP_TREE_STACK=" +
-		std::to_string( stack ) + " -DSHADOWMAP=" + std::to_string( SHADOWMAP ) + (tinyocl::Kernel::isNVidia ? " -DISNVIDIA" : tinyocl::Kernel::isAMD ? " -DISAMD" : "");
+		std::to_string( stack ) + " -DSHADOWMAP=" + std::to_string( SHADOWMAP ) +
+		(tinyocl::Kernel::isNVidia ? " -DISNVIDIA" : tinyocl::Kernel::isAMD ? " -DISAMD" : "");
 	cl_program program = clCreateProgramWithSource( tinyocl::Kernel::GetContext(), 1, &text, 0, 0 );
 	if (clBuildProgram( program, 0, 0, options.c_str(), 0, 0 ) != CL_SUCCESS) // on an error, print the log and stop
 	{
@@ -724,7 +725,7 @@ static const View views[] = { { { -8.8f, -13.3f, 2.2f }, { -2.9f, -12, 0.3f } },
 	{ { 0.9f, -12.7f, -4.6f }, { -0.65f, -12.2f, -7.27f } }, // the gold plate
 	{ { -13.2f, -13.2f, 2.6f }, { 2, -10.6f, -0.9f } }, { { 4.2f, -12.6f, -2.4f }, { -8, -11.6f, 1.2f } } }; // the nave
 static int view = -1, frame = 0; // view -1: the camera moves; frame: frames rendered for this view
-// The camera's way around the tree, a key every 4 seconds. Where keys are close together it is slow: at the gold plate.
+// The camera's way around the tree, a key every 4 seconds.
 static const View orbit[] = {
 	{ { -8.6f, -12.9f, 2.3f }, { -3.7f, -11.8f, 0.4f } }, { { -6.6f, -12, 3 }, { -4, -11, 1 } },
 	{ { -3.4f, -10.8f, 3.2f }, { -4.6f, -10.3f, 2 } }, { { -0.9f, -12.3f, 2 }, { -6.5f, -9.9f, 1 } },
@@ -776,11 +777,12 @@ void Tick( float elapsed, fenster& f, uint32_t* buf )
 	const bvhvec3 eye = v.eye, ahead = tinybvh_normalize( v.target - eye );
 	const bvhvec3 right = tinybvh_normalize( tinybvh_cross( ahead, bvhvec3( 0, 1, 0 ) ) ), up = tinybvh_cross( right, ahead );
 	const Size size = { SCRWIDTH, SCRHEIGHT };
+	const uint32_t samples = view < 0 ? 4 : 1; // rays per pixel: more if the image cannot get sharper over time
 	tinyocl::Buffer** d = gpuData;
-	render->SetArguments( d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11], gpuSums, gpuImage, bvhvec4( eye, 0 ),
-		bvhvec4( ahead, 0 ), bvhvec4( right, 0 ), bvhvec4( up, 0 ), size, Size{ lightSize[0], lightSize[1] },
-		(uint32_t)frame, view < 0 ? 4u : 1u ); // rays per pixel: more if the image cannot get sharper over time
-	render->Run( SCRWIDTH * SCRHEIGHT, 64 ); // the window's width is a multiple of 8 and its height of 4: see the kernel's tiles
+	render->SetArguments( d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11],
+		gpuSums, gpuImage, bvhvec4( eye, 0 ), bvhvec4( ahead, 0 ), bvhvec4( right, 0 ), bvhvec4( up, 0 ), size,
+		Size{ lightSize[0], lightSize[1] }, (uint32_t)frame, samples );
+	render->Run( SCRWIDTH * SCRHEIGHT, 64 ); // in tiles of 8 x 4 pixels, which must fit the window
 	gpuImage->CopyFromDevice(); // waits for the kernel, then copies the image back
 	memcpy( buf, image.data(), SCRWIDTH * SCRHEIGHT * 4 );
 	frame++;

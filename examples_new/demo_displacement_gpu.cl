@@ -1,7 +1,5 @@
-// The OpenCL side of demo_displacement_gpu.cpp: one thread per pixel traces one or four primary rays, each with mirror
-// rays on the gold and a shadow ray for each of the two lights, and adds the light of the lamps along the walls (no shadow rays),
-// the indirect light of the lightmaps, and the haze in the spotlight's beam, with shadows from a map. The host compiles this file after
-// kernels/tlasblas.cl (traverse_tlas, isoccluded_tlas and the normals of BVH_Displaced) and the lamps' profile, as one program.
+// The OpenCL side of demo_displacement_gpu.cpp: traces and shades one or four rays per pixel. The host compiles it after
+// kernels/tlasblas.cl (traverse_tlas, isoccluded_tlas, the normals of BVH_Displaced) and the lamps' profile, as one program.
 
 struct Material // the host's struct GPUMaterial
 {
@@ -21,7 +19,7 @@ struct Light // a point light if position.w < 0, else a spotlight; its colours a
 	float4 position, color, direction; // color.w: where the light starts; direction.w: the cosine at the edge of the cone
 };
 
-// The plate's normal, as PlateNormal in demo_displacement_gpu.cpp.
+// The plate's normal: the spheres of PlateHeight in demo_displacement_gpu.cpp.
 float3 PlateNormal( const float2 uv )
 {
 	const float PLATE = 2.2f, PITCH = PLATE / 12.4f, RADIUS = 0.39f * PITCH;
@@ -33,7 +31,10 @@ float3 PlateNormal( const float2 uv )
 }
 
 // The texture at uv: bilinear, wrapping. w: the height, for the bark.
-float4 Texel( const uint t ) { return convert_float4( (uint4)( (t >> 16) & 255, (t >> 8) & 255, t & 255, t >> 24 ) ) * (1 / 255.0f); }
+float4 Texel( const uint t )
+{
+	return convert_float4( (uint4)( (t >> 16) & 255, (t >> 8) & 255, t & 255, t >> 24 ) ) * (1 / 255.0f);
+}
 float4 Lookup( const global struct Material* m, const global uint* t, float2 uv )
 {
 	const int w = m->width, h = m->height;
@@ -41,7 +42,8 @@ float4 Lookup( const global struct Material* m, const global uint* t, float2 uv 
 	const int2 i = convert_int2( floor( uv ) );
 	const float2 f = uv - floor( uv );
 	const int x0 = (i.x + w) % w, x1 = (i.x + 1) % w, y0 = (i.y + h) % h * w, y1 = (i.y + 1) % h * w;
-	const float4 c0 = mix( Texel( t[x0 + y0] ), Texel( t[x1 + y0] ), f.x ), c1 = mix( Texel( t[x0 + y1] ), Texel( t[x1 + y1] ), f.x );
+	const float4 c0 = mix( Texel( t[x0 + y0] ), Texel( t[x1 + y0] ), f.x );
+	const float4 c1 = mix( Texel( t[x0 + y1] ), Texel( t[x1 + y1] ), f.x );
 	return mix( c0, c1, f.y );
 }
 
@@ -59,16 +61,25 @@ float3 Lightmap( const global half* texels, const uint2 size, const float2 uv, f
 	return light.xyz;
 }
 
+// Two axes across the direction A of a spotlight.
+void ConeAxes( const float3 A, float3* X, float3* Y )
+{
+	*X = normalize( (float3)( -A.z, 0, A.x ) ), *Y = cross( *X, A );
+}
+
 // Where direction L, away from the lamp, is in a square around the cone of a spotlight: x and y from 0 to 1.
 float2 ConeUV( const global struct Light* l, const float3 L )
 {
-	const float3 A = l->direction.xyz, X = normalize( (float3)( -A.z, 0, A.x ) ), Y = cross( X, A );
+	const float3 A = l->direction.xyz;
+	float3 X, Y;
+	ConeAxes( A, &X, &Y );
 	const float edge = l->direction.w;
 	return (float2)( dot( L, X ), dot( L, Y ) ) * (0.5f * edge / (dot( L, A ) * sqrt( 1 - edge * edge ))) + 0.5f;
 }
 
 // The colour of a light in direction L, away from the lamp.
-float3 LightColor( const global struct Light* l, const global struct Material* materials, const global uint* texels, const float3 L )
+float3 LightColor( const global struct Light* l, const global struct Material* materials, const global uint* texels,
+	const float3 L )
 {
 	if (l->position.w < 0) return l->color.xyz;
 	if (dot( L, l->direction.xyz ) <= l->direction.w) return 0;
@@ -77,13 +88,12 @@ float3 LightColor( const global struct Light* l, const global struct Material* m
 	return l->color.xyz * t * t;
 }
 
-// The lamps along the side walls, on the floor: they shine straight up, with 'profile' (see the .cpp file) for the intensity per
-// 3 degrees. No shadow rays: the light stays in the aisles, under their vaults. A pixel only looks at the two lamps next to it.
+// The lamps along the side walls: 'profile' (see the .cpp file) is their intensity per 3 degrees from straight up.
 float3 WallLamps( const global struct Light* row, const float3 P, const float3 N, const float3 Ns )
 {
 	const float first = floor( (P.x - row->position.x) / row->position.w ), side = P.z < 0 ? -1 : 1;
 	float sum = 0;
-	for (int i = 0; i < 2; i++)
+	for (int i = 0; i < 2; i++) // the lamps on both sides of P
 	{
 		const float k = first + i, x = row->position.x + k * row->position.w;
 		if (k < 0 || k >= row->color.w || (side < 0 && fabs( x - row->direction.x ) < 1)) continue; // no lamp under the plate
@@ -93,6 +103,7 @@ float3 WallLamps( const global struct Light* row, const float3 P, const float3 N
 		const int a = (int)angle;
 		sum += mix( profile[a], profile[a + 1], angle - a ) * max( 0.0f, dot( Ns, L ) ) / (dist * dist * dist);
 	}
+	// No shadow rays: the light stays in the aisles, under their vaults.
 	return row->color.xyz * (sum * smoothstep( 3.6f, 4.6f, fabs( P.z ) ) * (1 - smoothstep( -8.4f, -7.9f, P.y )));
 }
 
@@ -108,7 +119,11 @@ float Noise( const float3 p )
 	const int3 i = convert_int3( floor( p ) );
 	const float3 f = p - floor( p ), s = f * f * (3 - 2 * f);
 	float4 c; // the four edges along x
-	for (int k = 0; k < 4; k++) ((float*)&c)[k] = mix( Hash( i + (int3)( 0, k & 1, k >> 1 ) ), Hash( i + (int3)( 1, k & 1, k >> 1 ) ), s.x );
+	for (int k = 0; k < 4; k++)
+	{
+		const int3 j = i + (int3)( 0, k & 1, k >> 1 );
+		((float*)&c)[k] = mix( Hash( j ), Hash( j + (int3)( 1, 0, 0 ) ), s.x );
+	}
 	return mix( mix( c.x, c.y, s.y ), mix( c.z, c.w, s.y ), s.z );
 }
 
@@ -128,9 +143,11 @@ float Weather( const float3 P, const float2 uv, const float height, const float3
 	const float frayed = 0.1f + 0.35f * Noise( 1.9f * P + 29 );
 	const float patch = mix( 0.38f * Noise( 1.7f * Q ) + 0.62f * Noise( 4.9f * Q ), Noise( 14 * Q ), frayed );
 	const float grow = patch + 0.16f * base.y + 0.08f * low + 0.3f * (0.5f - height) - 0.01f;
-	const float moss = smoothstep( 0.59f, 0.63f, grow ), dry = (1 - smoothstep( 0.62f, 0.68f, grow )) * smoothstep( 0.42f, 0.6f, Noise( 2.6f * P + 9 ) );
+	const float moss = smoothstep( 0.59f, 0.63f, grow );
+	const float dry = (1 - smoothstep( 0.62f, 0.68f, grow )) * smoothstep( 0.42f, 0.6f, Noise( 2.6f * P + 9 ) );
 	const float tuft = Noise( 90 * P ), fine = Noise( 210 * P );
-	const float3 green = (float3)( 0.030f, 0.052f, 0.012f ) * (0.35f + 0.9f * tuft + 0.5f * fine), yellow = (float3)( 0.23f, 0.17f, 0.035f ) * (0.5f + 0.7f * fine);
+	const float3 green = (float3)( 0.030f, 0.052f, 0.012f ) * (0.35f + 0.9f * tuft + 0.5f * fine);
+	const float3 yellow = (float3)( 0.23f, 0.17f, 0.035f ) * (0.5f + 0.7f * fine);
 	*color = mix( *color, mix( green, yellow, dry ), moss );
 	const float3 rough = (float3)( tuft, Noise( 90 * P + 31 ), Noise( 90 * P + 67 ) ) - 0.5f;
 	*Ns = normalize( mix( *Ns, base + 0.9f * rough, 0.75f * moss ) );
@@ -140,7 +157,7 @@ float Weather( const float3 P, const float2 uv, const float height, const float3
 #define VIGNETTE 0.35f // the part of the light that is lost in the corners of the picture
 #define HAZE 0.004f // the part of the light that the haze takes away per meter
 #define BEAM 0.017f // and the part of the spotlight's light that it scatters to the eye per meter
-#define HAZE_SAMPLES 8 // per ray; with fewer, the pattern of the places shows
+#define HAZE_SAMPLES 8 // per ray
 
 // The stretch of a ray inside the cone of a spotlight, up to distance 'end': from x to y, empty if x >= y.
 float2 InCone( const global struct Light* l, const float3 O, const float3 D, const float end )
@@ -167,11 +184,15 @@ kernel void shadows( const global struct BVHNode* tlas, const global struct Inst
 	BLAS_LOCAL_STACK_DECL // AMD: a part of the traversal stack is in local memory
 #endif
 	const uint id = get_global_id( 0 );
-	const float3 A = lights[1].direction.xyz, X = normalize( (float3)( -A.z, 0, A.x ) ), Y = cross( X, A );
+	const float3 A = lights[1].direction.xyz;
+	float3 X, Y;
+	ConeAxes( A, &X, &Y );
 	const float edge = lights[1].direction.w, start = lights[1].color.w; // at the window
-	const float2 p = ((float2)( id % SHADOWMAP + 0.5f, id / SHADOWMAP + 0.5f ) * (2.0f / SHADOWMAP) - 1) * (sqrt( 1 - edge * edge ) / edge);
+	const float2 square = (float2)( id % SHADOWMAP + 0.5f, id / SHADOWMAP + 0.5f ) * (2.0f / SHADOWMAP) - 1;
+	const float2 p = square * (sqrt( 1 - edge * edge ) / edge);
 	const float3 L = normalize( A + p.x * X + p.y * Y ); // the inverse of ConeUV
-	shadowMap[id] = start + traverse_tlas( SCENE, lights[1].position.xyz + start * L, L, native_recip( L ), ~0u, 1e30f BLAS_STACK_ARG ).x;
+	const float3 O = lights[1].position.xyz + start * L;
+	shadowMap[id] = start + traverse_tlas( SCENE, O, L, native_recip( L ), ~0u, 1e30f BLAS_STACK_ARG ).x;
 }
 
 kernel void render( const global struct BVHNode* tlas, const global struct Instance* instances,
@@ -179,8 +200,8 @@ kernel void render( const global struct BVHNode* tlas, const global struct Insta
 	const global float4* dispPool, const global struct Material* materials, const global struct Triangle* triangles,
 	const global uint* texels, const global struct Light* lights,
 	const global half* lightTexels, const global float* shadowMap, global float4* sums, global uint* pixels,
-	const float4 eye, const float4 ahead, const float4 right, const float4 up, const uint2 size, const uint2 lightSize, const uint frame,
-	const uint samples )
+	const float4 eye, const float4 ahead, const float4 right, const float4 up, const uint2 size,
+	const uint2 lightSize, const uint frame, const uint samples )
 {
 #ifdef BVH2_LOCAL_STACK
 	BLAS_LOCAL_STACK_DECL // AMD: a part of the traversal stack is in local memory
@@ -196,7 +217,8 @@ kernel void render( const global struct BVHNode* tlas, const global struct Insta
 		const float dx = ((spot & 3) + 0.5f) / 4, dy = ((spot >> 2) + 0.5f) / 4;
 		const float px = (x + dx) / size.x * 2 - 1, py = (1 - (y + dy) / size.y * 2) * size.y / size.x;
 		// Panini projection: 106 degrees wide, without stretched sides, and what is upright stays straight.
-		float3 O = eye.xyz, D = normalize( (1 - 0.25f * px * px) * ahead.xyz + px * right.xyz + py * up.xyz ), first = D, through = 1, light = 0, P;
+		const float3 first = normalize( (1 - 0.25f * px * px) * ahead.xyz + px * right.xyz + py * up.xyz );
+		float3 O = eye.xyz, D = first, through = 1, light = 0, P;
 		// Follow the ray, over the gold mirrors, to the first other surface.
 		float4 hit;
 		float2 uv;
@@ -228,7 +250,8 @@ kernel void render( const global struct BVHNode* tlas, const global struct Insta
 			const float a = 1 - hit.y - hit.z, b = hit.y, c = hit.z;
 			const float3 base = normalize( a * vload3( 0, v ) + b * vload3( 0, v + 7 ) + c * vload3( 0, v + 14 ) );
 			float3 N = base, Ns = base, from;
-			const float3 indirect = Lightmap( lightTexels, lightSize, a * vload2( 0, v + 5 ) + b * vload2( 0, v + 12 ) + c * vload2( 0, v + 19 ), &from );
+			const float2 lightUV = a * vload2( 0, v + 5 ) + b * vload2( 0, v + 12 ) + c * vload2( 0, v + 19 );
+			const float3 indirect = Lightmap( lightTexels, lightSize, lightUV, &from );
 			if (blasDesc[object].blasType == BLASTYPE_DISPLACED)
 			{
 				hit.w = as_float( prim );
@@ -248,13 +271,17 @@ kernel void render( const global struct BVHNode* tlas, const global struct Insta
 			// The indirect light, brighter or darker where the relief leans to or from where it comes from.
 			float3 sum = indirect * max( 0.0f, dot( Ns, from ) / max( 0.3f, dot( base, from ) ) );
 			if (leaf && dot( N, D ) > 0) N = -N, Ns = -Ns; // not at the edge of a column, where the smooth normal can also lean away
-			// A leaf scatters light inside: soft on the lit side, and yellow-green on the other side, the thinner the brighter.
-			// uv: along the leaf, and across it with the fold at 0. The veins are thick and pale, the edges thin.
+			// A leaf scatters light: soft on the lit side, yellow-green on the other. uv: along it, and across with the fold at 0.
+			float3 through1 = 0; // the light that gets through the leaf
+			if (leaf)
+			{
 			const float across = fabs( uv.y ), s = 6 * uv.x - 2.2f * across, rib = fabs( s - floor( s ) - 0.5f );
-			const float vein = leaf ? max( 1 - smoothstep( 0.03f, 0.1f, across ), 0.6f * (1 - smoothstep( 0.02f, 0.1f, rib )) ) : 0;
-			const float thick = 0.35f + 0.6f * (1 - across * across) + 0.9f * vein;
-			const float3 through1 = exp( -thick * (float3)( 1.1f, 0.35f, 2.6f ) ) * (float3)( 2.4f, 1.6f, 1.2f );
-			if (leaf) color = mix( color * (0.8f + 0.4f * Noise( 45 * P )), (float3)( 0.2f, 0.3f, 0.09f ), 0.6f * vein ), sum = indirect * (0.5f + 0.5f * through1);
+				const float vein = max( 1 - smoothstep( 0.03f, 0.1f, across ), 0.6f * (1 - smoothstep( 0.02f, 0.1f, rib )) );
+				const float thick = 0.35f + 0.6f * (1 - across * across) + 0.9f * vein; // thick veins, thin edges
+				through1 = exp( -thick * (float3)( 1.1f, 0.35f, 2.6f ) ) * (float3)( 2.4f, 1.6f, 1.2f );
+				color = mix( color * (0.8f + 0.4f * Noise( 45 * P )), (float3)( 0.2f, 0.3f, 0.09f ), 0.6f * vein );
+				sum = indirect * (0.5f + 0.5f * through1);
+			}
 			for (int i = 0; i < 2; i++) // the direct light of the point light and the spotlight
 			{
 				const global struct Light* l = lights + i;
@@ -266,12 +293,14 @@ kernel void render( const global struct BVHNode* tlas, const global struct Insta
 				if (leaf)
 				{
 					const float c = dot( Ns, L ), ahead = max( 0.0f, dot( D, L ) ); // ahead: more light towards the lamp
-					d = max( 0.0f, (c + 0.4f) / 1.4f ) * (c > 0 ? 1 : through1) + through1 * max( 0.0f, (0.3f - c) / 1.3f ) * (0.7f + 1.5f * ahead * ahead * ahead);
+					d = max( 0.0f, (c + 0.4f) / 1.4f ) * (c > 0 ? 1 : through1) +
+						through1 * max( 0.0f, (0.3f - c) / 1.3f ) * (0.7f + 1.5f * ahead * ahead * ahead);
 				}
 				const float3 lamp = LightColor( l, materials, texels, -L ) / (dist * dist);
 				if (d.x + d.y <= 0 || dist < l->color.w || lamp.x + lamp.y + lamp.z == 0) continue;
 				// from the light to the surface: these rays all start in one place
-				if (!isoccluded_tlas( SCENE, l->position.xyz - l->color.w * L, -L, native_recip( -L ), ~0u, dist - l->color.w BLAS_STACK_ARG ))
+				const float3 start = l->position.xyz - l->color.w * L;
+				if (!isoccluded_tlas( SCENE, start, -L, native_recip( -L ), ~0u, dist - l->color.w BLAS_STACK_ARG ))
 				{
 					sum += d * lamp;
 					if (wet > 0) gloss += lamp * (0.8f * wet * d.x * pow( max( 0.0f, dot( Ns, normalize( L - D ) ) ), 40 ));
@@ -280,11 +309,11 @@ kernel void render( const global struct BVHNode* tlas, const global struct Insta
 			sum += WallLamps( lights + 2, P, N, Ns );
 			light = through * (m->glow.xyz + color * sum + gloss);
 		}
-		// Haze: it dims what is behind it, and in the beam of the spotlight it scatters light to the eye. A few samples per
-		// ray, at places in the beam that differ per ray and over 4 x 4 pixels.
+		// Haze dims what is behind it, and scatters light to the eye in the beam of the spotlight: a few samples per ray.
 		light *= exp( -HAZE * min( end, 50.0f ) );
 		const float2 beam = InCone( lights + 1, eye.xyz, first, end );
-		const uint px4 = x ^ y, order = (px4 & 1) * 8 + (y & 1) * 4 + (px4 & 2) + ((y & 2) >> 1); // a 4 x 4 Bayer pattern
+		// The places differ per pixel, in a 4 x 4 Bayer pattern.
+		const uint px4 = x ^ y, order = (px4 & 1) * 8 + (y & 1) * 4 + (px4 & 2) + ((y & 2) >> 1);
 		const float offset = (samples == 1 ? frame / 16.0f : k / 4.0f) + (order + 0.5f) / (samples == 1 ? 256 : 64);
 		for (int i = 0; i < HAZE_SAMPLES && beam.x < beam.y; i++)
 		{
@@ -299,7 +328,8 @@ kernel void render( const global struct BVHNode* tlas, const global struct Insta
 	}
 	// the mean of all samples so far, a bit darker towards the corners, tone-mapped
 	const float2 off = (float2)( x + 0.5f, y + 0.5f ) / convert_float2( size ) - 0.5f;
-	const float3 c = total.xyz * (1.5f / total.w * (1 - VIGNETTE * 2 * dot( off, off ))), t = min( pow( c / (1 + 0.55f * c), 1 / 2.2f ), 1.0f ) * 255;
+	const float3 c = total.xyz * (1.5f / total.w * (1 - VIGNETTE * 2 * dot( off, off )));
+	const float3 t = min( pow( c / (1 + 0.55f * c), 1 / 2.2f ), 1.0f ) * 255;
 	sums[x + y * size.x] = total;
 	pixels[x + y * size.x] = ((uint)t.x << 16) + ((uint)t.y << 8) + (uint)t.z;
 }
