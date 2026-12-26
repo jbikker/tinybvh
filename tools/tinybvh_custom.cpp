@@ -1315,13 +1315,12 @@ struct RemovalPlan
 	std::set<std::string> classes;		// excluded classes and structs
 	std::set<std::string> members;		// member names removed from every class (features)
 	std::set<std::pair<std::string, std::string>> classMembers; // (class, member): removed from that class only
-	std::set<std::string> macros;		// feature macros that announce a left-out part
 	std::set<std::tuple<std::string, std::string, std::string>> killDecl, killDef; // (class, member, signature)
 };
 
 static void RemoveCode( std::string& t, RemovalPlan& plan, std::string& log )
 {
-	if (plan.classes.empty() && plan.members.empty() && plan.classMembers.empty() && plan.macros.empty()) return;
+	if (plan.classes.empty() && plan.members.empty() && plan.classMembers.empty()) return;
 	int removedEnt = 0, removedMem = 0, removedLines = 0;
 	std::set<std::string> wholeMembers; // members that rule 4 removed whole
 	for (int iter = 0; iter < 32; iter++)
@@ -1400,25 +1399,6 @@ static void RemoveCode( std::string& t, RemovalPlan& plan, std::string& log )
 	}
 	log += "removed " + std::to_string( removedEnt ) + " declarations and definitions, " + std::to_string( removedMem ) +
 		" class members and " + std::to_string( removedLines ) + " dispatch lines\n";
-}
-
-// Feature macros of left-out parts ('#define TINYBVH_DOBB_BUILTIN'), with the comment above them.
-static void RemoveMacros( std::string& t, const std::set<std::string>& macros, std::string& log )
-{
-	if (macros.empty()) return;
-	std::vector<Edit> edits;
-	for (const Item& it : Scan( t, 0, t.size(), false ))
-	{
-		std::string rest;
-		if (it.kind != IT_PP || Directive( it.head, &rest ) != "define") continue;
-		size_t q = 0;
-		while (q < rest.size() && IsIdent( rest[q] )) q++;
-		if (!macros.count( rest.substr( 0, q ) )) continue;
-		const size_t ls = LineStart( t, it.b );
-		edits.push_back( { AttachedCommentStart( t, ls ), LineEnd( t, it.e ), "" } );
-	}
-	if (!edits.empty()) log += "removed " + std::to_string( edits.size() ) + " feature macros of left-out parts\n";
-	ApplyEdits( t, edits );
 }
 
 // Static functions nothing refers to any more (helpers of removed layouts).
@@ -1780,7 +1760,7 @@ static const Rewrite kRewrites[] = {
 	{ "-presplitting", "// presplitting", 0, true },
 	// a guard that switches presplitting off for one build; matched after FoldFalse made the flag 'false'
 	{ "-presplitting", "ScopedFlag keep( settings.keepSplitting, true ), noPresplit( false, false );", "ScopedFlag keep( settings.keepSplitting, true );", false },
-	{ "-presplitting", "ScopedFlag noPresplit( false, false );", 0, false }, // BuildFromBounds (don-011)
+	{ "-presplitting", "ScopedFlag noPresplit( false, false );", 0, false }, // BuildFromBounds
 	// no motion blur: the ray loses its time, instances their second transform, the TLAS its flag
 	// (the time argument stays, unnamed, so that rayFlags keeps its place)
 	{ "-motion", "Ray( Vec3 origin, Vec3 direction, Float t = bvh_far<Float>, uint32_t rayMask = RAY_MASK_INTERSECT_ALL, float rayTime = 0, uint32_t rayFlags = 0 )",
@@ -2358,7 +2338,7 @@ static RemovalPlan PlanFor( const Options& o, std::string& log )
 	RemovalPlan plan;
 	for (int i = 0; i < T_COUNT; i++) if (kToggles[i].cls && !o.on[i]) plan.classes.insert( kToggles[i].cls );
 	// BVH_DOBB's lookup tables and conversion data; its constants go as orphans
-	if (!o.on[T_BVH_DOBB]) plan.classes.insert( "DOBB_LUT" ), plan.classes.insert( "DOBBSidebandData" ), plan.macros.insert( "TINYBVH_DOBB_BUILTIN" );
+	if (!o.on[T_BVH_DOBB]) plan.classes.insert( "DOBB_LUT" ), plan.classes.insert( "DOBBSidebandData" );
 	// the CPU layouts' leaf blocks
 	if (!o.on[T_BVH4_CPU] && !o.on[T_BVH8_CPU]) plan.classes.insert( "BVHTri4Leaf" ), plan.classes.insert( "BVHTri1Leaf" );
 	if (!o.on[T_OPTIMIZER]) for (const char* m : { "Optimize", "OptimizeSearch", "OptimizeNodes", "OptimizeReinsert" }) plan.members.insert( m );
@@ -2468,7 +2448,6 @@ static GenResult Generate( const SourceSet& src, Options o )
 		if (!o.on[T_THREADING]) undef.insert( "ENABLE_THREADED_BUILDS" );
 		t = Unifdef( t, undef, res.log );
 		RemoveCode( t, plan, res.log );
-		RemoveMacros( t, plan.macros, res.log );
 		if (!plan.classes.empty() || !plan.members.empty()) RemoveUnusedStatics( t, res.log );
 		if (t != merged)
 		{
