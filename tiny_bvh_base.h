@@ -555,11 +555,8 @@ template <typename Index> struct IntersectionInst<Index, true> {};
 #endif
 TEMPLATED struct Intersection : IntersectionInst<Index>
 {
-	// An intersection result is designed to fit in 16 bytes / four 32-bit values.
-	// Beyond t, u, v, and prim, the obvious missing result is an instance id; consider
-	// squeezing this in the 'prim' field in some way.
-	// Using this data and the original triangle data, all other info for shading (such
-	// as normal, texture color etc.) can be reconstructed.
+	// An intersection result is designed to fit in 16 bytes: t, u, v and prim (see INST_IDX_BITS for the instance id).
+	// The rest, such as the normal and texture color, can be reconstructed from this and the original triangle.
 	Float t, u, v;	// distance along ray & barycentric coordinates of the intersection
 	Index prim;		// primitive index
 	// 60 bytes of custom data - For the typical case, where Intersection is a member of a
@@ -717,9 +714,8 @@ struct BVHBuildSettings
 	bool presplitPostPass = true;	// attempt to un-split primitives in leaves after a presplit build.
 	float presplitFactor = 0.3f;	// presplit budget relative to input data size.
 	bool useFullSweep = false;		// for experiments only; full-sweep SAH builder.
-	// Default builders: Bonsai (Ganestam et al., 2015) and, with useSpatialSplits, Bonsai HQ (Ganestam &
-	// Doggett, 2016). They run on the SIMD builder (float; AVX or NEON); without it, Build() uses the
-	// reference builder, or SBVH for useSpatialSplits; as with useSIMDifavailable = false.
+	// Default builders: Bonsai (Ganestam et al., 2015) or, with useSpatialSplits, Bonsai HQ (Ganestam & Doggett, 2016), on
+	// the SIMD builder (float; AVX or NEON). Without it, Build() uses the reference builder, or SBVH for useSpatialSplits.
 	bool binnedBVH = false;			// use the binned SAH builders instead: the SIMD builder, or SBVH with useSpatialSplits.
 	uint32_t bonsaiGridPrims = 256;	// Bonsai: grid resolution target, in primitives per grid cell (empty cells included).
 	float bonsaiPruneFactor = 0.1f;	// Bonsai, Bonsai HQ: prune mini trees larger than this fraction of the average mini tree; 0 disables.
@@ -729,9 +725,8 @@ struct BVHBuildSettings
 	bool postOptimize = false;		// optimize generated BVH by parallel reinsertion; see BVH_Verbose::Optimize.
 	int optimizeIterations = 25;	// default optimization iterations.
 	bool useSIMDifavailable = true;	// set to false to use the scalar reference builder, or SBVH with useSpatialSplits.
-	// BVH triangle builds only: build in the rotation about x, y or z that tightens the boxes most, when that
-	// gains enough; see BVH::orientation. BVH_GPU, BVH4_GPU, BVH8_CWBVH, BVH4_CPU, BVH8_CPU and BVH12_NVIDIA_HW
-	// carry it too; other layouts ignore it.
+	// BVH triangle builds: build in the rotation about x, y or z that tightens the boxes most, if that gains enough; see
+	// BVH::orientation. Also for BVH_GPU, BVH4_GPU, BVH8_CWBVH, BVH4_CPU, BVH8_CPU and BVH12_NVIDIA_HW; others ignore it.
 	bool autoOrient = false;
 #ifdef ENABLE_THREADED_BUILDS
 	bool enableThreading = true;	// default to threaded builds.
@@ -745,9 +740,8 @@ struct BVHBuildSettings
 
 enum BVHType : uint32_t
 {
-	// Every BVH class is derived from BVHBase, but we don't use virtual functions, for
-	// performance reasons. For a TLAS over a mix of BVH layouts we do however need this
-	// kind of behavior when transitioning from a TLAS leaf to a BLAS root node.
+	// Every BVH class is derived from BVHBase, without virtual functions, for performance. This type tells a TLAS over a mix
+	// of BVH layouts which traversal code a BLAS needs.
 	LAYOUT_UNDEFINED = 0,
 	LAYOUT_BVH = 1,
 	LAYOUT_BVH_VERBOSE,
@@ -818,9 +812,8 @@ public:
 	using BVHTriLeaf = impl::BVHTriLeaf<Float, Index>;
 	struct ALIGNED( 32 ) Fragment
 	{
-		// A fragment stores the bounds of an input primitive. The name 'Fragment' is from
-		// "Parallel Spatial Splits in Bounding Volume Hierarchies", 2016, Fuetterling et al.,
-		// and refers to the potential splitting of these boxes for SBVH construction.
+		// The bounds of an input primitive. The name is from "Parallel Spatial Splits in Bounding Volume Hierarchies", 2016,
+		// Fuetterling et al., and refers to the potential splitting of these boxes for SBVH construction.
 		Vec3 bmin;					// AABB min x, y and z
 		Index primIdx;				// index of the original primitive
 		Vec3 bmax;					// AABB max x, y and z
@@ -869,11 +862,9 @@ public:
 	uint32_t* opmap = 0;			// opacity micro maps; opmapN^2 bits per triangle.
 	bool hasOpacityMicroMaps() const { return opmapN > 0; }
 	void SetOpacityMicroMaps( uint32_t* mapData, uint32_t N ) { opmap = N ? mapData : nullptr, opmapN = N; } // N = 0: no maps
-	// Filter hook (BVH, BVH4_CPU, BVH8_CPU): called for each candidate triangle hit with t below the
-	// closest accepted hit, after culling and the opacity map; true accepts the hit. Calls come in no
-	// set order, possibly more than once per triangle, and concurrently under the batch calls. The
-	// ray is in the tree's space; ray.hit.auxData is free for per-ray data. A layout converted from
-	// another does not take its hook.
+	// Filter hook (BVH, BVH4_CPU, BVH8_CPU): called for each triangle hit closer than the accepted one, after culling and the
+	// opacity map; true accepts the hit. Calls are unordered, may repeat a triangle, and are concurrent under the batch calls.
+	// The ray is in the tree's space; ray.hit.auxData is free for per-ray data. A converted layout does not take the hook over.
 	bool (*filter)(const Ray& ray, const Index prim, const Float t, const Float u, const Float v, void* userData) = 0;
 	void* filterData = 0;			// passed to the hook as userData
 	// Hook or ray flags: the traversal takes the kernel variant that handles them.
@@ -1076,10 +1067,9 @@ public:
 	// Intersect / IsOccluded for every ray of an array, over the BVHContext's parallel_for; maxThreads 0: all threads.
 	void IntersectBatch( Ray* rays, const uint32_t count, const uint32_t maxThreads = 0 ) const;
 	void IsOccludedBatch( const Ray* rays, const uint32_t count, bool* occluded, const uint32_t maxThreads = 0 ) const;
-	// Primitives touching a sphere, a box or a capsule (segment p0-p1, radius r); touching counts, world space for an
-	// oriented tree; triangle BLASes. The bool forms stop at the first. The others return the count and write the first
-	// 'capacity' primitive indices; after spatial splits or presplitting a count above capacity is an upper bound,
-	// and the entries past the count may be overwritten.
+	// Primitives touching a sphere, a box or a capsule (segment p0-p1, radius r), in world space; triangle BLASes. The bool
+	// forms stop at the first. The others return the count and write at most 'capacity' primitive indices; after spatial splits
+	// or presplitting, a count above capacity is an upper bound, and entries past the count may be overwritten.
 	bool OverlapSphere( const Vec3& pos, const Float r ) const;
 	bool OverlapAABB( const Vec3& bmin, const Vec3& bmax ) const;
 	bool OverlapCapsule( const Vec3& p0, const Vec3& p1, const Float r ) const;
@@ -1240,7 +1230,7 @@ private:
 	void TouchNodePool( const bool threads, const Index nodes = 0 );
 	bool nodePoolFresh = false;		// set by ReserveNodes when it allocates; cleared by TouchNodePool.
 	Index touchedNodes = 0;			// TouchNodePool faulted in the first this many nodes of the pool at touchedPool;
-	const void* touchedPool = 0;	// a hint for Compact (don-010), which may then compact into the pool's tail.
+	const void* touchedPool = 0;	// a hint for Compact, which may then compact into the pool's tail.
 	Float bonsaiSplitArea = bvh_far<Float>; // keepSplitting also forces nodes this large: Bonsai's prune threshold, during its mini trees.
 	void SetInput( const Slice& vertices, const Index* indices, const Index prims ); // prims: triangle count
 	// settings.autoOrient: pick the rotation, and build on a rotated copy of the caller's vertices.
@@ -1312,10 +1302,9 @@ public:
 	Index newNodePtr = 0;			// used during build to keep track of next free node in pool.
 	Index nextFrag = 0;				// used during SBVH build to keep track of next free fragment.
 	Fragment* fragment = 0;			// input primitive bounding boxes.
-	// Builders skip reallocation when allocatedNodes suffices, and then assume primIdx and
-	// fragment hold allocatedNodes / 2 entries, which is what every builder allocates. Code
-	// that replaces primIdx (Compact, ConvertFrom) must keep at least that capacity.
-	// Custom geometry intersection callback
+	// Builders do not reallocate while allocatedNodes suffices: primIdx and fragment must hold allocatedNodes / 2 entries,
+	// also in code that replaces primIdx (Compact, ConvertFrom).
+	// Custom geometry intersection callbacks
 	bool (*customIntersect)(Ray&, const Index, void*) = 0;
 	bool (*customIsOccluded)(const Ray&, const Index, void*) = 0;
 	void* customUserdata = 0;
@@ -1785,9 +1774,8 @@ private:
 	BVH8_CPU& operator=( const BVH8_CPU& ) = default;
 };
 
-// BLASInstance: A TLAS is built over BLAS instances, where a single BLAS can be
-// used with multiple transforms, and multiple BLASses can be combined in a complex
-// scene. The TLAS is built over the world-space AABBs of the BLAS root nodes.
+// A TLAS is built over BLAS instances, using the world-space AABBs of the BLAS root nodes. An instance is a BLAS with a
+// transform, so a single BLAS can be used many times.
 TEMPLATED class ALIGNED( 64 ) BLASInstance
 {
 public:
@@ -1891,7 +1879,6 @@ private:
 public:
 	static constexpr int objectDim = 256; // 64, 128 or 256.
 private:
-	static constexpr int objectSize = objectDim * objectDim * objectDim;
 	// grid level: collection of bricks
 	static constexpr int brickDim = 8;
 	static constexpr int brickSize = brickDim * brickDim * brickDim;
@@ -2003,12 +1990,8 @@ void tinybvh_fatal_error( const char* file, const int line, const char* message 
 	exit( 1 );
 }
 
-// Batches: body( first, last ) over [0, count), by lazy binary splitting (Tzannes et al., PPoPP 2010): each task
-// starts on an even share and takes it in steps of 'grain' items, at most half of what is left; a task whose share runs
-// out steals the back half of the largest range left. A slow stretch of rays is then split over the idle tasks instead
-// of holding up the call (one shared counter with 533-ray chunks: 43% busy on grazing rays, fred-028). One task per
-// hardware thread, at most maxThreads, each with at least one step. Small batches, and builds without threading (as for the builders), stay on
-// the calling thread. Cheap, memory-bound bodies want larger steps (64-byte copies: 32 cost 3-17%, 512 none).
+// Batches: body( first, last ) over [0, count), by lazy binary splitting (Tzannes et al., PPoPP 2010), in steps of 'grain'
+// items; use a larger grain for cheap, memory-bound bodies. Small batches stay on the calling thread.
 template <typename F> void tinybvh_batch( const BVHContext& ctx, const uint32_t count, const uint32_t maxThreads, const F& body, const uint32_t grain = 32 )
 {
 #ifdef ENABLE_THREADED_BUILDS
@@ -2040,7 +2023,8 @@ template <typename F> void tinybvh_batch( const BVHContext& ctx, const uint32_t 
 					body( first, last );
 					r = own.load( std::memory_order_relaxed );
 				}
-				// steal the back half of the largest range; done when none holds two items
+				// steal the back half of the largest range, which spreads slow rays over the idle tasks;
+				// done when none holds two items
 				uint32_t victim = tasks, most = 1;
 				uint64_t v = 0;
 				for (uint32_t i = 0; i < tasks; i++)
@@ -2220,23 +2204,22 @@ template <typename Float> TINYBVH_FORCEINLINE bool tinybvh_culled( const uint32_
 	return det < 0 ? (flags & RAY_FLAG_CULL_BACK) != 0 : det > 0 && (flags & RAY_FLAG_CULL_FRONT) != 0;
 }
 
-// Filter hook and ray flags for the hit lanes of one wide-layout leaf. Culling and the opacity map drop
-// lanes, and with a hook so do the copies of the last triangle that pad a short leaf; the hook then sees
-// the others in ascending t (ANY: in lane order) until it accepts one; equal t goes to the higher lane,
-// as in the SIMD kernels. Returns that lane, or -1. Not inlined: it runs only for leaves with a hit, and
-// keeps the traversal loop of the kernel that calls it as lean as the default one.
+// Filter hook, ray flags and opacity map for the hit lanes of one wide-layout leaf. Returns the accepted lane, the nearest or
+// (ANY) the first, or -1. Not inlined: this keeps the traversal loop of the calling kernel lean.
 template <bool ANY, typename Float, typename Index>
 TINYBVH_NOINLINE int32_t tinybvh_leaf_accept( const BVHBase<Float, Index>& bvh, const Ray<Float, Index>& ray, uint32_t lanes,
 	const Float* t, const Float* u, const Float* v, const Float* det, const Index* prim )
 {
 	const uint32_t flags = ray.mask;
 	const bool hook = bvh.filter != 0 && !(flags & RAY_FLAG_OPAQUE);
+	// drop culled and transparent lanes and, with a hook, the copies of the last triangle that pad a short leaf
 	if (hook || bvh.opmap || (flags & (RAY_FLAG_CULL_BACK | RAY_FLAG_CULL_FRONT))) for (uint32_t m = lanes; m; m &= m - 1)
 	{
 		const uint32_t i = tinybvh_ctz( m );
 		if (tinybvh_culled( flags, det[i] ) || (hook && i > 0 && prim[i] == prim[i - 1]) || (bvh.opmap &&
 			!tinybvh_opmap_opaque( bvh.opmap, bvh.opmapN, prim[i], tinybvh_opmap_index( u[i], v[i], bvh.opmapN ) ))) lanes &= ~(1u << i);
 	}
+	// in ascending t until the hook accepts one; equal t goes to the higher lane, as in the SIMD kernels
 	while (lanes)
 	{
 		uint32_t lane = tinybvh_ctz( lanes );
@@ -2576,8 +2559,7 @@ TEMPLATED template <typename F> void BVH<Float, Index>::BuildFromBounds( const I
 	newNodePtr = 2;
 	if (BVHSIMDBuilders<Float, Index>::available && settings.useSIMDifavailable && settings.simdBounds)
 	{
-		// the SIMD binned builder over the same fragments (don-011); the rest of PrepareSIMDBuild, for boxes:
-		// no presplitting, no orientation.
+		// the SIMD binned builder over the same fragments; for boxes: no presplitting, no orientation.
 		threadedBuild = UseThreads( n ), StartNodeCounter();
 		TouchNodePool( threadedBuild );
 		AlignedFree( scratchPad ), scratchPad = threadedBuild ? (Index*)AlignedAlloc( (size_t)n * sizeof( Index ) ) : 0;
@@ -2836,9 +2818,8 @@ TEMPLATED void BVH<Float, Index>::ReserveNodes( const Index nodes )
 	memset( &bvhNode[1], 0, sizeof( BVHNode ) ); // node 1 remains unused, for cache line alignment.
 }
 
-// Fault a fresh pool in per thread, a write per 4 KB page in contiguous slices: AllocNodePair's shared
-// counter would make every thread fault on the same pages. Call before any node past 1 is written.
-// nodes: the first 'nodes' only (0: all), for a build known to use a small part of the pool.
+// Fault in a fresh pool on all threads; call before any node past 1 is written. nodes: the first 'nodes' only (0: all), for
+// a build known to use a small part of the pool.
 TEMPLATED void BVH<Float, Index>::TouchNodePool( const bool threads, const Index nodes )
 {
 	if (!nodePoolFresh) return;
@@ -2850,6 +2831,7 @@ TEMPLATED void BVH<Float, Index>::TouchNodePool( const bool threads, const Index
 	if (first >= bytes) return;
 	const Index pages = (Index)((bytes - first + page - 1) / page);
 	const uint32_t slices = TaskCount( true, pages, 64, MT_PREP_MAX_TASKS );
+	// contiguous slices: with AllocNodePair's shared counter, every thread would fault on the same pages
 	ParallelFor( true, slices, [&]( uint32_t s )
 	{
 		volatile uint8_t* p = base + first;
@@ -2900,11 +2882,8 @@ TEMPLATED void BVH<Float, Index>::RotateVertices( const Slice& src )
 	}
 }
 
-// BestOrientation: rotation axis and angle that minimize the summed surface area of the triangle boxes.
-// Per axis: start at the peak of the wall direction histogram (normals within 17 degrees of perpendicular
-// to the axis, folded to [0, 90), smoothed over 7 degrees) and walk downhill in 1 degree steps, at most 3
-// from the peak, over a sample of 2^16 triangles. That sample is noisy by about 1%, so the winner and the
-// 8 angles around it are then scored on 2^18 triangles; the best must beat the identity there by 3%.
+// BestOrientation: rotation axis and angle that minimize the summed surface area of the triangle boxes. Returns false if no
+// rotation gains 3%.
 TEMPLATED bool BVH<Float, Index>::BestOrientation( const Slice& vertices, const Index* indices, const Index prims, uint32_t& axis, Float& angle ) const
 {
 	// half area of the box of triangle p[0..2] after rotating axes a0, a1 by c = cos, s = sin
@@ -2929,6 +2908,7 @@ TEMPLATED bool BVH<Float, Index>::BestOrientation( const Slice& vertices, const 
 			p[k] = Vec3( v.x, v.y, v.z );
 		}
 	};
+	// a first, small sample: about 2^16 triangles
 	const Index step = tinybvh_max( (Index)1, (Index)(prims >> 16) ), count = (prims + step - 1) / step;
 	Vec3* tri = (Vec3*)AlignedAlloc( count * 3 * sizeof( Vec3 ) );
 	double hist[3][90] = {}, identity = 0;
@@ -2939,6 +2919,7 @@ TEMPLATED bool BVH<Float, Index>::BestOrientation( const Slice& vertices, const 
 		identity += rotArea( tri + i * 3, 1, 2, 1, 0 );
 		const Float l = tinybvh_length( N );
 		if (!(l > 0)) continue;
+		// walls: normals within 17 degrees of perpendicular to the axis
 		for (uint32_t ax = 0; ax < 3; ax++) if ((N[ax] < 0 ? -N[ax] : N[ax]) <= Float( 0.3 ) * l)
 		{
 			// direction of (N[a0], N[a1]) modulo 90 degrees: turn it into the first quadrant, then a polynomial atan
@@ -2967,6 +2948,7 @@ TEMPLATED bool BVH<Float, Index>::BestOrientation( const Slice& vertices, const 
 	for (uint32_t ax = 0; ax < 3; ax++)
 	{
 		const uint32_t a0 = ax == 0 ? 1 : 0, a1 = ax == 2 ? 1 : 2;
+		// start at the peak of the smoothed histogram and walk downhill in 1 degree steps, at most 3 from the peak
 		int32_t peak = 0;
 		double peakSum = -1;
 		for (int32_t b = 0; b < 90; b++)
@@ -3217,8 +3199,8 @@ TEMPLATED void BVH<Float, Index>::Build( Index nodeIdx, uint32_t depth )
 					b.bmax[2][bi.z] = tinybvh_max( b.bmax[2][bi.z], fbmax ), b.count[2][bi.z]++;
 				}
 			};
-			// large nodes near the root are binned in slices on the pool (don-007), fewer per level as the
-			// subtree tasks take over; min, max and counts merge exactly, so the tree does not depend on it.
+			// large nodes near the root are binned in slices on the pool, fewer per level as the subtree tasks
+			// take over; min, max and counts merge exactly, so the tree does not depend on it.
 			const uint32_t slices = depth < 5 ? TaskCount( threadedBuild, node.triCount, MT_PREP_TASK_PRIMS, MT_PREP_MAX_TASKS >> depth ) : 1;
 			if (slices > 1)
 			{
@@ -3594,19 +3576,18 @@ TEMPLATED void BVH<Float, Index>::BuildFullSweep( Index nodeIdx, uint32_t depth 
 	}
 }
 
-// SBVH builder. This builder introduces spatial splits during construction,
-// improving tree quality at the expense of construction time.
-// Parallel fragment setup for the SBVH builder.
+// SBVH builder: spatial splits during construction give a better tree, at the expense of construction time.
+
 // Bounds of one slice of a threaded pass, a cache line each so that slices share none.
 template <typename V> struct ALIGNED( 64 ) BVHSliceBounds { V bmin, bmax; };
 #ifndef MT_HQ_NODE_BLOCK
-#define MT_HQ_NODE_BLOCK 32 // BuildHQTask takes nodes from the shared counter in blocks of this many (don-016)
+#define MT_HQ_NODE_BLOCK 32 // BuildHQTask takes nodes from the shared counter in blocks of this many
 #endif
 #ifndef MT_HQ_SPAWN_DEPTH
-#define MT_HQ_SPAWN_DEPTH 16 // BuildHQTask spawns subtrees to this depth, past MT_SPAWN_DEPTH: fewer idle threads at the end (don-016)
+#define MT_HQ_SPAWN_DEPTH 16 // BuildHQTask spawns subtrees to this depth, past MT_SPAWN_DEPTH: fewer idle threads at the end
 #endif
 #ifndef MT_HQ_PART_THRESHOLD
-#define MT_HQ_PART_THRESHOLD MT_HQ_BIN_THRESHOLD // BuildHQTask partitions nodes this large in the binning's slices (don-016)
+#define MT_HQ_PART_THRESHOLD MT_HQ_BIN_THRESHOLD // BuildHQTask partitions nodes this large in the binning's slices
 #endif
 TEMPLATED void BVH<Float, Index>::PrepareHQBuild( const Slice& vertices, const Index* indices, const Index prims )
 {
@@ -3735,8 +3716,7 @@ TEMPLATED void BVH<Float, Index>::ClipFragToBins( const Fragment& orig, const in
 	}
 }
 
-// Order-preserving integer key for a centroid, with the fragment's slot packed into the
-// low 3 bits, so the sorted keys carry the permutation. The 3 bits come out of the
+// Order-preserving integer key for a centroid, with the fragment's slot in the low 3 bits. These come out of the
 // mantissa, which can only reorder centroids within a few ulps of each other.
 static inline int64_t tinybvh_centroid_key( const float c, const uint32_t slot )
 {
@@ -3875,7 +3855,7 @@ TEMPLATED void BVH<Float, Index>::BuildHQTask( Index nodeIdx, uint32_t depth, In
 	const Float rootArea = tinybvh_halfarea( root.aabbMax - root.aabbMin );
 	const Vec3 minDim = (root.aabbMax - root.aabbMin) * Float( 1e-7f ) /* don't touch, carefully picked */;
 	const bool rootTask = (depth == 0);
-	// node pairs from a block of this task's own: the shared counter is touched once per block (don-016).
+	// node pairs from a block of this task's own: the shared counter is touched once per block.
 #ifdef ENABLE_THREADED_BUILDS
 	Index blockNext = 0, blockEnd = 0;
 #endif
@@ -4112,7 +4092,7 @@ TEMPLATED void BVH<Float, Index>::BuildHQTask( Index nodeIdx, uint32_t depth, In
 					}
 					else
 					{
-						// in slices, with the serial loop's exact output (don-016): sides, then the straddlers unsplit in order and
+						// in slices, with the serial loop's exact output: sides, then the straddlers unsplit in order and
 						// clipped, then each slice's first slot on either side from per-slice counts, new fragments in serial order.
 						uint8_t* code = (uint8_t*)AlignedAlloc( count0 );
 						Index* strad = spatial ? (Index*)AlignedAlloc( count0 * sizeof( Index ) ) : 0; // slice t lists its straddlers from SliceStart( t )
@@ -4451,12 +4431,8 @@ template <typename Float, typename Vec3> Float tinybvh_clipped_tri_area( const V
 	return area;
 }
 
-// EPO ("On Quality Metrics of Bounding Volume Hierarchies", Aila et al., 2013): the SAH, blended with the
-// cost of triangle area that lies inside a node's box while it belongs to another subtree. A triangle
-// counts once per node, with its area inside that node's box, however many references it has: spatial
-// splits and presplitting give it several. It is foreign to a node when none of its references lie in
-// the node's subtree. The normalizer is the area of the triangles the tree references, each once.
-// tiny_bvh_x86_float.h overloads tinybvh_tri_inside_box with an SSE version for float.
+// EPO ("On Quality Metrics of Bounding Volume Hierarchies", Aila et al., 2013): the SAH, blended with the cost of triangle
+// area inside a node's box that belongs to another subtree. A triangle counts once per node, however many references it has.
 TEMPLATED Float BVH<Float, Index>::EPOCost( const Index nodeIdx, uint32_t ) const
 {
 	BVH_FATAL_ERROR_IF( bvhNode == 0, "BVH::EPOCost( .. ), bvhNode == 0." );
@@ -4506,6 +4482,7 @@ TEMPLATED Float BVH<Float, Index>::EPOCost( const Index nodeIdx, uint32_t ) cons
 	{
 		Index stack[TINYBVH_STACK_SIZE];
 		bool stackForeign[TINYBVH_STACK_SIZE];
+		// ar: the area of the triangles the tree references, each once: the normalizer
 		double e = 0, ar = 0;
 		for (Index t = SliceStart( triCount, task, triTasks ), last = SliceStart( triCount, task + 1, triTasks ); t < last; t++)
 		{
@@ -4617,10 +4594,8 @@ TEMPLATED void BVH<Float, Index>::FitLeafBounds( BVHNode& node ) const
 				pmax.x <= node.aabbMax.x && pmax.y <= node.aabbMax.y && pmax.z <= node.aabbMax.z;
 			if (!inside)
 			{
-				// Sutherland-Hodgman in double against the six planes of the box, each moved out by a few Float steps of
-				// the triangle on that axis: the builder clips in Float, so a part of it can lie just outside the box (a
-				// wall in a flat box). Rounding can make a plane add more than one vertex; if the polygon outgrows its
-				// buffer, or vanishes, the triangle's box is used instead.
+				// Sutherland-Hodgman in double, with the planes of the box moved out a little: the builder clips in Float, so a
+				// part can lie just outside. If the polygon vanishes or outgrows its buffer, the triangle's box is used.
 				double poly[2][16][3], mag = 0, amag[3] = { 0, 0, 0 };
 				uint32_t n = 3, cur = 0;
 				bool ok = true;
@@ -4826,8 +4801,7 @@ TEMPLATED void BVH<Float, Index>::MergeLeafs( const Index maxLeafPrims )
 	leafsSplit = 0; // leaves grew; their size is no longer known.
 }
 
-// Refitting -For animated meshes, where the topology remains unchanged.
-// Refit on the pool, one node: a leaf from its triangles, an interior node from its children.
+// Refit, one node: a leaf from its triangles, an interior node from its children.
 TEMPLATED TINYBVH_FORCEINLINE void BVH<Float, Index>::RefitNode( BVHNode& node )
 {
 	if (node.isLeaf()) // leaf: adjust to current triangle vertex positions
@@ -4869,7 +4843,7 @@ TEMPLATED void BVH<Float, Index>::Refit( const Index /* unused */ )
 		aabbMin = bvhNode[0].aabbMin, aabbMax = bvhNode[0].aabbMax;
 		return;
 	}
-	// serial: the same work as RefitNode, written out; gcc 15 runs this loop 11-17% slower through RefitNode (don-029)
+	// serial: the same work as RefitNode, written out, as gcc makes slower code of this loop through RefitNode
 	for (int64_t i = (int64_t)usedNodes - 1; i >= 0; i--) if (i != 1)
 	{
 		BVHNode& node = bvhNode[i];
@@ -4904,8 +4878,8 @@ TEMPLATED void BVH<Float, Index>::Refit( const Index /* unused */ )
 	aabbMin = bvhNode[0].aabbMin, aabbMax = bvhNode[0].aabbMax;
 }
 
-// Box BVHs (don-014): RefitAABB and OverlapPairs. A box build (BuildFromBounds) keeps box i in fragment i;
-// both read and write the boxes there. Touching counts.
+// Box BVHs: RefitAABB and OverlapPairs. A box build (BuildFromBounds) keeps box i in fragment i; both read and write the
+// boxes there. Touching counts.
 template <typename Vec3> inline bool tinybvh_boxes_touch( const Vec3& amin, const Vec3& amax, const Vec3& bmin, const Vec3& bmax )
 {
 	return amin.x <= bmax.x && bmin.x <= amax.x && amin.y <= bmax.y && bmin.y <= amax.y && amin.z <= bmax.z && bmin.z <= amax.z;
@@ -4945,9 +4919,8 @@ TEMPLATED void BVH<Float, Index>::RefitAABB( const Vertex* aabbs )
 	aabbMin = bvhNode[0].aabbMin, aabbMax = bvhNode[0].aabbMax;
 }
 
-// Refit and RefitAABB on the pool: fit( node ) on every node, children first: subtrees in parallel, each in
-// post-order, then the nodes above them. Any order gives the same boxes. False: no pool, or a small tree; the
-// caller then sweeps backward.
+// Refit and RefitAABB on the pool: fit( node ) on every node, children first. Returns false without a pool or for a small
+// tree; the caller then sweeps backward.
 TEMPLATED template <typename F> bool BVH<Float, Index>::FitBottomUp( const F& fit )
 {
 	const bool threads = PoolAvailable() && usedNodes >= (Index)MT_CONVERT_MIN_NODES;
@@ -4981,6 +4954,7 @@ TEMPLATED template <typename F> bool BVH<Float, Index>::FitBottomUp( const F& fi
 	}
 	if (count >= 2)
 	{
+		// the subtrees in parallel, then the nodes above them; any order gives the same boxes
 		ParallelFor( true, count, [&]( uint32_t k ) { fitTree( sub[k], ~0u ); } );
 		fitTree( 0, depth );
 	}
@@ -4988,10 +4962,8 @@ TEMPLATED template <typename F> bool BVH<Float, Index>::FitBottomUp( const F& fi
 	return count >= 2;
 }
 
-// OverlapPairs' walk from the node pair (a, b), whose boxes touch. With SELF, 'other' is this tree, a == b
-// stands for a node with itself, and pairs come out as (smaller, larger); without, (this tree's, other's).
-// A node with itself gives its children with themselves and with each other; two nodes give their touching
-// children pairs, descending both when neither is a leaf.
+// OverlapPairs' walk from the node pair (a, b), whose boxes touch. With SELF, 'other' is this tree and pairs come out as
+// (smaller, larger); without, as (this tree's, other's).
 TEMPLATED template <bool SELF> void BVH<Float, Index>::PairWalk( const BVH& other, Index a, Index b, PairSink& sink ) const
 {
 	struct NodePair { Index a, b; };
@@ -5010,6 +4982,7 @@ TEMPLATED template <bool SELF> void BVH<Float, Index>::PairWalk( const BVH& othe
 	while (1)
 	{
 		const BVHNode& A = bvhNode[a];
+		// a node with itself: its children with themselves and with each other
 		if (SELF && a == b)
 		{
 			if (A.isLeaf()) for (Index i = 0; i + 1 < A.triCount; i++)
@@ -5032,6 +5005,7 @@ TEMPLATED template <bool SELF> void BVH<Float, Index>::PairWalk( const BVH& othe
 		}
 		else
 		{
+			// two nodes: the pairs of children that touch, descending both when neither is a leaf
 			const BVHNode& B = nodesB[b];
 			if (A.isLeaf() && B.isLeaf()) for (Index i = 0; i < A.triCount; i++)
 			{
@@ -5064,9 +5038,7 @@ TEMPLATED template <bool SELF> void BVH<Float, Index>::PairWalk( const BVH& othe
 TEMPLATED uint64_t BVH<Float, Index>::OverlapPairs( Index* pairs, const uint64_t capacity ) const { return OverlapPairsFrom( *this, true, pairs, capacity ); }
 TEMPLATED uint64_t BVH<Float, Index>::OverlapPairs( const BVH& other, Index* pairs, const uint64_t capacity ) const { return OverlapPairsFrom( other, false, pairs, capacity ); }
 
-// Serial: one walk from the root pair. On the pool: the top of the walk is expanded breadth-first into node
-// pairs, the same steps the walk would take, until there are enough to share out; jobs then take them one
-// at a time. Each pair's walk is independent, so together they list every pair once.
+// On the pool, the top of the walk is expanded breadth-first into node pairs, until there are enough to share out.
 TEMPLATED uint64_t BVH<Float, Index>::OverlapPairsFrom( const BVH& other, const bool self, Index* pairs, const uint64_t capacity ) const
 {
 	BVH_FATAL_ERROR_IF( capacity && !pairs, "BVH::OverlapPairs( .. ), a capacity without an array." );
@@ -5245,10 +5217,7 @@ TEMPLATED void BVH<Float, Index>::FitLeafs( const Index primCount )
 }
 
 // Squared distance between point p and triangle abc; with UV also the closest point's barycentrics, as a + u (b - a)
-// + v (c - a). The regions of Ericson, Real-Time Collision Detection, 5.1.5, but on a long sliver his products of
-// dots (d1 d4 - d3 d2, ...) cancel to a few percent of the distance (ruben-013: 7% at 73 units). Here those terms are
-// cross products (Lagrange identity: n . (ap x bp), ...), each edge parameter divides by the edge's own length, and
-// the distance is measured from ap or bp.
+// + v (c - a). The regions of Ericson, Real-Time Collision Detection, 5.1.5.
 template <typename V, typename F, bool UV> static F tinybvh_point_tri_closest( const V& p, const V& a, const V& b, const V& c, F& u, F& v )
 {
 	const V ab = b - a, ac = c - a, ap = p - a;
@@ -5265,6 +5234,7 @@ template <typename V, typename F, bool UV> static F tinybvh_point_tri_closest( c
 			const F d5 = tinybvh_dot( ab, cp ), d6 = tinybvh_dot( ac, cp );
 			if (d6 >= 0 && d5 <= d6) d = cp, w = 1; else
 			{
+				// cross products instead of Ericson's products of dots, which cancel on a long sliver
 				const V n = tinybvh_cross( ab, ac ), bc = c - b;
 				const F vc = tinybvh_dot( n, tinybvh_cross( ap, bp ) ), vb = tinybvh_dot( n, tinybvh_cross( cp, ap ) ), va = tinybvh_dot( n, tinybvh_cross( bp, cp ) );
 				const F e4 = tinybvh_dot( bc, bp ), e5 = -tinybvh_dot( bc, cp ); // d4 - d3 and d5 - d6
@@ -5312,10 +5282,8 @@ template <typename V, typename F> static F tinybvh_seg_seg_dist2( const V& p0, c
 	return tinybvh_dot( d, d );
 }
 
-// First contact of a sphere of radius r moving from O along the unit direction rd with triangle abc, before distance
-// dmax: the ray against the triangle grown by r, which is two faces offset by r, three edge cylinders and three
-// vertex spheres. A start inside the grown triangle is a contact at 0. The cylinders use the cross-product form of
-// BVH_Hair's capsule test with the origin shifted to the closest approach to the edge line (precision).
+// First contact, before distance dmax, of a sphere of radius r moving from O along the unit direction rd with triangle abc:
+// the ray against its faces, edges and vertices grown by r. A start that touches is a contact at 0.
 template <typename V, typename F> static bool tinybvh_sweep_sphere_tri( const V& O, const V& rd, const F r, const V& a, const V& b, const V& c, const F dmax, F& d )
 {
 	F best = dmax;
@@ -5343,6 +5311,7 @@ template <typename V, typename F> static bool tinybvh_sweep_sphere_tri( const V&
 		const F c1 = tinybvh_dot( ba, ba );
 		if (!(c1 > 0)) return;
 		const F c0 = tinybvh_dot( rd, ba ), denom = c1 - c0 * c0;
+		// the origin shifted to the closest approach to the edge line, for precision
 		const F shift = denom > F( 1e-4 ) * c1 ? (c0 * tinybvh_dot( ba, w0 ) - c1 * tinybvh_dot( rd, w0 )) / denom : -tinybvh_dot( rd, w0 );
 		const V oa = w0 + rd * shift;
 		const V baXrd = tinybvh_cross( ba, rd ), baXoa = tinybvh_cross( ba, oa );
@@ -5549,10 +5518,8 @@ TEMPLATED template <bool ANY> Index BVH<Float, Index>::OverlapCapsuleWalk( const
 	return OverlapWalk<ANY>( nodeTest, inside, triTest, prims, capacity );
 }
 
-// The overlap walk: the nodes that pass nodeTest, and in their leaves the triangles that pass triTest. nodeTest returns
-// a key, negative for a node that does not touch the shape; with ANY, the child with the smaller key goes first. A node
-// whose box passes inside lies in the shape, so every primitive below it touches the shape: no triangle tests there.
-// Not after spatial splits or presplitting: a clipped fragment's box need not hold a point of its triangle.
+// The overlap walk: the triangles that pass triTest in the nodes that pass nodeTest; with ANY, stop at the first. nodeTest
+// returns a key, negative for a node that does not touch the shape; with ANY, the child with the smaller key goes first.
 TEMPLATED template <bool ANY, typename N, typename C, typename T> Index BVH<Float, Index>::OverlapWalk( const N& nodeTest, const C& inside, const T& triTest, Index* prims, const Index capacity ) const
 {
 	BVH_FATAL_ERROR_IF( capacity && !prims, "BVH::Overlap*( .. ), a capacity without an array." );
@@ -5562,6 +5529,7 @@ TEMPLATED template <bool ANY, typename N, typename C, typename T> Index BVH<Floa
 	if (nodeTest( *node ) < 0) return 0;
 	Index count = 0;
 	uint32_t stackPtr = 0;
+	// a node inside the shape needs no triangle tests, except after splits: a clipped box need not hold a point of its triangle
 	const bool whole = refittable && idxCount == triCount; // node boxes bound whole primitives
 	while (1)
 	{
@@ -5643,9 +5611,7 @@ TEMPLATED template <bool ANY, typename N, typename C, typename T> Index BVH<Floa
 	return count;
 }
 
-// Closest point: the overlap walk's sphere test with a radius that shrinks to the best distance so far, nearer child
-// first (on a tie the nearer box center); the stack keeps each node's box distance, so a node that the shrunk radius
-// excludes is dropped when popped.
+// Closest point: the overlap walk of a sphere that shrinks to the best distance so far, nearer child first.
 TEMPLATED bool BVH<Float, Index>::ClosestPoint( const Vec3& worldPos, Intersection& hit, const Float maxDist ) const
 {
 	if (!bvhNode || !triCount || maxDist < 0) return false;
@@ -5700,6 +5666,7 @@ TEMPLATED bool BVH<Float, Index>::ClosestPoint( const Vec3& worldPos, Intersecti
 				continue;
 			}
 		}
+		// drop the nodes that the shrunk radius excludes
 		while (stackPtr > 0 && stack[stackPtr - 1].d2 > best2) stackPtr--;
 		if (stackPtr == 0) break;
 		node = stack[--stackPtr].node;
@@ -5710,9 +5677,7 @@ TEMPLATED bool BVH<Float, Index>::ClosestPoint( const Vec3& worldPos, Intersecti
 	return true;
 }
 
-// Sphere sweep: a start that touches is found by ClosestPoint; else node boxes grown by r against the ray, nearer
-// entry first; the stack keeps each node's entry distance, so a node beyond the first contact found so far is dropped
-// when popped; in a leaf, the triangle's grown box first. Distances run along the unit direction.
+// Sphere sweep: the ray against node boxes grown by r, nearer entry first. Distances run along the unit direction.
 TEMPLATED bool BVH<Float, Index>::SweepSphere( Ray& ray, const Float r ) const
 {
 	if (!bvhNode || !triCount || r < 0) return false;
@@ -5783,6 +5748,7 @@ TEMPLATED bool BVH<Float, Index>::SweepSphere( Ray& ray, const Float r ) const
 				node = child1;
 				continue;
 			}
+		// drop the nodes beyond the first contact found so far
 		}
 		while (stackPtr > 0 && stack[stackPtr - 1].t > best) stackPtr--;
 		if (stackPtr == 0) break;
@@ -5912,10 +5878,7 @@ TEMPLATED PER_OCTANT_FILTER int32_t BVH<Float, Index>::IntersectOctant( Ray& ray
 		cost += c_trav;
 		if (node->isLeaf()) ISUNLIKELY
 		{
-			// Performance note: if indexed primitives (ENABLE_INDEXED_GEOMETRY) and custom
-			// geometry (ENABLE_CUSTOM_GEOMETRY) are both disabled, this leaf code reduces
-			// to a regular loop over triangles. Otherwise, the extra flexibility comes at
-			// a small performance cost.
+			// Without ENABLE_INDEXED_GEOMETRY and ENABLE_CUSTOM_GEOMETRY, this reduces to a regular loop over triangles.
 			if (indexedEnabled && vertIdx != 0) for (Index i = 0; i < node->triCount; i++, cost += c_int)
 			{
 				const Index pi = primIdx[node->leftFirst + i];
@@ -6261,17 +6224,15 @@ TEMPLATED uint32_t BVH<Float, Index>::Depth() const
 	return retVal;
 }
 
-// Compact: Reduce the size of a BVH by removing any unused nodes.
-// This is useful after an SBVH build or multi-threaded build, but also after calling MergeLeafs.
-// Some operations, such as Refit, *require* a compacted tree to work correctly.
+// Compact: remove any unused nodes, e.g. after an SBVH or multi-threaded build, or after MergeLeafs. Some operations,
+// such as Refit, *require* a compacted tree to work correctly.
 TEMPLATED void BVH<Float, Index>::Compact()
 {
 	BVH_FATAL_ERROR_IF( bvhNode == 0, "BVH::Compact(), bvhNode == 0." );
 	orderedNodes = true; // depth-first, below; a single leaf is ordered too.
 	if (bvhNode[0].isLeaf()) return; // nothing to compact.
-	// if TouchNodePool faulted in the pool and its tail holds the whole tree, compact into the tail and
-	// copy back (don-010): no fresh pages and no free, and the same result. Below about a million nodes
-	// the copy back costs more than the faults it saves (Conference: +0.3 ms on fastcpu).
+	// if TouchNodePool faulted in the pool and its tail holds the whole tree: compact into the tail and copy
+	// back, which avoids page faults. In a small tree the copy costs more than that saves.
 	const bool inTail = touchedPool == bvhNode && usedNodes >= (Index)(1 << 20) && 2 * usedNodes <= tinybvh_min( touchedNodes, allocatedNodes );
 	BVHNode* tmpNodes = inTail ? bvhNode + usedNodes : (BVHNode*)AlignedAlloc( sizeof( BVHNode ) * allocatedNodes /* do *not* trim */ );
 	// don't trim primIdx either: a rebuild that fits allocatedNodes reuses it (see BVH::fragment).
@@ -6317,14 +6278,11 @@ TEMPLATED void BVH<Float, Index>::Compact()
 	hasHoles = false; // the relocated node list is contiguous.
 }
 
-// CompactWalk: Compact's depth-first walk from 'node', appending its descendants to dst from nodePtr
-// on, and its primitives to idx from idxPtr on. With COPY, 'node' is in dst already, with its source
-// child index; without, the walk reads the source and writes nothing, which counts. With STOP, an
-// interior node at stopDepth is not entered: atStop( node, nodePtr, idxPtr ) gets it, with the two
-// counters where it goes. The counters are kept in locals: as references into arrays, every write
-// to idx could change them, for all the compiler knows.
+// Compact's depth-first walk from 'node': appends nodes to dst from nodePtr on, and primitives to idx from idxPtr on. With
+// COPY, 'node' is in dst already; without, the walk only counts. With STOP, atStop gets the interior nodes at stopDepth.
 TEMPLATED template <bool COPY, bool STOP, typename F> void BVH<Float, Index>::CompactWalk( BVHNode* dst, Index* idx, Index node, Index& nodePtr, Index& idxPtr, const uint32_t stopDepth, F&& atStop ) const
 {
+	// counters in locals: through the references, any write to idx could change them
 	Index stack[TINYBVH_STACK_SIZE], stackPtr = 0, np = nodePtr, ip = idxPtr;
 	uint32_t depthStack[STOP ? TINYBVH_STACK_SIZE : 1], depth = 0;
 	while (1)
@@ -6354,14 +6312,12 @@ TEMPLATED template <bool COPY, bool STOP, typename F> void BVH<Float, Index>::Co
 	nodePtr = np, idxPtr = ip;
 }
 
-// CollectSubtreeRoots: subtrees to spread work over the pool: the interior nodes at the first depth
-// that has at least 'target' of them, in the order of Compact's walk; 'roots' must hold 2 * target
-// entries. A depth holds at most twice the interior nodes of the one above, so the search starts
-// where 'target' fits, and gives up where the tree stops widening, or at depth 24. Returns how many,
-// and their depth; fewer than 2 means the tree is too narrow to split this way.
+// The interior nodes at the first depth that has at least 'target' of them, in the order of Compact's walk; 'roots' must hold
+// 2 * target entries. Returns how many, and their depth; fewer than 2: the tree is too narrow to split.
 TEMPLATED uint32_t BVH<Float, Index>::CollectSubtreeRoots( const uint32_t target, Index* roots, uint32_t& depth ) const
 {
 	uint32_t count = 0, previous = 0;
+	// a depth holds at most twice the interior nodes of the one above: start where 'target' fits
 	for (depth = 1; (1u << depth) < target; depth++);
 	for (; depth <= 24; depth++, previous = count)
 	{
@@ -6600,26 +6556,19 @@ TEMPLATED void BVH_Verbose<Float, Index>::Optimize( const uint32_t iterations, u
 	for (Index i = 0; i < nodeCount; i++) if (bvhNode[i].isLeaf()) leafList[leafCount++] = i;
 	for (Index i = 0; i < nodeCount; i++) new (lock + i) std::atomic<uint64_t>( 0 ), new (arrived + i) std::atomic<Index>( 0 );
 	const bool threads = PoolAvailable();
-	// Tasks are sized by the work in them, not by the node count: a round is only milliseconds,
-	// and at 512 slices each task was microseconds of work with a queue push and a wake behind
-	// it. TaskCount also collapses to 1 when the pool is unavailable.
+	// sized by the work in them: a round takes only milliseconds, so small tasks cost more than they gain.
 	const uint32_t tasks = TaskCount( threads, nodeCount, OPTIMIZE_NODES_PER_TASK, OPTIMIZE_TASKS );
 	const uint32_t leafTasks = TaskCount( threads, leafCount, OPTIMIZE_NODES_PER_TASK, OPTIMIZE_TASKS );
 	double* partial = (double*)AlignedAlloc( tasks * sizeof( double ) );
 	Index* winners = (Index*)AlignedAlloc( tasks * sizeof( Index ) );
 	const Float rootArea = bvhNode[0].SA(), minGain = Float( 1e-6 ) * rootArea;
 	if (mu == 0) mu = 1;
-	// The cost of the tree as the previous round left it, summed by the search pass rather than
-	// by a separate serial walk: it rides along for free, and the schedule only needs to compare
-	// one round against the last.
+	// the cost of the tree as the previous round left it, summed by the search pass.
 	Float prevCost = 0; // round 0 has nothing to compare against
 	for (uint32_t iter = 0; iter < iterations; iter++)
 	{
-		// 1. search, and claim: every selected node looks for the position that would gain the
-		// most, then stakes the six nodes whose topology the move would change. Six nodes per
-		// move - the input, its sibling, parent and grandparent, the output and its parent - each
-		// taken by atomic maximum on (decrease, index), so the most valuable move wins and the
-		// losers stand down. A claim only needs this node's own search, so the two fuse.
+		// 1. search, and claim: every selected node looks for the position that would gain the most, then claims
+		// the six nodes that the move would change, by atomic maximum: the most valuable move wins.
 		ParallelFor( threads, tasks, [&]( const uint32_t t )
 		{
 			double sum = 0;
@@ -6670,11 +6619,8 @@ TEMPLATED void BVH_Verbose<Float, Index>::Optimize( const uint32_t iterations, u
 			}
 			winners[t] = count;
 		} );
-		// 2b. disjoint claims do not stop winners from each landing inside a subtree another one moves
-		// away, which closes a loop off from the root. After the moves, a winner sits below the
-		// nearest winner above its output, so a loop in that chain is a loop in the tree; one move
-		// per loop, the cheapest, stands down. Loops are rare, so the repeat after a drop almost
-		// never runs.
+		// 2b. winners with disjoint claims can still each land inside a subtree that another one moves away: a
+		// loop, cut off from the root. The cheapest move of each loop stands down, until there are no loops.
 		for (bool dropped = true; dropped; )
 		{
 			ParallelFor( threads, tasks, [&]( const uint32_t t )
@@ -6683,6 +6629,7 @@ TEMPLATED void BVH_Verbose<Float, Index>::Optimize( const uint32_t iterations, u
 				for (Index k = 0; k < winners[t]; k++) if (moving[list[k]])
 				{
 					const Index i = list[k];
+					// the nearest winner above the output: a loop in this chain is a loop in the tree
 					Index w = bvhNode[outNode[i]].parent;
 					while (w != (Index)-1 && !moving[w]) w = bvhNode[w].parent;
 					jump[i] = w;
@@ -6734,9 +6681,7 @@ TEMPLATED void BVH_Verbose<Float, Index>::Optimize( const uint32_t iterations, u
 				}
 			}
 		} );
-		// 5. schedule: once a round stops paying, search denser; at the densest, stop. The cost
-		// here is the one the search pass summed, so it lags the tree by one round - which is all
-		// a comparison against the previous round needs.
+		// 5. schedule: once a round stops paying, search denser; at the densest, stop. The cost lags the tree by one round.
 		double sum = 0;
 		for (uint32_t t = 0; t < tasks; t++) sum += partial[t];
 		const Float newCost = rootArea > 0 ? (Float)(sum / (double)rootArea) : Float( 0 );
@@ -6831,9 +6776,8 @@ TEMPLATED void BVH_Verbose<Float, Index>::OptimizeSearch( const Index in, const 
 					const Float total = d + (saParent - SA( pMin, pMax ));
 					if (total > dbest) dbest = total, outbest = pivot;
 				}
-				// this ancestor shrinks once the input is gone. The input's own parent is not
-				// one of them: it is reused as the common parent, and the whole of its box is
-				// already accounted for by the saParent term in every candidate above.
+				// this ancestor shrinks once the input is gone. Not so the input's own parent: it is reused as the
+				// common parent, and saParent covers it.
 				d += bvhNode[pivot].SA() - SA( bPivotMin, bPivotMax );
 			}
 			if (pivot == 0) break;
@@ -7108,10 +7052,10 @@ TEMPLATED_M Float MBVH<M, Float, Index>::SAHCost( const Index nodeIdx ) const
 	return (Float)(nodeIdx == 0 ? cost / (double)BVH::SA( mbvhNode[0].aabbMin, mbvhNode[0].aabbMax ) : cost);
 }
 
-// Collapse a BVH2 into an M-wide BVH. Based on "Efficient Incoherent Ray Traversal on GPUs
-// Through Compressed Wide BVHs", Ylitie et al. 2017, section 4.2.
-// DecodeWalk: the binary-tree nodes that become the children of output node 'src',
-// in slot order, following the slot distribution the dynamic program tabulated.
+// Collapse a BVH2 into an M-wide BVH. Based on "Efficient Incoherent Ray Traversal on GPUs Through Compressed Wide BVHs",
+// Ylitie et al. 2017, section 4.2.
+
+// DecodeWalk: the binary-tree nodes that become the children of output node 'src', in slot order.
 TEMPLATED_M uint32_t MBVH<M, Float, Index>::DecodeWalk( const BVH& original, const Index src, const uint8_t* dist, Index* term ) const
 {
 	Index task[M + 2];
@@ -7135,10 +7079,8 @@ TEMPLATED_M uint32_t MBVH<M, Float, Index>::DecodeWalk( const BVH& original, con
 	return n;
 }
 
-// DecodeEmit: write output node i, whose children are the binary nodes term[0..n),
-// placed from firstChild on. Writes only node i and its own children, so disjoint
-// ranges of a level can run in parallel; this level's srcNode entries are read, the
-// next level's are written.
+// DecodeEmit: write output node i, whose children are the binary nodes term[0..n), placed from firstChild on. Writes only
+// node i and its own children, so disjoint ranges of a level can run in parallel.
 TEMPLATED_M void MBVH<M, Float, Index>::DecodeEmit( const BVH& original, const Index i, const Index* term,
 	const uint32_t n, const Index firstChild, const uint8_t* flag, const Index* subFirst, const Index* subCount, Index* srcNode )
 {
@@ -7176,9 +7118,8 @@ TEMPLATED_M void MBVH<M, Float, Index>::DecodeWrite( const BVH& original, const 
 
 TEMPLATED_M void MBVH<M, Float, Index>::ConvertFrom( BVH& original, bool compact )
 {
-	// the collapse sweeps the nodes in index order, which requires children to follow their parents.
-	// Compact reorders the node list of the original in place; it keeps the tree it describes, but
-	// not the node numbering that nodeProb is indexed by.
+	// children must follow their parents. Compact reorders the original in place: the same tree, but not the node
+	// numbering that nodeProb is indexed by.
 	BVH_FATAL_ERROR_IF( nodeProb && !original.orderedNodes, "MBVH::ConvertFrom( .. ), nodeProb set for an unordered BVH; Compact() it before computing nodeProb." );
 	BVH_FATAL_ERROR_IF( original.isOriented() && !acceptOriented, "MBVH::ConvertFrom( .. ), the BVH was built with autoOrient; other layouts do not support it." );
 	if (!original.orderedNodes) original.Compact();
@@ -7280,9 +7221,8 @@ TEMPLATED_M void MBVH<M, Float, Index>::ConvertFrom( BVH& original, bool compact
 			// offered M. Otherwise it would decode into itself, and the decode would not end.
 			BVH_FATAL_ERROR_IF( !(flag[n] & ASLEAF) && dist[base + M - 1] == 0, "MBVH::ConvertFrom( .. ), a node would decode into itself; are its costs negative?" );
 		};
-	// the costs of all nodes of the tree, children before parents. With the pool, subtrees are done
-	// in parallel, each by a walk that visits only reachable nodes, then the levels above them; each
-	// node's cost depends on its children only, so the result is the same as the serial sweeps.
+	// the costs of all nodes, children before parents. With the pool: subtrees in parallel, then the levels above
+	// them; a node's cost depends on its children only, so the result is the same.
 	const uint32_t tasks = this->TaskCount( this->PoolAvailable() && N >= (Index)MT_CONVERT_MIN_NODES, N, MT_CONVERT_TASK_NODES, MT_CONVERT_MAX_TASKS );
 	uint32_t rootCount = 0, rootDepth = 0;
 	Index* roots = 0;
@@ -7483,12 +7423,8 @@ TEMPLATED Float BVH4_CPU<Float, Index>::SAHCost( const Index nodeIdx ) const
 #define SORT(a,b) { if ((int32_t)idist[a] < (int32_t)idist[b]) \
 	{ const uint32_t h = idist[a]; idist[a] = idist[b], idist[b] = h; } }
 
-// Write one node of the BVH4_CPU layout, plus the leaf blocks of its leaf children.
-// Everything this touches is either read-only input or memory owned exclusively by
-// this node, so the nodes may be written in any order and from any thread.
-// Shared by the BVH4_CPU and BVH8_CPU EmitNode: the children of MBVH node 'orig' in slots 0.., with
-// their bounds; interior children by address, leaves as triangle blocks written directly behind
-// the node, in child order, as BlockLayout accounted for them. Returns the number of slots used.
+// The children of MBVH node 'orig' for the BVH4_CPU and BVH8_CPU EmitNode: bounds, interior children by address, and leaves as
+// triangle blocks right behind the node, as BlockLayout accounted for them. Returns the number of slots used.
 template <class Node, int M, typename Float, typename Index> int32_t tinybvh_emit_children( Node* newNode, const MBVH<M, Float, Index>& src,
 	const typename MBVH<M, Float, Index>::MBVHNode& orig, const uint32_t* base, uint32_t leafBlock, char* data, const uint32_t leafBit )
 {
@@ -7522,6 +7458,8 @@ template <class Node, int M, typename Float, typename Index> int32_t tinybvh_emi
 	return cidx;
 }
 
+// Write one node, plus the leaf blocks of its leaf children. No other node writes there, so this works in any order and from
+// any thread.
 TEMPLATED void BVH4_CPU<Float, Index>::EmitNode( MBVH<4, Float, Index>& src, const uint32_t* base, Index n )
 {
 	const typename MBVH<4, Float, Index>::MBVHNode& orig = src.mbvhNode[n];
@@ -7558,10 +7496,8 @@ TEMPLATED void BVH4_CPU<Float, Index>::EmitNode( MBVH<4, Float, Index>& src, con
 
 #undef SORT
 
-// ConvertForCPULayout: leaves too large for the layout's leaf are split first; SplitLeafs knows
-// from leafsSplit whether there are any. The collapse then groups prims into leaves of up to that
-// size by its cost model, rather than taking every small enough subtree as a leaf, as FitLeafs
-// would: a better tree, for a little more conversion time.
+// Splits leaves too large for the layout's leaf; the collapse then groups prims into leaves of up to that size by its cost
+// model: a better tree than FitLeafs gives, for a little more conversion time.
 TEMPLATED_M void MBVH<M, Float, Index>::ConvertForCPULayout()
 {
 	constexpr Index LEAF_PRIMS = (Index)impl::BVHTriLeaf<Float, Index>::PRIMS;
@@ -7571,9 +7507,8 @@ TEMPLATED_M void MBVH<M, Float, Index>::ConvertForCPULayout()
 	ConvertFrom( bvh, true );
 }
 
-// BlockLayout: the block offset of every interior node (base) and the blocks of its subtree (blocks),
-// for layouts that store a node, then its leaves, then its interior children's subtrees. 'order'
-// receives the interior nodes in the order of their blocks; returns how many there are.
+// The block offset of every interior node (base) and the blocks of its subtree (blocks): a node, then its leaves, then its
+// interior children's subtrees. 'order' receives the interior nodes in block order; returns how many there are.
 TEMPLATED_M Index MBVH<M, Float, Index>::BlockLayout( const uint32_t nodeBlocks, const uint32_t leafBlocks, uint32_t* blocks, uint32_t* base, Index* order ) const
 {
 	const uint32_t tasks = this->TaskCount( this->PoolAvailable() && usedNodes >= (Index)MT_CONVERT_MIN_NODES, usedNodes, MT_CONVERT_TASK_NODES, MT_CONVERT_MAX_TASKS );
@@ -7588,9 +7523,7 @@ TEMPLATED_M Index MBVH<M, Float, Index>::BlockLayout( const uint32_t nodeBlocks,
 		for (int32_t i = 0; i < M; i++) if (orig.child[i]) total += mbvhNode[orig.child[i]].isLeaf() ? leafBlocks : blocks[orig.child[i]];
 		blocks[n] = total;
 	}
-	// sweep 2, depth-first: each node's leaves follow it, then its interior children, each with its
-	// subtree. Visiting the nodes in this order, rather than by index, lists them in block order, so
-	// they can be written front to back.
+	// sweep 2, depth-first: this lists the nodes in block order, so they can be written front to back.
 	Index* stack = (Index*)AlignedAlloc( (size_t)usedNodes * sizeof( Index ) ), stackPtr = 0, count = 0;
 	base[0] = 0, stack[stackPtr++] = 0;
 	while (stackPtr)
@@ -7609,12 +7542,8 @@ TEMPLATED_M Index MBVH<M, Float, Index>::BlockLayout( const uint32_t nodeBlocks,
 	return count;
 }
 
-// BlockLayoutParallel: BlockLayout with the pool, with the same result. The tree is cut into the
-// subtrees of the first level that has enough interior nodes for the tasks. Sweep 1 runs over the
-// subtrees in parallel, each by a children-first walk that also counts its interior nodes, then over
-// the levels above them. Sweep 2 runs over the levels above first, which gives each subtree its first
-// block and its stretch of 'order', then over the subtrees in parallel. Returns 0 for a tree too
-// narrow to split this way, which leaves the work to the serial sweeps.
+// BlockLayout with the pool, with the same result: the subtrees of one level in parallel. Returns 0 for a tree too narrow to
+// split this way, which leaves the work to the serial sweeps.
 TEMPLATED_M Index MBVH<M, Float, Index>::BlockLayoutParallel( const uint32_t tasks, const uint32_t nodeBlocks, const uint32_t leafBlocks, uint32_t* blocks, uint32_t* base, Index* order ) const
 {
 	const uint32_t target = tasks * 16; // fewer than for the binary tree: wide trees have fewer nodes, and the levels above stay serial
@@ -7683,6 +7612,7 @@ TEMPLATED_M Index MBVH<M, Float, Index>::BlockLayoutParallel( const uint32_t tas
 		}
 		return visited;
 	};
+	// the subtrees, then the levels above them
 	this->ParallelFor( true, count, [&]( uint32_t k ) { inner[k] = sweep1( root[k], ~0u, 0 ); } );
 	const Index total = sweep1( 0, depth, inner );
 	// sweep 2: a depth-first walk from 'start' assigns base[] to its children and lists the interior
@@ -7708,6 +7638,7 @@ TEMPLATED_M Index MBVH<M, Float, Index>::BlockLayoutParallel( const uint32_t tas
 		}
 	};
 	base[0] = 0;
+	// the levels above first: they give each subtree its first block and its stretch of order[]
 	sweep2( 0, depth, 0 );
 	this->ParallelFor( true, count, [&]( uint32_t k ) { sweep2( root[k], ~0u, rank[k] ); } );
 	AlignedFree( mem );
@@ -7741,9 +7672,7 @@ TEMPLATED void BVH4_CPU<Float, Index>::ConvertFrom( MBVH<4, Float, Index>& origi
 	BVH_FATAL_ERROR_IF( blocksNeeded > 0x1fffffff, "BVH4_CPU::ConvertFrom, BVH does not fit in 29-bit block indices." );
 	this->Reserve( bvh4Data, allocatedBlocks, blocksNeeded );
 	CopyBasePropertiesFrom( bvh4 );
-	// sweep 3: every node's address and its children's addresses are now known, so the nodes no
-	// longer depend on each other. They are written in block order, so each task writes one
-	// contiguous stretch of the output, front to back.
+	// sweep 3: write the nodes, in block order. They no longer depend on each other, so each task writes one stretch.
 	const uint32_t tasks = TaskCount( PoolAvailable() && nodeCount >= (Index)MT_CONVERT_MIN_NODES, nodeCount, MT_CONVERT_TASK_NODES, MT_CONVERT_MAX_TASKS );
 	ParallelFor( true, tasks, [&]( uint32_t task )
 	{
@@ -7822,9 +7751,7 @@ TEMPLATED Float BVH8_CPU<Float, Index>::SAHCost( const Index nodeIdx ) const
 	return bvh8.SAHCost( nodeIdx );
 }
 
-// Write one node of the BVH8_CPU layout, plus the leaf blocks of its leaf children.
-// Everything this touches is either read-only input or memory owned exclusively by
-// this node, so the nodes may be written in any order and from any thread.
+// Write one node, plus the leaf blocks of its leaf children. As for BVH4_CPU: in any order and from any thread.
 TEMPLATED void BVH8_CPU<Float, Index>::EmitNode( MBVH<8, Float, Index>& src, const uint32_t* base, const uint32_t nullLeafBlock, Index n )
 {
 	const typename MBVH<8, Float, Index>::MBVHNode& orig = src.mbvhNode[n];
@@ -7871,9 +7798,7 @@ TEMPLATED void BVH8_CPU<Float, Index>::ConvertFrom( MBVH<8, Float, Index>& origi
 	this->Reserve( bvh8Data, allocatedBlocks, blocksNeeded );
 	CopyBasePropertiesFrom( bvh8 );
 	memset( bvh8Data + nullLeafBlock, 0, sizeof( BVHTriLeaf ) );
-	// sweep 3: every node's address and its children's addresses are now known, so the nodes no
-	// longer depend on each other. They are written in block order, so each task writes one
-	// contiguous stretch of the output, front to back.
+	// sweep 3: write the nodes, in block order. They no longer depend on each other, so each task writes one stretch.
 	const uint32_t tasks = TaskCount( PoolAvailable() && nodeCount >= (Index)MT_CONVERT_MIN_NODES, nodeCount, MT_CONVERT_TASK_NODES, MT_CONVERT_MAX_TASKS );
 	ParallelFor( true, tasks, [&]( uint32_t task )
 	{
@@ -7942,7 +7867,7 @@ TEMPLATED int32_t BVH8_CPU<Float, Index>::Intersect( Ray& ray ) const
 TEMPLATED bool BVH8_CPU<Float, Index>::IsOccluded( const Ray& ray ) const
 {
 	VALIDATE_RAY( ray );
-	// an opacity map takes the filter path, which applies it, so the default kernel carries no map (tom-069)
+	// an opacity map takes the filter path, which applies it, so the default kernel carries no map
 	if (UsesFilter( ray ) || opmap) ISUNLIKELY return IsOccludedFiltered( ray );
 	if (!oriented) { OCTANT_DISPATCH( IsOccludedOctant, ray ) }
 	const Ray local = tinybvh_rotated_ray( ray, orientation );
@@ -8049,9 +7974,8 @@ TEMPLATED void BVH<Float, Index>::BuildBonsai()
 		const uint32_t z = tinybvh_min( (uint32_t)tinybvh_max( (int32_t)c.z, 0 ), dim[2] - 1 );
 		return x + dim[0] * (y + (Index)dim[1] * z);
 	};
-	// 2. Counting sort of the fragment indices by cell, in slices: per-slice histograms, then a
-	// scan that turns them into per-slice scatter offsets. The result is deterministic. Cell
-	// indices are kept for the scatter in the node array, which is unused until step 3.
+	// 2. Counting sort of the fragment indices by cell, in slices; the result is deterministic. Cell indices
+	// are kept for the scatter in the node array, which is unused until step 3.
 	const uint32_t slices = TaskCount( threadedBuild, prims, MT_PREP_TASK_PRIMS, MT_PREP_MAX_TASKS );
 	Index* hist = (Index*)AlignedAlloc( (size_t)slices * G * sizeof( Index ) );
 	Index* cellIdx = (Index*)(bvhNode + 2); // G > 1 implies prims > 1: fits in 2 * prims - 2 nodes
@@ -8113,7 +8037,7 @@ TEMPLATED void BVH<Float, Index>::BuildBonsaiTrees( const Index C )
 		} );
 	};
 	// cell root bounds, and from their areas the prune threshold of step 4, before the mini trees: with
-	// keepSplitting, a mini tree node at or above it is split, as the pruning opens it (don-006).
+	// keepSplitting, a mini tree node at or above it is split, as the pruning opens it.
 	forEachCell( 0, C, [&]( Index c )
 	{
 		BVHNode& node = bvhNode[2 + c];
@@ -8202,9 +8126,8 @@ TEMPLATED void BVH<Float, Index>::BuildBonsaiTrees( const Index C )
 		{ BVH t( context ); prepareTop( t ); t.BuildFullSweep( 0, 0 ); if (t.InteriorArea() < top.InteriorArea()) top = tinybvh_move( t ); }
 		{ BVH t( context ); prepareTop( t ); t.BuildHPLOC(); if (t.InteriorArea() < top.InteriorArea()) top = tinybvh_move( t ); }
 	}
-	// 6. Copy the top tree into place: its pair q goes to [2, 2C) for q < C - 1, or else to a
-	// freed pair; its leaves become the promoted nodes. Everything read here is a copy, so
-	// overwriting freed pairs and the old root slots is safe.
+	// 6. Copy the top tree into place: its pair q goes to [2, 2C) for q < C - 1, or else to a freed pair; its
+	// leaves become the promoted nodes. Everything read here is a copy, so overwriting is safe.
 	auto pairSlot = [&]( Index t ) { const Index q = (t - 2) >> 1; return q < C - 1 ? 2 + 2 * q : vacated[q - (C - 1)]; };
 	for (Index t = 0; t < top.newNodePtr; t++) if (t != 1)
 	{
@@ -8590,9 +8513,8 @@ int32_t tinybvh_wide_intersect( const typename Layout::CacheLine* data, Ray<Floa
 			}
 			else
 			{
-				// no stored order: sort the valid lanes on entry distance, farthest first, as the
-				// AVX2 kernel does. On a tie the lower lane counts as nearer. (The AVX2 key ignores
-				// the three lowest mantissa bits, so near-ties can still order differently.)
+				// no stored order: sort the valid lanes on entry distance, farthest first; on a tie the lower lane counts as
+				// nearer. The AVX2 kernel ignores the three lowest mantissa bits, so near-ties can still order differently.
 				uint32_t order[W], valid = 0;
 				for (uint32_t lane = 0; lane < W; lane++)
 				{
@@ -8724,11 +8646,11 @@ TEMPLATED PER_OCTANT bool BVH8_CPU<Float, Index>::IsOccludedOctantFiltered( cons
 //
 // ============================================================================
 
-// Update BLASInstacne.
+// Update BLASInstance.
 TEMPLATED void BLASInstance<Float, Index>::Update( BVHBase<Float, Index>* blas )
 {
 	if (srt) transform = srt[0].Matrix();
-	InvertTransform(); // TODO: done unconditionally; for a big TLAS this may be wasteful. Detect changes automatically?
+	InvertTransform(); // done unconditionally; for a big TLAS this may be wasteful.
 	// transform the eight corners of the root node aabb using the
 	// instance transform and calculate the worldspace aabb over those.
 	aabbMin = Vec3( bvh_far<Float> ), aabbMax = Vec3( -bvh_far<Float> );
@@ -9087,10 +9009,7 @@ TEMPLATED uint32_t BVH<Float, Index>::SplitFrag( const Fragment& orig, Fragment&
 	return SplitFragMask( left, right );
 }
 
-// RefitUp: Update bounding boxes of ancestors of the specified node.
-// Returns the change in the summed surface area of the nodes it updated.
-// Determine for each node in the tree the number of primitives
-// stored in that subtree. Helper function for MergeLeafs.
+// The number of primitives in the subtree of each node. Helper function for MergeLeafs.
 TEMPLATED Index BVH_Verbose<Float, Index>::CountSubtreeTris( const Index nodeIdx, Index* counters )
 {
 	BVHNode& node = bvhNode[nodeIdx];
@@ -9190,9 +9109,8 @@ TEMPLATED_M MBVH<M, Float, Index> MBVH<M, Float, Index>::Load( const char* fileN
 	result.settings = src.settings; // as saved
 	result.bvh = tinybvh_move( src );
 	result.ConvertFrom( result.bvh );
-	// An MBVH keeps its source: its leaves index that tree's primIdx array, and the collapse to
-	// a CPU layout runs CombineLeafs over the binary nodes. The layouts built on top of this one
-	// release the whole chain once they are done with it.
+	// An MBVH keeps its source: its leaves index that tree's primIdx array, and the collapse to a CPU layout needs its
+	// nodes. The layouts built on top of this one release the whole chain once they are done with it.
 	return result;
 }
 
@@ -9695,10 +9613,8 @@ public:
 	{
 		std::deque<Job> queue;
 		std::mutex locker;
-		// Job count, written under the lock and read without it, so that pops skip an empty
-		// queue without locking it. A stale zero cannot strand a job: every push is followed
-		// by a seq_cst increment of Resources::pushed, and each scan starts after an acquire
-		// read of 'pushed' that a later push would change, sending the scanner round again.
+		// Job count, read without the lock, so that pops skip an empty queue. A stale zero cannot strand a job: every
+		// push is followed by an increment of Resources::pushed, which sends the scanner round again.
 		std::atomic<uint32_t> size{ 0 };
 		TINYBVH_FORCEINLINE void push_back( const Job& item )
 		{
@@ -9779,9 +9695,8 @@ public:
 			std::scoped_lock lock( sleepingMutex );
 			if (all) sleepingCondition.notify_all(); else sleepingCondition.notify_one();
 		}
-		// Poll 'done' for up to TINYBVH_POOL_SPIN_US; true as soon as it holds, false when
-		// the time runs out. Every 64 polls the clock is read and the core is offered to
-		// other runnable threads, so an oversubscribed machine is not starved by a spinner.
+		// Poll 'done' for up to TINYBVH_POOL_SPIN_US; false when the time runs out. Every 64 polls the core is offered
+		// to other threads, so an oversubscribed machine is not starved by a spinner.
 		template <class Done> static bool spinUntil( const Done& done )
 		{
 		#if TINYBVH_POOL_SPIN_US > 0
@@ -9822,9 +9737,8 @@ public:
 						seen = r.pushed.load();
 						continue;
 					}
-					// Announce that we are about to park *before* re-reading 'pushed'.
-					// Execute() writes 'pushed' and then reads 'sleepers'; we write
-					// 'sleepers' and then read 'pushed'.
+					// Announce that we are about to park *before* re-reading 'pushed'. Execute() does it the other way round:
+					// it writes 'pushed' and then reads 'sleepers'.
 					r.sleepers.fetch_add( 1 );
 					bool quit;
 					{
@@ -9840,7 +9754,7 @@ public:
 			} );
 			auto handle = worker.native_handle();
 			(void)handle;
-		#if defined _WIN32 && defined _MSC_VER // TODO: get this working with gcc.
+		#if defined _WIN32 && defined _MSC_VER // not with gcc yet
 			// windows-specific thread setup
 			SetThreadPriority( handle, 0 /* THREAD_PRIORITY_NORMAL */ );
 			SetThreadDescription( handle, L"tinybvh::build" );
@@ -9882,9 +9796,8 @@ public:
 			const uint64_t seen = res.pushed.load();
 			res.work( res.nextQueue.fetch_add( 1 ) % res.numThreads, &group );
 			if (!IsBusy( group )) break;
-			// Spin before blocking: the group's last jobs usually finish within microseconds,
-			// and a new push means there may be work to help with; both are cheaper to catch
-			// spinning than through waitingCondition.
+			// Spin before blocking: the group's last jobs usually finish within microseconds, and a new push may be
+			// work to help with.
 			if (Resources::spinUntil( [&] { return !IsBusy( group ) || res.pushed.load() != seen; } )) continue;
 			std::unique_lock<std::mutex> lock( res.waitingMutex );
 			if (IsBusy( group ))

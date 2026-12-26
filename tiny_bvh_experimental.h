@@ -147,14 +147,13 @@ private:
 // DOBB-BVH: an 8-wide compressed BVH whose nodes store their child boxes in one of 104
 // discrete rotated frames. Based on "DOBB-BVH", Kern et al., HPG 2025,
 // https://arxiv.org/abs/2506.22849.
-#define TINYBVH_DOBB_BUILTIN
 #define DOBB_AXIS_COUNT 13			// proxy k-DOP axes; only |K| = 13 is implemented.
 #define DOBB_SMALL_M 4				// rotation steps per axis and direction ('m' in the paper).
 #define DOBB_ROTATION_COUNT (DOBB_AXIS_COUNT * DOBB_SMALL_M * 2) // 104 discrete rotations.
 #define DOBB_MAX_ROTATION_VALUES 44	// distinct values over all rotation matrix entries.
 #define DOBB_AABB_ROTATION 255		// rotation index of a node that is not rotated.
 #define DOBB_STACK_SIZE 512			// stack size for conversion and traversal.
-#define DOBB_PI 3.14159265358979f	// PI for DOBB, TODO: move to more generic place once multiple BVH require it.
+#define DOBB_PI 3.14159265358979f	// pi
 #ifndef DOBB_ALPHA
 #define DOBB_ALPHA 0.9f				// rotate a node if its oriented SA < alpha * AABB SA.
 #endif
@@ -350,30 +349,25 @@ template <> void impl::BVH_Motion<float, uint32_t>::Merge( MotionBox& b, const M
 
 #ifdef ENABLE_HAIR_SUPPORT
 
-// Hair: cubic Bezier curves with a radius per control point, cut into pieces whose chord error stays below
-// a fraction of the local radius, under 4-wide nodes. The interface speaks of curves and pieces; the leaf
-// primitive (capsules now) and the buffer layouts may change between versions. Float only, like VoxelSet;
-// usable as a BLAS in a single precision TLAS. triCount is the curve count, usedNodes the node count.
+// Hair: cubic Bezier curves with a radius per control point, cut into pieces whose chord error stays below a fraction
+// of the local radius, under 4-wide nodes. Float only; usable as a BLAS in a single precision TLAS. triCount is the
+// curve count, usedNodes the node count. The buffer layouts may change between versions.
 class BVH_Hair : public BVHBase
 {
 public:
 	enum Storage : uint32_t { STORE_EXPLICIT = 0, STORE_COMPACT = 1 };
-	enum Primitive : uint32_t { PRIM_CAPSULES = 0 }; // PRIM_CURVES later, same interface
+	enum Primitive : uint32_t { PRIM_CAPSULES = 0 }; // the leaf primitive
 	struct HairSettings
 	{
 		float chordTolerance = 0.25f;		// maximum chord error of a piece, relative to the local radius
 		uint32_t maxLeafPieces = 2;			// 1..15: larger leaves are split; below it, SAH (c_int, c_trav) decides
-		Storage storage = STORE_EXPLICIT;	// explicit: capsules plus the piece table; compact: the table (and the curves); tom-011: explicit
+		Storage storage = STORE_EXPLICIT;	// explicit: capsules and the piece table; compact: the table and the curves
 		Primitive primitive = PRIM_CAPSULES;
 	} hairSettings;
-	// GPU upload layouts (may change between versions). Node: 4-wide, 112 bytes, child boxes SoA, then the
-	// references: 0 for an empty slot (box at 1e30), a node index, or a leaf: bit 31 set, pieces - 1 in
-	// bits 27..30, the first piece in leaf order in bits 0..26.
-	// Piece, 8 bytes: uint32 curve index, uint16 t0, uint16 t1, with t = q / 32768 (bisection cuts are
-	// exact); the piece table, kept for both storage forms, and the whole of compact storage (8 B per piece,
-	// plus the curves). Capsule, 32 bytes: explicit storage (40 B per piece with its record), end points
-	// with the radius in w; a capsule and the piece record at the same index describe the same piece.
-	// Leaf test (traversal): the nearest root with t > 1e-3 * r, r the radius at the root (self-hit rule).
+	// GPU layouts. Node: 4-wide, child boxes SoA, then the references: 0 for an empty slot (box at 1e30), a node index, or a
+	// leaf: bit 31 set, pieces - 1 in bits 27..30, the first piece (in leaf order) in bits 0..26. Piece: a curve and t0, t1
+	// as q / 32768 (exact for bisection cuts), for both storage forms. Capsule, explicit storage: the end points of the
+	// piece at the same index, with the radius in w.
 	struct Node { float xmin[4], xmax[4], ymin[4], ymax[4], zmin[4], zmax[4]; uint32_t child[4]; };
 	struct Piece { uint32_t curve; uint16_t t0, t1; };
 	struct Capsule { bvhvec4 p0, p1; };
@@ -387,9 +381,8 @@ public:
 	BVH_Hair& operator=( const BVH_Hair& ) = delete;
 	BVH_Hair( BVH_Hair&& ) noexcept;
 	BVH_Hair& operator=( BVH_Hair&& other ) noexcept { return tinybvh_move_assign( *this, other ); }
-	// 4 Bezier control points per curve, radius in .w (the TBHR / pbrt layout). The curves are copied. A
-	// curve with a non-finite value or a radius <= 0 at a control point gets no pieces. Pieces are limited
-	// to MAX_PIECES, and to PRIM_IDX_MASK + 1 (hit.prim holds the piece).
+	// 4 Bezier control points per curve, radius in .w; the curves are copied. A curve with a non-finite value or a radius
+	// <= 0 gets no pieces. At most MAX_PIECES and PRIM_IDX_MASK + 1 pieces (hit.prim holds the piece).
 	void Build( const bvhvec4* curves, const uint32_t curveCount );
 	// After Load, hairSettings are the file's. Load copies the curves again; only their count is checked.
 	bool Save( const char* fileName ) const;
@@ -405,16 +398,8 @@ public:
 	const void* GetPieces() const { return hairSettings.storage == STORE_EXPLICIT ? (const void*)capsule : (const void*)pieceTable; }
 	const Piece* GetPieceTable() const { return pieceTable; } // in leaf order; both storage forms
 	const bvhvec4* GetCurves() const { return curveData; }
-	// Traversal. A hit sets hit.t, hit.u (the curve parameter), hit.v = 0 and hit.prim = the piece, through
-	// Ray::SetHitPrim, so a TLAS adds the instance. A piece is hit at the nearest root of its capsule (the two
-	// end spheres and their tangent cone) at a distance d > 1e-3 * r along the ray, r the radius at the root;
-	// exit roots count, so a ray that starts inside a piece hits it where it leaves. The 1e-3 r rule does not
-	// absorb the float error of a hit point: at a distance of about 20 that error exceeds 1e-3 r, so a ray
-	// spawned exactly at a hit point is often inside its own capsule and finds its exit (3-7% of pixels in
-	// tom-011, on the CPU and in both GPU kernels; 16% of random secondary rays in ruben-007). Callers must offset
-	// secondary origins: the hit point plus GetNormal times 1e-2 r (r: CurvePoint( curve, hit.u ).w) removed every
-	// self-hit in ruben-007's test, where 1e-3 r still left 2.4%. Both storage forms give bit-identical hits.
-	// Returns the number of nodes visited.
+	// A hit sets hit.t, hit.u (the curve parameter), hit.v = 0 and hit.prim = the piece; returns the number of nodes visited. A
+	// ray that starts inside a piece hits it where it leaves: offset secondary origins by 1e-2 x the hit's radius along GetNormal.
 	int32_t Intersect( Ray& ray ) const;
 	bool IsOccluded( const Ray& ray ) const;
 	// Intersect / IsOccluded for every ray of an array, over the BVHContext's parallel_for; maxThreads 0: all threads.
@@ -446,11 +431,9 @@ private:
 
 #ifdef ENABLE_DISPLACEMENT_SUPPORT
 
-// Subdivision surfaces: a polygon cage with creases, as a Catmull-Clark
-// surface (quads, triangles, n-gons) or a Loop surface (triangles). Sharpness as DeRose, Kass and Truong (1998): an edge
-// or corner of sharpness s follows the sharp rule for s refinement steps and the smooth rule after that, a fraction
-// blends the two; SHARP is infinitely sharp. Boundary edges are infinitely sharp creases (smooth boundary curves, as
-// Embree's default SMOOTH_BOUNDARY); an edge shared by more than two faces is treated as one too.
+// A polygon cage with creases, for a Catmull-Clark (quads, triangles, n-gons) or Loop (triangles) surface. Sharpness as
+// DeRose, Kass and Truong (1998): an edge or corner of sharpness s follows the sharp rule for s refinement steps, then
+// the smooth rule; a fraction blends the two. Boundary edges, and edges of more than two faces, are infinitely sharp.
 struct SubdivMesh
 {
 	enum Scheme { CATMULL_CLARK = 0, LOOP = 1 };
@@ -470,11 +453,9 @@ struct SubdivMesh
 	Scheme scheme = CATMULL_CLARK;
 };
 
-// The reference surface: the cage refined uniformly levels times, every vertex at its limit position, with its unit
-// limit normal (exact at smooth vertices; at creases, corners and boundaries the mean of the adjacent face normals).
-// Catmull-Clark quads are split into (v0, v1, v3) and (v2, v3, v1). Limit positions are exact at the dyadic parameters,
-// extraordinary vertices included, once every finite sharpness has run out (levels >= the largest finite sharpness).
-// Catmull-Clark needs levels >= 1 unless every face is a quad; Loop needs triangles (else a fatal error).
+// The reference surface: the cage refined uniformly levels times, every vertex at its limit position with its unit limit
+// normal (at creases, corners and boundaries the mean of the adjacent face normals). Catmull-Clark quads are split into
+// (v0, v1, v3) and (v2, v3, v1). Exact once every finite sharpness has run out (levels >= the largest one).
 class SubdivSurface
 {
 public:
@@ -484,8 +465,8 @@ public:
 	SubdivSurface& operator=( const SubdivSurface& ) = delete;
 	SubdivSurface( SubdivSurface&& other ) noexcept;
 	SubdivSurface& operator=( SubdivSurface&& other ) noexcept;
-	// The result arrays come from context.malloc; the refinement's scratch is std::vector on the C++ heap, which
-	// throws std::bad_alloc when memory runs out (other errors: BVH_FATAL_ERROR).
+	// Catmull-Clark needs levels >= 1 unless every face is a quad; Loop needs triangles. The scratch is std::vector on the
+	// C++ heap (std::bad_alloc when memory runs out), the results come from context.malloc.
 	void Tessellate( const SubdivMesh& mesh, const uint32_t levels );
 	bvhvec4* positions = 0;		// vertexCount limit positions (w = 0)
 	bvhvec3* normals = 0;		// vertexCount unit limit normals
@@ -497,17 +478,13 @@ private:
 	void Release();
 };
 
-// Displaced triangle meshes: every triangle of an indexed base mesh carries a height map. Each base triangle is
-// split r times 1-to-4; a micro-vertex is P + h D, with P and the texture coordinates interpolated over the base
-// triangle, h a bilinear sample of the height map (wrapping), and D the interpolated vertex direction N_i / c_i
-// (c_i: the mean of N_i . N_g over the faces that share the vertex position and normal, clamped at creaseCos), so
-// neighbouring base triangles meet without cracks. Traversal finds the exact micro-triangle hits of that surface
-// without storing it: per base triangle an implicit 4-ary tree over its micro-grid (the zero tree), whose nodes store
-// their four children's boxes in a per-face frame (16-byte compact records by default); a 4-wide BVH over the base triangles leads to
-// them. The CPU and the GPU (kernels/traverse_displaced.cl) walk the same tree; by default the CPU reads an 8-bit copy of the records.
-// The height map's width and height must be powers of two (not necessarily equal); Build stops with a fatal error
-// otherwise. The interface speaks of the base mesh and the height map; the internal layout may change between versions.
-// Float only; usable as a BLAS in a single precision TLAS. triCount is the base triangle count.
+// Displaced triangle meshes: an indexed base mesh with a height map. Each base triangle is split Level() times 1-to-4; a
+// micro-vertex is P + h D: P and uv interpolated over the base triangle, h the map's bilinear sample (wrapping), D the
+// interpolated vertex direction N_i / c_i (c_i: the mean of N_i . N_g over the faces that share the vertex position and
+// normal, at least creaseCos). Neighbouring base triangles meet without cracks. Nothing is tessellated: a 4-wide BVH over
+// the base triangles leads to an implicit quadtree per triangle (the zero tree), whose cells store their children's
+// boxes. The CPU and the GPU (kernels/traverse_displaced.cl) walk the same tree. Float only; usable as a BLAS in a single
+// precision TLAS. triCount is the base triangle count. The internal layout may change between versions.
 class BVH_Displaced : public BVHBase
 {
 public:
@@ -522,38 +499,22 @@ public:
 		float heightScale = 1;			// height = heightOffset + heightScale * map value, along N_i / c_i
 		float heightOffset = 0;
 		float creaseCos = 0.08715574f;	// cos 85 degrees: N_i . N_g is clamped to at least this (0.01 .. 1)
-		float bakeLimitMB = 128;		// Build stores every micro-vertex's height (GetMicroHeights) when the GPU table, 2 bytes
-										// each, takes at most this many MB, or no more than the map it replaces; 0: never. 16-bit
-										// codes, within 1e-5 of their range (GetMicroHeights16); faster vertices.
-		uint32_t gpuItemLevel = ITEMS_AUTO;	// k: the GPU kernel's base tree is over each face's level-k cells (GetGPUItems), so a
-										// ray skips the levels above k; 0: over whole faces. At most Level() - 1. ITEMS_AUTO: 0
-										// with the height band (below), else 1. The CPU walks whole faces.
-		bool curvedBase = false;		// displace from a smooth base surface: every micro-vertex height gets a cubic over the
-										// base triangle added (GetCurve), so a coarse mesh looks round. Crack-free.
+		float bakeLimitMB = 128;		// store every micro-vertex's height, 2 bytes each, when that takes at most this many MB,
+										// or no more than the map; 0: never. Faster than sampling the map.
+		uint32_t gpuItemLevel = ITEMS_AUTO;	// k: the GPU's base tree is over each face's level-k cells, so a ray skips the levels
+										// above; 0: over whole faces. ITEMS_AUTO: 0 with the height band, else 1.
+		bool curvedBase = false;		// add a smooth cubic over each base triangle (GetCurve), so a coarse mesh looks round.
+										// Crack-free.
 		uint32_t subdivLevels = 1;		// Build( SubdivMesh ): k, the uniform refinements of the cage that give the base mesh
-		bool exactBoxes = false;		// the zero tree's stored child boxes (GetGPUBoxes) as floats, 96 bytes per cell (about
-										// 19 B per micro-triangle), instead of 8-bit (40 bytes per cell, about 7 B); exact
-										// boxes cull a little more. Wins over compactBoxes.
-		bool compactBoxes = true;		// the GPU's stored child boxes as 16-byte records (GetGPUBoxes; 17 bytes per cell with the
-										// slope byte, about 0.6x the GPU data of the 8-bit records): z as the 8-bit record, x and
-										// y from the cell lattice plus a shift and a pad. false: the 8-bit records (40 bytes per
-										// cell). If a cell's lateral offset does not fit (deep levels, degenerate faces), Build uses
-										// the 8-bit records for the whole mesh (Report().boxes says so).
-		bool cpuCompactBoxes = false;	// with compactBoxes: the CPU walk reads the compact records too (one copy, least memory).
-										// false: the CPU walk gets its own 8-bit copy (40 bytes per cell, written in the same pass),
-										// 1.4-1.9x faster on the CPU than the compact records. The GPU data is the same either way.
-		uint32_t slab = SLAB_AUTO;		// the affine slab per cell: every record also holds its cell's plane and the
-										// four children's bands around it (compact 32 bytes instead of 16, 8-bit 56 instead of 40); the GPU
-										// kernel (-DDISP_SLAB in GPUOptions()) skips a child whose band the ray misses. It pays on
-										// height fields, not on curved meshes. SLAB_AUTO: on when every base face's
-										// normal is within 10 degrees of their area-weighted mean (SLAB_AUTO_COS), else off.
-										// Ignored with exactBoxes. The CPU walk reads the wider records but does not test the slab.
-		uint32_t band = BAND_AUTO;		// the height band: the GPU's base tree gets one face (or level-1 cell) per leaf, with the two
-										// parallel planes around its surface; the kernel (-DDISP_BAND) skips a leaf whose band the ray
-										// misses. It pays where tilted faces fill little of their boxes (curved or turned meshes), and
-										// costs a little elsewhere. BAND_AUTO: on when the slab is off and at least a quarter
-										// of the random lines through the leaves' boxes miss the bands (Report().bandGain, BAND_AUTO_GAIN).
-										// Needs gpuItemLevel 0, 1 or ITEMS_AUTO. The CPU walk does not use it.
+		bool compactBoxes = true;		// GPU: 16-byte records instead of the 8-bit ones (40 bytes); 8-bit for the whole mesh
+										// when a cell does not fit (Report().boxes).
+		bool cpuCompactBoxes = false;	// the CPU walk reads the compact records too (least memory); false: its own 8-bit copy
+										// (faster).
+		uint32_t slab = SLAB_AUTO;		// GPU: also cull with a plane-aligned slab per cell (16 bytes more per record). Helps
+										// height fields. SLAB_AUTO: on for a nearly flat base mesh. The CPU does not test it.
+		uint32_t band = BAND_AUTO;		// GPU: a leaf of the base tree is one face or level-1 cell between two parallel planes.
+										// Helps where tilted faces fill little of their boxes. Needs gpuItemLevel <= 1 or
+										// ITEMS_AUTO. BAND_AUTO: on without the slab when it gains enough (Report().bandGain).
 	} displacementSettings;
 	static constexpr uint32_t MAX_LEVEL = 12;
 	static constexpr float SEAM_SLACK = 16; // TestBlock: neighbouring faces overlap by this x the float epsilon x frame size
@@ -563,106 +524,59 @@ public:
 	BVH_Displaced& operator=( const BVH_Displaced& ) = delete;
 	BVH_Displaced( BVH_Displaced&& ) noexcept;
 	BVH_Displaced& operator=( BVH_Displaced&& ) noexcept;
-	// The base mesh: vertexCount positions (xyz of each bvhvec4), normals and texture coordinates, three indices
-	// per triangle. The height map: width x height floats, both powers of two (else a fatal error), row 0 at v = 0,
-	// texel centres at (x + 0.5) / width; texture coordinates wrap. Everything is copied. Normals are normalized; a zero normal becomes the face normal.
+	// The mesh and the height map (width x height floats, both powers of two, row 0 at v = 0, texel centres at
+	// (x + 0.5) / width, wrapping) are copied. Normals are normalized; a zero normal becomes the face normal.
 	void Build( const bvhvec4* positions, const bvhvec3* normals, const bvhvec2* uvs, const uint32_t vertexCount,
 		const uint32_t* indices, const uint32_t triangleCount, const float* heights, const uint32_t width, const uint32_t height );
-	// A subdivision surface: the cage refined subdivLevels = k times is
-	// the base mesh (Catmull-Clark quads split as SubdivSurface), its corners at their limit positions and limit normals.
-	// Each micro-vertex at level r = displacementSettings.level (1..12, required) gets the height that brings it nearest
-	// its limit point S along D: h = (S - P) . D / |D|^2; the rest of S - P, across D, is the lateral error, and its part
-	// along the limit normal the surface error (Report()).
-	// Heights are always baked (bakeLimitMB is ignored). An optional height map (with the mesh's uvs) adds displacement on
-	// top: heightOffset + heightScale x map, as with the triangle Build. curvedBase must be off. Crack-free: neighbouring
-	// faces get the same S, P and D on a shared edge. Memory: Build refines the cage to level k, then blocks of base
-	// faces with their neighbours to level k + r, one block per thread, in std::vector scratch on the C++
-	// heap, not through BVHContext::malloc (that throws std::bad_alloc when memory runs out; other errors are
-	// BVH_FATAL_ERROR); the class's own data goes through the context as usual.
+	// The cage refined subdivLevels times is the base mesh; each micro-vertex (level 1..12, required) gets the height that
+	// brings it nearest its limit point. An optional height map (with the mesh's uvs) is added on top. curvedBase must be off.
 	void Build( const SubdivMesh& mesh, const float* heights = 0, const uint32_t width = 0, const uint32_t height = 0 );
-	// Traversal. A hit sets hit.t, hit.u and hit.v (barycentric coordinates b1, b2 of the hit on the base triangle,
-	// at its place in the micro-triangle) and hit.prim = the base triangle, through Ray::SetHitPrim, so a TLAS adds
-	// the instance. The micro-triangles are tested in their face's sheared frame (as the GPU kernel does), so a
-	// tessellated reference (MicroTriangle) gives the same hits up to float rounding. Returns the number of nodes visited.
+	// A hit sets hit.t, hit.u and hit.v (barycentrics on the base triangle) and hit.prim = the base triangle; returns the
+	// number of nodes visited. A tessellation (MicroTriangle) gives the same hits up to float rounding.
 	int32_t Intersect( Ray& ray ) const;
 	bool IsOccluded( const Ray& ray ) const;
-	// IsOccluded for a shadow ray that starts on this surface: originFace and originMicro are its primary hit's face
-	// (hit.prim) and micro-triangle (HitMicro). Same result, fewer steps where the ray climbs more steeply than the
-	// surface around its origin, which then skips its origin's cells (the records' slope bytes, GetGPUBoxes; exactBoxes: no
-	// slope bytes), and where it goes into its origin micro-triangle (the light behind it): occluded without a
-	// walk, on any mesh, open or closed. On the GPU: batch_displaced_any_origin with ShadowOrigin's values, computed for
-	// the rays as uploaded. There it rarely pays when only surfaces that face the light trace a shadow ray: use
-	// batch_displaced_any (disp_trace), and time this one before you use it.
-	bool IsOccluded( const Ray& ray, const uint32_t originFace, const uint32_t originMicro ) const;
-	// A shadow ray's origin for batch_displaced_any_origin (kernels/traverse_displaced.cl): origin[0] = originFace,
-	// origin[1] = the origin's leaf square (originMicro >> 1) | the ray's slope threshold << 24 (0: no skip), or ~0u when
-	// the ray hits its origin micro-triangle before tmax (inside it by a margin): occluded, the kernel does not walk.
-	// shadowRay must be the ray exactly as traced: its O after any offset from the hit point (P + eps N) and its D. The
-	// threshold holds only for that ray; for another one the skip is no longer conservative. For shadow rays made on the
-	// GPU, the kernel's disp_shadow_origin computes the same two uints.
-	void ShadowOrigin( const Ray& shadowRay, const uint32_t originFace, const uint32_t originMicro, uint32_t origin[2] ) const;
 	uint32_t HitMicro( const Ray& ray ) const; // the micro-triangle (local id) of a hit, as GetNormal takes it
-	// IsOccluded with origin, taken from primaryRay's hit on this BVH (Intersect); a miss (hit.t == BVH_FAR): plain IsOccluded.
-	bool IsOccluded( const Ray& shadowRay, const Ray& primaryRay ) const;
-	// Intersect for a ray leaving primaryRay's hit (reflection etc.), skipping the origin cells it climbs out of; same hit.
-	int32_t Intersect( Ray& ray, const Ray& primaryRay ) const;
 	// Intersect / IsOccluded for every ray of an array, over the BVHContext's parallel_for; maxThreads 0: all threads.
 	void IntersectBatch( Ray* rays, const uint32_t count, const uint32_t maxThreads = 0 ) const;
 	void IsOccludedBatch( const Ray* rays, const uint32_t count, bool* occluded, const uint32_t maxThreads = 0 ) const;
-	void IsOccludedBatch( const Ray* shadowRays, const Ray* primaryRays, const uint32_t count, bool* occluded, const uint32_t maxThreads = 0 ) const;
-	void IntersectBatch( Ray* rays, const Ray* primaryRays, const uint32_t count, const uint32_t maxThreads = 0 ) const;
 	TEMPLATED int32_t Intersect( impl::Ray<Float, Index>& ) const; // TLAS dispatch: single precision rays only
 	TEMPLATED bool IsOccluded( const impl::Ray<Float, Index>& ) const;
-	// The surface as traversal sees it, for a tessellated reference or for export. With n = 2^r, micro-triangle
-	// local = 2 (i n + j) is (i, j), (i + 1, j), (i, j + 1) for i + j < n, and local = 2 (i n + j) + 1 is
-	// (i + 1, j), (i + 1, j + 1), (i, j + 1) for i + j < n - 1, where (i, j) is the micro-vertex at b1 = i / n,
-	// b2 = j / n. Other local values are not used (MicroValid).
+	// Micro-triangle local = 2 (i n + j), n = 2^Level(): (i, j), (i + 1, j), (i, j + 1); 2 (i n + j) + 1: (i + 1, j),
+	// (i + 1, j + 1), (i, j + 1); micro-vertex (i, j) is at b1 = i / n, b2 = j / n. MicroValid: local is on the triangle.
 	void MicroTriangle( const uint32_t tri, const uint32_t local, bvhvec4& v0, bvhvec4& v1, bvhvec4& v2 ) const;
 	bool MicroValid( const uint32_t local ) const;
 	uint32_t Level() const { return gridLevel; }
 	uint32_t MicroSlots() const { return 2 * gridN * gridN; } // local ids 0 .. MicroSlots() - 1, half of them used
-	// What makes this mesh slow, after Build. fineFaces: faces whose micro-triangles cover less than a quarter texel each
-	// (in texture space): there the level adds little to the map's detail. autoLevel: the level Build picks with level 0.
-	// hint: one line on the main issue (a static string), or "" when there is none.
-	// Level: pick the level for silhouettes and shadows. For fine shading detail, shade with the height
-	// map's normal instead of a higher level; on the CPU a lower level saves little time.
-	// After Build( SubdivMesh ), in micro-edge lengths (the base triangle's mean edge / 2^r); 0 after the triangle Build:
-	// lateralMax, lateralRms: the distance from each micro-vertex to its limit point (mostly a slide along the surface);
-	// surfaceMax, surfaceRms: its part along the limit normal, the distance off the limit surface to first order.
-	// surfaceMaxRel: surfaceMax as a fraction of the base mesh's bounding box diagonal (comparable across meshes).
-	// normalErrorRms: the RMS angle, in degrees, between each micro-triangle (before the height map) and the limit
-	// surface's own triangle on the same grid; above 1 degree the surface shows kinks along the base triangles (beside
-	// creases, or on a coarse cage), and the hint says to raise subdivLevels.
-	// slab: whether the affine slab is on and why ("on", "off", "auto-on: planar base", "auto-off: curved base", "off: exact
-	// boxes"); slabBytes: the bytes it adds to the GPU data (16 per record).
-	// band: the height band ("on", "off", "auto-on", "auto-off: little gain", "auto-off: slab", "off: gpuItemLevel above 1");
-	// bandGain: the share of random lines through the leaves' boxes that miss the bands, weighted by box area (0: not computed).
-	// boxes: the record format of GetGPUBoxes ("8-bit", "compact", "exact", or "8-bit: compact records do not fit"); then
-	// compactMisses: the cells whose compact record did not fit, compactMissFaces: the faces that hold them.
-	// cpuBoxes: the records the CPU walk reads ("8-bit": its own copy with compact GPU records; else as boxes).
-	struct BuildReport { uint32_t fineFaces, autoLevel; bool heightsBaked; const char* hint; float lateralMax = 0, lateralRms = 0, surfaceMax = 0, surfaceRms = 0, surfaceMaxRel = 0, normalErrorRms = 0;
-		const char* slab = "off"; uint64_t slabBytes = 0; const char* boxes = "8-bit"; const char* cpuBoxes = "8-bit"; uint64_t compactMisses = 0; uint32_t compactMissFaces = 0;
-		const char* band = "off"; float bandGain = 0; };
+	struct BuildReport // what Build chose
+	{
+		uint32_t fineFaces, autoLevel;	// faces with micro-triangles below a quarter texel each; the level that level 0 picks
+		bool heightsBaked;
+		const char* hint;	// the main reason why this mesh is slow or looks bad (a static string), or ""
+		float lateralMax = 0, lateralRms = 0, // Build( SubdivMesh ), in micro-edge lengths: from micro-vertex to limit point,
+			surfaceMax = 0, surfaceRms = 0, // and the part of it along the limit normal
+			surfaceMaxRel = 0,	// surfaceMax as a fraction of the base mesh's bounding box diagonal
+			normalErrorRms = 0;	// degrees between the micro-triangles (without the map) and the limit surface's
+		const char* slab = "off";	// whether the slab is on, and why
+		uint64_t slabBytes = 0;	// what it adds to the GPU data
+		const char* boxes = "8-bit";	// the record format of GetGPUBoxes
+		const char* cpuBoxes = "8-bit";	// and of the CPU walk
+		uint64_t compactMisses = 0;	// cells that do not fit a compact record
+		uint32_t compactMissFaces = 0;	// and the faces that hold them
+		const char* band = "off";	// whether the height band is on, and why
+		float bandGain = 0;	// the share of random lines through the leaves' boxes that miss the bands; 0: not computed
+	};
 	BuildReport Report() const;
 	// Unit geometric normal of the micro-triangle at the hit (after Intersect), turned to face the ray.
 	bvhvec3 GetNormal( const Ray& ray ) const;
-	// Smoothed shading normal at the hit (after Intersect), as Projective Displacement Mapping (Hoetzlein 2025, section
-	// 5.1): normalize( N_i + |N_i| (n_m - n_0) ), n_m the micro-triangle's normal, n_0 that of the same micro-triangle at
-	// height 0, N_i the blend of the corners' unit normals at hit.u, hit.v. A coarse base mesh shades smoothly and keeps
-	// the map's detail. Negated for a hit from behind. On the GPU: disp_shading_normal (kernels/traverse_displaced.cl).
+	// Smoothed shading normal at the hit, turned to face the ray: Projective Displacement Mapping (Hoetzlein 2025), section
+	// 5.1. A coarse base mesh shades smoothly and keeps the map's detail.
 	bvhvec3 GetShadingNormal( const Ray& ray ) const;
-	uint64_t Bytes() const; // memory held: base mesh copy, height map and mipmap, baked heights, the trees
-	// Node, 4-wide, 112 bytes, child boxes SoA, then the references: 0 for an empty slot (box at 1e30), a node index,
-	// or a leaf: bit 31 set, faces - 1 in bits 27..30, the first face in leaf order (GetGPUFaceList()) in bits 0..26. Node 0
-	// is the root (for a single leaf, a node with that leaf in slot 0).
+	uint64_t Bytes() const; // memory held: base mesh copy, height map, baked heights, the trees
+	// 4-wide, child boxes SoA, then the references: 0 for an empty slot (box at 1e30), a node index, or a leaf: bit 31 set,
+	// faces - 1 in bits 27..30, the first face in leaf order (GetGPUFaceList()) in bits 0..26. Node 0 is the root.
 	struct Node { float xmin[4], xmax[4], ymin[4], ymax[4], zmin[4], zmax[4]; uint32_t child[4]; };
-	// Read-only access for GPU traversal; the layout may change between versions. Each GetGPU*() array has its size in
-	// bytes in GPU*Bytes() (GPUCornerBytes() for GetGPUCorners(), ...). GetGPUCorners(): 2 float4 per corner
-	// of the base triangles in index order (corner c = 3 f + k): (P_k, u_k), (D_k, v_k), with D_k = N_k / c_k the
-	// micro-vertex direction (N_k the unit normal) and (u_k, v_k) the texture coordinates. GetHeightMap(): the MapWidth() x
-	// MapHeight() texels as given to Build (row 0 at v = 0, before heightScale and heightOffset), MapFloats() floats.
-	// GetGPUMeta(): 8 uints for the kernel: MapWidth(), MapHeight(), 0, 2^Level(), then heightScale and heightOffset as
-	// bits, 0, 0.
+	// Data for a GPU, sizes in GPU*Bytes(). Corners: 2 float4 per corner c = 3 f + k: (P, u), (D, v), D = N_k / c_k. Meta: 8
+	// uints: MapWidth(), MapHeight(), 0, 2^Level(), heightScale and heightOffset as float bits, 0, 0.
 	const bvhvec4* GetGPUCorners() const { return corner; }
 	const float* GetHeightMap() const { return mapData; }
 	uint32_t MapWidth() const { return mapW; }
@@ -671,8 +585,7 @@ public:
 	const uint32_t* GetGPUMeta() const { return gpuMeta; }
 	uint64_t GPUCornerBytes() const { return corner ? 3ull * triCount * 2 * sizeof( bvhvec4 ) : 0; }
 	uint64_t GPUMetaBytes() const { return sizeof( gpuMeta ); }
-	// The kernel's height buffer, GPUHeightFloats() floats: the baked 16-bit codes (two per float, rounded up), or the
-	// map without baked heights; then the curved base (GetCurve()) if on. GetGPUHeights( dst ) writes it.
+	// The kernel's height buffer: the baked 16-bit codes (two per float, rounded up) or else the map, then the curved base.
 	uint64_t GPUHeightFloats() const { return HeightFloats() + CurveFloats(); }
 	uint64_t GPUHeightBytes() const { return 4 * GPUHeightFloats(); }
 	void GetGPUHeights( float* dst ) const
@@ -682,86 +595,37 @@ public:
 		else memcpy( dst, mapData, (size_t)h * 4 );
 		if (curve) memcpy( dst + h, curve, (size_t)CurveFloats() * 4 );
 	}
-	// Baked heights (displacementSettings.bakeLimitMB), 0 when Build did not store them: per base triangle f,
-	// MicroHeightsPerFace() = (n + 1)(n + 2) / 2 floats (n = 2^Level()), micro-vertex (i, j), i + j <= n, at
-	// f * MicroHeightsPerFace() + i (2n + 3 - i) / 2 + j (64-bit index). Each holds the height h (after heightScale and
-	// heightOffset) of that micro-vertex, the vertex is P + h D with P and D as MicroTriangle computes them (on a base
-	// edge in the edge's canonical corner order: the corner with the smaller position first). Faces that share an
-	// edge hold equal values for it.
+	// Baked heights, 0 when not stored: per face (n + 1)(n + 2) / 2, micro-vertex (i, j) at i (2n + 3 - i) / 2 + j. Faces that
+	// share an edge hold equal values for it.
 	const float* GetMicroHeights() const { return microH; }
-	// The same heights as 16-bit codes, h = H16Lo() + code x H16Step() (a power of two, so the product is exact and the
-	// CPU and the kernel get the same float); GetMicroHeights() holds the decoded values.
+	// The same heights as 16-bit codes: h = H16Lo() + code x H16Step(), the same float on the CPU and in the kernel.
 	const uint16_t* GetMicroHeights16() const { return microH16; }
 	float H16Lo() const { return h16Lo; }
 	float H16Step() const { return h16Step; }
 	uint32_t MicroHeightsPerFace() const { return microH ? (gridN + 1) * (gridN + 2) / 2 : 0; }
-	// The curved base (curvedBase), 0 when off: per base triangle 8 floats, the end slopes (g0, g1) of edges 0 -> 1,
-	// 1 -> 2 and 2 -> 0 in canonical corner order (the smaller position first), a centre value c, and the orientation bits
-	// (bit e: edge e is stored reversed). Every micro-vertex height gets h_s added (baked heights hold it): 0 at the
-	// corners; on an edge at s = k / n from its first corner, g0 s (1 - s)^2 - g1 s^2 (1 - s), the same floats in both
-	// triangles (crack-free); inside, at (b0, b1, b2), b0^2 b1 g0 - b0 b1^2 g1 + b1^2 b2 g0' - b1 b2^2 g1' + b2^2 b0 g0''
-	// - b2 b0^2 g1'' + 6 b0 b1 b2 c, each edge's slopes in the triangle's own direction (reversed: (-g1, -g0)). The edge
-	// curves are Smits, Shirley and Stark's (2000): g0 = c_a (P_a - P_b) . N_a, g1 = c_b (P_a - P_b) . N_b, N_k = D_k / |D_k|,
-	// c_k = 1 / |D_k|; slopes clamped to +-0.5 x the edge length, flat where N_a . N_b < 0. c fits Smits' blend at the
-	// centroid.
+	// The curved base, 0 when off: per face the end slopes (g0, g1) of edges 0 -> 1, 1 -> 2 and 2 -> 0 in canonical corner order
+	// (the smaller position first), a centre value, and bits (bit e: edge e is stored reversed). See CurveHeight.
 	const float* GetCurve() const { return curve; }
 	uint32_t CurveFloats() const { return curve ? 8 * triCount : 0; }
-	// The zero tree, walked by Intersect and by kernels/traverse_displaced.cl. Per base triangle the nodes are cells of the
-	// micro-grid: cell (l, a, b) of level l (m = 2^l cells per axis, side S = n >> l) covers [a S, a S + S] x
-	// [b S, b S + S] in (i, j). a + b >= m: empty; a + b = m - 1: a diagonal cell (its lower triangle); else a square. The
-	// root (0, 0, 0) is the face; a cell's children are (l + 1, 2a + x, 2b + y) that are not empty. The leaf squares, at
-	// level Level(), hold micro-triangles 2 (i n + j) and, off the diagonal, 2 (i n + j) + 1. A node reference packs a cell
-	// as 1 << 2l | a << l | b.
-	// GetGPUFaces(): a GPUFace (9 float4) per base triangle: the root box (bmin, bmax) in world space, and the face's
-	// sheared frame, p -> G (p - origin), G (3 x 3, row-major) the inverse of the columns (P1 - P0) / n, (P2 - P0) / n and
-	// the face normal, so lattice point (i, j) is (i, j, 0); micro-vertex (i, j) at height h is (i, j, 0) + h (DA + i DEi +
-	// j DEj) with DA = G D0, DEi = G (D1 - D0) / n, DEj = G (D2 - D0) / n. A degenerate face gets a nearby invertible G.
-	// [hlo, hhi]: the face's height range. eps = 4e-6 x the largest |coordinate| of P_k + hlo D_k and P_k + hhi D_k; epsU,
-	// epsV, epsW: eps x the row sums of |G|, plus G's error at the lattice points. The root box holds the micro-vertices,
-	// padded by the larger of eps and 1e-5 x its extent + 1e-6 x its largest |coordinate| + 1e-30.
-	// A cell's box, in the frame: the min and max of (i, j, 0) + h (DA + i DEi + j DEj) over its four corners (a diagonal
-	// cell too) at h = hl and hh, padded by (epsU, epsV, epsW), with fused multiply-adds as Build computes them: Dv =
-	// fma( j, DEj, fma( i, DEi, DA ) ) per axis, a corner's coordinate fma( h, Dv, i ), fma( h, Dv, j ) or h Dv. [hl, hh]
-	// is the cell's height range on a 16-bit grid of [hlo, hhi]: hl = fma( Pl, s, hlo ), hh = fma( Ph, s, hlo ), s = (hhi -
-	// hlo) * (1.0f / 65535.0f), Pl the largest position at or below the cell's lowest micro-vertex height (eps covers the
-	// rounding), Ph the smallest at or above its highest.
-	// GetGPUBoxes(): per face f and cell (l, a, b) of levels 0 .. Level() - 1 a record of its four children's boxes, child
-	// k = 2x + y the cell (l + 1, 2a + x, 2b + y), at record f GPUBoxesPerFace() + Group( l, a, b ), GPUBoxRecordBytes()
-	// each. exactBoxes: 96 bytes, 24 floats, the children's xmin, xmax, ymin, ymax, zmin, zmax (one float per child). Else
-	// 8-bit, 40 bytes (records 8-byte aligned), 10 uints: origin xyz as floats, then e = per axis an exponent + 127 in bits
-	// 0..7 (x), 8..15 (y), 16..23 (z) and the cell's slope byte in bits 24..31 (below); then xlo, xhi, ylo, yhi, zlo, zhi,
-	// a byte per child (child k in bits 8k .. 8k + 7):
-	// a plane is origin + byte x 2^e (exact in float, so a fused multiply-add gives the same value), rounded outward from
-	// the exact box. A diagonal cell's empty child (1, 1) has an unused box. The CPU walk reads the same records.
-	// compactBoxes: 16 bytes, 4 uints: uint 0 the z origin oz with k in its 3 lowest bits (oz = the float with
-	// them cleared), uint 1 ez | pad << 8 | dx << 16 | dy << 24 (ez the z exponent + 127, dx and dy signed), uints 2 and 3
-	// the zlo and zhi bytes (z planes oz + byte 2^(ez - 127), as above). With s = n / 2^(l + 1) the children's side in the
-	// lattice and c = s 2^(2k - 8), child (x, y) has the x planes s (2a + x) + dx c - pad c and s (2a + x + 1) + dx c +
-	// pad c, the y planes the same with b, y and dy (exact in float). Build picks the smallest k that fits. The slope bytes
-	// follow the records (byte r for record r, GPUBoxBytes()). With the slab, 32 bytes: the 16, then the slab's 4 uints
-	// (below), its band step the record's ez.
-	// With the slab (Report().slab "on" or "auto-on"), 8-bit: 56 bytes, 14 uints: the 40 bytes, then the cell's plane in the face
-	// frame, w = z - b x - c y: uint 10 the band origin so (float), uint 11 b | c << 16 (half floats), uints 12 and 13 the
-	// children's low and high band bytes (child k in bits 8k .. 8k + 7); a band plane is w = so + byte x 2^(ez - 127) with
-	// the record's own z exponent ez (uint 3's bits 16..23; bits 24..31 stay free), rounded outward from the child's
-	// micro-vertices padded by 2 (epsW + |b| epsU + |c| epsV) plus 1e-6 of their largest term. Where the bands do not fit
-	// in 255 z steps, b = c = 0 and the bands are the boxes' z planes (so = the z origin), which cull nothing extra.
-	// The slope byte: Gz the largest |grad z| and Glat the largest |grad (x - i, y - j)| (Frobenius) of the cell's
-	// micro-triangles over (i, j) in the frame give s = Gz / (1 - Glat), so |z(q) - z(o)| <= s |(x, y)(q) - (x, y)(o)|
-	// for points o, q of the cell's surface (Glat < 0.95, else no bound); the byte is c = ceil( 255 s / (1 + s) ) with a
-	// small margin, 255: none. A ray from o with |dz| > s |(dx, dy)| misses the cell's surface (IsOccluded with origin).
-	// GetGPUNodes(): a tree over whole faces in Node's format; a leaf's faces are GetGPUFaceList()[first .. first + count - 1].
-	// GetGPUItems() (gpuItemLevel = k > 0, else 0): per face its cells of level k as GPUItems (world box padded as a root
-	// box, face, node reference; 32 bytes), in the leaf order of GetGPUItemNodes(), a tree over them as GetGPUNodes() is over faces.
-	// With the height band (Report().band) GetGPUItems() holds GPUBandItems instead (16 bytes), for whole faces too (k = 0), one
-	// per leaf of GetGPUItemNodes(): face | level-1 cell << 30 (2a + b), the band's direction d as two snorm16 (x in the low
-	// bits, z = 1 - |x| - |y|, not normalized), and lo <= d . p <= hi for the item's points p, padded by 4e-6 x their largest
-	// |coordinate|. d is the thinnest of the face normal, the normal through the item's corners and the mean micro-triangle normal.
-	// A host binds GetGPUItemNodes() and GetGPUItems() when GPUItemCount() > 0, else GetGPUNodes() and GetGPUFaceList().
-	// GPUOptions(): the kernel's build options for this data (DISP_COMPACT_BOXES or DISP_EXACT_BOXES, DISP_SLAB with the slab, DISP_BAND with the band). On an NVIDIA device append
-	// GPUOptionsNVIDIA() (e.g. when tinyocl::Kernel::isNVidia): an 8-byte stack entry, bytes to float through PTX prmt, and
-	// with the slab a register cap per thread of 80 (it spills under that; without the slab no cap is fastest on the
-	// RTX 5080, 64 and 72 lose). Other vendors build without it (on AMD the stack entry is slower).
+	// The zero tree: per base triangle a quadtree over its micro-grid, n = 2^Level(). Cell (l, a, b) covers [a S, a S + S] x
+	// [b S, b S + S] in (i, j), S = n >> l. With m = 2^l: a + b >= m is empty, a + b = m - 1 a diagonal cell (its lower
+	// triangle). The children are (l + 1, 2a + x, 2b + y); the leaf squares, at level Level(), hold micro-triangles
+	// 2 (i n + j) and, off the diagonal, 2 (i n + j) + 1. A node reference packs a cell as 1 << 2l | a << l | b.
+	// GetGPUFaces(): per face its height range, its padded box in world space and its sheared frame p -> G (p - origin), in
+	// which micro-vertex (i, j) at height h is (i, j, 0) + h (DA + i DEi + j DEj); epsU, epsV, epsW pad the boxes in it.
+	// GetGPUBoxes(): per face f and cell of levels 0 .. Level() - 1 a record with its four children's boxes in that frame,
+	// child k = 2x + y, at record f GPUBoxesPerFace() + Group( l, a, b ), GPUBoxRecordBytes() each:
+	// - 8-bit, 10 uints: the origin; per axis an exponent + 127 in bits 0..7 (x), 8..15 (y), 16..23 (z); then xlo, xhi,
+	//   ylo, yhi, zlo, zhi, a byte per child (child k in bits 8k .. 8k + 7). A plane is origin + byte x 2^e.
+	// - compact, 4 uints: the z origin with k in its 3 lowest bits; ez | pad << 8 | dx << 16 | dy << 24 (dx, dy signed); zlo;
+	//   zhi. With s = n / 2^(l + 1) and c = s 2^(2k - 8), child (x, y) spans s (2a + x) + dx c - pad c to s (2a + x + 1) +
+	//   dx c + pad c in x, and the same with b, y and dy in y.
+	// - with the slab 4 more uints: the band origin so (float), b | c << 16 (half floats), a low and a high byte per child: it
+	//   lies in so + byte x 2^ez of w = z - b x - c y.
+	// GetGPUNodes(): the tree over whole faces. GetGPUItemNodes(): the tree over GetGPUItems(), to use when GPUItemCount() > 0:
+	// GPUItems, the cells of level gpuItemLevel, or with the height band a GPUBandItem per leaf: face | level-1 cell << 30
+	// (2a + b), a direction d as two snorm16 (z = 1 - |x| - |y|), and lo <= d . p <= hi for its points p.
+	// GPUOptions(): the kernel's build options; on an NVIDIA device append GPUOptionsNVIDIA().
 	struct GPUFace
 	{
 		bvhvec3 DA; float epsU; bvhvec3 DEi; float epsV; bvhvec3 DEj; float epsW;
@@ -776,11 +640,11 @@ public:
 	const GPUFace* GetGPUFaces() const { return gpuFace; }
 	uint64_t GPUFaceBytes() const { return gpuFace ? (uint64_t)triCount * sizeof( GPUFace ) : 0; }
 	const uint32_t* GetGPUBoxes() const { return gpuBox; }
-	uint32_t GPUBoxRecordBytes() const { return 4 * boxU; } // 96 (exactBoxes), 56 (slab) or 40; compactBoxes: 32 (slab) or 16; 0 before Build
-	uint64_t GPUBoxesPerFace() const { return gpuBox ? QOff( gridLevel ) + 1 : 0; } // records per face: cells of levels 0 .. Level() - 1
+	uint32_t GPUBoxRecordBytes() const { return 4 * boxU; } // 40, with the slab 56; compact: 16, with the slab 32; 0 before Build
+	uint64_t GPUBoxesPerFace() const { return gpuBox ? QOff( gridLevel ) + 1 : 0; } // records per face
 	bool GPUCompactBoxes() const { return boxU == 4 || boxU == 8; } // the records are compact (compactBoxes, and they fit)
-	// the records, and with compact records their slope bytes after them (one per record, padded to 4 bytes)
-	uint64_t GPUBoxBytes() const { const uint64_t r = triCount * GPUBoxesPerFace(); return 4ull * boxU * r + (GPUCompactBoxes() ? (r + 3) / 4 * 4 : 0); }
+	bool GPUSlab() const { return boxU == 14 || boxU == 8; } // the records hold the slab
+	uint64_t GPUBoxBytes() const { return 4ull * boxU * triCount * GPUBoxesPerFace(); }
 	// The children's boxes of cell (l, a, b) of face f as the walks read them from its record, in the face's frame: lo[axis][k],
 	// hi[axis][k], child k = 2x + y (a diagonal cell's empty child (1, 1): unused values). Any record format.
 	void GPUCellBoxes( const uint32_t f, const uint32_t l, const uint32_t a, const uint32_t b, float lo[3][4], float hi[3][4] ) const;
@@ -799,11 +663,10 @@ public:
 	const char* GPUOptions() const { return gpuOptions; }
 	static constexpr const char* GPU_OPTIONS_NVIDIA = " -DDISP_NVIDIA";
 	static constexpr const char* GPU_OPTIONS_NVIDIA_SLAB = " -DDISP_NVIDIA -cl-nv-maxrregcount=80";
-	const char* GPUOptionsNVIDIA() const { return (boxU == 14 || boxU == 8) ? GPU_OPTIONS_NVIDIA_SLAB : GPU_OPTIONS_NVIDIA; }
+	const char* GPUOptionsNVIDIA() const { return GPUSlab() ? GPU_OPTIONS_NVIDIA_SLAB : GPU_OPTIONS_NVIDIA; }
 	uint32_t GPUStackSize() const { return gpuStack; } // the kernel's stack entries (DISP_TREE_STACK): what the tree needs, padded
-	// AMD: a lane's private memory is 8 bytes per entry + 4. Just under 512 and 1,024 bytes the kernel ran at 0.25-0.6x on an
-	// R9700 (60-63 and 124-127 entries; 59, 64, 123 and 128 were normal). A stack of references alone (4 bytes per entry)
-	// would reach the last 32 bytes below 512 at 120-127 entries, so up to 8 entries short of 64, 128, .. are rounded up.
+	// AMD: the kernel is much slower when a lane's stack fills its private memory to just under 512 or 1024 bytes, so entries
+	// up to 8 short of 64, 128, .. are rounded up.
 	static uint32_t PadGPUStack( const uint32_t entries )
 	{
 		for (uint32_t p = 64; p <= 1024; p *= 2) if (entries < p && entries + 8 >= p) return p;
@@ -824,17 +687,12 @@ private:
 	float CurveHeight( const uint32_t f, const uint32_t i, const uint32_t j ) const; // h_s of micro-vertex (i, j)
 	uint32_t AutoLevel() const;
 	void MicroGrid( const uint32_t local, uint32_t g[6] ) const;
-	void SetHitBary( const uint32_t f, const uint32_t local, Ray& ray ) const;
+	void SetHitBary( const uint32_t local, Ray& ray ) const;
 	void EmitNodes( BVH& tree, Node*& outNode, uint32_t& outCount );
 	void BuildTree();
 	uint32_t BuildTreeFace( const uint32_t f, float* hUp, float* bUp, uint16_t* q ); // returns the compact records that do not fit
 	bool CellBoxes( const uint32_t f, const uint32_t l, const uint32_t a, const uint32_t b, const uint16_t* qa ); // false: a compact record does not fit
-	void BakeSlopes(); // the 8-bit and compact records' slope bytes
-	uint8_t* SlopeBytes() const { return (uint8_t*)(gpuBox + (size_t)triCount * GPUBoxesPerFace() * boxU); } // compact: after the records
-	uint32_t SlopeByte( const uint64_t rec ) const { return CPUCompactBoxes() ? SlopeBytes()[rec] : cpuBox[rec * cpuU + 3] >> 24; } // 8-bit or compact
 	bool CPUCompactBoxes() const { return cpuU == 4 || cpuU == 8; } // the CPU walk reads the compact records (then cpuBox == gpuBox)
-	uint32_t SlopeThreshold( const uint32_t face, const uint32_t micro, const Ray& ray ) const; // codes below it: cleared
-	static constexpr uint32_t ORIGIN_HIT = 256; // SlopeThreshold: the ray hits its origin micro-triangle (occluded)
 	void BuildFrame( const uint32_t f, const float eps );
 	bool PlanarBase() const; // SLAB_AUTO: every base face normal within SLAB_AUTO_COS of their area-weighted mean
 	void BuildSlabFace( const uint32_t f, float* hv, float* nrm ); // the slab words of face f's records
@@ -842,7 +700,7 @@ private:
 	// traversal: a face node visit tests its 16 grandchildren's boxes at once; a node of side 2 or 4 tests micro-triangles
 	struct WalkEntry { uint32_t a, m, cell; float t; }; // a base node: m = ~0u; a face node: a = face, m = level, cell = ca | cb << 16
 	static constexpr uint32_t WALK_STACK = 512;
-	template <bool ANY> bool Walk( Ray& ray, uint32_t& face, uint32_t& local, int32_t& visits, const uint32_t* origin = 0 ) const; // origin: face, i, j, threshold
+	template <bool ANY> bool Walk( Ray& ray, uint32_t& face, uint32_t& local, int32_t& visits ) const;
 	bool TestBlock( Ray& ray, const bvhvec3& lO, const bvhvec3& lD, const bool anyHit, const uint32_t f, const uint32_t i0, const uint32_t j0, const uint32_t S,
 		uint32_t mask, uint32_t& local ) const;
 	void Release();
@@ -1040,9 +898,8 @@ TEMPLATED void BVH_Motion<Float, Index>::BuildSubtree( Index nodeIdx, uint32_t d
 		MotionBox lbox = MotionBox::Empty(), rbox = MotionBox::Empty();
 		if (count > 1 && stackPtr < TINYBVH_STACK_SIZE)
 		{
-			// bin the primitives by Centroid4 on each axis, over the node's box at mid-shutter in the same
-			// units, as BVH::Build bins over the node box. In tests, this gave better trees than binning
-			// over the bounds of the centroids, except under extreme motion.
+			// bin the primitives by Centroid4 on each axis, over the node's box at mid-shutter in the same units, as
+			// BVH::Build bins over the node box.
 			const Vec3 binMin = (node.aabbMin0 + node.aabbMin1) * Float( 2 );
 			const Vec3 extent = (node.aabbMax0 + node.aabbMax1) * Float( 2 ) - binMin;
 			Vec3 scale;
@@ -2459,14 +2316,9 @@ BVH_Hair::BVH_Hair( BVH_Hair&& other ) noexcept
 	other.hairNode = 0, other.pieceTable = 0, other.capsule = 0, other.curveData = 0, other.pieceCount = 0;
 }
 
-// Out of line on purpose: one compiled copy serves the build (explicit capsules) and compact traversal, so the
-// two storage forms stay bit-identical also under -ffast-math, where inlined copies may contract differently.
-#if defined _MSC_VER
-__declspec(noinline)
-#elif defined __GNUC__ || defined __clang__
-__attribute__( (noinline) )
-#endif
-bvhvec4 BVH_Hair::CurvePoint( const bvhvec4* b, const float t )
+// Out of line: one compiled copy serves the build and compact traversal, so both storage forms are bit-identical, also
+// under -ffast-math.
+TINYBVH_NOINLINE bvhvec4 BVH_Hair::CurvePoint( const bvhvec4* b, const float t )
 {
 	const float s = 1 - t;
 	return (s * s * s) * b[0] + (3 * s * s * t) * b[1] + (3 * s * t * t) * b[2] + (t * t * t) * b[3];
@@ -2633,8 +2485,8 @@ void BVH_Hair::Build( const bvhvec4* curves, const uint32_t curveCount )
 		return LEAF_BIT | ((l.triCount - 1) << 27) | l.firstTri;
 	};
 	struct Task { uint32_t src, parent, lane; };
-	constexpr uint32_t stackSize = 3 * TINYBVH_STACK_SIZE + 4; // MBVH_WALK_STACK for M = 4
-	Task stack[stackSize];
+	constexpr uint32_t M = 4;
+	Task stack[MBVH_WALK_STACK];
 	uint32_t sp = 0, next = 0;
 	stack[sp++] = { 0, 0, 0 };
 	while (sp)
@@ -2647,7 +2499,7 @@ void BVH_Hair::Build( const bvhvec4* curves, const uint32_t curveCount )
 		const uint32_t children = src.isLeaf() ? 1 : src.childCount;
 		for (int k = 0; k < 4; k++) setBox( n, k, bvhvec3( 1e30f ), bvhvec3( 1e30f ) ), n.child[k] = 0;
 		if (src.isLeaf()) { setBox( n, 0, src.aabbMin, src.aabbMax ), n.child[0] = leafRef( src ); continue; } // a leaf root
-		BVH_FATAL_ERROR_IF( sp + children > stackSize, "BVH_Hair::Build( .. ), tree too deep." );
+		BVH_FATAL_ERROR_IF( sp + children > MBVH_WALK_STACK, "BVH_Hair::Build( .. ), tree too deep." );
 		for (uint32_t k = children; k-- > 0; )
 		{
 			const MBVH<4>::MBVHNode& c = m.mbvhNode[src.child[k]];
@@ -2689,14 +2541,8 @@ bool BVH_Hair::Load( const char* fileName, const bvhvec4* curves, const uint32_t
 	return true;
 }
 
-// BVH_Hair traversal (ruben-007)
+// BVH_Hair traversal
 // ----------------------------------------------------------------------------
-
-#ifndef BVH_HAIR_SORT_CHILDREN
-// nearest hit: 1 visits a node's children nearest first, by sorted entry distances; 0 in slot order (about 10x
-// slower on the bunny, ruben-007); 2 by the child box's corner along the ray, the order BVH4_CPU's perm stores
-#define BVH_HAIR_SORT_CHILDREN 1
-#endif
 
 // Per ray, once: the slab test uses O and rD (t in units of D); the leaf test works in distances along the
 // unit direction, which keeps the capsule test's precision independent of the length of D.
@@ -2718,13 +2564,8 @@ void BVH_Hair::PieceEnds( const uint32_t piece, bvhvec4& a, bvhvec4& b ) const
 	a = CurvePoint( curveData + p.curve * 4, PieceT( p.t0 ) ), b = CurvePoint( curveData + p.curve * 4, PieceT( p.t1 ) );
 }
 
-// The capsule of a piece: spheres (a, a.w) and (b, b.w) and their tangent cone. Every root, entry and exit,
-// of the body and of both spheres is considered; the nearest with 1e-3 * r < d < dmax wins. The origin is
-// first moved along the ray to its closest approach to the capsule's axis line, so that the quadratics are
-// solved near the capsule; distances are then measured from there and the shift is added back.
-#ifndef BVH_HAIR_EARLY_OUT
-#define BVH_HAIR_EARLY_OUT 1 // reject pieces whose axis line the ray's line passes farther than the larger radius (tom-012)
-#endif
+// The capsule of a piece: spheres (a, a.w) and (b, b.w) and their tangent cone. The nearest root, entry or exit, with
+// 1e-3 r < d < dmax wins.
 bool BVH_Hair::PieceHit( const HairRay& r, const uint32_t piece, const float dmax, float& d, float& u ) const
 {
 	bvhvec4 a4, b4;
@@ -2732,19 +2573,16 @@ bool BVH_Hair::PieceHit( const HairRay& r, const uint32_t piece, const float dma
 	const bvhvec3 pa = tinybvh_xyz( a4 ), pb = tinybvh_xyz( b4 ), rd = r.dir;
 	const float ra = a4.w, rb = b4.w;
 	const bvhvec3 ba = pb - pa, w0 = r.O - pa;
-#if BVH_HAIR_EARLY_OUT
-	// The capsule lies within max( ra, rb ) of its axis line: a ray whose line passes farther cannot hit it.
-	// The distance |w0 . n| / |n| (n = rd x ba) carries an error of a few ulps of w0, hence the margin, which
-	// keeps the test from rejecting anything the full test below would hit.
+	// the capsule lies within max( ra, rb ) of its axis line, whose distance to the ray's line is |w0 . n| / |n| (n = rd x ba);
+	// the margin covers its rounding
 	{
 		const bvhvec3 n = tinybvh_cross( rd, ba );
 		const float wn = tinybvh_dot( w0, n );
 		const float margin = 1.02f * tinybvh_max( ra, rb ) + 1e-6f * tinybvh_max( fabsf( w0.x ), tinybvh_max( fabsf( w0.y ), fabsf( w0.z ) ) );
 		if (wn * wn > margin * margin * tinybvh_dot( n, n )) return false;
 	}
-#endif
-	// the shift: to the ray's closest approach to the capsule's axis line, or, for a ray along the axis,
-	// to the point nearest the first end.
+	// move the origin to the ray's closest approach to the capsule's axis line (for a ray along the axis: to the point
+	// nearest the first end), so the quadratics are solved near the capsule
 	const float c0 = tinybvh_dot( rd, ba ), c1 = tinybvh_dot( ba, ba ), denom = c1 - c0 * c0;
 	const float shift = denom > 1e-4f * c1 ? (c0 * tinybvh_dot( ba, w0 ) - c1 * tinybvh_dot( rd, w0 )) / denom : -tinybvh_dot( rd, w0 );
 	const bvhvec3 ro = r.O + shift * rd;
@@ -2752,9 +2590,7 @@ bool BVH_Hair::PieceHit( const HairRay& r, const uint32_t piece, const float dma
 	const float rr = ra - rb, m0 = tinybvh_dot( ba, ba ), m1 = tinybvh_dot( ba, oa ), m2 = tinybvh_dot( ba, rd );
 	const float m3 = tinybvh_dot( rd, oa ), m6 = tinybvh_dot( ob, rd );
 	const float d2 = m0 - rr * rr, invM0 = m0 > 0 ? 1 / m0 : 0;
-	// Pieces can be 1000 radii long: differences of products such as m0 m5 - m1 m1 would cancel to about
-	// (L / r)^2 float epsilons. They are formed as cross products instead (Lagrange identities), which keeps
-	// every term of the order of the result.
+	// as cross products (Lagrange identities): differences such as m0 m5 - m1 m1 would cancel for long, thin pieces
 	const bvhvec3 baXrd = tinybvh_cross( ba, rd ), baXoa = tinybvh_cross( ba, oa ), oaXrd = tinybvh_cross( oa, rd ), obXrd = tinybvh_cross( ob, rd );
 	float best = dmax, bestS = 0;
 	bool found = false;
@@ -2866,14 +2702,8 @@ template <bool ANY> int32_t BVH_Hair::Traverse( Ray& ray ) const
 		// the children hit, nearest first for a nearest-hit query
 		uint32_t order[4], count = 0;
 		for (uint32_t k = 0; k < 4; k++) if ((mask >> k) & 1 && n.child[k]) order[count++] = k;
-	#if BVH_HAIR_SORT_CHILDREN == 2
-		float key[4]; // the box corner nearest the ray's origin side, projected on the direction
-		for (uint32_t k = 0; k < 4; k++) key[k] = (r.rD.x > 0 ? n.xmin[k] : n.xmax[k]) * r.dir.x + (r.rD.y > 0 ? n.ymin[k] : n.ymax[k]) * r.dir.y + (r.rD.z > 0 ? n.zmin[k] : n.zmax[k]) * r.dir.z;
-	#else
-		const float* key = tn;
-	#endif
-		if (!ANY && BVH_HAIR_SORT_CHILDREN) for (uint32_t i = 1; i < count; i++)
-			for (uint32_t j = i; j > 0 && key[order[j]] < key[order[j - 1]]; j--) { const uint32_t h = order[j]; order[j] = order[j - 1], order[j - 1] = h; }
+		if (!ANY) for (uint32_t i = 1; i < count; i++)
+			for (uint32_t j = i; j > 0 && tn[order[j]] < tn[order[j - 1]]; j--) { const uint32_t h = order[j]; order[j] = order[j - 1], order[j - 1] = h; }
 		uint32_t inner[4], innerCount = 0;
 		for (uint32_t i = 0; i < count; i++)
 		{
@@ -3443,10 +3273,12 @@ float BVH_Displaced::Height( const bvhvec2& uv ) const
 	return displacementSettings.heightOffset + displacementSettings.heightScale * (top + (bottom - top) * ay);
 }
 
-// P and D of micro-vertex (i, j) of face f, and its uv when uv != 0: corners as stored, base edges walked in canonical
-// corner order (the smaller position first), so neighbouring faces compute the same floats.
+// Micro-vertex (i, j) in a table of a face's (n + 1)(n + 2) / 2 micro-vertices
+static inline uint32_t DispMicroIndex( const uint32_t i, const uint32_t j, const uint32_t n ) { return i * (2 * n + 3 - i) / 2 + j; }
 // The canonical corner order of a base edge: a before b when a is smaller in x, then y, then z
 static inline bool DispLess( const bvhvec3& a, const bvhvec3& b ) { return a.x < b.x || (a.x == b.x && (a.y < b.y || (a.y == b.y && a.z < b.z))); }
+// P, D and (uv != 0) uv of micro-vertex (i, j) of face f. Base edges are walked in canonical corner order, so both faces
+// get the same floats.
 inline void BVH_Displaced::MicroFrame( const uint32_t f, const uint32_t i, const uint32_t j, bvhvec3& p, bvhvec3& d, bvhvec2* uv ) const
 {
 	const uint32_t c = f * 3, n = gridN;
@@ -3476,13 +3308,12 @@ inline void BVH_Displaced::MicroFrame( const uint32_t f, const uint32_t i, const
 	}
 }
 
-// The surface. Out of line on purpose: one compiled copy serves Build (baked heights: hOut), the leaf test's heights
-// without baked heights, and MicroTriangle, so a tessellation gets the very same floats, also under -ffast-math. The micro-vertex k / n of the way along a base edge is evaluated in one canonical corner order (the corner
-// with the smaller position first), so both triangles that share the edge compute the same point.
+// Micro-vertex P + h D. Out of line: one compiled copy serves Build, the leaf test and MicroTriangle, so a tessellation gets
+// the same floats, also under -ffast-math.
 TINYBVH_NOINLINE bvhvec4 BVH_Displaced::MicroVertex( const uint32_t f, const uint32_t i, const uint32_t j, float* hOut ) const
 {
 	const uint32_t n = gridN;
-	const size_t hi = (size_t)f * ((n + 1) * (n + 2) / 2) + i * (2 * n + 3 - i) / 2 + j;
+	const size_t hi = (size_t)f * ((n + 1) * (n + 2) / 2) + DispMicroIndex( i, j, n );
 	const float* hb = microH ? microH + hi : 0;
 	bvhvec3 p, d;
 	bvhvec2 uv;
@@ -3493,8 +3324,7 @@ TINYBVH_NOINLINE bvhvec4 BVH_Displaced::MicroVertex( const uint32_t f, const uin
 	return bvhvec4( p + h * d, 0 );
 }
 
-// displacementSettings.bakeLimitMB: every micro-vertex's height, by MicroVertex itself (before the table is attached),
-// when the table is small enough.
+// Every micro-vertex's height, by MicroVertex before the table is attached, when the table is small enough (bakeLimitMB).
 void BVH_Displaced::BakeHeights()
 {
 	const uint32_t n = gridN, perFace = (n + 1) * (n + 2) / 2;
@@ -3537,7 +3367,7 @@ void BVH_Displaced::BakeHeights()
 			// the angle between each fitted micro-triangle and the limit points' triangle on the same grid;
 			// (i, j) is entry i (2 n + 3 - i) / 2 + j of the face's rows
 			const bvhvec3* Q = fit.data();
-			auto at = [n]( const uint32_t i, const uint32_t j ) { return i * (2 * n + 3 - i) / 2 + j; };
+			auto at = [n]( const uint32_t i, const uint32_t j ) { return DispMicroIndex( i, j, n ); };
 			auto angle = [&]( const uint32_t a, const uint32_t b, const uint32_t c ) {
 				const bvhvec3 nq = tinybvh_cross( Q[b] - Q[a], Q[c] - Q[a] ), ns = tinybvh_cross( S0[b] - S0[a], S0[c] - S0[a] );
 				const float lq = tinybvh_length( nq ), ls = tinybvh_length( ns );
@@ -3565,16 +3395,15 @@ void BVH_Displaced::BakeHeights()
 	lateralRms = (float)sqrt( sum / floats ), surfaceRms = (float)sqrt( sumS / floats );
 }
 
-// The baked heights as 16-bit codes on one step for the whole mesh, so a micro-vertex that faces share gets one code.
-// The step is the smallest power of two that spans the heights in 65535 steps: lo + code x step then rounds once, with
-// or without a fused multiply-add, so the CPU and the kernel decode the same float. The float table keeps the decoded
-// heights; the tree is built from them.
+// The baked heights as 16-bit codes, one step for the whole mesh, so faces that share a micro-vertex get one code.
 void BVH_Displaced::BakeHeights16()
 {
 	if (!microH) return;
 	const size_t count = (size_t)triCount * MicroHeightsPerFace();
 	float lo = 1e30f, hi = -1e30f;
 	for (size_t k = 0; k < count; k++) lo = microH[k] < lo ? microH[k] : lo, hi = microH[k] > hi ? microH[k] : hi;
+	// the smallest power of two that spans the heights in 65535 steps: lo + code x step rounds once, so the CPU and the kernel
+	// decode the same float
 	float step = 1.0f;
 	const float need = (hi - lo) / 65535.0f;
 	if (need > 0) { while (step < need) step *= 2; while (step * 0.5f >= need) step *= 0.5f; }
@@ -3588,15 +3417,12 @@ void BVH_Displaced::BakeHeights16()
 	}
 }
 
-// displacementSettings.curvedBase: per face the edge slopes and the centre value (GetCurve). Smits, Shirley and Stark,
-// "Direct ray tracing of smoothed and displacement mapped triangles" (2000), section 4, with D_k = N_k / c_k: the edge
-// curve a -> b is (1 - s) P_a + s P_b + g(s) ((1 - s) D_a + s D_b) with g(0) = g(1) = 0 and tangents normal to N_a and N_b
-// at the ends, the lofts carry the edge curves across the face with the edge surface normals, and the blend weighs them
-// by 3 b^2 - 2 b^3. Here only the centroid's blended height is used, to fit c. The edge slopes are computed from the two corners alone, in canonical corner order,
-// so both faces that share an edge store the same two floats.
+// The curved base (GetCurve), after Smits, Shirley and Stark, "Direct ray tracing of smoothed and displacement mapped
+// triangles" (2000), section 4; their blend is used at the centroid only, for the centre value.
 void BVH_Displaced::BuildCurve()
 {
 	struct Cor { bvhvec3 P, D, N; float c; };
+	// the slopes at the ends of edge a -> b, from its two corners alone; normals more than 90 degrees apart: flat
 	auto slopes = []( const Cor& a, const Cor& b, float& g0, float& g1 )
 	{
 		const bvhvec3 ab = a.P - b.P;
@@ -3605,6 +3431,7 @@ void BVH_Displaced::BuildCurve()
 		if (tinybvh_dot( a.N, b.N ) < 0 || !(fabsf( g0 ) < 1e30f) || !(fabsf( g1 ) < 1e30f)) g0 = g1 = 0;
 		g0 = tinybvh_min( tinybvh_max( g0, -lim ), lim ), g1 = tinybvh_min( tinybvh_max( g1, -lim ), lim );
 	};
+	// the edge curve (1 - s) P_a + s P_b + g(s) ((1 - s) D_a + s D_b) and g's derivative
 	auto edge = [&]( const Cor& a, const Cor& b, const float s, float& g, float& gd )
 	{
 		float g0, g1;
@@ -3666,8 +3493,8 @@ void BVH_Displaced::BuildCurve()
 	} );
 }
 
-// h_s of micro-vertex (i, j) of face f (GetCurve): 0 at a corner, the edge curve in the edge's canonical corner order on a
-// base edge (so both faces at the edge get the same floats), the cubic inside.
+// The curved base's height at micro-vertex (i, j): 0 at a corner, on a base edge the edge curve in canonical corner order
+// (both faces get the same floats), inside the face's cubic.
 float BVH_Displaced::CurveHeight( const uint32_t f, const uint32_t i, const uint32_t j ) const
 {
 	const uint32_t c = f * 3, n = gridN;
@@ -3709,19 +3536,16 @@ void BVH_Displaced::MicroTriangle( const uint32_t tri, const uint32_t local, bvh
 	v0 = MicroVertex( tri, g[0], g[1] ), v1 = MicroVertex( tri, g[2], g[3] ), v2 = MicroVertex( tri, g[4], g[5] );
 }
 
-
-// The nearest hit's micro-barycentrics to base barycentrics; hit.prim = f. Out of line, as TestBlock: every Intersect
-// call site reports the same u, v also when the compiler fuses multiply-adds.
-TINYBVH_NOINLINE void BVH_Displaced::SetHitBary( const uint32_t f, const uint32_t local, Ray& ray ) const
+// The nearest hit's micro-barycentrics to base barycentrics. Out of line: the same u, v at every call site.
+TINYBVH_NOINLINE void BVH_Displaced::SetHitBary( const uint32_t local, Ray& ray ) const
 {
 	uint32_t g[6];
 	MicroGrid( local, g );
 	const float w = 1 - ray.hit.u - ray.hit.v, invn = 1.0f / (float)gridN;
 	const float b1 = ((float)g[0] * w + (float)g[2] * ray.hit.u + (float)g[4] * ray.hit.v) * invn;
 	const float b2 = ((float)g[1] * w + (float)g[3] * ray.hit.u + (float)g[5] * ray.hit.v) * invn;
-	ray.hit.u = b1, ray.hit.v = b2, ray.hit.prim = f;
+	ray.hit.u = b1, ray.hit.v = b2;
 }
-
 
 // The faces' root boxes (GetGPUFaces()), for the BVH the 4-wide tree is made from.
 static void DispRootAABB( const uint32_t i, bvhvec3& bmin, bvhvec3& bmax, void* faces )
@@ -3752,8 +3576,8 @@ void BVH_Displaced::EmitNodes( BVH& tree, Node*& outNode, uint32_t& outCount )
 		n.xmin[k] = bmin.x, n.ymin[k] = bmin.y, n.zmin[k] = bmin.z, n.xmax[k] = bmax.x, n.ymax[k] = bmax.y, n.zmax[k] = bmax.z;
 	};
 	struct Task { uint32_t src, parent, lane; };
-	constexpr uint32_t stackSize = 3 * TINYBVH_STACK_SIZE + 4;
-	Task stack[stackSize];
+	constexpr uint32_t M = 4;
+	Task stack[MBVH_WALK_STACK];
 	uint32_t sp = 0, next = 0;
 	stack[sp++] = { 0, 0, 0 };
 	while (sp)
@@ -3769,7 +3593,7 @@ void BVH_Displaced::EmitNodes( BVH& tree, Node*& outNode, uint32_t& outCount )
 			outNode[self].child[0] = leafRef( src.firstTri, src.triCount );
 			continue;
 		}
-		BVH_FATAL_ERROR_IF( sp + src.childCount > stackSize, "BVH_Displaced::Build( .. ), tree too deep." );
+		BVH_FATAL_ERROR_IF( sp + src.childCount > MBVH_WALK_STACK, "BVH_Displaced::Build( .. ), tree too deep." );
 		for (uint32_t k = src.childCount; k-- > 0; )
 		{
 			const MBVH<4>::MBVHNode& c = m.mbvhNode[src.child[k]];
@@ -3788,28 +3612,14 @@ ALIGNED( 32 ) static const float dispGR[16] = { 0, 0, 1, 1, 0, 0, 1, 1, 2, 2, 3,
 ALIGNED( 32 ) static const float dispGC[16] = { 0, 1, 0, 1, 2, 3, 2, 3, 0, 1, 0, 1, 2, 3, 2, 3 };
 static const uint8_t dispGB[16] = { 0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15 };
 
-// The micro-triangles of the leaf squares (i0 + r, j0 + c) whose bit 4r + c is set in mask, under a cell of side S (2 or
-// 4) at (i0, j0): per leaf the lower one, then the upper one unless the leaf is on the diagonal, tested in the face's
-// sheared frame (GetGPUFaces()), as the GPU kernel does: lattice point (i, j) at height h is (i, j, 0) +
-// h (DA + i DEi + j DEj), and the ray is lO = G (O - origin), lD = G D (the walk's), so t, u and v are the world ones up
-// to rounding. Cheaper than world vertices (MicroVertex), but not the same floats: hits match a tessellation
-// (MicroTriangle) within tolerance, and a point on a shared base edge differs slightly per face. The lattice points (i0 + x, j0 + y), x, y in
-// 0 .. S, on the face (i + j <= n), that are corners of the squares in mask are computed once per call.
-// The triangle test is watertight within the face (Woop, Benthin and Wald 2013): the points are moved into the ray's
-// space once (origin at lO, sheared so the ray runs along the z axis), and an edge shared by two micro-triangles gets
-// the same 2D edge function in both, of opposite sign: it is evaluated with its lower lattice point first, and every
-// multiply-add of the points and the edges is spelled out (DISP_MAD), so that the two cannot differ (gcc -O3 fuses per
-// call site, so one lattice point could round apart in two blocks). A ray through an edge or a vertex hits at least one
-// micro-triangle (with Moeller-Trumbore, all of them could miss). An edge on the base triangle's border is shared with the next face, whose frame rounds differently (by about the float epsilon times the
-// terms of the points' 2D coordinates): there the test accepts the ray up to SEAM_SLACK x that distance outside the
-// edge, so neighbouring faces overlap a little instead of leaving a gap.
-// a * b + c as one fused multiply-add where the target has one (gcc and clang would otherwise fuse some and not others),
-// else as written (nothing to fuse; MSVC does not fuse by default)
+// a x b + c, fused where the target can. Explicit, or gcc may fuse per call site and a shared edge gets two different values.
 #if defined( FP_FAST_FMAF ) || defined( __FMA__ ) || defined( __ARM_FEATURE_FMA )
 #define DISP_MAD( a, b, c ) fmaf( a, b, c )
 #else
 #define DISP_MAD( a, b, c ) ((a) * (b) + (c))
 #endif
+// Tests the micro-triangles of the leaf squares (i0 + r, j0 + c) with bit 4r + c set in mask, in the face's frame. Watertight
+// within the face (Woop, Benthin and Wald 2013); neighbouring faces overlap slightly (SEAM_SLACK).
 TINYBVH_NOINLINE bool BVH_Displaced::TestBlock( Ray& ray, const bvhvec3& lO, const bvhvec3& lD, const bool anyHit, const uint32_t f, const uint32_t i0,
 	const uint32_t j0, const uint32_t S, uint32_t mask, uint32_t& local ) const
 {
@@ -3843,7 +3653,7 @@ TINYBVH_NOINLINE bool BVH_Displaced::TestBlock( Ray& ray, const bvhvec3& lO, con
 		const uint32_t i = i0 + k / W, j = j0 + k % W;
 		if (i + j > n) continue;
 		float h;
-		if (hb) h = hb[i * (2 * n + 3 - i) / 2 + j];
+		if (hb) h = hb[DispMicroIndex( i, j, n )];
 		else // MicroVertex's height: the map at the vertex's uv, plus the curved base
 		{
 			bvhvec3 p, dv;
@@ -3852,7 +3662,7 @@ TINYBVH_NOINLINE bool BVH_Displaced::TestBlock( Ray& ray, const bvhvec3& lO, con
 			h = Height( uv );
 			if (curve) h += CurveHeight( f, i, j );
 		}
-		// every multiply-add spelled out (DISP_MAD): a point gets the same floats in every block it is part of
+		// the same floats in every block a point is part of (DISP_MAD)
 		const float fi = (float)i, fj = (float)j;
 		const float dx = DISP_MAD( fj, g.DEj.x, DISP_MAD( fi, g.DEi.x, g.DA.x ) ), dy = DISP_MAD( fj, g.DEj.y, DISP_MAD( fi, g.DEi.y, g.DA.y ) );
 		const float dz = DISP_MAD( fj, g.DEj.z, DISP_MAD( fi, g.DEi.z, g.DA.z ) );
@@ -3860,10 +3670,10 @@ TINYBVH_NOINLINE bool BVH_Displaced::TestBlock( Ray& ray, const bvhvec3& lO, con
 		X[k] = DISP_MAD( -Sx, a[kz], a[kx] ), Y[k] = DISP_MAD( -Sy, a[kz], a[ky] ), Z[k] = Sz * a[kz];
 		if (border) scale = tinybvh_max( scale, tinybvh_max( fabsf( a[kx] ) + fabsf( Sx * a[kz] ), fabsf( a[ky] ) + fabsf( Sy * a[kz] ) ) );
 	}
-	// the 2D edge function of points a < b (the ray at the origin): every edge is evaluated with its lower point first, with
-	// its multiply-add spelled out, so the two micro-triangles of an edge get the same float, of opposite sign
+	// the 2D edge function of points a < b (the ray at the origin): the lower point first, so the two micro-triangles of an
+	// edge get the same float, of opposite sign
 	auto edge = [&]( const uint32_t a, const uint32_t b ) { return DISP_MAD( X[a], Y[b], -(Y[a] * X[b]) ); };
-	// the seams: the slack, a distance in the ray's 2D space (the float epsilon times the coordinates' terms), squared
+	// the next face's frame rounds a border edge differently, so its test accepts the ray up to this distance outside, squared
 	const float slack = SEAM_SLACK * 1.1920929e-7f * scale, slack2 = slack * slack;
 	// a border edge (a, b) with value e (oriented by sg, the sign of det) passes up to slack outside
 	auto seamOk = [&]( const float e, const uint32_t a, const uint32_t b ) {
@@ -3918,14 +3728,12 @@ static inline float DispEnter( const bvhvec3& lo, const bvhvec3& hi, const bvhve
 	return tmin <= tfar && tmin < tmax ? tmin : 1e30f;
 }
 
-// A grid position's height (s = (hhi - hlo) * (1.0f / 65535.0f)), Build's ranges
+// A grid position's height, s = (hhi - hlo) * (1.0f / 65535.0f)
 static inline float DispH( const uint32_t P, const float hlo, const float hhi, const float s ) { return P == 65535 ? hhi : hlo + (float)P * s; }
 
-// The walk: base nodes nearest first, a face entered by its root box, then per face cell visit the boxes of its (up to)
-// 16 grandchildren at once (from its children's records, GetGPUBoxes); a
-// cell of side 4 tests the micro-triangles of the leaf squares whose box the ray hits, a cell of side 2 (odd levels) its
-// four leaf squares. The stack holds the entries Build checked (WALK_STACK).
-template <bool ANY> bool BVH_Displaced::Walk( Ray& ray, uint32_t& face, uint32_t& local, int32_t& visits, const uint32_t* origin ) const
+// Base nodes nearest first, then per face cell the boxes of its (up to) 16 grandchildren at once; the cells of side 4 and 2
+// test their leaf squares.
+template <bool ANY> bool BVH_Displaced::Walk( Ray& ray, uint32_t& face, uint32_t& local, int32_t& visits ) const
 {
 	WalkEntry stack[WALK_STACK];
 	uint32_t sp = 0;
@@ -4011,19 +3819,15 @@ template <bool ANY> bool BVH_Displaced::Walk( Ray& ray, uint32_t& face, uint32_t
 		}
 		const uint32_t f = e.a, lvl = e.m, ca = e.cell & 0xffff, cb = e.cell >> 16, S = n >> lvl;
 		const bool diag = ca + cb == (1u << lvl) - 1; // the cell is a diagonal one (its lower triangle)
-		// an origin cell that the ray clears (IsOccluded / Intersect with origin): not entered
-		const bool chain = origin && f == origin[0] && (origin[1] >> (gridLevel - lvl)) == ca && (origin[2] >> (gridLevel - lvl)) == cb;
-		if (chain && SlopeByte( (uint64_t)f * perFace + Group( lvl, ca, cb ) ) < origin[3]) continue;
 		if (f != lf) faceRay( f ); // the ray in the face's frame
 		if (S == 2) // odd levels: the four leaf squares (three on the diagonal)
 		{
 			if (TestBlock( ray, lO, lD, ANY, f, 2 * ca, 2 * cb, 2, diag ? 0x13 : 0x33, local )) { if (ANY) return true; hit = true, face = f; }
 			continue;
 		}
-		// the grandchildren (lvl + 2, 4 ca + r, 4 cb + c): child r's record (GetGPUBoxes) holds its four children's boxes;
-		// B[plane][g], g = 4 r + c, planes xmin, xmax, ymin, ymax, zmin, zmax in the face's frame
-		// the children's records: (0, 0) and (0, 1) in a row, (1, 0) and (1, 1) in the next row (a diagonal cell's (1, 1)
-		// is empty: its record is another cell's, masked below)
+		// the grandchildren (lvl + 2, 4 ca + r, 4 cb + c): child r's record holds its four children's boxes, B[plane][4 r + c].
+		// The records of children (0, 0) and (0, 1) are adjacent, and so are those of (1, 0) and (1, 1); a diagonal cell has no
+		// (1, 1): the record read there is masked below.
 		const uint64_t g0 = QIndex( lvl + 1, 2 * ca, 2 * cb ) + 1, g2 = QIndex( lvl + 1, 2 * ca + 1, 2 * cb ) + 1;
 		const uint32_t* fb = cpuBox + (size_t)f * perFace * cpuU;
 		const uint32_t* rr[4] = { fb + g0 * cpuU, fb + (g0 + 1) * cpuU, fb + g2 * cpuU, fb + (g2 + 1) * cpuU };
@@ -4031,7 +3835,6 @@ template <bool ANY> bool BVH_Displaced::Walk( Ray& ray, uint32_t& face, uint32_t
 		for (uint32_t r = 0; r < 4; r++)
 		{
 			const uint32_t* x = rr[r];
-			if (cpuU == 24) { for (uint32_t pl = 0; pl < 6; pl++) memcpy( B[pl] + 4 * r, x + 4 * pl, 16 ); continue; }
 			if (CPUCompactBoxes()) // compact (cpuBox == gpuBox): the planes from the lattice (a diagonal cell's (1, 1): another cell's, masked below)
 			{
 				const uint32_t ra = 2 * ca + (r >> 1), rb = 2 * cb + (r & 1), m1 = 2u << lvl;
@@ -4096,11 +3899,6 @@ template <bool ANY> bool BVH_Displaced::Walk( Ray& ray, uint32_t& face, uint32_t
 		}
 	#endif
 		mask &= diag ? 0x077fu : 0xffffu; // a diagonal cell's grandchildren: r + c <= 3
-		if (chain) // the child of the origin's chain, if the ray clears it: none of its grandchildren
-		{
-			const uint32_t s = gridLevel - lvl - 1, r = 2 * ((origin[1] >> s) & 1) + ((origin[2] >> s) & 1);
-			if (SlopeByte( (uint64_t)f * perFace + (r < 2 ? g0 + r : g2 + r - 2) ) < origin[3]) mask &= ~(15u << (4 * r)); // 8-bit or compact
-		}
 		if (!mask) continue;
 		if (S == 4) // the grandchildren are leaf squares
 		{
@@ -4126,7 +3924,7 @@ void BVH_Displaced::Build( const bvhvec4* positions, const bvhvec3* normals, con
 	BVH_FATAL_ERROR_IF( displacementSettings.level > MAX_LEVEL, "BVH_Displaced::Build( .. ), level must be 0..12." );
 	BVH_FATAL_ERROR_IF( !(displacementSettings.creaseCos >= 0.01f && displacementSettings.creaseCos <= 1), "BVH_Displaced::Build( .. ), creaseCos must be 0.01..1." );
 	BVH_FATAL_ERROR_IF( (uint64_t)triangleCount > (uint64_t)PRIM_IDX_MASK + 1, "BVH_Displaced::Build( .. ), too many triangles." );
-	BVH_FATAL_ERROR_IF( width == 0 || height == 0 || (width & (width - 1)) != 0 || (height & (height - 1)) != 0, "BVH_Displaced::Build( .. ), map sides must be powers of two." );
+	BVH_FATAL_ERROR_IF( (width & (width - 1)) != 0 || (height & (height - 1)) != 0, "BVH_Displaced::Build( .. ), map sides must be powers of two." );
 	BVH_FATAL_ERROR_IF( (uint64_t)width * height > 0xffffffffull, "BVH_Displaced::Build( .. ), height map too large." );
 	Release();
 	triCount = idxCount = triangleCount;
@@ -4209,15 +4007,8 @@ void BVH_Displaced::Build( const bvhvec4* positions, const bvhvec3* normals, con
 	memcpy( gpuMeta + 4, &hs, 4 ), memcpy( gpuMeta + 5, &ho, 4 );
 }
 
-// Build( SubdivMesh ): refine the cage k times (the base mesh), then each block of base faces on its own: the two rings
-// of faces around it refined r more times, cut back after a step to the two rings around the block's descendants when
-// that drops a quarter of the faces, keeping the vertex ids of each face's micro-grid; take the limit points there and
-// hand the base triangles to the triangle Build with the limit points for BakeHeights. Ids keep the order of the whole
-// mesh's (subdiv::Extract), so each limit point is the whole mesh's refinement's bit for bit, and two faces get the
-// same point on their shared edge. Two rings, not one: a crease or boundary vertex's normal comes from its neighbours'
-// limit positions, which need their own ring. A block is up to 1024 micro-faces (65536 without threads) of consecutive
-// base faces (neighbours, as Refine writes a face's children one after another), fewer to give the pool 32 blocks or
-// more; the build holds one block per thread instead of the whole mesh at level k + r.
+// Refines the cage subdivLevels times to the base mesh, then blocks of base faces to the micro level, one block per thread;
+// the triangle Build does the rest.
 void BVH_Displaced::Build( const SubdivMesh& mesh, const float* heights, const uint32_t width, const uint32_t height )
 {
 	BVH_FATAL_ERROR_IF( displacementSettings.level == 0 || displacementSettings.level > MAX_LEVEL, "BVH_Displaced::Build( SubdivMesh .. ), level must be 1..12." );
@@ -4244,7 +4035,6 @@ void BVH_Displaced::Build( const SubdivMesh& mesh, const float* heights, const u
 	// per base face the vertex ids of its grid: (u, v) at u (s + 1) + v, u along q0 -> q1, v along q0 -> q3
 	// (Catmull-Clark), or (i, j) at i (2 s + 3 - i) / 2 + j, i along v0 -> v1, j along v0 -> v2 (Loop)
 	auto gridSize = [&]( const uint32_t m ) { return loop ? (m + 1) * (m + 2) / 2 : (m + 1) * (m + 1); };
-	auto tri = []( const uint32_t i, const uint32_t j, const uint32_t m ) { return i * (2 * m + 3 - i) / 2 + j; };
 	const uint32_t n = 1u << r, perFace = (n + 1) * (n + 2) / 2;
 	std::vector<bvhvec3> S( (size_t)T * perFace ), SN( (size_t)T * perFace );
 	const uint32_t target = PoolAvailable() ? 10 : 16, perBlock = 2 * r >= target ? 1 : 1u << (target - 2 * r); // 1024 micro-faces per thread, 65536 without
@@ -4261,6 +4051,8 @@ void BVH_Displaced::Build( const SubdivMesh& mesh, const float* heights, const u
 			const uint32_t g0 = blk * B, g1 = tinybvh_min( G, g0 + B ), count = g1 - g0;
 			faces.clear();
 			for (uint32_t g = g0; g < g1; g++) faces.push_back( g );
+			// two rings: a crease or boundary vertex's normal comes from its neighbours' limit positions, which need their own ring.
+			// Extract keeps the mesh's order, so blocks that share a limit point get the same floats
 			subdiv::TwoRing( L, faces, verts ), subdiv::Extract( L, faces, verts, P );
 			uint32_t f0 = (uint32_t)(std::lower_bound( faces.begin(), faces.end(), g0 ) - faces.begin()); // the block's descendants in P: f0 ..
 			grid.resize( (size_t)count * gridSize( 1 ) );
@@ -4311,14 +4103,14 @@ void BVH_Displaced::Build( const SubdivMesh& mesh, const float* heights, const u
 					}
 					else for (uint32_t i = 0; i <= m; i++) for (uint32_t j = 0; i + j <= m; j++)
 					{
-						auto O = [&]( const uint32_t a, const uint32_t c ) { return o[tri( a, c, s )]; };
+						auto O = [&]( const uint32_t a, const uint32_t c ) { return o[DispMicroIndex( a, c, s )]; };
 						const uint32_t hi = i >> 1, hj = j >> 1;
 						uint32_t id;
 						if (!(i & 1) && !(j & 1)) id = O( hi, hj );
 						else if (!(j & 1)) id = edgePoint( O( hi, hj ), O( hi + 1, hj ) );
 						else if (!(i & 1)) id = edgePoint( O( hi, hj ), O( hi, hj + 1 ) );
 						else id = edgePoint( O( hi + 1, hj ), O( hi, hj + 1 ) );
-						w[tri( i, j, m )] = id;
+						w[DispMicroIndex( i, j, m )] = id;
 					}
 				}
 				std::swap( grid, next );
@@ -4343,7 +4135,7 @@ void BVH_Displaced::Build( const SubdivMesh& mesh, const float* heights, const u
 				bvhvec3* out = &S[(size_t)t * perFace], * outN = &SN[(size_t)t * perFace];
 				for (uint32_t i = 0; i <= n; i++) for (uint32_t j = 0; i + j <= n; j++)
 				{
-					const uint32_t v = loop ? o[tri( i, j, n )] : (half ? o[(n - i) * (n + 1) + (n - j)] : o[i * (n + 1) + j]);
+					const uint32_t v = loop ? o[DispMicroIndex( i, j, n )] : (half ? o[(n - i) * (n + 1) + (n - j)] : o[i * (n + 1) + j]);
 					*out++ = lim[v], *outN++ = nrm[v];
 				}
 			}
@@ -4355,7 +4147,7 @@ void BVH_Displaced::Build( const SubdivMesh& mesh, const float* heights, const u
 	std::vector<bvhvec4> P4( 3 * (size_t)T );
 	std::vector<bvhvec3> N3( 3 * (size_t)T );
 	std::vector<uint32_t> idx( 3 * (size_t)T );
-	const uint32_t at[3] = { 0, tri( n, 0, n ), n };
+	const uint32_t at[3] = { 0, DispMicroIndex( n, 0, n ), n };
 	for (uint32_t c = 0; c < 3 * T; c++)
 	{
 		const size_t e = (size_t)(c / 3) * perFace + at[c % 3];
@@ -4391,7 +4183,7 @@ BVH_Displaced::BuildReport BVH_Displaced::Report() const
 		const float diag = tinybvh_length( bmax - bmin );
 		r.surfaceMaxRel = diag > 0 ? surfaceMaxWorld / diag : 0.0f;
 	}
-	r.slab = slabWhy, r.slabBytes = (boxU == 14 || boxU == 8) ? 16ull * triCount * GPUBoxesPerFace() : 0, r.boxes = boxesWhy;
+	r.slab = slabWhy, r.slabBytes = GPUSlab() ? 16ull * triCount * GPUBoxesPerFace() : 0, r.boxes = boxesWhy;
 	r.cpuBoxes = cpuBox != gpuBox ? "8-bit" : boxesWhy, r.band = bandWhy, r.bandGain = bandGain;
 	r.compactMisses = compactMisses, r.compactMissFaces = compactMissFaces;
 	const double cells = (double)gridN * gridN, texelArea = 1.0 / ((double)mapW * mapH);
@@ -4411,7 +4203,7 @@ int32_t BVH_Displaced::Intersect( Ray& ray ) const
 	if (!triCount) return 0;
 	uint32_t face = 0, local = 0;
 	int32_t visits = 0;
-	if (Walk<false>( ray, face, local, visits )) SetHitBary( face, local, ray ), ray.SetHitPrim( face );
+	if (Walk<false>( ray, face, local, visits )) SetHitBary( local, ray ), ray.SetHitPrim( face );
 	return visits;
 }
 
@@ -4423,53 +4215,8 @@ bool BVH_Displaced::IsOccluded( const Ray& ray ) const
 	int32_t visits = 0;
 	return Walk<true>( r, face, local, visits );
 }
-bool BVH_Displaced::IsOccluded( const Ray& ray, const uint32_t originFace, const uint32_t originMicro ) const
-{
-	if (!triCount) return false;
-	Ray r = ray;
-	uint32_t face = 0, local = 0;
-	int32_t visits = 0;
-	uint32_t o[2];
-	ShadowOrigin( ray, originFace, originMicro, o );
-	if (o[1] == ~0u) return true; // the ray hits its origin micro-triangle
-	const uint32_t sq = o[1] & 0xffffff, origin[4] = { originFace, sq / gridN, sq % gridN, o[1] >> 24 };
-	return Walk<true>( r, face, local, visits, origin[3] ? origin : 0 );
-}
-bool BVH_Displaced::IsOccluded( const Ray& shadowRay, const Ray& primaryRay ) const
-{
-	const uint32_t face = (uint32_t)primaryRay.hit.prim & PRIM_IDX_MASK;
-	if (primaryRay.hit.t == BVH_FAR || face >= triCount) return IsOccluded( shadowRay );
-	return IsOccluded( shadowRay, face, HitMicro( primaryRay ) );
-}
-int32_t BVH_Displaced::Intersect( Ray& ray, const Ray& primaryRay ) const
-{
-	const uint32_t f = (uint32_t)primaryRay.hit.prim & PRIM_IDX_MASK;
-	if (!triCount || primaryRay.hit.t == BVH_FAR || f >= triCount) return Intersect( ray );
-	uint32_t o[2];
-	ShadowOrigin( ray, f, HitMicro( primaryRay ), o );
-	const uint32_t sq = o[1] & 0xffffff, origin[4] = { f, sq / gridN, sq % gridN, o[1] == ~0u ? 0 : o[1] >> 24 }; // ~0u: no skip
-	uint32_t face = 0, local = 0;
-	int32_t visits = 0;
-	if (Walk<false>( ray, face, local, visits, origin[3] ? origin : 0 )) SetHitBary( face, local, ray ), ray.SetHitPrim( face );
-	return visits;
-}
-void BVH_Displaced::ShadowOrigin( const Ray& shadowRay, const uint32_t originFace, const uint32_t originMicro, uint32_t origin[2] ) const
-{
-	const uint32_t c = SlopeThreshold( originFace, originMicro, shadowRay );
-	origin[0] = originFace, origin[1] = c == ORIGIN_HIT ? ~0u : ((originMicro >> 1) & 0xffffff) | (c << 24); // ~0u: no leaf square has it
-}
 void BVH_Displaced::IntersectBatch( Ray* rays, const uint32_t count, const uint32_t maxThreads ) const { tinybvh_intersect_batch( *this, rays, count, maxThreads ); }
 void BVH_Displaced::IsOccludedBatch( const Ray* rays, const uint32_t count, bool* occluded, const uint32_t maxThreads ) const { tinybvh_occluded_batch( *this, rays, count, occluded, maxThreads ); }
-void BVH_Displaced::IsOccludedBatch( const Ray* shadowRays, const Ray* primaryRays, const uint32_t count, bool* occluded, const uint32_t maxThreads ) const
-{
-	BVH_FATAL_ERROR_IF( count > 0 && (shadowRays == nullptr || primaryRays == nullptr || occluded == nullptr), "IsOccludedBatch( .. ), shadowRays, primaryRays or occluded == 0." );
-	tinybvh_batch( context, count, maxThreads, [&]( const uint32_t first, const uint32_t last ) { for (uint32_t i = first; i < last; i++) occluded[i] = IsOccluded( shadowRays[i], primaryRays[i] ); } );
-}
-void BVH_Displaced::IntersectBatch( Ray* rays, const Ray* primaryRays, const uint32_t count, const uint32_t maxThreads ) const
-{
-	BVH_FATAL_ERROR_IF( count > 0 && (rays == nullptr || primaryRays == nullptr), "IntersectBatch( .. ), rays or primaryRays == 0." );
-	tinybvh_batch( context, count, maxThreads, [&]( const uint32_t first, const uint32_t last ) { for (uint32_t i = first; i < last; i++) Intersect( rays[i], primaryRays[i] ); } );
-}
 
 TEMPLATED int32_t BVH_Displaced::Intersect( impl::Ray<Float, Index>& ) const
 {
@@ -4550,13 +4297,11 @@ uint64_t BVH_Displaced::Bytes() const
 		+ (microH16 ? (uint64_t)triCount * MicroHeightsPerFace() * 2 : 0);
 }
 
-// The zero tree's data. Per face the bottom (up to) three tree levels are handled in blocks of side 8 micro-cells, so
-// the scratch is the upper levels' ranges only (2.8 MB per task at level 12). DispMin and DispMax pick between equal
-// values (+0, -0) as std::min and std::max do
+// They pick between equal values (+0, -0) as std::min and std::max do
 static inline float DispMin( const float a, const float b ) { return b < a ? b : a; }
 static inline float DispMax( const float a, const float b ) { return a < b ? b : a; }
-static inline uint32_t DispMax( const uint32_t a, const uint32_t b ) { return a < b ? b : a; }
-static inline uint32_t DispMinU( const uint32_t a, const uint32_t b ) { return b < a ? b : a; }
+static inline double DispMin( const double a, const double b ) { return b < a ? b : a; }
+static inline double DispMax( const double a, const double b ) { return a < b ? b : a; }
 // A float to the nearest half float (normal range; 0 below 2^-14, the largest half above 65504) and back (the slab's b, c)
 static inline uint16_t DispHalf( const float x )
 {
@@ -4575,18 +4320,18 @@ static inline float DispHalfFloat( const uint16_t h )
 	const float v = (float)ldexp( 1.0 + q / 1024.0, e - 15 );
 	return (h & 0x8000) ? -v : v;
 }
-// The bottom levels done per block (up to 3), no more than Level() - k so that the level-k cells are blocks or above
+// The non-empty cells of level k of a face
+static inline uint64_t DispCells( const uint32_t k ) { return ((1ull << (2 * k)) + (1ull << k)) / 2; }
+// Faces per task when a task's work grows with the micro-triangles
+static inline uint32_t DispFacesPerTask( const uint32_t L ) { return L >= 7 ? 1 : 1u << (14 - 2 * L); }
+// The bottom levels BuildTreeFace does per block (up to 3), no more than Level() - k: the level-k cells are blocks or above
 static inline uint32_t DispBlockLevels( const uint32_t L, const uint32_t k ) { const uint32_t B = L < 3 ? L : 3; return L - B < k ? L - k : B; }
 // Build's scratch of height ranges per face: cell (l, a, b), l >= 1, at 2 DispRangeIndex( l, a, b ) as (Pl, Ph), the
 // four children of a cell side by side at their parent's Group (see GetGPUBoxes)
 static inline uint64_t DispRangeIndex( const uint32_t l, const uint32_t a, const uint32_t b ) { return 4 * BVH_Displaced::Group( l - 1, a >> 1, b >> 1 ) + 2 * (a & 1) + (b & 1); }
 
-// The face's sheared frame (GetGPUFaces()): G = [PEi PEj z]^-1 in double, rounded to float; DA, DEi, DEj are G times the
-// world vectors (in double, from the float G); per axis eps times the row's sum of |G|, plus the error G makes at the
-// lattice points (G PEi and G PEj are not exactly the unit vectors). A face without area or with nearly parallel edges
-// gets a nearby invertible matrix: the longer edge vector moved by tau along itself, the other by tau across it,
-// tau = max( eps / n, 1e-20 ), which the error term covers. Should G still not be finite, every cell box of the face is
-// unbounded (the face's root box still culls).
+// The face's sheared frame (GetGPUFaces()): G the inverse of the columns (P1 - P0) / n, (P2 - P0) / n and the scaled face
+// normal, in double, rounded to float; DA = G D0, DEi = G (D1 - D0) / n, DEj = G (D2 - D0) / n.
 void BVH_Displaced::BuildFrame( const uint32_t f, const float eps )
 {
 	const uint32_t c0 = f * 3, n = gridN;
@@ -4605,6 +4350,8 @@ void BVH_Displaced::BuildFrame( const uint32_t f, const float eps )
 	}
 	else
 	{
+		// no area or nearly parallel edges: a nearby invertible matrix, the longer edge vector moved by tau along itself and the
+		// other by tau across it; epsU, epsV, epsW cover the difference
 		const bool iLong = li >= lj;
 		const double* A = iLong ? ei : ej, * Bv = iLong ? ej : ei, ll = iLong ? li : lj;
 		double u1[3] = { 1, 0, 0 }, u2[3], u3[3];
@@ -4638,6 +4385,7 @@ void BVH_Displaced::BuildFrame( const uint32_t f, const float eps )
 		Gf[k] = (float)G[k];
 	}
 	g.origin = P0;
+	// still not finite: unbounded cell boxes; the face's root box still culls
 	if (!finite)
 	{
 		for (int k = 0; k < 9; k++) g.G[k] = 0;
@@ -4648,6 +4396,7 @@ void BVH_Displaced::BuildFrame( const uint32_t f, const float eps )
 	double dA[3], dI[3], dJ[3], gi[3], gj[3];
 	apply( D0, dA ), apply( DEi, dI ), apply( DEj, dJ ), apply( PEi, gi ), apply( PEj, gj );
 	gi[0] -= 1, gj[1] -= 1; // G's error at the lattice vectors
+	// eps x the row sums of |G|, plus G's error at the lattice points
 	float ep[3];
 	for (int k = 0; k < 3; k++)
 	{
@@ -4661,6 +4410,8 @@ void BVH_Displaced::BuildFrame( const uint32_t f, const float eps )
 	g.DEj = bvhvec3( (float)dJ[0], (float)dJ[1], (float)dJ[2] ), g.epsU = ep[0], g.epsV = ep[1], g.epsW = ep[2];
 }
 
+// Face f's record, height ranges, items and boxes. The bottom (up to) three levels are done per block of side 8, so the
+// scratch holds the upper levels only.
 uint32_t BVH_Displaced::BuildTreeFace( const uint32_t f, float* hUp, float* bUp, uint16_t* q )
 {
 	uint32_t misses = 0; // compact records that do not fit
@@ -4702,7 +4453,7 @@ uint32_t BVH_Displaced::BuildTreeFace( const uint32_t f, float* hUp, float* bUp,
 		hUp[p * 2] = lo, hUp[p * 2 + 1] = hi;
 		if (bUp && l >= itemLevel) for (int k = 0; k < 3; k++) bUp[p * 6 + k] = bl[k], bUp[p * 6 + 3 + k] = bh[k];
 	}
-	// eps, the padded root box and the frame
+	// eps (4e-6 x the largest |coordinate| at the lowest and the highest height), the padded root box and the frame
 	const uint32_t c0 = f * 3;
 	const bvhvec3 D0 = Dir( c0 ), D1 = Dir( c0 + 1 ), D2 = Dir( c0 + 2 );
 	float mag = 0;
@@ -4741,7 +4492,7 @@ uint32_t BVH_Displaced::BuildTreeFace( const uint32_t f, float* hUp, float* bUp,
 		dst[0] = (uint16_t)El, dst[1] = (uint16_t)Eh;
 	};
 	// the upper cells; the items (level k): world boxes padded as the root box
-	const uint64_t perItem = itemLevel ? ((1ull << (2 * itemLevel)) + (1ull << itemLevel)) / 2 : 0;
+	const uint64_t perItem = itemLevel ? DispCells( itemLevel ) : 0;
 	for (uint32_t l = 1; l <= lb; l++) for (uint32_t a = 0, m = 1u << l; a < m; a++) for (uint32_t b = 0; a + b < m; b++)
 	{
 		const uint64_t p = QIndex( l, a, b );
@@ -4793,10 +4544,8 @@ uint32_t BVH_Displaced::BuildTreeFace( const uint32_t f, float* hUp, float* bUp,
 	return misses;
 }
 
-// Cell (l, a, b) of face f: its record (GetGPUBoxes) from its four children's ranges qa (Pl, Ph per child k = 2x + y):
-// the children's boxes with the fused operations the documentation of GetGPUBoxes gives, then (8-bit) each plane rounded
-// outward to a byte on a power-of-two grid from the smallest lower bound of the cell's children; compact: z the same,
-// x and y from the lattice (GetGPUBoxes). Returns false when a compact record does not fit.
+// The record of cell (l, a, b) from its children's height ranges qa (Pl, Ph per child, positions on a 16-bit grid of
+// [hlo, hhi]); false when a compact record does not fit.
 bool BVH_Displaced::CellBoxes( const uint32_t f, const uint32_t l, const uint32_t a, const uint32_t b, const uint16_t* qa )
 {
 	const GPUFace& g = gpuFace[f];
@@ -4805,6 +4554,7 @@ bool BVH_Displaced::CellBoxes( const uint32_t f, const uint32_t l, const uint32_
 	const uint32_t s = gridN >> (l + 1);
 	const bool valid[4] = { true, true, true, a + b + 1 != (1u << l) }; // a diagonal cell's (1, 1) child is empty
 	float lo[3][4] = {}, hi[3][4] = {};
+	// a child's box: the min and max over its four corners at both heights, fused as in the kernel, padded
 	for (uint32_t k = 0; k < 4; k++) if (valid[k])
 	{
 		const float hl = fmaf( (float)qa[2 * k], hs, g.hlo ), hh = fmaf( (float)qa[2 * k + 1], hs, g.hlo );
@@ -4824,11 +4574,6 @@ bool BVH_Displaced::CellBoxes( const uint32_t f, const uint32_t l, const uint32_
 	auto write = [&]( uint32_t* base, const uint32_t U ) -> bool // the record in the format of U uints per record
 	{
 		uint32_t* r = base + ((size_t)f * GPUBoxesPerFace() + Group( l, a, b )) * U;
-		if (U == 24) // exact: xmin[4], xmax[4], .., zmax[4]
-		{
-			for (uint32_t ax = 0; ax < 3; ax++) memcpy( r + 8 * ax, lo[ax], 16 ), memcpy( r + 8 * ax + 4, hi[ax], 16 );
-			return true;
-		}
 		const bool compact = U == 4 || U == 8;
 		for (uint32_t ax = compact ? 2 : 0; ax < 3; ax++) // 8-bit: origin o, exponent e, then bytes with o + byte 2^e outside the box
 		{
@@ -4864,13 +4609,11 @@ bool BVH_Displaced::CellBoxes( const uint32_t f, const uint32_t l, const uint32_
 		// compact x and y: per axis the children's slack beyond their lattice squares, [A, B] (lo - square lo, hi - square hi);
 		// the smallest k whose unit c = s 2^(2k - 8) fits the centre shift d (a signed byte) and one pad (a byte) for both axes
 		const float sf = (float)s;
-		auto dmin = []( const double x, const double y ) { return y < x ? y : x; };
-		auto dmax = []( const double x, const double y ) { return x < y ? y : x; };
 		double A[2] = { 1e300, 1e300 }, Bh[2] = { -1e300, -1e300 };
 		for (uint32_t k = 0; k < 4; k++) if (valid[k]) for (uint32_t ax = 0; ax < 2; ax++)
 		{
 			const double s0 = (double)s * (ax == 0 ? 2 * a + (k >> 1) : 2 * b + (k & 1));
-			A[ax] = dmin( A[ax], (double)lo[ax][k] - s0 ), Bh[ax] = dmax( Bh[ax], (double)hi[ax][k] - (s0 + s) );
+			A[ax] = DispMin( A[ax], (double)lo[ax][k] - s0 ), Bh[ax] = DispMax( Bh[ax], (double)hi[ax][k] - (s0 + s) );
 		}
 		for (uint32_t kk = 0; kk < 8; kk++)
 		{
@@ -4882,7 +4625,7 @@ bool BVH_Displaced::CellBoxes( const uint32_t f, const uint32_t l, const uint32_
 			{
 				const double dd = floor( (A[ax] + Bh[ax]) * 0.5 / c + 0.5 );
 				ok = dd >= -128 && dd <= 127, d[ax] = (int)dd;
-				pad = dmax( pad, dmax( Bh[ax] - dd * c, dd * c - A[ax] ) );
+				pad = DispMax( pad, DispMax( Bh[ax] - dd * c, dd * c - A[ax] ) );
 			}
 			if (!ok || pad > 256.0 * c) continue;
 			int pc = pad > 0 ? (int)ceil( pad / c ) : 0;
@@ -4911,7 +4654,6 @@ bool BVH_Displaced::CellBoxes( const uint32_t f, const uint32_t l, const uint32_
 void BVH_Displaced::GPUCellBoxes( const uint32_t f, const uint32_t l, const uint32_t a, const uint32_t b, float lo[3][4], float hi[3][4] ) const
 {
 	const uint32_t* x = gpuBox + ((size_t)f * GPUBoxesPerFace() + Group( l, a, b )) * boxU;
-	if (boxU == 24) { for (uint32_t ax = 0; ax < 3; ax++) memcpy( lo[ax], x + 8 * ax, 16 ), memcpy( hi[ax], x + 8 * ax + 4, 16 ); return; }
 	auto bytes = [&]( const float o, const uint32_t e, const uint32_t ql, const uint32_t qh, float* L, float* H ) {
 		const uint32_t eb = (e & 255) << 23;
 		float sc;
@@ -4936,165 +4678,25 @@ void BVH_Displaced::GPUCellBoxes( const uint32_t f, const uint32_t l, const uint
 	}
 }
 
-// The slope bytes (GetGPUBoxes) of face f's cells, from the micro-vertices in the face's frame as the kernel computes
-// them: (i, j, 0) + h Dv with fused multiply-adds (disp_leaf_vertex), gradients over (i, j) per micro-triangle.
-static inline uint32_t DispSlopeCode( const double gz, const double glat )
-{
-	if (!(glat < 0.95)) return 255;
-	const double s = gz / (1 - glat) * 1.001 + 1e-7;
-	if (!(s < 1e6)) return 255;
-	const double c = ceil( 255 * s / (1 + s) );
-	return c >= 255 ? 255u : (uint32_t)c;
-}
-void BVH_Displaced::BakeSlopes()
-{
-	const uint32_t L = gridLevel, n = gridN;
-	const uint64_t perFace = GPUBoxesPerFace();
-	const uint32_t slices = TaskCount( PoolAvailable(), triCount, L >= 7 ? 1 : 1u << (14 - 2 * L), MT_PREP_MAX_TASKS );
-	ParallelFor( PoolAvailable(), slices, [&]( uint32_t sl )
-	{
-		float* gz = (float*)AlignedAlloc( (size_t)n * n * 2 * sizeof( float ) ), * gl = gz + (size_t)n * n; // per leaf square, then per cell
-		bvhvec3* row = (bvhvec3*)AlignedAlloc( (size_t)(n + 2) * 2 * sizeof( bvhvec3 ) ); // micro-vertex rows i and i + 1
-		for (uint32_t f = SliceStart( triCount, sl, slices ); f < SliceStart( triCount, sl + 1, slices ); f++)
-		{
-			const GPUFace& g = gpuFace[f];
-			auto vertex = [&]( const uint32_t i, const uint32_t j ) {
-				float h;
-				MicroVertex( f, i, j, &h );
-				const float fi = (float)i, fj = (float)j;
-				const bvhvec3 Dv( fmaf( fj, g.DEj.x, fmaf( fi, g.DEi.x, g.DA.x ) ), fmaf( fj, g.DEj.y, fmaf( fi, g.DEi.y, g.DA.y ) ), fmaf( fj, g.DEj.z, fmaf( fi, g.DEi.z, g.DA.z ) ) );
-				return bvhvec3( fmaf( h, Dv.x, fi ), fmaf( h, Dv.y, fj ), h * Dv.z );
-			};
-			auto grad = [&]( const bvhvec3& di, const bvhvec3& dj, double& z, double& lt ) { // d/di, d/dj of one micro-triangle
-				z = sqrt( (double)di.z * di.z + (double)dj.z * dj.z );
-				const double a = (double)di.x - 1, b = di.y, c = dj.x, d = (double)dj.y - 1;
-				lt = sqrt( a * a + b * b + c * c + d * d );
-			};
-			bvhvec3* r0 = row, * r1 = row + n + 2;
-			for (uint32_t j = 0; j <= n; j++) r0[j] = vertex( 0, j );
-			for (uint32_t i = 0; i < n; i++)
-			{
-				for (uint32_t j = 0; i + 1 + j <= n; j++) r1[j] = vertex( i + 1, j );
-				for (uint32_t j = 0; i + j < n; j++) // leaf square (i, j): the lower micro-triangle, the upper one off the diagonal
-				{
-					double z, lt, z2, lt2;
-					grad( r1[j] - r0[j], r0[j + 1] - r0[j], z, lt );
-					if (i + j + 2 <= n) grad( r1[j + 1] - r0[j + 1], r1[j + 1] - r1[j], z2, lt2 ), z = z2 > z ? z2 : z, lt = lt2 > lt ? lt2 : lt;
-					gz[(size_t)i * n + j] = nextafterf( (float)z, 1e30f ), gl[(size_t)i * n + j] = nextafterf( (float)lt, 1e30f );
-				}
-				bvhvec3* t = r0; r0 = r1, r1 = t;
-			}
-			for (uint32_t l = L; l-- > 0; ) // cells of level l from their children (in place: cell (a, b) at a m + b, m = 2^l)
-			{
-				const uint32_t m = 1u << l, m2 = 2 * m;
-				for (uint32_t a = 0; a < m; a++) for (uint32_t b = 0; a + b < m; b++)
-				{
-					float z = 0, lt = 0;
-					for (uint32_t c = 0; c < 4; c++)
-					{
-						const uint32_t ca = 2 * a + (c >> 1), cb = 2 * b + (c & 1);
-						if (ca + cb < m2) z = DispMax( z, gz[(size_t)ca * m2 + cb] ), lt = DispMax( lt, gl[(size_t)ca * m2 + cb] );
-					}
-					gz[(size_t)a * m + b] = z, gl[(size_t)a * m + b] = lt; // a m + b <= 2a m + 2b: written after it is read
-					const uint64_t rec = (uint64_t)f * perFace + Group( l, a, b );
-					const uint32_t code = DispSlopeCode( z, lt );
-					if (GPUCompactBoxes()) SlopeBytes()[rec] = (uint8_t)code;
-					else gpuBox[rec * boxU + 3] |= code << 24;
-					if (cpuBox != gpuBox) cpuBox[rec * cpuU + 3] |= code << 24; // the CPU's 8-bit copy
-				}
-			}
-		}
-		AlignedFree( gz ), AlignedFree( row );
-	} );
-}
-
-// A shadow ray's threshold for the slope bytes: codes below it are cleared. The ray starts at O near the surface point
-// o of its origin micro-triangle (the micro-triangle at O's (x, y) in the face's frame, clamped into it); it clears a
-// bound s when |dz| > s |(dx, dy)| and O - o itself does (z on the ray's side): then it misses the surface of every cell
-// of the origin's chain whose s is that small (the records' slope bytes). ORIGIN_HIT: the ray hits the origin
-// micro-triangle at t in (0, tmax), inside it by 1e-3 in each barycentric coordinate, at least 1e-2 off parallel and with
-// O at least 1e-5 (1 + |O|) from its plane (frame units): the walk's own test of that micro-triangle hits too (its
-// errors are far below these margins), so the ray is occluded. On any mesh; with exact records too. ORIGIN_HIT comes
-// before the early-out (a ray that cannot clear the finest chain cell clears none), which would skip many of its catches.
-uint32_t BVH_Displaced::SlopeThreshold( const uint32_t face, const uint32_t micro, const Ray& ray ) const
-{
-	if (!boxU || face >= triCount || !MicroValid( micro ) || !gridLevel) return 0;
-	const GPUFace& g = gpuFace[face];
-	const uint32_t n = gridN, sq = micro >> 1, i = sq / n, j = sq % n;
-	const float* G = g.G;
-	const bvhvec3 D = ray.D;
-	const double dx = (double)G[0] * D.x + (double)G[1] * D.y + (double)G[2] * D.z, dy = (double)G[3] * D.x + (double)G[4] * D.y + (double)G[5] * D.z;
-	const double dz = (double)G[6] * D.x + (double)G[7] * D.y + (double)G[8] * D.z;
-	const double sg = dz >= 0 ? 1 : -1, dxy = sqrt( dx * dx + dy * dy );
-	double k = dxy > 0 ? (sg * dz - 1e-12) / (dxy * 1.0001) : 1e30; // the ray's own steepness
-	auto vertex = [&]( const uint32_t a, const uint32_t b ) {
-		float h;
-		MicroVertex( face, a, b, &h );
-		const float fi = (float)a, fj = (float)b;
-		const bvhvec3 Dv( fmaf( fj, g.DEj.x, fmaf( fi, g.DEi.x, g.DA.x ) ), fmaf( fj, g.DEj.y, fmaf( fi, g.DEi.y, g.DA.y ) ), fmaf( fj, g.DEj.z, fmaf( fi, g.DEi.z, g.DA.z ) ) );
-		return bvhvec3( fmaf( h, Dv.x, fi ), fmaf( h, Dv.y, fj ), h * Dv.z );
-	};
-	const bool up = micro & 1;
-	const bvhvec3 v0 = up ? vertex( i + 1, j ) : vertex( i, j ), v1 = up ? vertex( i + 1, j + 1 ) : vertex( i + 1, j ), v2 = vertex( i, j + 1 );
-	const bvhvec3 d = ray.O - g.origin;
-	const double ox = (double)G[0] * d.x + (double)G[1] * d.y + (double)G[2] * d.z, oy = (double)G[3] * d.x + (double)G[4] * d.y + (double)G[5] * d.z;
-	const double oz = (double)G[6] * d.x + (double)G[7] * d.y + (double)G[8] * d.z;
-	{ // the ray hits its origin micro-triangle: n its normal, hO O's side of its plane times |n|
-		const double e1[3] = { (double)v1.x - v0.x, (double)v1.y - v0.y, (double)v1.z - v0.z }, e2[3] = { (double)v2.x - v0.x, (double)v2.y - v0.y, (double)v2.z - v0.z };
-		const double nx = e1[1] * e2[2] - e1[2] * e2[1], ny = e1[2] * e2[0] - e1[0] * e2[2], nz = e1[0] * e2[1] - e1[1] * e2[0];
-		const double nn = nx * nx + ny * ny + nz * nz, ln = sqrt( nn ), ld = sqrt( dx * dx + dy * dy + dz * dz );
-		const double wx = ox - v0.x, wy = oy - v0.y, wz = oz - v0.z, nd = nx * dx + ny * dy + nz * dz, hO = nx * wx + ny * wy + nz * wz;
-		const double lO = sqrt( ox * ox + oy * oy + oz * oz ), t = nd != 0 ? -hO / nd : -1;
-		if (ln > 0 && fabs( nd ) >= 1e-2 * ln * ld && fabs( hO ) >= 1e-5 * (1 + lO) * ln && t > 0 && t < (double)ray.hit.t * (1 - 1e-4))
-		{
-			const double px = wx + t * dx, py = wy + t * dy, pz = wz + t * dz; // the hit point - v0
-			const double bu = ((py * e2[2] - pz * e2[1]) * nx + (pz * e2[0] - px * e2[2]) * ny + (px * e2[1] - py * e2[0]) * nz) / nn;
-			const double bv = ((e1[1] * pz - e1[2] * py) * nx + (e1[2] * px - e1[0] * pz) * ny + (e1[0] * py - e1[1] * px) * nz) / nn;
-			if (bu >= 1e-3 && bv >= 1e-3 && 1 - bu - bv >= 1e-3) return ORIGIN_HIT;
-		}
-	}
-	if (boxU == 24 || !(k > 0)) return 0; // exact records: no slope bytes
-	// the chain's finest cell has its lowest byte: a ray that cannot clear it clears none
-	const uint32_t fin = SlopeByte( (uint64_t)face * GPUBoxesPerFace() + Group( gridLevel - 1, i >> 1, j >> 1 ) );
-	if (ceil( 255 * (k / (1 + k)) ) <= fin) return 0;
-	// o: the micro-triangle at (ox, oy), barycentric coordinates clamped into it
-	const double ax = (double)v1.x - v0.x, ay = (double)v1.y - v0.y, bx = (double)v2.x - v0.x, by = (double)v2.y - v0.y, det = ax * by - ay * bx;
-	double u = 0, v = 0;
-	if (det != 0) u = ((ox - v0.x) * by - (oy - v0.y) * bx) / det, v = (ax * (oy - v0.y) - ay * (ox - v0.x)) / det;
-	u = u < 0 ? 0 : u, v = v < 0 ? 0 : v;
-	if (u + v > 1) { const double w = u + v; u /= w, v /= w; }
-	const double px = v0.x + u * ax + v * bx, py = v0.y + u * ay + v * by, pz = v0.z + u * ((double)v1.z - v0.z) + v * ((double)v2.z - v0.z);
-	const double ex = ox - px, ey = oy - py, ez = oz - pz, exy = sqrt( ex * ex + ey * ey ), el = sqrt( ex * ex + ey * ey + ez * ez );
-	const double m = sg * ez - 1e-3 * el; // the offset's
-	if (!(m > 0)) return 0;
-	if (exy > 0 && m / exy < k) k = m / exy;
-	if (!(k > 0)) return 0;
-	const double c = ceil( 255 * (k / (1 + k)) );
-	return c >= 255 ? 255u : (uint32_t)c;
-}
-
 void BVH_Displaced::BuildTree()
 {
 	const uint32_t L = gridLevel;
 	aabbMin = bvhvec3( 1e30f ), aabbMax = bvhvec3( -1e30f );
 	if (!triCount) return;
-	// per face: the record and the child boxes (one record more: Walk loads a diagonal cell's empty child's record,
-	// the next one, which for the last face's last cells is past its records)
+	// per face: the record and the child boxes
 	static_assert( sizeof( GPUFace ) == GPU_FACE_FLOAT4 * 16, "GPUFace: 9 float4" );
 	gpuFace = (GPUFace*)AlignedAlloc( (size_t)triCount * sizeof( GPUFace ) );
-	// the slab: 8-bit records only; SLAB_AUTO decides on the base mesh's planarity
+	// SLAB_AUTO: on when the base mesh is nearly flat
 	const uint32_t sm = displacementSettings.slab;
-	bool slabOn = !displacementSettings.exactBoxes && (sm == SLAB_ON || (sm == SLAB_AUTO && PlanarBase()));
-	slabWhy = displacementSettings.exactBoxes ? (sm == SLAB_OFF ? "off" : "off: exact boxes") : sm == SLAB_ON ? "on" : sm == SLAB_AUTO ?
-		(slabOn ? "auto-on: planar base" : "auto-off: curved base") : "off";
-	const bool compactWanted = displacementSettings.compactBoxes && !displacementSettings.exactBoxes;
-	boxU = displacementSettings.exactBoxes ? 24 : compactWanted ? (slabOn ? 8 : 4) : (slabOn ? 14 : 10);
-	boxesWhy = boxU == 24 ? "exact" : compactWanted ? "compact" : "8-bit";
+	const bool slabOn = sm == SLAB_ON || (sm == SLAB_AUTO && PlanarBase()), compactWanted = displacementSettings.compactBoxes;
+	slabWhy = sm == SLAB_ON ? "on" : sm != SLAB_AUTO ? "off" : slabOn ? "auto-on: planar base" : "auto-off: curved base";
+	boxU = compactWanted ? (slabOn ? 8 : 4) : (slabOn ? 14 : 10);
+	boxesWhy = compactWanted ? "compact" : "8-bit";
 	cpuU = compactWanted && !displacementSettings.cpuCompactBoxes ? 10 : boxU; // the CPU's own 8-bit copy needs no slab words
 	const uint64_t groups = QOff( L ) + 1;
-	auto allocBoxes = [&]() { // GPUBoxesPerFace() records per face, the slope bytes (compact), and boxU spare words: Walk reads a diagonal
-		// cell's empty child's record, for the last face's last cells one past its records (with compact records into the slope bytes; unused)
-		const uint64_t words = (uint64_t)triCount * groups * boxU + boxU + (GPUCompactBoxes() ? ((uint64_t)triCount * groups + 3) / 4 : 0);
+	auto allocBoxes = [&]() { // GPUBoxesPerFace() records per face and a spare one: Walk reads a diagonal cell's empty
+		// child's record, for the last face's last cells one past its records (the values are not used)
+		const uint64_t words = (uint64_t)triCount * groups * boxU + boxU;
 		gpuBox = (uint32_t*)AlignedAlloc( (size_t)words * 4 );
 		memset( gpuBox, 0, (size_t)words * 4 );
 		cpuBox = gpuBox;
@@ -5104,9 +4706,10 @@ void BVH_Displaced::BuildTree()
 		memset( cpuBox, 0, (size_t)cw * 4 );
 	};
 	allocBoxes();
-	// the height band, over whole faces or, when gpuItemLevel asks for them, level-1 cells
+	// the height band, over whole faces or level-1 cells. BAND_AUTO: on without the slab when enough random lines through the
+	// leaves' boxes miss the bands (BAND_AUTO_GAIN)
 	const uint32_t bs = displacementSettings.band, il = displacementSettings.gpuItemLevel;
-	const uint32_t bandLevel = DispMinU( il == ITEMS_AUTO ? 0 : il, L - 1 );
+	const uint32_t bandLevel = tinybvh_min( il == ITEMS_AUTO ? 0 : il, L - 1 );
 	if (bs == BAND_OFF) bandWhy = "off";
 	else if (bandLevel > 1) bandWhy = "off: gpuItemLevel above 1";
 	else if (bs == BAND_AUTO && slabOn) bandWhy = "auto-off: slab";
@@ -5116,9 +4719,9 @@ void BVH_Displaced::BuildTree()
 		bandWhy = bs == BAND_ON ? "on" : bandGain >= BAND_AUTO_GAIN ? "auto-on" : "auto-off: little gain";
 		if (bs == BAND_AUTO && bandGain < BAND_AUTO_GAIN) AlignedFree( gpuBand ), gpuBand = 0;
 	}
-	itemLevel = gpuBand ? bandLevel : DispMinU( il == ITEMS_AUTO ? 1 : il, L - 1 );
+	itemLevel = gpuBand ? bandLevel : tinybvh_min( il == ITEMS_AUTO ? 1 : il, L - 1 );
 	gpuItems = gpuBand ? triCount : 0; // whole faces; with items their count (below)
-	const uint64_t perItem = itemLevel ? ((1ull << (2 * itemLevel)) + (1ull << itemLevel)) / 2 : 0;
+	const uint64_t perItem = itemLevel ? DispCells( itemLevel ) : 0;
 	if (itemLevel)
 	{
 		BVH_FATAL_ERROR_IF( (uint64_t)triCount * perItem > MAX_FACES, "BVH_Displaced::Build( .. ), too many items (gpuItemLevel)." );
@@ -5128,8 +4731,7 @@ void BVH_Displaced::BuildTree()
 	const uint32_t B = DispBlockLevels( L, itemLevel );
 	const uint64_t up = L - B ? QOff( L - B + 1 ) : 1; // the upper scratch: cells of levels 1 .. L - B
 	const uint64_t upGroups = QOff( L - B ) + 1;
-	const uint32_t perTask = L >= 7 ? 1 : 1u << (14 - 2 * L);
-	const uint32_t slices = TaskCount( PoolAvailable(), triCount, perTask, MT_PREP_MAX_TASKS );
+	const uint32_t slices = TaskCount( PoolAvailable(), triCount, DispFacesPerTask( L ), MT_PREP_MAX_TASKS );
 	uint32_t* misses = (uint32_t*)AlignedAlloc( (size_t)slices * 8 ), * missFaces = misses + slices; // compact records that do not fit, and their faces, per slice
 	compactMisses = 0, compactMissFaces = 0;
 	for (int pass = 0; pass < 2; pass++)
@@ -5162,7 +4764,7 @@ void BVH_Displaced::BuildTree()
 	if (slabOn) // the slab words, after the frames and boxes; scratch per task: the face's micro-vertex heights and its cells' normals
 	{
 		const uint64_t verts = (uint64_t)(gridN + 1) * (gridN + 2) / 2, cells = QOff( L ) + 1;
-		const uint32_t ss = TaskCount( PoolAvailable(), triCount, L >= 7 ? 1 : 1u << (14 - 2 * L), MT_PREP_MAX_TASKS );
+		const uint32_t ss = TaskCount( PoolAvailable(), triCount, DispFacesPerTask( L ), MT_PREP_MAX_TASKS );
 		ParallelFor( PoolAvailable(), ss, [&]( uint32_t sl )
 		{
 			float* hv = microH ? 0 : (float*)AlignedAlloc( (size_t)verts * sizeof( float ) );
@@ -5171,7 +4773,6 @@ void BVH_Displaced::BuildTree()
 			AlignedFree( hv ), AlignedFree( nrm );
 		} );
 	}
-	if (boxU != 24) BakeSlopes(); // the 8-bit records (uint 3's top byte) and the compact ones (after the records)
 	// the tree over whole faces: a BVH over the root boxes, at most 4 faces per leaf, emitted 4-wide
 	BVH tree( context );
 	tree.settings = settings, tree.settings.keepSplitting = true, tree.hqLeafPrims = 4;
@@ -5198,9 +4799,8 @@ void BVH_Displaced::BuildTree()
 		if (gpuBand) AlignedFree( gpuBand ), gpuBand = (GPUBandItem*)sorted; else gpuItem = (GPUItem*)sorted;
 		EmitNodes( itree, gpuItemNode, gpuItemNodes );
 	}
-	// the stack: a base node popped with e entries on the stack leaves e - 1 + its pushes (inner slots and the faces or
-	// items of its leaf slots); then the GPU kernel pushes at most 3 more per face level below the face root or the item
-	// (4 children, one of them visited next), Walk 16 grandchildren per two levels
+	// the stack: a base node popped with e entries left leaves e - 1 + its pushes; below the face root or the item the GPU
+	// kernel pushes at most 3 per face level (4 children, one visited next), Walk 16 grandchildren per two levels
 	auto deepest = [&]( const Node* nodes, const uint32_t count )
 	{
 		uint32_t* depth = (uint32_t*)AlignedAlloc( (size_t)count * 4 );
@@ -5212,7 +4812,7 @@ void BVH_Displaced::BuildTree()
 			uint32_t pushes = 0;
 			for (uint32_t s = 0; s < 4; s++) if (nd.child[s]) pushes += (nd.child[s] & LEAF_BIT) ? ((nd.child[s] >> 27) & 15) + 1 : 1;
 			const uint32_t after = depth[k] - 1 + pushes;
-			most = DispMax( most, after );
+			most = tinybvh_max( most, after );
 			for (uint32_t s = 0; s < 4; s++) if (nd.child[s] && !(nd.child[s] & LEAF_BIT)) depth[nd.child[s]] = after;
 		}
 		AlignedFree( depth );
@@ -5223,19 +4823,15 @@ void BVH_Displaced::BuildTree()
 	BVH_FATAL_ERROR_IF( most + 15 * (L > 1 ? (L - 1) / 2 : 0) > WALK_STACK, "BVH_Displaced::Build( .. ), traversal stack too small." );
 	int w = snprintf( gpuOptions, sizeof( gpuOptions ), "-DDISP_TREE_L=%u -DDISP_TREE_STACK=%u -DDISP_FACES=%u", L, gpuStack, triCount );
 	if (itemLevel) w += snprintf( gpuOptions + w, sizeof( gpuOptions ) - w, " -DDISP_ITEMS=%u", itemLevel );
-	if (microH) w += snprintf( gpuOptions + w, sizeof( gpuOptions ) - w, " -DDISP_BAKED=0u" );
 	if (microH16) w += snprintf( gpuOptions + w, sizeof( gpuOptions ) - w, " -DDISP_BAKED16=%af -DDISP_BAKED16_LO=%af", (double)h16Step, (double)h16Lo );
 	if (curve) w += snprintf( gpuOptions + w, sizeof( gpuOptions ) - w, " -DDISP_CURVED=%uu", (uint32_t)(GPUHeightFloats() - CurveFloats()) );
-	if (boxU == 24) w += snprintf( gpuOptions + w, sizeof( gpuOptions ) - w, " -DDISP_EXACT_BOXES" );
 	if (GPUCompactBoxes()) w += snprintf( gpuOptions + w, sizeof( gpuOptions ) - w, " -DDISP_COMPACT_BOXES" );
-	if (boxU == 14 || boxU == 8) w += snprintf( gpuOptions + w, sizeof( gpuOptions ) - w, " -DDISP_SLAB" );
+	if (GPUSlab()) w += snprintf( gpuOptions + w, sizeof( gpuOptions ) - w, " -DDISP_SLAB" );
 	if (gpuBand) snprintf( gpuOptions + w, sizeof( gpuOptions ) - w, " -DDISP_BAND" );
 }
 
-// The height band of every face (k = 0) or level-1 cell (k = 1), as GetGPUItems() describes it, in item order; and bandGain:
-// what the bands would save, as SAH weighs a visit: the share of random lines that hit an item's box and miss its band,
-// over the items weighted by box area. The same 256 lines for every item: uniform over the box's surface, cosine directions
-// (16 or more of them per item on large meshes).
+// The height band of every face (k = 0) or level-1 cell (k = 1), in item order, and bandGain: the share of random lines
+// that hit an item's box and miss its band, over the items weighted by box area.
 void BVH_Displaced::BuildBands( const uint32_t k )
 {
 	const uint32_t n = gridN, s = n >> k, per = k ? 3 : 1;
@@ -5243,6 +4839,7 @@ void BVH_Displaced::BuildBands( const uint32_t k )
 	const uint32_t items = triCount * per;
 	gpuBand = (GPUBandItem*)AlignedAlloc( (size_t)items * sizeof( GPUBandItem ) );
 	float* area = (float*)AlignedAlloc( (size_t)items * 2 * sizeof( float ) ), * miss = area + items;
+	// the same 256 lines for every item (at least 16 of them): uniform over the box's surface, cosine directions
 	struct Line { float pick, u, v, da, du, dv; bool top; } line[256];
 	uint32_t seed = 0x12345678;
 	auto rnd = [&]() { seed ^= seed << 13, seed ^= seed >> 17, seed ^= seed << 5; return (float)(seed >> 8) * (1.0f / 16777216.0f); };
@@ -5253,7 +4850,7 @@ void BVH_Displaced::BuildBands( const uint32_t k )
 		l.da = sqrtf( 1 - r ) * (l.top ? -1.0f : 1.0f), l.du = sqrtf( r ) * cosf( phi ), l.dv = sqrtf( r ) * sinf( phi );
 	}
 	const uint32_t lines = tinybvh_max( 16u, tinybvh_min( 256u, (1u << 22) / items ) );
-	const uint32_t slices = TaskCount( PoolAvailable(), triCount, gridLevel >= 7 ? 1 : 1u << (14 - 2 * gridLevel), MT_PREP_MAX_TASKS );
+	const uint32_t slices = TaskCount( PoolAvailable(), triCount, DispFacesPerTask( gridLevel ), MT_PREP_MAX_TASKS );
 	ParallelFor( PoolAvailable(), slices, [&]( uint32_t sl )
 	{
 		for (uint32_t it = SliceStart( triCount, sl, slices ) * per; it < SliceStart( triCount, sl + 1, slices ) * per; it++)
@@ -5261,7 +4858,8 @@ void BVH_Displaced::BuildBands( const uint32_t k )
 			const uint32_t f = it / per, cell = it % per, i0 = (cell >> 1) * s, j0 = (cell & 1) * s; // cells (0, 0), (0, 1), (1, 0)
 			const bool square = k && !cell;
 			auto at = [&]( const uint32_t i, const uint32_t j ) { return tinybvh_xyz( MicroVertex( f, i0 + i, j0 + j ) ); };
-			// the directions; the sum of the micro-triangles' normals is a sum over the boundary
+			// d: the thinnest of the face normal, the normal through the item's corners and the mean micro-triangle normal (the
+			// sum of the micro-triangles' normals is a sum over the boundary)
 			const bvhvec3 c = at( 0, 0 ), ci = at( s, 0 ) - c, cj = at( 0, s ) - c;
 			bvhvec3 sum( 0 ), last( 0 );
 			for (uint32_t e = 1; e <= (square ? 4 : 3) * s; e++)
@@ -5327,8 +4925,8 @@ void BVH_Displaced::BuildBands( const uint32_t k )
 	AlignedFree( area );
 }
 
-// SLAB_AUTO: the base mesh is close to a flat plane when every face's normal is within 10 degrees of the faces'
-// area-weighted mean normal. Degenerate faces are skipped; an empty or fully degenerate mesh is not planar.
+// Every face normal is within SLAB_AUTO_COS of their area-weighted mean. Degenerate faces are skipped; an empty or fully
+// degenerate mesh is not planar.
 bool BVH_Displaced::PlanarBase() const
 {
 	double sx = 0, sy = 0, sz = 0;
@@ -5348,26 +4946,21 @@ bool BVH_Displaced::PlanarBase() const
 	return true;
 }
 
-// The slab words of face f's records (GetGPUBoxes). Micro-vertex (i, j) in the face frame as the kernel's leaf test builds it:
-// fma( h, Dv, (i, j, 0) ), Dv = fma( j, DEj, fma( i, DEi, DA ) ). Per record (l, a, b): the plane w = z - b x - c y of the
-// cell's area-weighted micro-triangle normal (b and c rounded to half floats; a near-vertical normal gives b = c = 0), each
-// child's [min, max] of w over its micro-vertices, padded, rounded outward to so + byte 2^ez in the record's z step (else
-// the boxes' z planes: b = c = 0, so = the z origin, the z bytes). hv: scratch for the heights
-// when they are not baked; nrm: 3 floats per cell of levels 0 .. Level() - 1 (QIndex order, the root at 0).
+// The slab words of face f's records. hv: scratch for heights that are not baked; nrm: scratch, 3 floats per cell of levels
+// 0 .. Level() - 1.
 void BVH_Displaced::BuildSlabFace( const uint32_t f, float* hv, float* nrm )
 {
 	const uint32_t n = gridN, L = gridLevel;
 	const uint64_t perFace = GPUBoxesPerFace();
 	const float* h = microH ? microH + (size_t)f * ((n + 1) * (n + 2) / 2) : hv;
-	if (!microH) for (uint32_t i = 0; i <= n; i++) for (uint32_t j = 0; i + j <= n; j++) MicroVertex( f, i, j, hv + i * (2 * n + 3 - i) / 2 + j );
+	if (!microH) for (uint32_t i = 0; i <= n; i++) for (uint32_t j = 0; i + j <= n; j++) MicroVertex( f, i, j, hv + DispMicroIndex( i, j, n ) );
 	const GPUFace& g = gpuFace[f];
 	auto V = [&]( const uint32_t i, const uint32_t j ) {
-		const float fi = (float)i, fj = (float)j, hh = h[i * (2 * n + 3 - i) / 2 + j];
+		const float fi = (float)i, fj = (float)j, hh = h[DispMicroIndex( i, j, n )];
 		const float dx = fmaf( fj, g.DEj.x, fmaf( fi, g.DEi.x, g.DA.x ) ), dy = fmaf( fj, g.DEj.y, fmaf( fi, g.DEi.y, g.DA.y ) ), dz = fmaf( fj, g.DEj.z, fmaf( fi, g.DEi.z, g.DA.z ) );
 		return bvhvec3( fmaf( hh, dx, fi ), fmaf( hh, dy, fj ), hh * dz );
 	};
 	// the normals: the last level's cells from their micro-triangles, then each upper cell from its children
-	auto cellIndex = [&]( const uint32_t l, const uint32_t a, const uint32_t b ) { return l ? QIndex( l, a, b ) + 1 : 0ull; };
 	const uint32_t ml = 1u << (L - 1);
 	for (uint32_t a = 0; a < ml; a++) for (uint32_t b = 0; a + b < ml; b++)
 	{
@@ -5378,25 +4971,25 @@ void BVH_Displaced::BuildSlabFace( const uint32_t f, float* hv, float* nrm )
 			s += tinybvh_cross( p10 - p00, p01 - p00 );
 			if (i + j + 2 <= n) { const bvhvec3 p11 = V( i + 1, j + 1 ); s += tinybvh_cross( p11 - p10, p01 - p10 ); }
 		}
-		float* d = nrm + 3 * cellIndex( L - 1, a, b );
+		float* d = nrm + 3 * Group( L - 1, a, b );
 		d[0] = s.x, d[1] = s.y, d[2] = s.z;
 	}
 	for (uint32_t l = L - 1; l-- > 0; ) for (uint32_t a = 0, m = 1u << l; a < m; a++) for (uint32_t b = 0; a + b < m; b++)
 	{
-		float* d = nrm + 3 * cellIndex( l, a, b );
+		float* d = nrm + 3 * Group( l, a, b );
 		d[0] = d[1] = d[2] = 0;
 		for (uint32_t k = 0; k < 4; k++)
 		{
 			const uint32_t ca = 2 * a + (k >> 1), cb = 2 * b + (k & 1);
 			if (ca + cb >= 2 * m) continue;
-			const float* c = nrm + 3 * cellIndex( l + 1, ca, cb );
+			const float* c = nrm + 3 * Group( l + 1, ca, cb );
 			d[0] += c[0], d[1] += c[1], d[2] += c[2];
 		}
 	}
-	// the records: plane, bands, bytes
+	// per record the plane w = z - b x - c y of the cell's mean normal (near-vertical: b = c = 0) and each child's band around it
 	for (uint32_t l = 0; l < L; l++) for (uint32_t a = 0, m = 1u << l; a < m; a++) for (uint32_t b = 0; a + b < m; b++)
 	{
-		const float* nv = nrm + 3 * cellIndex( l, a, b );
+		const float* nv = nrm + 3 * Group( l, a, b );
 		uint16_t bh = 0, ch = 0;
 		float bf = 0, cf = 0;
 		if (fabsf( nv[2] ) > 1e-30f && fabsf( nv[2] ) > 1e-3f * sqrtf( nv[0] * nv[0] + nv[1] * nv[1] ))

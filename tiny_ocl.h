@@ -59,6 +59,7 @@ THE SOFTWARE.
 #else
 #include <cl.h>
 #endif
+#include <string>
 #include <vector>
 #include <stdlib.h> // for posix_memalign / free
 #include <stdint.h> // for SIZE_MAX
@@ -213,6 +214,8 @@ public:
 	static cl_command_queue& GetQueue2() { return queue2; }
 	static cl_context& GetContext() { return context; }
 	static cl_device_id& GetDevice() { return device; }
+	// The text of a cl file with the files it includes pasted in, for clCreateProgramWithSource. The constructor uses it too.
+	static std::string ReadSource( const char* file );
 	// run methods
 #if 1
 	void Run( cl_event* eventToWaitFor = 0, cl_event* eventToSet = 0 );
@@ -407,7 +410,6 @@ private:
 	inline static cl_context context; // simplifies some things, but limits us to one device
 	inline static cl_command_queue queue, queue2;
 	inline static char* log = 0;
-	inline static int vendorLines = 0;
 	inline static std::vector<Kernel*> loadedKernels;
 public:
 	inline static bool isNVidia = false, isAMD = false, isIntel = false, isApple = false, isOther = false;
@@ -483,12 +485,71 @@ static std::string ReadTextFile( const char* _File )
 	return str;
 }
 
-int LineCount( const std::string s )
+// IncludeName: the file of an #include "file" line, or an empty string.
+static std::string IncludeName( const std::string& line )
 {
-	const char* p = s.c_str();
-	int lines = 0;
-	while (*p) if (*p++ == '\n') lines++;
-	return lines;
+	size_t p = line.find_first_not_of( " \t" );
+	if (p == std::string::npos || line[p] != '#') return "";
+	p = line.find_first_not_of( " \t", p + 1 );
+	if (p == std::string::npos || line.compare( p, 7, "include" )) return "";
+	p = line.find_first_not_of( " \t", p + 7 );
+	if (p == std::string::npos || line[p] != '"') return "";
+	const size_t end = line.find( '"', p + 1 );
+	return end == std::string::npos ? "" : line.substr( p + 1, end - p - 1 );
+}
+
+// ExpandIncludes: paste the files that a cl file includes. Not every driver finds them, and NVIDIA's program cache does
+// not see a change in one. A name is relative to the including file, or else to the working folder. A file that is not
+// found keeps its #include: the compiler reports it, if it is in use. The #line directives are for error messages.
+// Files may be pasted more than once: their include guards handle that, and the first one may be in an inactive #if.
+static std::string ExpandIncludes( const std::string& file, const std::string& text, std::vector<std::string>& parents )
+{
+	if (parents.size() == 64) FatalError( "%s: #includes nested too deep.", file.c_str() );
+	parents.push_back( file );
+	const size_t slash = file.find_last_of( '/' );
+	const std::string folder = slash == std::string::npos ? "" : file.substr( 0, slash + 1 );
+	std::string out = "#line 1 \"" + file + "\"\n";
+	bool comment = false; // inside a comment of more than one line
+	size_t pos = 0;
+	while (pos < text.size() && (unsigned char)text[pos] > 127) pos++; // skip a byte order mark
+	for (int lineNr = 1; pos < text.size(); lineNr++)
+	{
+		const size_t end = text.find( '\n', pos );
+		const std::string line = text.substr( pos, end == std::string::npos ? end : end - pos );
+		pos = end == std::string::npos ? text.size() : end + 1;
+		std::string name = comment ? "" : IncludeName( line ), incText;
+		if (name.size())
+		{
+			incText = ReadTextFile( (folder + name).c_str() );
+			if (incText.size()) name = folder + name; else incText = ReadTextFile( name.c_str() );
+		}
+		if (incText.size())
+		{
+			for (char& c : name) if (c == '\\') c = '/';
+			bool open = false; // a file that includes itself: its guard would skip the inner one
+			for (const std::string& p : parents) if (p == name) open = true;
+			if (!open) out += ExpandIncludes( name, incText, parents );
+			out += "#line " + std::to_string( lineNr + 1 ) + " \"" + file + "\"\n";
+			continue;
+		}
+		out += line + "\n";
+		for (size_t i = 0; i + 1 < line.size(); i++)
+			if (comment) { if (line[i] == '*' && line[i + 1] == '/') comment = false, i++; }
+			else if (line[i] == '/' && line[i + 1] == '/') break;
+			else if (line[i] == '/' && line[i + 1] == '*') comment = true, i++;
+	}
+	parents.pop_back();
+	return out;
+}
+
+std::string Kernel::ReadSource( const char* file )
+{
+	const std::string text = ReadTextFile( file );
+	if (text.size() == 0) FatalError( "File %s not found", file );
+	std::string name = file;
+	for (char& c : name) if (c == '\\') c = '/';
+	std::vector<std::string> parents;
+	return ExpandIncludes( name, text, parents );
 }
 
 // CHECKCL method
@@ -880,76 +941,38 @@ Kernel::Kernel( const char* file, const char* entryPoint, const char* defines )
 	// load a cl file
 	sourceFile = new char[strlen( file ) + 1];
 	memcpy( sourceFile, file, strlen( file ) + 1 );
-	std::string csText = ReadTextFile( fileName );
+	const std::string topText = ReadTextFile( fileName ), topName = fileName;
+	if (topText.size() == 0) FatalError( "File %s not found", file );
+	std::string csText = ReadSource( fileName );
 	delete[] dir; // note: fileName points into dir; neither is valid past here
-	if (csText.size() == 0) FatalError( "File %s not found", file );
 	// add user defines; these end up directly above the source text, below the
 	// vendor defines, so they can be written in terms of ISNVIDIA and friends.
-	vendorLines = 0;
+	std::string userText;
 	if (defines && *defines)
 	{
 		sourceDefines = new char[strlen( defines ) + 1];
 		memcpy( sourceDefines, defines, strlen( defines ) + 1 );
-		std::string userText = defines;
+		userText = defines;
 		if (userText.back() != '\n') userText += "\n";
-		vendorLines += LineCount( userText );
-		csText = userText + csText;
+		csText = "#line 1 \"defines\"\n" + userText + csText;
 	}
 	// add vendor defines
-	if (isNVidia) csText = "#define ISNVIDIA\n" + csText, vendorLines++;
-	if (isAMD) csText = "#define ISAMD\n" + csText, vendorLines++;
-	if (isIntel) csText = "#define ISINTEL\n" + csText, vendorLines++;
-	if (isApple) csText = "#define ISAPPLE\n" + csText, vendorLines++;
-	if (isOther) csText = "#define ISOTHER\n" + csText, vendorLines++;
-	if (isAmpere) csText = "#define ISAMPERE\n" + csText, vendorLines++;
-	if (isTuring) csText = "#define ISTURING\n" + csText, vendorLines++;
-	if (isPascal) csText = "#define ISPASCAL\n" + csText, vendorLines++;
-	if (isAda) csText = "#define ISADA\n" + csText, vendorLines++;
-	if (isGCN) csText = "#define ISGCN\n" + csText, vendorLines++;
-	if (isCDNA) csText = "#define ISCDNA\n" + csText, vendorLines++;
-	if (isRDNA1) csText = "#define ISRDNA1\n" + csText, vendorLines++;
-	if (isRDNA2) csText = "#define ISRDNA2\n" + csText, vendorLines++;
-	if (isRDNA3) csText = "#define ISRDNA3\n" + csText, vendorLines++;
-	if (isRDNA35) csText = "#define ISRDNA35\n" + csText, vendorLines++;
-	if (isRDNA4) csText = "#define ISRDNA4\n" + csText, vendorLines++;
-	// expand #include directives: cl compiler doesn't support these natively
-	// warning: this simple system does not handle nested includes.
-	struct Include { int start, end; std::string file; } includes[64];
-	int Ninc = 0;
-#if 1 // should not be needed, but AMD seems to require it anyway...
-	if (isAMD) while (1)
-	{
-		// see if any #includes remain
-		size_t pos = csText.find( "#include" );
-		if (pos == std::string::npos) break;
-		// start of expanded source construction
-		std::string tmp;
-		if (pos > 0)
-			tmp = csText.substr( 0, pos - 1 ) + "\n",
-			includes[Ninc].start = LineCount( tmp ); // record first line of #include content
-		else
-			includes[Ninc].start = 0;
-		// parse filename of include file
-		pos = csText.find( "\"", pos + 1 );
-		if (pos == std::string::npos) FatalError( "Expected \" after #include in shader." );
-		size_t end = csText.find( "\"", pos + 1 );
-		if (end == std::string::npos) FatalError( "Expected second \" after #include in shader." );
-		std::string incFile = csText.substr( pos + 1, end - pos - 1 );
-		// load include file content
-		std::string incText = ReadTextFile( incFile.c_str() );
-		includes[Ninc].end = includes[Ninc].start + LineCount( incText );
-		includes[Ninc++].file = incFile;
-		if (incText.size() == 0) FatalError( "#include file not found:\n%s", incFile.c_str() );
-		// cleanup include file content: we get some crap first sometimes, but why?
-		int firstValidChar = 0;
-		while (incText[firstValidChar] < 0) firstValidChar++;
-		// add include file content and remainder of source to expanded source string
-		tmp += incText.substr( firstValidChar, std::string::npos );
-		tmp += csText.substr( end + 1, std::string::npos ) + "\n";
-		// repeat until no #includes left
-		csText = tmp;
-	}
-#endif
+	if (isNVidia) csText = "#define ISNVIDIA\n" + csText;
+	if (isAMD) csText = "#define ISAMD\n" + csText;
+	if (isIntel) csText = "#define ISINTEL\n" + csText;
+	if (isApple) csText = "#define ISAPPLE\n" + csText;
+	if (isOther) csText = "#define ISOTHER\n" + csText;
+	if (isAmpere) csText = "#define ISAMPERE\n" + csText;
+	if (isTuring) csText = "#define ISTURING\n" + csText;
+	if (isPascal) csText = "#define ISPASCAL\n" + csText;
+	if (isAda) csText = "#define ISADA\n" + csText;
+	if (isGCN) csText = "#define ISGCN\n" + csText;
+	if (isCDNA) csText = "#define ISCDNA\n" + csText;
+	if (isRDNA1) csText = "#define ISRDNA1\n" + csText;
+	if (isRDNA2) csText = "#define ISRDNA2\n" + csText;
+	if (isRDNA3) csText = "#define ISRDNA3\n" + csText;
+	if (isRDNA35) csText = "#define ISRDNA35\n" + csText;
+	if (isRDNA4) csText = "#define ISRDNA4\n" + csText;
 	// attempt to compile the loaded source text
 	const char* source = csText.c_str();
 	size_t size = strlen( source );
@@ -963,15 +986,17 @@ Kernel::Kernel( const char* file, const char* entryPoint, const char* defines )
 	std::string buildString = "-cl-std=CL2.0 -cl-strict-aliasing -cl-fast-relaxed-math -cl-single-precision-constant ";
 	// not used: -cl-uniform-work-group-size, -cl-no-subgroup-ifp, -cl-nv-maxrregcount=32
 	if (isNVidia) buildString += "-cl-nv-opt-level=9 ";
-	// "#define TINYOCL_NV_MAXRREGCOUNT n" in the program file or the defines caps registers on NVIDIA.
-	if (isNVidia) for (size_t p = csText.find( "#define TINYOCL_NV_MAXRREGCOUNT " ); p != std::string::npos;
-		p = csText.find( "#define TINYOCL_NV_MAXRREGCOUNT ", p + 1 ))
+	// "#define TINYOCL_NV_MAXRREGCOUNT n" in the defines or the program file caps registers on NVIDIA. It holds for the
+	// whole program, so one in an included file does not count.
+	const std::string capText = userText + topText;
+	if (isNVidia) for (size_t p = capText.find( "#define TINYOCL_NV_MAXRREGCOUNT " ); p != std::string::npos;
+		p = capText.find( "#define TINYOCL_NV_MAXRREGCOUNT ", p + 1 ))
 	{
 		size_t q = p; // only a define at the start of a line, so a commented-out one is ignored
-		while (q > 0 && (csText[q - 1] == ' ' || csText[q - 1] == '\t')) q--;
-		if (q > 0 && csText[q - 1] != '\n') continue;
+		while (q > 0 && (capText[q - 1] == ' ' || capText[q - 1] == '\t')) q--;
+		if (q > 0 && capText[q - 1] != '\n') continue;
 		char opt[48];
-		const int n = atoi( csText.c_str() + p + 32 );
+		const int n = atoi( capText.c_str() + p + 32 );
 		if (n > 0) snprintf( opt, sizeof( opt ), "-cl-nv-maxrregcount=%i ", n ), buildString += opt;
 		break;
 	}
@@ -1023,52 +1048,41 @@ Kernel::Kernel( const char* file, const char* entryPoint, const char* defines )
 		log[2048] = 0; // truncate very long logs
 		FatalError( "%s", log );
 	#else
-		// find and display the first error. Note: platform specific sadly; code below is for NVIDIA
+		// find and display the first error: "file:line:pos: error: text"
 		char* errorString = strstr( log, ": error:" );
 		if (errorString)
 		{
-			size_t errorPos = (size_t)(errorString - log);
-			while (errorPos > 0) if (log[errorPos - 1] == '\n') break; else errorPos--;
-			// translate file and line number of error and report
-			log[errorPos + 2048] = 0;
-			int lineNr = 0, linePos = 0;
-			char* lns = strstr( log + errorPos, ">:" ), * eol;
-			if (!lns) FatalError( "%s", log + errorPos ); else
+			char* eol = strchr( errorString, '\n' );
+			if (eol) *eol = 0;
+			*errorString = 0;
+			char* line = strrchr( log, '\n' ), * pos = strrchr( line = line ? line + 1 : log, ':' ), * nr = 0;
+			if (pos) { *pos = 0, nr = strrchr( line, ':' ); if (nr) *nr = 0; }
+			if (!nr) FatalError( "%s:%s", line, errorString + 8 );
+			std::string errorFile = line;
+			int lineNr = atoi( nr + 1 );
+			if (csText.find( " \"" + errorFile + "\"\n" ) == std::string::npos)
 			{
-				lns += 2;
-				while (*lns >= '0' && *lns <= '9') lineNr = lineNr * 10 + (*lns++ - '0');
-				lns++; // proceed to line number
-				while (*lns >= '0' && *lns <= '9') linePos = linePos * 10 + (*lns++ - '0');
-				lns += 9; // proceed to error message
-				eol = lns;
-				while (*eol != '\n' && *eol != 0) eol++;
-				*eol = 0;
-				lineNr--; // we count from 0 instead of 1
-				// adjust file and linenr based on include file data
-				std::string errorFile = file;
-				bool errorInInclude = false;
-				for (int i = Ninc - 1; i >= 0; i--)
+				// NVIDIA ignores #line: this is a line of the whole text; follow the directives up to there
+				int fileLine = 0;
+				size_t p = 0;
+				for (int i = 1; i <= lineNr && p < csText.size(); i++, fileLine++)
 				{
-					if (lineNr > includes[i].end)
+					const size_t end = csText.find( '\n', p );
+					if (!csText.compare( p, 6, "#line " ))
 					{
-						for (int j = 0; j <= i; j++) lineNr -= includes[j].end - includes[j].start;
-						break;
+						const size_t name = csText.find( '"', p ) + 1;
+						fileLine = atoi( csText.c_str() + p + 6 ) - 1, errorFile = csText.substr( name, end - name - 1 );
 					}
-					else if (lineNr > includes[i].start)
-					{
-						errorFile = includes[i].file;
-						lineNr -= includes[i].start;
-						errorInInclude = true;
-						break;
+					p = end == std::string::npos ? csText.size() : end + 1;
 					}
+				lineNr = fileLine - 1; // fileLine is one past it
 				}
-				if (!errorInInclude) lineNr -= vendorLines;
-				// present error message
+			// included files are relative to the folder of the program file
+			if (errorFile == topName) errorFile = file;
 				char t[1024];
-				snprintf( t, 1024, "file %s, line %i, pos %i:\n%s", errorFile.c_str(), lineNr + 1, linePos, lns );
+			snprintf( t, 1024, "file %s, line %i, pos %s:\n%s", errorFile.c_str(), lineNr, pos + 1, errorString + 8 );
 				FatalError( "%s", t );
 			}
-		}
 		else
 		{
 			// error string has unknown format; just dump it to a window
@@ -1420,7 +1434,7 @@ void Kernel::KillCL()
 	isAmpere = isTuring = isPascal = false;
 	isAda = isBlackwell = isRubin = isHopper = false;
 	isGCN = isCDNA = isRDNA1 = isRDNA2 = isRDNA3 = isRDNA35 = isRDNA4 = false;
-	candoInterop = false, vendorLines = 0;
+	candoInterop = false;
 	clStarted = false;
 }
 

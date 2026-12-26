@@ -795,8 +795,7 @@ bool Record( VkSlot& s, const VkDeviceAddress tlas, const bool anyHit, const boo
 
 // Rays per chunk: two chunks are in flight, so the gather of one and the scatter of the other overlap the GPU's work.
 // A batch is split in at least 4 chunks of at least batchMinChunk rays; host passes over fewer than batchSerial rays
-// stay on the calling thread (waking the pool costs more). The passes copy rays, so the pool takes them in steps of 512
-// (32, for rays to trace, cost 3-17% on 64-byte copies, fred-028).
+// stay on the calling thread (waking the pool costs more). The passes only copy rays, so the pool takes them in large steps.
 constexpr uint32_t batchChunk = 1u << 18, batchMinChunk = 1u << 16, batchSerial = 1u << 13, hostStep = 512;
 
 template <typename F> void HostPass( const uint32_t n, const F& body ) // body( first, last ) over [0, n)

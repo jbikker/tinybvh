@@ -1073,7 +1073,7 @@ template <> PER_OCTANT int32_t impl::BVH4_CPU<float, uint32_t>::IntersectOctantF
 #undef SSE_PUSH
 
 // BVH4_CPU any hit for one octant; FILTER: with the filter hook, ray flags and the opacity map (bvh). The default kernel
-// applies no opacity map: IsOccludedOctant sends a tree with one to the filter variant (tom-070, as tom-069 for BVH8_CPU).
+// applies no opacity map: IsOccludedOctant sends a tree with one to the filter variant.
 template <bool posX, bool posY, bool posZ, bool FILTER> static TINYBVH_FORCEINLINE bool tinybvh_bvh4_occluded(
 	BVH4_CPU::CacheLine* const bvh4Data, const Ray& ray, const BVH4_CPU* bvh = 0 )
 {
@@ -1391,7 +1391,7 @@ template <> void impl::BVH<float, uint32_t>::BuildSIMDSubtree( uint32_t nodeIdx,
 			BVHNode& node = bvhNode[nodeIdx];
 			if (node.triCount < 2) break; // a single primitive is always a leaf.
 			// keepSplitting forces splits down to hqLeafPrims, if set; below it, SAH decides, except for
-			// nodes of at least bonsaiSplitArea, which Bonsai's pruning would open (don-006).
+			// nodes of at least bonsaiSplitArea, which Bonsai's pruning would open.
 			const float SAV = node.SurfaceArea();
 			const bool force = settings.keepSplitting && (hqLeafPrims == 0 || node.triCount > hqLeafPrims || SAV >= bonsaiSplitArea);
 			const uint32_t slices = maxSlices > 2 * depth ? maxSlices - 2 * depth : 1;
@@ -1859,7 +1859,7 @@ template <> PER_OCTANT int32_t impl::BVH8_CPU<float, uint32_t>::IntersectOctantF
 
 // BVH8_CPU any hit for one octant; farFirst: farthest hit child next, else highest hit lane next. IsOccludedOctant picks per ray.
 // FILTER: with the filter hook, ray flags and the opacity map (bvh). The default kernel applies no opacity map: IsOccluded
-// sends a tree with one to the filter path (tom-069: without the two map arguments live in its loop, 1-9% faster).
+// sends a tree with one to the filter path, which keeps the two map arguments out of this loop.
 template <bool posX, bool posY, bool posZ, bool farFirst, bool FILTER> static TINYBVH_FORCEINLINE bool tinybvh_bvh8_occluded(
 	const BVH8_CPU::CacheLine* bvh8Data, const Ray& ray, const BVH8_CPU* bvh = 0 )
 {

@@ -25,7 +25,6 @@ TEMPLATED class BVH_GPU : public BVHBase<Float, Index>
 public:
 	using Base = BVHBase<Float, Index>;
 	using typename Base::Vec3;
-	using typename Base::Vertex;
 	using typename Base::Slice;
 	using typename Base::Ray;
 	using typename Base::BVH;
@@ -40,11 +39,7 @@ public:
 	using Base::usedNodes;
 	using Base::triCount;
 	using Base::idxCount;
-	using Base::aabbMin;
-	using Base::aabbMax;
 protected:
-	using Base::hasHoles;
-	using Base::orderedNodes;
 	using Base::bvhOverAabbs;
 	using Base::AlignedAlloc;
 	using Base::AlignedFree;
@@ -52,14 +47,12 @@ protected:
 public:
 	struct BVHNode
 	{
-		// Alternative 64-byte BVH node layout, which specifies the bounds of
-		// the children rather than the node itself. This layout is used by
-		// Aila and Laine in their seminal GPU ray tracing paper.
+		// 64-byte node with the bounds of both children, as in Aila and Laine's seminal GPU ray tracing paper.
+		// left / right: a node index, or a leaf: msb set, 7 bits triangle count, 24 bits first triangle.
 		Vec3 lmin; uint32_t left;
 		Vec3 lmax; uint32_t right;
-		Vec3 rmin; uint32_t triCount;
-		Vec3 rmax; uint32_t firstTri; // total: 64 bytes
-		bool isLeaf() const { return triCount > 0; }
+		Vec3 rmin; uint32_t triCount;	// unused, 0
+		Vec3 rmax; uint32_t firstTri;	// unused, 0; total: 64 bytes
 	};
 	BVH_GPU( BVHContext ctx = {} ) { layout = LAYOUT_BVH_GPU; context = ctx; }
 	BVH_GPU( const BVH& original ) { /* DEPRECATED */ ConvertFrom( original ); }
@@ -88,9 +81,8 @@ public:
 	BVH bvh;						// BVH_GPU is created from BVH and uses its data.
 	Slice orderedVerts = {};		// Vertex data ordered according to triIdx.
 	bool ownBVH = true;				// False when ConvertFrom receives an external bvh.
-	// settings.autoOrient: nodes and orderedVerts are in orientation * world space (see BVH::orientation).
-	// Intersect takes world space; GPU kernels rotate O and D by the top 3x3 first (batch_*_rotated_packed).
-	// As a BLAS in a TLAS, put the rotation in the instance: transform * transpose( orientation ).
+	// settings.autoOrient: the tree is in orientation * world space. Intersect takes world space; GPU kernels rotate O and D
+	// by the top 3x3 first (batch_*_rotated_packed). For a BLAS, put it in the instance: transform * transpose( orientation ).
 	Mat4 orientation;
 	bool isOriented() const { return oriented; }
 private:
@@ -103,7 +95,6 @@ TEMPLATED class BVH4_GPU : public BVHBase<Float, Index>
 {
 public:
 	using Base = BVHBase<Float, Index>;
-	using typename Base::BVH;
 	using typename Base::Vec3;
 	using typename Base::Slice;
 	using typename Base::Ray;
@@ -113,34 +104,18 @@ public:
 	using Base::c_int;
 	using Base::context;
 	using Base::layout;
-	using Base::allocatedNodes;
-	using Base::usedNodes;
-	using Base::triCount;
 protected:
 	using Base::AlignedAlloc;
 	using Base::AlignedFree;
 	using Base::CopyBasePropertiesFrom;
-	using Base::PrecomputeTriangle;
 public:
-	struct BVHNode // actual struct is unused; left here to show structure of data in bvh4Data.
-	{
-		// 4-way BVH node, optimized for GPU rendering
-		struct aabb8 { uint8_t xmin, ymin, zmin, xmax, ymax, zmax; }; // quantized
-		Vec3 aabbMin; uint32_t c0Info;			// 16
-		Vec3 aabbExt; uint32_t c1Info;			// 16
-		aabb8 c0bounds, c1bounds; uint32_t c2Info;	// 16
-		aabb8 c2bounds, c3bounds; uint32_t c3Info;	// 16; total: 64 bytes
-		// childInfo, 32bit:
-		// msb:        0=interior, 1=leaf
-		// leaf:       16 bits: relative start of triangle data, 15 bits: triangle count.
-		// interior:   31 bits: child node address, in float4s from BVH data start.
-		// Triangle data: directly follows nodes with leaves. Per tri:
-		// - bvhvec4 vert0, vert1, vert2
-		// - uint vert0.w stores original triangle index.
-		// We can make the node smaller by storing child nodes sequentially, but
-		// there is no way we can shave off a full 16 bytes, unless aabbExt is stored
-		// as chars as well, as in CWBVH.
-	};
+	// Data: 64-byte nodes, each followed by the triangles of its leaf children, in 16-byte blocks:
+	// 0: aabbMin (3 floats), xmin of children 0..3 (4 bytes, quantized)
+	// 1: (aabbMax - aabbMin) / 255 (3 floats), xmax of children 0..3
+	// 2: ymin, ymax, zmin, zmax of children 0..3 (4 bytes each)
+	// 3: child info 0..3 (4 uints). 0: no child. Interior: the child's block index in bvh4Data.
+	//    Leaf: msb set, 15 bits triangle count, 16 bits first triangle, in blocks from this node.
+	// Triangle, 3 blocks: v0 (w: primitive index), v1 - v0, v2 - v0.
 	BVH4_GPU( BVHContext ctx = {} ) { layout = LAYOUT_BVH4_GPU; context = ctx; }
 	BVH4_GPU( const MBVH<4, Float, Index>& bvh4 ) { /* DEPRECATED */ layout = LAYOUT_BVH4_GPU; ConvertFrom( bvh4 ); }
 	BVH4_GPU( const BVH4_GPU& ) = delete; // owns its allocations, so it cannot be copied
@@ -169,8 +144,7 @@ public:
 	uint32_t usedBlocks = 0;		// actually used storage.
 	MBVH<4, Float, Index> bvh4;		// BVH4_GPU is created from BVH4 and uses its data.
 	bool ownBVH4 = true;			// False when ConvertFrom receives an external bvh.
-	// settings.autoOrient: the tree is in orientation * world space (see BVH_GPU::orientation); Intersect takes
-	// world space, GPU kernels rotate O and D by the top 3x3 first (batch_gpu4way_*_rotated_packed).
+	// settings.autoOrient: the tree is in orientation * world space; GPU kernels: batch_gpu4way_*_rotated_packed.
 	Mat4 orientation;
 	bool isOriented() const { return oriented; }
 private:
@@ -184,14 +158,9 @@ TEMPLATED class BVH4_AMD_HW : public BVHBase<Float, Index>
 public:
 	using Base = BVHBase<Float, Index>;
 	using typename Base::BVH;
-	using Base::allocatedNodes;
-	using Base::c_int;
-	using Base::c_trav;
 	using Base::context;
 	using Base::layout;
 	using Base::settings;
-	using Base::triCount;
-	using Base::usedNodes;
 	using typename Base::Ray;
 	using typename Base::Slice;
 	using typename Base::Vec3;
@@ -274,15 +243,9 @@ TEMPLATED class CWBVH8_AMD_HW : public BVHBase<Float, Index>
 {
 public:
 	using Base = BVHBase<Float, Index>;
-	using Base::allocatedNodes;
-	using Base::c_int;
-	using Base::c_trav;
 	using Base::context;
 	using Base::layout;
 	using Base::settings;
-	using Base::triCount;
-	using Base::usedNodes;
-	using typename Base::BVH;
 	using typename Base::Ray;
 	using typename Base::Slice;
 	using typename Base::Vec3;
@@ -356,7 +319,7 @@ private:
 	{
 		uint32_t xPrefixBits = 0, yPrefixBits = 0, zPrefixBits = 0; // OR of (vert ^ uniqueVerts[0]), per axis
 		uint32_t trailingZeroBits = 0; // OR of all vertex components
-		uint32_t baseIdx = 0; // primitive ID of the record's first triangle // TODO : Can be improved by choosing best PrimIdx
+		uint32_t baseIdx = 0; // primitive ID of the record's first triangle
 		uint32_t idxDiffBits = 0; // OR of (primitive ID ^ baseIdx)
 		uint32_t uniqueVertCount = 0, pairCount = 0;
 		bvhuint3 uniqueVerts[15]; // 4-bit vertex indices with 0xF reserved for procedural nodes: at most 15.
@@ -371,14 +334,9 @@ TEMPLATED class BVH6_INTEL_HW : public BVHBase<Float, Index>
 {
 public:
 	using Base = BVHBase<Float, Index>;
-	using Base::allocatedNodes;
-	using Base::c_int;
-	using Base::c_trav;
 	using Base::context;
 	using Base::layout;
 	using Base::settings;
-	using Base::triCount;
-	using Base::usedNodes;
 	using typename Base::BVH;
 	using typename Base::Ray;
 	using typename Base::Slice;
@@ -457,18 +415,14 @@ TEMPLATED class BVH8_CWBVH : public BVHBase<Float, Index>
 {
 public:
 	using Base = BVHBase<Float, Index>;
-	using typename Base::BVH;
 	using typename Base::Vec3;
 	using typename Base::Slice;
 	using typename Base::Ray;
 	using typename Base::Mat4;
 	using Base::settings;
-	using Base::c_trav;
-	using Base::c_int;
 	using Base::context;
 	using Base::layout;
 	using Base::triCount;
-	using Base::idxCount;
 protected:
 	using Base::AlignedAlloc;
 	using Base::AlignedFree;
@@ -494,11 +448,10 @@ public:
 	static BVH8_CWBVH Load( const char* fileName, BVHContext ctx = {} );
 	void Optimize( const uint32_t iterations = 25, uint32_t mu = 8 );
 	void ConvertFrom( const MBVH<8, Float, Index>& original, bool compact = true );
-	// Greedy octant assignment for the children of one node, used by ConvertFrom.
-	// An AVX2 version of this function is in tiny_bvh_x86_float.h.
+	// Greedy octant assignment for the children of one node, used by ConvertFrom; specialized for AVX2 below.
 	uint32_t SlotPermutation( const MBVH<8, Float, Index>& mbvh8, const Index nodeIdx,
 		const Vec3& nodeLo, const float rsx, const float rsy, const float rsz, uint8_t* const qbase ) const;
-	Float SAHCost( const Index nodeIdx = 0 ) const;
+	Float SAHCost( const Index nodeIdx = 0 ) const { return bvh8.SAHCost( nodeIdx ); }
 	int32_t Intersect( Ray& ray ) const;
 	bool IsOccluded( const Ray& ray ) const { FALLBACK_SHADOW_QUERY( ray ); }
 	// BVH8 data
@@ -510,24 +463,17 @@ public:
 	bool ownBVH8 = true;			// false when ConvertFrom receives an external bvh8.
 	uint32_t usedTriBlocks = 0;		// 16-byte blocks actually used in bvh8Tris
 	uint32_t allocatedTris = 0;		// 16-byte blocks allocated for bvh8Tris
-	// Set before Build or ConvertFrom: one vertex list per 8-wide node instead of 48 bytes per triangle, about half
-	// the triangle data, same hits. bvh8Tris then holds per node an 8-byte record per triangle (primIdx; three 7-bit
-	// vertex indices and the node's triangle count) followed by the node's unique vertices as packed float3s;
-	// n1.y addresses it in 4-byte words. GPU kernels need CWBVH_SHARED_VERTS. Not with CWBVH_COMPRESSED_TRIS.
+	// Set before Build or ConvertFrom: one vertex list per node instead of 48 bytes per triangle, about half the triangle
+	// data, same hits. GPU kernels need CWBVH_SHARED_VERTS. Not with CWBVH_COMPRESSED_TRIS.
 	bool sharedVertices = false;
-	// Collapse settings, read by Build, Optimize, Load (when it converts a plain BVH file) and GPUTracer's CWBVH: the binary
-	// tree's leaves are split to collapseSplit prims (1-3) first; the collapse then prices a wide node at collapseNodeCost
-	// and a leaf at collapseLeafCost on top of its prims, both relative to one triangle test (c_int). These trace about
-	// 5% faster on an R9700 than 3, 1 and 0.8 (the settings before), for a 6-10% larger tree and twice the collapse time.
-	// Faster builds: set settings.keepSplitting, so that the builder makes the single-prim leaves. Builds take 9-27% less
-	// time, but rays trace about 1% slower on Sponza and Bistro, up to 7% on some ray sets.
+	// Collapse: split leaves to collapseSplit prims (1-3), then price a node and a leaf relative to one triangle test.
+	// For faster builds and slightly slower rays, set settings.keepSplitting.
 	uint32_t collapseSplit = 1;
 	float collapseNodeCost = 0.5f;
 	float collapseLeafCost = 0.0f;
 	// Split the leaves of bvh8.bvh, collapse it into bvh8 with the settings above, and convert to this layout.
 	void CollapseOwnBVH();
-	// settings.autoOrient: the tree is in orientation * world space (see BVH_GPU::orientation); Intersect takes
-	// world space, GPU kernels rotate O and D by the top 3x3 first (batch_cwbvh_*_rotated_packed).
+	// settings.autoOrient: the tree is in orientation * world space; GPU kernels: batch_cwbvh_*_rotated_packed.
 	Mat4 orientation;
 	bool isOriented() const { return oriented; }
 private:
@@ -586,14 +532,11 @@ namespace impl {
 TEMPLATED BVH_GPU<Float, Index>::BVH_GPU( BVH_GPU&& other ) noexcept
 {
 	*this = other;
-	// The embedded bvh must let go too: owned or not, this object now refers to
-	// the same buffers, and only one of the two may release them.
-	other.bvh.ReleaseOwnership();
+	other.bvh.ReleaseOwnership(); // the buffers are ours now
 	other.bvhNode = 0;
 	other.orderedVerts = Slice( nullptr, 0, 0 );
 }
 
-// move assignment: release what we hold, then take over 'other'.
 TEMPLATED BVH_GPU<Float, Index>& BVH_GPU<Float, Index>::operator=( BVH_GPU&& other ) noexcept
 {
 	if (this != &other) this->~BVH_GPU(), new (this) BVH_GPU( tinybvh_move( other ) );
@@ -622,12 +565,9 @@ TEMPLATED void BVH_GPU<Float, Index>::Build( const Slice& vertices, const Index*
 {
 	// a tree received through ConvertFrom is not ours to rebuild: drop the reference, start afresh.
 	if (!ownBVH) bvh.DropReference( context ), ownBVH = true;
-	// propagate settings for this layout to the underlying layout
 	this->PassSettingsTo( bvh );
 	bvh.settings.autoOrient = settings.autoOrient; // the rotation is carried here
-	// build underlying layout
 	bvh.Build( vertices, indices, prims );
-	// convert to BVH_GPU layout
 	ConvertFrom( bvh, false );
 }
 
@@ -635,11 +575,8 @@ TEMPLATED void BVH_GPU<Float, Index>::BuildAABB( const bvhvec4* aabbs, const Ind
 {
 	// a tree received through ConvertFrom is not ours to rebuild: drop the reference, start afresh.
 	if (!ownBVH) bvh.DropReference( context ), ownBVH = true;
-	// build a TLAS based on the array of BLASInstance records.
 	this->PassSettingsTo( bvh );
-	// build underlying layout
 	bvh.BuildAABB( aabbs, primCount );
-	// convert to BVH_GPU layout
 	ConvertFrom( bvh );
 }
 
@@ -647,13 +584,10 @@ TEMPLATED void BVH_GPU<Float, Index>::Build( BLASInstance* insts, const Index in
 {
 	// a tree received through ConvertFrom is not ours to rebuild: drop the reference, start afresh.
 	if (!ownBVH) bvh.DropReference( context ), ownBVH = true;
-	// build a TLAS based on the array of BLASInstance records.
 	this->PassSettingsTo( bvh );
-	// build underlying layout
 	bvh.Build( insts, instCount, blasses, blasCount );
 	// the GPU kernels see the instances through invTransform only.
 	BVH_FATAL_ERROR_IF( bvh.hasMotion, "BVH_GPU::Build( BLASInstance*, .. ), no motion blur on the GPU yet." );
-	// convert to BVH_GPU layout
 	ConvertFrom( bvh, false );
 }
 
@@ -690,8 +624,7 @@ TEMPLATED void BVH_GPU<Float, Index>::ConvertFrom( const BVH& original, bool com
 	}
 	memset( bvhNode, 0, sizeof( BVHNode ) * spaceNeeded );
 	this->hasHoles = false;
-	// a leaf as a child reference: msb marks a leaf, bits 24..30 hold its triangle count, 0..23 its first.
-	// A larger leaf is halved in whole groups of 127; both halves keep its box.
+	// a leaf as a child reference; one of more than 127 triangles is halved in whole groups of 127, both with its box.
 	uint32_t newNodePtr = 1, slot = 0;
 	nodeIdx = 0;
 	auto LeafRef = [&]( auto&& self, const uint32_t first, const uint32_t count, const Vec3& bmin, const Vec3& bmax ) -> uint32_t
@@ -704,9 +637,7 @@ TEMPLATED void BVH_GPU<Float, Index>::ConvertFrom( const BVH& original, bool com
 		node.right = self( self, first + leftCount, count - leftCount, bmin, bmax );
 		return at;
 	};
-	// a bvh consisting of a single leaf: traversal always starts at an interior
-	// node, so wrap the leaf in one. The second child is an empty leaf, which is
-	// harmless to 'hit' - it intersects nothing and pops immediately.
+	// a single-leaf bvh: traversal starts at an interior node, so wrap the leaf in one; its second child is an empty leaf.
 	if (original.bvhNode[0].isLeaf())
 	{
 		const typename BVH::BVHNode& leaf = original.bvhNode[0];
@@ -731,7 +662,6 @@ TEMPLATED void BVH_GPU<Float, Index>::ConvertFrom( const BVH& original, bool com
 		BVHNode& node = this->bvhNode[slot];
 		node.lmin = left.aabbMin, node.lmax = left.aabbMax;
 		node.rmin = right.aabbMin, node.rmax = right.aabbMax;
-		node.triCount = 0, node.firstTri = 0; // unused: leaves live in left / right
 		const bool leftLeaf = left.isLeaf(), rightLeaf = right.isLeaf();
 		if (leftLeaf) node.left = LeafRef( LeafRef, (uint32_t)left.leftFirst, (uint32_t)left.triCount, left.aabbMin, left.aabbMax );
 		else node.left = newNodePtr++;
@@ -744,8 +674,7 @@ TEMPLATED void BVH_GPU<Float, Index>::ConvertFrom( const BVH& original, bool com
 		nodeIdx = stack[--stackPtr], slot = this->bvhNode[parent].right = newNodePtr++;
 	}
 	usedNodes = newNodePtr;
-	// reorder triangle data to avoid the idx array indirection - release the buffer from a previous
-	// conversion; this object owns it.
+	// reorder the triangle data, to avoid the index array indirection.
 	AlignedFree( (void*)orderedVerts.data );
 	orderedVerts = Slice( nullptr, 0, 0 );
 	if (bvhOverAabbs) return; // skip for TLAS builds.
@@ -754,7 +683,7 @@ TEMPLATED void BVH_GPU<Float, Index>::ConvertFrom( const BVH& original, bool com
 	for (Index i = 0; i < idxCount; i++)
 	{
 		Index primIdx = bvh.primIdx[i], i0, i1, i2;
-		if (primIdx >= triCount) continue; // TODO: can this actually happen?
+		if (primIdx >= triCount) continue; // not a primitive
 		GET_PRIM_INDICES_I0_I1_I2( bvh, primIdx );
 		vertexData[i * 3 + 0] = bvh.verts[i0];
 		vertexData[i * 3 + 1] = bvh.verts[i1] - vertexData[i * 3 + 0];
@@ -768,10 +697,7 @@ TEMPLATED int32_t BVH_GPU<Float, Index>::Intersect( Ray& ray ) const
 {
 	VALIDATE_RAY( ray );
 	if (!oriented) return Traverse( ray );
-	// trace a copy of the ray rotated into the tree's frame; a rotation keeps t, u and v.
-	Ray local = ray;
-	local.O = tinybvh_transform_vector( ray.O, orientation ), local.D = tinybvh_transform_vector( ray.D, orientation );
-	local.rD = tinybvh_rcp( local.D );
+	Ray local = tinybvh_rotated_ray( ray, orientation );
 	const int32_t cost = Traverse( local );
 	ray.hit = local.hit;
 	return cost;
@@ -836,13 +762,10 @@ TEMPLATED int32_t BVH_GPU<Float, Index>::Traverse( Ray& ray ) const
 TEMPLATED BVH4_GPU<Float, Index>::BVH4_GPU( BVH4_GPU&& other ) noexcept
 {
 	*this = other;
-	// The embedded bvh4 must let go too: owned or not, this object now refers to
-	// the same buffers, and only one of the two may release them.
-	other.bvh4.ReleaseOwnership();
+	other.bvh4.ReleaseOwnership(); // the buffers are ours now
 	other.bvh4Data = 0;
 }
 
-// move assignment: release what we hold, then take over 'other'.
 TEMPLATED BVH4_GPU<Float, Index>& BVH4_GPU<Float, Index>::operator=( BVH4_GPU&& other ) noexcept
 {
 	if (this != &other) this->~BVH4_GPU(), new (this) BVH4_GPU( tinybvh_move( other ) );
@@ -868,14 +791,12 @@ TEMPLATED void BVH4_GPU<Float, Index>::Build( const Slice& vertices, const Index
 {
 	// a tree received through ConvertFrom is not ours to rebuild: drop the reference, start afresh.
 	if (!ownBVH4) bvh4.DropReference( context ), ownBVH4 = true;
-	// propagate settings for this layout to the underlying layout
 	this->PassSettingsTo( bvh4 ), this->PassSettingsTo( bvh4.bvh );
 	bvh4.bvh.settings.autoOrient = settings.autoOrient, bvh4.acceptOriented = true; // the rotation is carried here
-	// build underlying layout (as MBVH::Build, which would drop autoOrient)
+	// as MBVH::Build, which would drop autoOrient
 	if (!bvh4.ownBVH) bvh4.bvh.DropReference( context ), bvh4.ownBVH = true;
 	bvh4.bvh.Build( vertices, indices, prims );
 	bvh4.ConvertFrom( bvh4.bvh, true );
-	// convert to BVH4_GPU layout
 	ConvertFrom( bvh4, true );
 }
 
@@ -902,14 +823,6 @@ TEMPLATED void BVH4_GPU<Float, Index>::ConvertFrom( const MBVH<4, Float, Index>&
 	if (&original != &bvh4) ownBVH4 = false; // bvh isn't ours; don't delete in destructor.
 	bvh4.ReferenceFrom( original );
 	oriented = bvh4.bvh.isOriented(), orientation = bvh4.bvh.orientation; // the identity when not oriented
-	// Convert a 4-wide BVH to a format suitable for GPU traversal. Layout:
-	// offs 0:   aabbMin (12 bytes), 4x quantized child xmin (4 bytes)
-	// offs 16:  aabbMax (12 bytes), 4x quantized child xmax (4 bytes)
-	// offs 32:  4x child ymin, then ymax, zmax, zmax (total 16 bytes)
-	// offs 48:  4x child node info: leaf if MSB set.
-	//           Leaf: 15 bits for tri count, 16 for offset
-	//           Interior: 32 bits for position of child node.
-	// Triangle data ('by value') immediately follows each leaf node.
 	Index blocksNeeded = compact ? (bvh4.usedNodes * 4) : (bvh4.allocatedNodes * 4); // here, 'block' is 16 bytes.
 	blocksNeeded += 6 * bvh4.triCount; // this layout stores tris in the same buffer.
 	if (allocatedBlocks < blocksNeeded)
@@ -947,24 +860,17 @@ TEMPLATED void BVH4_GPU<Float, Index>::ConvertFrom( const MBVH<4, Float, Index>&
 			{
 				Index primIdx = bvh4.bvh.primIdx[childNode[i]->firstTri + j], i0, i1, i2;
 				GET_PRIM_INDICES_I0_I1_I2( bvh4.bvh, primIdx );
-			#ifdef BVH4_GPU_COMPRESSED_TRIS
-				PrecomputeTriangle( bvh4.bvh.verts, i0, i1, i2, &bvh4Data[newAlt4Ptr] );
-				bvh4Data[newAlt4Ptr + 3] = bvhvec4( 0, 0, 0, tinybvh_as_float( t ) );
-				newAlt4Ptr += 4;
-			#else
 				bvhvec4 v0 = bvh4.bvh.verts[i0];
 				bvh4Data[newAlt4Ptr + 1] = bvh4.bvh.verts[i1] - v0;
 				bvh4Data[newAlt4Ptr + 2] = bvh4.bvh.verts[i2] - v0;
 				v0.w = tinybvh_as_float( primIdx );
 				bvh4Data[newAlt4Ptr + 0] = v0;
 				newAlt4Ptr += 3;
-			#endif
 			}
 		}
 		// process interior nodes
 		for (int32_t i = 0; i < 4; i++) if (!childNode[i]->isLeaf())
 		{
-			// childInfo[i] = node.child[i] == 0 ? 0 : GPUFormatBVH4( node.child[i] );
 			if (orig.child[i] == 0) childInfo[i] = 0; else
 			{
 				stack[stackPtr++] = (uint32_t)(((const char*)&nodeBase[3] - (const char*)bvh4Data) / 4 + i);
@@ -980,33 +886,12 @@ TEMPLATED void BVH4_GPU<Float, Index>::ConvertFrom( const MBVH<4, Float, Index>&
 		uint8_t* slot0 = (uint8_t*)&nodeBase[0] + 12;	// 4 chars
 		uint8_t* slot1 = (uint8_t*)&nodeBase[1] + 12;	// 4 chars
 		uint8_t* slot2 = (uint8_t*)&nodeBase[2];		// 16 chars
-		if (orig.child[0])
+		for (int32_t i = 0; i < 4; i++) if (orig.child[i])
 		{
-			const Vec3 relBMin = childNode[0]->aabbMin - orig.aabbMin, relBMax = childNode[0]->aabbMax - orig.aabbMin;
-			slot0[0] = (uint8_t)floorf( relBMin.x * scale.x ), slot1[0] = (uint8_t)ceilf( relBMax.x * scale.x );
-			slot2[0] = (uint8_t)floorf( relBMin.y * scale.y ), slot2[4] = (uint8_t)ceilf( relBMax.y * scale.y );
-			slot2[8] = (uint8_t)floorf( relBMin.z * scale.z ), slot2[12] = (uint8_t)ceilf( relBMax.z * scale.z );
-		}
-		if (orig.child[1])
-		{
-			const Vec3 relBMin = childNode[1]->aabbMin - orig.aabbMin, relBMax = childNode[1]->aabbMax - orig.aabbMin;
-			slot0[1] = (uint8_t)floorf( relBMin.x * scale.x ), slot1[1] = (uint8_t)ceilf( relBMax.x * scale.x );
-			slot2[1] = (uint8_t)floorf( relBMin.y * scale.y ), slot2[5] = (uint8_t)ceilf( relBMax.y * scale.y );
-			slot2[9] = (uint8_t)floorf( relBMin.z * scale.z ), slot2[13] = (uint8_t)ceilf( relBMax.z * scale.z );
-		}
-		if (orig.child[2])
-		{
-			const Vec3 relBMin = childNode[2]->aabbMin - orig.aabbMin, relBMax = childNode[2]->aabbMax - orig.aabbMin;
-			slot0[2] = (uint8_t)floorf( relBMin.x * scale.x ), slot1[2] = (uint8_t)ceilf( relBMax.x * scale.x );
-			slot2[2] = (uint8_t)floorf( relBMin.y * scale.y ), slot2[6] = (uint8_t)ceilf( relBMax.y * scale.y );
-			slot2[10] = (uint8_t)floorf( relBMin.z * scale.z ), slot2[14] = (uint8_t)ceilf( relBMax.z * scale.z );
-		}
-		if (orig.child[3])
-		{
-			const Vec3 relBMin = childNode[3]->aabbMin - orig.aabbMin, relBMax = childNode[3]->aabbMax - orig.aabbMin;
-			slot0[3] = (uint8_t)floorf( relBMin.x * scale.x ), slot1[3] = (uint8_t)ceilf( relBMax.x * scale.x );
-			slot2[3] = (uint8_t)floorf( relBMin.y * scale.y ), slot2[7] = (uint8_t)ceilf( relBMax.y * scale.y );
-			slot2[11] = (uint8_t)floorf( relBMin.z * scale.z ), slot2[15] = (uint8_t)ceilf( relBMax.z * scale.z );
+			const Vec3 relBMin = childNode[i]->aabbMin - orig.aabbMin, relBMax = childNode[i]->aabbMax - orig.aabbMin;
+			slot0[i] = (uint8_t)floorf( relBMin.x * scale.x ), slot1[i] = (uint8_t)ceilf( relBMax.x * scale.x );
+			slot2[i] = (uint8_t)floorf( relBMin.y * scale.y ), slot2[i + 4] = (uint8_t)ceilf( relBMax.y * scale.y );
+			slot2[i + 8] = (uint8_t)floorf( relBMin.z * scale.z ), slot2[i + 12] = (uint8_t)ceilf( relBMax.z * scale.z );
 		}
 		// finalize node
 		nodeBase[3] = bvhvec4(
@@ -1022,12 +907,10 @@ TEMPLATED void BVH4_GPU<Float, Index>::ConvertFrom( const MBVH<4, Float, Index>&
 	usedBlocks = newAlt4Ptr;
 }
 
-// IntersectAlt4Nodes. For testing the converted data only; not efficient.
-// This code replicates how traversal on GPU happens.
+// CPU traversal of the converted data, in the way of the GPU kernels; for testing, not efficient.
 #define SWAP(A,B,C,D) tmp=A,A=B,B=tmp,tmp2=C,C=D,D=tmp2;
 struct uchar4 { uint8_t x, y, z, w; };
 static uchar4 as_uchar4( const float v ) { return tinybvh_bitcast<uchar4>( v ); }
-static uint32_t as_uint( const float v ) { uint32_t t; memcpy( &t, &v, sizeof( t ) ); return t; }
 TEMPLATED int32_t BVH4_GPU<Float, Index>::Intersect( Ray& ray ) const
 {
 	VALIDATE_RAY( ray );
@@ -1078,15 +961,14 @@ TEMPLATED int32_t BVH4_GPU<Float, Index>::Traverse( Ray& ray ) const
 		float dist0 = tmina > tmaxa ? bvh_far<Float> : tmina, dist1 = tminb > tmaxb ? bvh_far<Float> : tminb;
 		float dist2 = tminc > tmaxc ? bvh_far<Float> : tminc, dist3 = tmind > tmaxd ? bvh_far<Float> : tmind, tmp;
 		// get child node info fields
-		uint32_t c0info = as_uint( data3.x ), c1info = as_uint( data3.y );
-		uint32_t c2info = as_uint( data3.z ), c3info = as_uint( data3.w );
+		uint32_t c0info = tinybvh_as_uint( data3.x ), c1info = tinybvh_as_uint( data3.y );
+		uint32_t c2info = tinybvh_as_uint( data3.z ), c3info = tinybvh_as_uint( data3.w );
 		if (dist0 < dist2) SWAP( dist0, dist2, c0info, c2info );
 		if (dist1 < dist3) SWAP( dist1, dist3, c1info, c3info );
 		if (dist0 < dist1) SWAP( dist0, dist1, c0info, c1info );
 		if (dist2 < dist3) SWAP( dist2, dist3, c2info, c3info );
 		if (dist1 < dist2) SWAP( dist1, dist2, c1info, c2info );
 		// process results, starting with farthest child, so nearest ends on top of stack
-		uint32_t nextNode = 0;
 		uint32_t leaf[4] = { 0, 0, 0, 0 }, leaves = 0;
 		if (dist0 < bvh_far<Float>)
 		{
@@ -1117,15 +999,11 @@ TEMPLATED int32_t BVH4_GPU<Float, Index>::Traverse( Ray& ray ) const
 				const Vec3 v0 = tinybvh_xyz( bvh4Data[triStart + 0] );
 				MOLLER_TRUMBORE_TEST( ray.hit.t, continue );
 				ray.hit.t = t, ray.hit.u = u, ray.hit.v = v;
-				ray.hit.prim = as_uint( bvh4Data[triStart + 0].w );
+				ray.hit.prim = tinybvh_as_uint( bvh4Data[triStart + 0].w );
 			}
 		}
-		// continue with nearest node or first node on the stack
-		if (nextNode) offset = nextNode; else
-		{
-			if (!stackPtr) break;
-			offset = stack[--stackPtr];
-		}
+		if (!stackPtr) break;
+		offset = stack[--stackPtr];
 	}
 	return (int32_t)cost; // cast to not break interface.
 }
@@ -1136,14 +1014,11 @@ TEMPLATED int32_t BVH4_GPU<Float, Index>::Traverse( Ray& ray ) const
 TEMPLATED BVH4_AMD_HW<Float, Index>::BVH4_AMD_HW( BVH4_AMD_HW&& other ) noexcept
 {
 	*this = other;
-	// The embedded bvh4 must let go too: owned or not, this object now refers to
-	// the same buffers, and only one of the two may release them.
-	other.bvh4.ReleaseOwnership();
+	other.bvh4.ReleaseOwnership(); // the buffers are ours now
 	other.bvh4Data = 0;
 	other.allocatedBlocks = other.usedBlocks = 0;
 }
 
-// move assignment: release what we hold, then take over 'other'.
 TEMPLATED BVH4_AMD_HW<Float, Index>& BVH4_AMD_HW<Float, Index>::operator=( BVH4_AMD_HW&& other ) noexcept
 {
 	if (this != &other) this->~BVH4_AMD_HW(), new (this) BVH4_AMD_HW( tinybvh_move( other ) );
@@ -1169,10 +1044,8 @@ TEMPLATED void BVH4_AMD_HW<Float, Index>::Build( const Slice& vertices, const In
 {
 	// a tree received through ConvertFrom is not ours to rebuild: drop the reference, start afresh.
 	if (!ownBVH4) bvh4.DropReference( context ), ownBVH4 = true;
-	// propagate settings for this layout to the underlying layout
 	this->PassSettingsTo( bvh4 ), this->PassSettingsTo( bvh4.bvh );
-	// leaves of one triangle, or of two that share an edge (one triangle node holds such a pair). Spatial
-	// splits cannot clip a pair: that build keeps one triangle per leaf.
+	// leaves of one triangle or one edge-sharing pair; spatial splits cannot clip a pair: one triangle per leaf.
 	if (pairEdges && !settings.useSpatialSplits) bvh4.bvh.BuildPairs( vertices, indices, prims, pairGrowth ); else
 	{
 		bvh4.bvh.settings.keepSplitting = true; // one triangle per leaf; the build delivers it
@@ -1181,14 +1054,11 @@ TEMPLATED void BVH4_AMD_HW<Float, Index>::Build( const Slice& vertices, const In
 	}
 	bvh4.leafPrimLimit = 0; // the collapse keeps the leaves as they are
 	bvh4.ConvertFrom( bvh4.bvh ); // Convert to 4 Wide
-	// convert to AMD format
 	ConvertFrom( bvh4 );
 }
 
 TEMPLATED void BVH4_AMD_HW<Float, Index>::Optimize( const uint32_t iterations, uint32_t mu )
 {
-	// a tree received through ConvertFrom is optimized where it is, as in every other layout: the
-	// source BVH is the basis for this layout, not a product in its own right.
 	bvh4.Optimize( iterations, mu );
 	ConvertFrom( bvh4 );
 }
@@ -1284,9 +1154,7 @@ TEMPLATED void BVH4_AMD_HW<Float, Index>::ConvertFrom( const MBVH<4, Float, Inde
 	const Node* node = bvh4.mbvhNode;
 	const uint32_t nodeCount = (uint32_t)bvh4.usedNodes, NONE = 0xffffffffu;
 	BVH_FATAL_ERROR_IF( node[0].isLeaf(), "BVH4_AMD_HW::ConvertFrom expects an interior root." );
-	// 1. Depth first: each node's kind and address. An interior node becomes an fp16 box node (64 B) when
-	// half precision barely grows its child boxes, else an fp32 box node (128 B; the root always); a leaf
-	// becomes a triangle node (64 B). Each kind has its own region, so nothing needs padding.
+	// 1. Depth first: each node's kind and address. Each kind has its own region, so nothing needs padding.
 	uint32_t* addr = (uint32_t*)AlignedAlloc( (size_t)nodeCount * 4 ); // in 16-byte blocks
 	uint32_t* parent = (uint32_t*)AlignedAlloc( (size_t)nodeCount * 4 );
 	uint32_t* order = (uint32_t*)AlignedAlloc( (size_t)nodeCount * 4 ), orderCount = 0;
@@ -1300,7 +1168,8 @@ TEMPLATED void BVH4_AMD_HW<Float, Index>::ConvertFrom( const MBVH<4, Float, Inde
 		order[orderCount++] = idx;
 		const Node& n = node[idx];
 		if (n.isLeaf()) { kind[idx] = n.triCount == 2 ? NODE_PAIR : NODE_TRIANGLE, count[kind[idx]]++; continue; }
-		bool half = idx != 0; // each child box may grow by fp16Growth at most: a small one hides in a sum
+		// fp16 box node (64 B) if half precision grows no child box by more than fp16Growth, else fp32 (128 B; the root always)
+		bool half = idx != 0;
 		for (int i = 0; i < 4; i++) if (n.child[i] != 0)
 		{
 			parent[n.child[i]] = idx, stack[stackPtr++] = (uint32_t)n.child[i];
@@ -1334,9 +1203,8 @@ TEMPLATED void BVH4_AMD_HW<Float, Index>::ConvertFrom( const MBVH<4, Float, Inde
 	}
 	usedBlocks = (uint32_t)blocks64;
 	memset( bvh4Data + tableBase, 0, ((size_t)usedBlocks - tableBase) * 16 );
-	// 2. Write the nodes. An fp16 box node has no spare bytes for TinyBVH's parent ID, used by the kernels to
-	// recover from a stack overflow: those go in a table after the triangle nodes, found through the root.
-	uint32_t* table = (uint32_t*)(bvh4Data + tableBase);
+	// 2. Write the nodes.
+	uint32_t* table = (uint32_t*)(bvh4Data + tableBase); // parent IDs of the fp16 boxes, which have no room for them
 	const uint32_t tasks = Base::TaskCount( this->PoolAvailable(), orderCount, 4096, 256 );
 	this->ParallelFor( tasks > 1, tasks, [&]( const uint32_t s )
 	{
@@ -1809,14 +1677,11 @@ TEMPLATED static void tinybvh_pair_siblings( BVH<Float, Index>& bvh )
 TEMPLATED CWBVH8_AMD_HW<Float, Index>::CWBVH8_AMD_HW( CWBVH8_AMD_HW&& other ) noexcept
 {
 	*this = other;
-	// The embedded bvh8 must let go too: owned or not, this object now refers to
-	// the same buffers, and only one of the two may release them.
-	other.bvh8.ReleaseOwnership();
+	other.bvh8.ReleaseOwnership(); // the buffers are ours now
 	other.bvh8Data = 0;
 	other.allocatedBlocks = other.usedBlocks = 0;
 }
 
-// move assignment: release what we hold, then take over 'other'.
 TEMPLATED CWBVH8_AMD_HW<Float, Index>& CWBVH8_AMD_HW<Float, Index>::operator=( CWBVH8_AMD_HW&& other ) noexcept
 {
 	if (this != &other) this->~CWBVH8_AMD_HW(), new (this) CWBVH8_AMD_HW( tinybvh_move( other ) );
@@ -1840,15 +1705,8 @@ TEMPLATED void CWBVH8_AMD_HW<Float, Index>::BuildHQ( const Slice& v, const uint3
 
 TEMPLATED void CWBVH8_AMD_HW<Float, Index>::Build( const Slice& vertices, const uint32_t* indices, Index prims )
 {
-	if (!ownBVH8)
-	{
-		bvh8.DropReference( context );
-		ownBVH8 = true;
-	}
-	// propagate settings for this layout to the underlying layout
-	bvh8.context = bvh8.bvh.context = context, bvh8.settings = bvh8.bvh.settings = settings;
-	bvh8.settings.autoOrient = bvh8.bvh.settings.autoOrient = false; // a BVH-only option
-	bvh8.c_int = bvh8.bvh.c_int = c_int, bvh8.c_trav = bvh8.bvh.c_trav = c_trav;
+	if (!ownBVH8) bvh8.DropReference( context ), ownBVH8 = true;
+	this->PassSettingsTo( bvh8 ), this->PassSettingsTo( bvh8.bvh );
 	// leaves of one triangle pair: edge-sharing pairs found before the build, or (spatial splits, which
 	// cannot clip a pair) leaves of one triangle with exact boxes. Sibling triangles become pairs as well.
 	if (pairEdges && !settings.useSpatialSplits) bvh8.bvh.BuildPairs( vertices, indices, prims, pairGrowth );
@@ -1860,19 +1718,16 @@ TEMPLATED void CWBVH8_AMD_HW<Float, Index>::Build( const Slice& vertices, const 
 	tinybvh_pair_siblings( bvh8.bvh );
 	bvh8.leafPrimLimit = 2; // the collapse may merge single triangles into a pair leaf
 	bvh8.ConvertFrom( bvh8.bvh );
-	// convert to AMD format
 	ConvertFrom( bvh8 );
 }
 
 TEMPLATED void CWBVH8_AMD_HW<Float, Index>::Optimize( const uint32_t iterations, uint32_t mu )
 {
-	// a tree received through ConvertFrom is optimized where it is, as in every other layout: the
-	// source BVH is the basis for this layout, not a product in its own right.
 	bvh8.Optimize( iterations, mu );
 	ConvertFrom( bvh8 );
 }
 
-// Sequential bit writer for GFX12 primitive records, following Mesa's
+// Sequential bit writer for GFX12 primitive records, after Mesa's.
 struct AMDBitWriter
 {
 	uint8_t* data;
@@ -1935,9 +1790,8 @@ TEMPLATED void CWBVH8_AMD_HW<Float, Index>::EncodePrimNode( const uint32_t* leav
 		recIds[i * 2] = (uint32_t)bvh8.bvh.primIdx[leaf->firstTri];
 		recIds[i * 2 + 1] = (uint32_t)bvh8.bvh.primIdx[leaf->firstTri + (hasTri1[i] ? 1 : 0)];
 	}
-	// TODO :: Not well optimized
 	// Vertex soup and deduplication
-	bvhuint3 vertSoup[16 * 3]; // Set to max
+	bvhuint3 vertSoup[16 * 3];
 	uint32_t idxAssign[16 * 3];
 	for (uint32_t i = 0; i < recTris; i++)
 	{
@@ -2004,10 +1858,10 @@ TEMPLATED void CWBVH8_AMD_HW<Float, Index>::EncodePrimNode( const uint32_t* leav
 	const uint32_t yBitWidth = 31 - trailingZeroes - yPrefixBits;
 	const uint32_t zBitWidth = 31 - trailingZeroes - zPrefixBits;
 	const uint32_t geomBaseIdx = 0;
-	const uint32_t geomIdx = 0; // TODO : Currently No TLAS Support.
+	const uint32_t geomIdx = 0; // no TLAS support yet
 	// Find prim idx widths
 	const uint32_t baseIdx = recIds[0];
-	uint32_t primBaseIdx = baseIdx ? tinybvh_bfind( baseIdx ) + 1 : 0; // TODO : Can be improved by choosing best PrimIdx
+	uint32_t primBaseIdx = baseIdx ? tinybvh_bfind( baseIdx ) + 1 : 0;
 	uint32_t primIdx = 0;
 	for (uint32_t i = 1; i < recTris; i++)
 	{
@@ -2042,7 +1896,6 @@ TEMPLATED void CWBVH8_AMD_HW<Float, Index>::EncodePrimNode( const uint32_t* leav
 		writer.Write( testVert.x >> trailingZeroes, xBitWidth + 1 );
 		writer.Write( testVert.y >> trailingZeroes, yBitWidth + 1 );
 		writer.Write( testVert.z >> trailingZeroes, zBitWidth + 1 );
-
 	}
 	// Geometry ID fields have zero width; primitive IDs follow the vertices.
 	writer.SkipTo( midpointOffset );
@@ -2183,17 +2036,15 @@ TEMPLATED void CWBVH8_AMD_HW<Float, Index>::ConvertFrom( const MBVH<8, Float, In
 	AlignedFree( stack );
 	for (uint32_t b = 0; b < boxCount; b++) boxLeafBase[b + 1] += boxLeafBase[b];
 	const uint32_t leafTotal = boxLeafBase[boxCount];
-	// 2. Records. The leaves go into one stream of records, box by box: the record a box leaves open is
-	// continued by the next box, picked from the next few as the one with the best fitting leaf. A box's
-	// leaves stay consecutive in the stream, so its primitive children step through them from one base,
-	// starting at any pair of a record (GPURT DecodeChildrenOffsets: base | pair type, plus range steps).
-	// Groups of boxes are packed in parallel, each into its own stream; their number depends on the box
-	// count only, so the result does not depend on the thread count.
+	// 2. Records. The leaves go into one stream of records, box by box. A box's leaves stay consecutive: the hardware
+	// steps through them from one base, which can be any pair of a record.
 	uint32_t* placed = (uint32_t*)AlignedAlloc( (size_t)leafTotal * 4 ); // leaves in stream order
 	uint32_t* placedRecord = (uint32_t*)AlignedAlloc( (size_t)leafTotal * 4 );
 	uint32_t* groupStart = (uint32_t*)AlignedAlloc( ((size_t)leafTotal + 1) * 4 ); // record starts, per group from its first leaf
 	uint8_t* done = (uint8_t*)AlignedAlloc( boxCount );
 	memset( done, 0, boxCount );
+	// groups of boxes are packed in parallel; their number depends on the box count only, so the result does not depend on
+	// the thread count.
 	const uint32_t groups = tinybvh_min( tinybvh_max( boxCount / 4096u, 1u ), 256u );
 	uint32_t groupRecords[256];
 	// free bits after adding a leaf to info, negative if it does not fit
@@ -2214,6 +2065,7 @@ TEMPLATED void CWBVH8_AMD_HW<Float, Index>::ConvertFrom( const MBVH<8, Float, In
 			while (nextBox < lastBox && done[nextBox]) nextBox++;
 			if (nextBox == lastBox) break;
 			uint32_t pick = nextBox, left[8];
+			// continue the open record with the box, of the next few, that has the best fitting leaf
 			if (isOpen) for (uint32_t b = nextBox, seen = 0, bestBits = 0; b < lastBox && seen < recordLookahead; b++) if (!done[b])
 			{
 				const uint32_t n = leavesOf( boxSrc[b], left );
@@ -2399,9 +2251,6 @@ TEMPLATED uint32_t CWBVH8_AMD_HW<Float, Index>::RecordPair( const AMDTriangleNod
 	return tris;
 }
 
-// Child pointers per GPURT QuantizedBVH8BoxNode::DecodeChildrenOffsets: box children and primitive children
-// have separate running offsets, each advanced by the child's range (in 128-byte units); a primitive child's
-// pointer holds the 4-bit pair type.
 TEMPLATED int32_t CWBVH8_AMD_HW<Float, Index>::Intersect( Ray& ray ) const
 {
 	struct Entry { uint32_t id; float t; } stack[TINYBVH_STACK_SIZE * 8], hit[8];
@@ -2420,8 +2269,9 @@ TEMPLATED int32_t CWBVH8_AMD_HW<Float, Index>::Intersect( Ray& ray ) const
 			uint32_t internalOffset = w[0], primitiveOffset = w[1], hits = 0;
 			for (uint32_t c = 0; c < childCount; c++)
 			{
+				// GPURT DecodeChildrenOffsets: box and primitive children each have a running offset, advanced by the child's range
 				const uint32_t* ci = w + 8 + c * 3, type = (ci[2] >> 24) & 15, range = ci[2] >> 28;
-				const uint32_t child = type == NODE_BOX32 ? (internalOffset | NODE_BOX32) : (primitiveOffset | type);
+				const uint32_t child = type == NODE_BOX32 ? (internalOffset | NODE_BOX32) : (primitiveOffset | type); // type: box or pair
 				(type == NODE_BOX32 ? internalOffset : primitiveOffset) += range << 4;
 				const uint32_t q[6] = { ci[0] & 4095, (ci[0] >> 12) & 4095, ci[1] & 4095, (ci[1] >> 12) & 4095, ci[2] & 4095, (ci[2] >> 12) & 4095 };
 				const double lo[3] = { origin[0] + q[0] * step[0], origin[1] + q[1] * step[1], origin[2] + q[2] * step[2] };
@@ -2462,14 +2312,11 @@ TEMPLATED int32_t CWBVH8_AMD_HW<Float, Index>::Intersect( Ray& ray ) const
 TEMPLATED BVH8_CWBVH<Float, Index>::BVH8_CWBVH( BVH8_CWBVH&& other ) noexcept
 {
 	*this = other;
-	// The embedded bvh8 must let go too: owned or not, this object now refers to
-	// the same buffers, and only one of the two may release them.
-	other.bvh8.ReleaseOwnership();
+	other.bvh8.ReleaseOwnership(); // the buffers are ours now
 	other.bvh8Data = 0;
 	other.bvh8Tris = 0;
 }
 
-// move assignment: release what we hold, then take over 'other'.
 TEMPLATED BVH8_CWBVH<Float, Index>& BVH8_CWBVH<Float, Index>::operator=( BVH8_CWBVH&& other ) noexcept
 {
 	if (this != &other) this->~BVH8_CWBVH(), new (this) BVH8_CWBVH( tinybvh_move( other ) );
@@ -2496,17 +2343,13 @@ TEMPLATED void BVH8_CWBVH<Float, Index>::Build( const Slice& vertices, const Ind
 {
 	// a tree received through ConvertFrom is not ours to rebuild: drop the reference, start afresh.
 	if (!ownBVH8) bvh8.DropReference( context ), ownBVH8 = true;
-	// propagate settings for this layout to the underlying layout
 	this->PassSettingsTo( bvh8 ), this->PassSettingsTo( bvh8.bvh );
 	bvh8.bvh.settings.autoOrient = settings.autoOrient, bvh8.acceptOriented = true; // the rotation is carried here
-	// build underlying layout
 	bvh8.bvh.Build( vertices, indices, prims );
-	// split the leaves, collapse to 8 wide, convert to this layout
 	CollapseOwnBVH();
 }
 
-// The collapse decides which small subtrees become leaves (of at most 3 prims, a leaf slot), rather than FitLeafs
-// taking each one that fits; from single-prim leaves (collapseSplit 1) it has the most choice.
+// The collapse decides which small subtrees become a leaf slot (at most 3 prims); single-prim leaves give it most choice.
 TEMPLATED void BVH8_CWBVH<Float, Index>::CollapseOwnBVH()
 {
 	BVH_FATAL_ERROR_IF( collapseSplit < 1 || collapseSplit > 3, "BVH8_CWBVH::CollapseOwnBVH( .. ), collapseSplit must be 1, 2 or 3." );
@@ -2528,11 +2371,6 @@ TEMPLATED void BVH8_CWBVH<Float, Index>::Optimize( const uint32_t iterations, ui
 	ConvertFrom( bvh8, true );
 }
 
-TEMPLATED Float BVH8_CWBVH<Float, Index>::SAHCost( const Index nodeIdx ) const
-{
-	return bvh8.SAHCost( nodeIdx );
-}
-
 TEMPLATED bool BVH8_CWBVH<Float, Index>::Save( const char* fileName ) { return this->SaveCache( fileName, *this, bvh8Data, (size_t)usedBlocks * 16, bvh8Tris, (size_t)usedTriBlocks * 16 ); }
 
 TEMPLATED bool BVH8_CWBVH<Float, Index>::Load( const char* fileName, const Index expectedTris )
@@ -2549,8 +2387,7 @@ TEMPLATED bool BVH8_CWBVH<Float, Index>::Load( const char* fileName, const Index
 static int32_t CWBVHQuantExp( const float extent )
 {
 	if (!(extent > 0)) return -126; // zero, denormal or NaN extent
-	// ceil( log2( x ) ) for positive x is its unbiased exponent, plus one unless
-	// the mantissa is exactly 1; no need to call out to log2f for that.
+	// ceil( log2( x ) ) for positive x: its unbiased exponent, plus one unless the mantissa is exactly 1.
 	const uint32_t b = tinybvh_as_uint( extent * (1.0f / 255.0f) );
 	const int32_t e = (int32_t)((b >> 23) & 255) - 127;
 	if (e < -126) return -126;	// subnormal product
@@ -2587,12 +2424,10 @@ TEMPLATED uint32_t BVH8_CWBVH<Float, Index>::SlotPermutation( const MBVH<8, Floa
 		if (minEntryx == -1) break;
 		isSlotEmpty[minEntryx] = false, assignment[minEntryy] = minEntryx;
 	}
-	// An absent child is never assigned: the nibble of a slot it would have taken
-	// stays 0xF, which the caller reads as an empty slot.
+	// an absent child is never assigned: the nibble of its slot stays 0xF.
 	uint32_t perm = 0xFFFFFFFF;
 	for (uint32_t i = 0; i < 8; i++) if (assignment[i] != -1) perm ^= (0xF ^ i) << (assignment[i] * 4);
-	// quantize the child bounds into the slots they were just assigned to. An
-	// empty slot gets an inverted box, which no ray can enter.
+	// quantize the child bounds into their slots; an empty slot gets an inverted box, which no ray can enter.
 	for (uint32_t i = 0; i < 8; i++)
 	{
 		const uint32_t c = (perm >> (i * 4)) & 15;
@@ -2649,7 +2484,6 @@ TEMPLATED void BVH8_CWBVH<Float, Index>::ConvertFrom( const MBVH<8, Float, Index
 	uint32_t* stackNodeAddr = (uint32_t*)AlignedAlloc( stackCap * 4 );
 	stackNodeIdx[0] = 0, stackNodeAddr[0] = 0;
 	uint32_t nodeDataPtr = 5, triDataPtr = 0;
-	uint32_t slotsUsed = 0, nodeBlocks = 0, leafPrims = 0, leafBlocks = 0;
 	// prim indices in output order; the triangle data itself is written after the walk.
 	uint32_t* triPrim = (uint32_t*)AlignedAlloc( (size_t)tinybvh_max( 1u, (uint32_t)bvh8.idxCount ) * 4 );
 	uint32_t nTris = 0;
@@ -2674,8 +2508,7 @@ TEMPLATED void BVH8_CWBVH<Float, Index>::ConvertFrom( const MBVH<8, Float, Index
 		const float rsx = tinybvh_as_float( bx ), rsy = tinybvh_as_float( by ), rsz = tinybvh_as_float( bz ); // 2^-e, exact
 		uint8_t* const qbase = (uint8_t*)&bvh8Data[currentNodeAddr + 2];
 		uint8_t* const metaField = ((uint8_t*)&bvh8Data[currentNodeAddr + 1]) + 8;
-		// greedy child node ordering, with the child bounds quantized into their
-		// slots while they are still in registers.
+		// order the children and quantize their bounds into the slots.
 		const uint32_t perm = SlotPermutation( bvh8, origIdx, nodeLo, rsx, rsy, rsz, qbase );
 		uint32_t slotChild[8] = {};
 		for (uint32_t i = 0; i < 8; i++)
@@ -2691,7 +2524,6 @@ TEMPLATED void BVH8_CWBVH<Float, Index>::ConvertFrom( const MBVH<8, Float, Index
 		{
 			if (slotChild[i] == 0) continue;
 			const typename MBVH<8, Float, Index>::MBVHNode* const child = &bvh8.mbvhNode[slotChild[i]];
-			slotsUsed++;
 			if (!child->isLeaf())
 			{
 				// interior node, set params and push onto stack
@@ -2719,7 +2551,6 @@ TEMPLATED void BVH8_CWBVH<Float, Index>::ConvertFrom( const MBVH<8, Float, Index
 			const int32_t unaryEncodedTriCount = tcount == 1 ? 0b001 : tcount == 2 ? 0b011 : 0b111;
 			metaField[i] = (uint8_t)((unaryEncodedTriCount << 5) | leafChildTriCount);
 			leafChildTriCount += tcount;
-			leafPrims += tcount, leafBlocks++;
 			for (uint32_t j = 0; j < tcount; j++)
 				triPrim[nTris + j] = (uint32_t)bvh8.bvh.primIdx[child->firstTri + j];
 		#ifdef CWBVH_COMPRESSED_TRIS
@@ -2728,16 +2559,13 @@ TEMPLATED void BVH8_CWBVH<Float, Index>::ConvertFrom( const MBVH<8, Float, Index
 			nTris += tcount, triDataPtr += tcount * 3;
 		#endif
 		}
-		nodeBlocks++;
 		const uint8_t exyzAndimask[4] = { (uint8_t)(ex + 127), (uint8_t)(ey + 127), (uint8_t)(ez + 127), imask };
 		bvh8Data[currentNodeAddr + 0] = tinybvh_xyzw( nodeLo, tinybvh_bitcast<float>( exyzAndimask ) );
 		bvh8Data[currentNodeAddr + 1].x = tinybvh_as_float( childBaseIndex );
 		bvh8Data[currentNodeAddr + 1].y = tinybvh_as_float( triangleBaseIndex );
 	}
 	AlignedFree( stackNodeIdx ), AlignedFree( stackNodeAddr );
-	// Triangle data, in output order. Pulled out of the walk: there the vertex
-	// fetch sits behind a second scattered load and has nothing to overlap with,
-	// here it is one flat loop that keeps many misses in flight.
+	// Triangle data, in output order; a separate loop, so that the vertex fetches overlap.
 	if (sharedVertices) triDataPtr = WriteSharedVertices( triPrim, nodeDataPtr );
 	else
 	{
@@ -2768,37 +2596,20 @@ TEMPLATED void BVH8_CWBVH<Float, Index>::ConvertFrom( const MBVH<8, Float, Index
 	AlignedFree( triPrim );
 	usedBlocks = nodeDataPtr;
 	usedTriBlocks = triDataPtr;
-	if (compact && allocatedBlocks > usedBlocks)
+	auto trim = [&]( bvhvec4*& data, uint32_t& allocated, const uint32_t used )
 	{
-		bvhvec4* trimmed = (bvhvec4*)AlignedAlloc( (size_t)usedBlocks * 16 );
-		memcpy( trimmed, bvh8Data, (size_t)usedBlocks * 16 );
-		AlignedFree( bvh8Data );
-		bvh8Data = trimmed, allocatedBlocks = usedBlocks;
-	}
-	if (compact && sharedVertices && allocatedTris > usedTriBlocks)
-	{
-		bvhvec4* trimmed = (bvhvec4*)AlignedAlloc( (size_t)tinybvh_max( 1u, usedTriBlocks ) * 16 );
-		memcpy( trimmed, bvh8Tris, (size_t)usedTriBlocks * 16 );
-		AlignedFree( bvh8Tris );
-		bvh8Tris = trimmed, allocatedTris = tinybvh_max( 1u, usedTriBlocks );
-	}
-#ifdef CWBVH_REPORT_FULLNESS
-	// The two fullness numbers Haydel et al. report for every build: how much of
-	// each 8-slot node block and each 3-triangle leaf the collapse actually filled.
-	printf( "CWBVH: %.2f children/node (max 8), %.2f prims/leaf (max 3), %.1f bytes/tri\n",
-		nodeBlocks ? (float)slotsUsed / (float)nodeBlocks : 0.0f,
-		leafBlocks ? (float)leafPrims / (float)leafBlocks : 0.0f,
-		triCount ? (float)(usedBlocks + usedTriBlocks) * 16.0f / (float)triCount : 0.0f );
-#else
-	(void)slotsUsed, (void)nodeBlocks, (void)leafPrims, (void)leafBlocks;
-#endif
+		if (allocated <= used) return;
+		bvhvec4* trimmed = (bvhvec4*)AlignedAlloc( (size_t)tinybvh_max( 1u, used ) * 16 );
+		memcpy( trimmed, data, (size_t)used * 16 );
+		AlignedFree( data );
+		data = trimmed, allocated = tinybvh_max( 1u, used );
+	};
+	if (compact) trim( bvh8Data, allocatedBlocks, usedBlocks );
+	if (compact && sharedVertices) trim( bvh8Tris, allocatedTris, usedTriBlocks );
 }
 
-// sharedVertices: the triangle data of each node as its triangle records (8 bytes: primIdx; vertex indices 0..2 in
-// 7 bits each and the node's triangle count in bits 21..25) followed by its unique vertices (3 floats each, equal
-// bit for bit counts as equal). A node's data starts at an even word, so the records are 8-byte aligned. n1.y
-// becomes the start word. Edges come from the same float subtractions as the default records, so hits are the
-// same bit for bit. Returns the used 16-byte blocks; the tail of the last one is zeroed.
+// sharedVertices: writes per node its triangle records, then its unique vertices (3 floats each, equal bit for bit).
+// n1.y becomes the start, in 4-byte words. Returns the used 16-byte blocks.
 TEMPLATED uint32_t BVH8_CWBVH<Float, Index>::WriteSharedVertices( const uint32_t* triPrim, const uint32_t nodeBlocks )
 {
 	uint32_t* const out = (uint32_t*)bvh8Tris;
@@ -2827,7 +2638,7 @@ TEMPLATED uint32_t BVH8_CWBVH<Float, Index>::WriteSharedVertices( const uint32_t
 		const uint8_t imask = ((const uint8_t*)&bvh8Data[node * 5])[15];
 		uint32_t n = 0;
 		for (uint32_t j = 0; j < 8; j++) if (!(imask & (1 << j))) n += tinybvh_popc( (uint32_t)meta[j] >> 5 );
-		w = (w + 1) & ~(size_t)1;
+		w = (w + 1) & ~(size_t)1; // even, so that the records are 8-byte aligned
 		BVH_FATAL_ERROR_IF( w + (size_t)n * 11 > capWords, "BVH8_CWBVH::ConvertFrom( .. ), shared vertex data overflow." );
 		bvh8Data[node * 5 + 1].y = tinybvh_as_float( (uint32_t)w );
 		uint32_t u = 0;
@@ -2847,6 +2658,7 @@ TEMPLATED uint32_t BVH8_CWBVH<Float, Index>::WriteSharedVertices( const uint32_t
 				if (f == u) memcpy( vl + u++ * 3, v, 12 );
 				idx[c] = f;
 			}
+			// 8-byte record: primIdx; three 7-bit vertex indices, the node's triangle count in bits 21..25
 			out[w + t * 2] = primIdx;
 			out[w + t * 2 + 1] = idx[0] | (idx[1] << 7) | (idx[2] << 14) | (n << 21);
 		}
@@ -2855,25 +2667,20 @@ TEMPLATED uint32_t BVH8_CWBVH<Float, Index>::WriteSharedVertices( const uint32_t
 	}
 	AlignedFree( order );
 	const size_t blocks = (w + 3) / 4;
-	for (size_t i = w; i < blocks * 4; i++) out[i] = 0;
+	for (size_t i = w; i < blocks * 4; i++) out[i] = 0; // the tail of the last block
 	return (uint32_t)blocks;
 }
 
-// Intersect_CWBVH:
-// Intersect a compressed 8-wide BVH with a ray. For debugging only, not efficient.
-// This is here to test data before it goes to the GPU.
-#define STACK_POP() { ngroup = traversalStack[--stackPtr]; }
-#define STACK_PUSH() { traversalStack[stackPtr++] = ngroup; }
+// CPU traversal of the converted data, in the way of the GPU kernels; for testing, not efficient.
 TINYBVH_FORCEINLINE uint32_t extract_byte( const uint32_t i, const uint32_t n ) { return (i >> (n * 8)) & 0xFF; }
 TINYBVH_FORCEINLINE uint32_t sign_extend_s8x4( const uint32_t i )
 {
-	// asm("prmt.b32 %0, %1, 0x0, 0x0000BA98;" : "=r"(v) : "r"(i)); // BA98: 1011`1010`1001`1000
-	// with the given parameters, prmt will extend the sign to all bits in a byte.
+	// extends the sign bit of each byte to the whole byte, as prmt.b32 with selector 0xBA98 does.
 	uint32_t b0 = (i & 0b10000000000000000000000000000000) ? 0xff000000 : 0;
 	uint32_t b1 = (i & 0b00000000100000000000000000000000) ? 0x00ff0000 : 0;
 	uint32_t b2 = (i & 0b00000000000000001000000000000000) ? 0x0000ff00 : 0;
 	uint32_t b3 = (i & 0b00000000000000000000000010000000) ? 0x000000ff : 0;
-	return b0 + b1 + b2 + b3; // probably can do better than this.
+	return b0 + b1 + b2 + b3;
 }
 TEMPLATED int32_t BVH8_CWBVH<Float, Index>::Intersect( Ray& ray ) const
 {
@@ -2900,7 +2707,7 @@ TEMPLATED int32_t BVH8_CWBVH<Float, Index>::Traverse( Ray& ray ) const
 			const uint32_t hits = ngroup.y, imask = ngroup.y;
 			const uint32_t child_bit_index = tinybvh_bfind( hits ), child_node_base_index = ngroup.x;
 			ngroup.y &= ~(1 << child_bit_index);
-			if (ngroup.y > 0x00FFFFFF) { STACK_PUSH( /* nodeGroup */ ); }
+			if (ngroup.y > 0x00FFFFFF) traversalStack[stackPtr++] = ngroup;
 			{
 				const uint32_t slot_index = (child_bit_index - 24) ^ (octinv & 255);
 				const uint32_t relative_index = tinybvh_popc( imask & ~(0xFFFFFFFF << slot_index) );
@@ -2909,8 +2716,8 @@ TEMPLATED int32_t BVH8_CWBVH<Float, Index>::Traverse( Ray& ray ) const
 				const bvhvec4 n2 = blasNodes[child_node_index * 5 + 2], n3 = blasNodes[child_node_index * 5 + 3];
 				const bvhvec4 n4 = blasNodes[child_node_index * 5 + 4], p = n0;
 				// n0.w holds three 127-biased quantization exponents plus imask.
-				const uint32_t e4 = as_uint( n0.w );
-				ngroup.x = as_uint( n1.x ), tgroup.x = as_uint( n1.y ), tgroup.y = 0;
+				const uint32_t e4 = tinybvh_as_uint( n0.w );
+				ngroup.x = tinybvh_as_uint( n1.x ), tgroup.x = tinybvh_as_uint( n1.y ), tgroup.y = 0;
 				uint32_t hitmask = 0;
 				const uint32_t vx = (e4 & 255) << 23u; const float adjusted_idirx = tinybvh_as_float( vx ) * ray.rD.x;
 				const uint32_t vy = ((e4 >> 8) & 255) << 23u; const float adjusted_idiry = tinybvh_as_float( vy ) * ray.rD.y;
@@ -2967,7 +2774,7 @@ TEMPLATED int32_t BVH8_CWBVH<Float, Index>::Traverse( Ray& ray ) const
 						if (cmin <= cmax) hitmask |= extract_byte( child_bits4, i ) << extract_byte( bit_index4, i );
 					}
 				}
-				ngroup.y = (hitmask & 0xFF000000) | (as_uint( n0.w ) >> 24), tgroup.y = hitmask & 0x00FFFFFF;
+				ngroup.y = (hitmask & 0xFF000000) | (tinybvh_as_uint( n0.w ) >> 24), tgroup.y = hitmask & 0x00FFFFFF;
 			}
 		}
 		else tgroup = ngroup, ngroup = bvhuint2( 0u );
@@ -2990,7 +2797,7 @@ TEMPLATED int32_t BVH8_CWBVH<Float, Index>::Traverse( Ray& ray ) const
 			const float v = T1.x * I.x + T1.y * I.y + T1.z * I.z + T1.w;
 			if (!(u >= 0 && v >= 0 && u + v <= 1)) continue;
 			triangleuv = bvhvec2( u, v ), tmax = d;
-			hitAddr = as_uint( blasTris[triAddr + 3].w );
+			hitAddr = tinybvh_as_uint( blasTris[triAddr + 3].w );
 		#else
 			// Moeller-Trumbore intersection.
 			uint32_t triangleIndex = tinybvh_bfind( tgroup.y );
@@ -3012,7 +2819,7 @@ TEMPLATED int32_t BVH8_CWBVH<Float, Index>::Traverse( Ray& ray ) const
 				const int32_t triAddr = tgroup.x + triangleIndex * 3;
 				e2 = tinybvh_xyz( blasTris[triAddr + 0] ), e1 = tinybvh_xyz( blasTris[triAddr + 1] );
 				v0 = tinybvh_xyz( blasTris[triAddr + 2] );
-				prim = as_uint( blasTris[triAddr + 2].w );
+				prim = tinybvh_as_uint( blasTris[triAddr + 2].w );
 			}
 			MOLLER_TRUMBORE_TEST( tmax, continue );
 			triangleuv = bvhvec2( u, v ), tmax = t;
@@ -3020,7 +2827,7 @@ TEMPLATED int32_t BVH8_CWBVH<Float, Index>::Traverse( Ray& ray ) const
 		#endif
 		}
 		if (ngroup.y > 0x00FFFFFF) continue;
-		if (stackPtr > 0) { STACK_POP( /* nodeGroup */ ); }
+		if (stackPtr > 0) ngroup = traversalStack[--stackPtr];
 		else
 		{
 			ray.hit.t = tmax;
@@ -3051,9 +2858,9 @@ TEMPLATED BVH4_GPU<Float, Index> BVH4_GPU<Float, Index>::Load( const char* fileN
 	BVH4_GPU result( ctx );
 	Base::LoadLayout( fileName, ctx, result, result.bvh4, [&]
 	{
-	result.bvh4.acceptOriented = true; // a file from an autoOrient build: the rotation is carried here
-	result.bvh4.ConvertFrom( result.bvh4.bvh );
-	result.ConvertFrom( result.bvh4, true );
+		result.bvh4.acceptOriented = true; // a file from an autoOrient build: the rotation is carried here
+		result.bvh4.ConvertFrom( result.bvh4.bvh );
+		result.ConvertFrom( result.bvh4, true );
 	} );
 	return result;
 }
@@ -3063,10 +2870,10 @@ TEMPLATED BVH4_AMD_HW<Float, Index> BVH4_AMD_HW<Float, Index>::Load( const char*
 	BVH4_AMD_HW result( ctx );
 	Base::LoadLayout( fileName, ctx, result, result.bvh4, [&]
 	{
-	result.bvh4.bvh.SplitLeafs( 1 );
-	result.bvh4.leafPrimLimit = 0;
-	result.bvh4.ConvertFrom( result.bvh4.bvh );
-	result.ConvertFrom( result.bvh4 );
+		result.bvh4.bvh.SplitLeafs( 1 );
+		result.bvh4.leafPrimLimit = 0;
+		result.bvh4.ConvertFrom( result.bvh4.bvh );
+		result.ConvertFrom( result.bvh4 );
 	} );
 	return result;
 }
@@ -3076,10 +2883,10 @@ TEMPLATED CWBVH8_AMD_HW<Float, Index> CWBVH8_AMD_HW<Float, Index>::Load( const c
 	CWBVH8_AMD_HW result( ctx );
 	Base::LoadLayout( fileName, ctx, result, result.bvh8, [&]
 	{
-	result.bvh8.bvh.SplitLeafs( 2 ); // at most one triangle pair per leaf; Build also pairs edge-sharing triangles
-	result.bvh8.leafPrimLimit = 2;
-	result.bvh8.ConvertFrom( result.bvh8.bvh );
-	result.ConvertFrom( result.bvh8 );
+		result.bvh8.bvh.SplitLeafs( 2 ); // at most one triangle pair per leaf; Build also pairs edge-sharing triangles
+		result.bvh8.leafPrimLimit = 2;
+		result.bvh8.ConvertFrom( result.bvh8.bvh );
+		result.ConvertFrom( result.bvh8 );
 	} );
 	return result;
 }
@@ -3098,8 +2905,6 @@ TEMPLATED BVH8_CWBVH<Float, Index> BVH8_CWBVH<Float, Index>::Load( const char* f
 } // namespace impl
 
 #undef SWAP
-#undef STACK_POP
-#undef STACK_PUSH
 
 #ifdef BVH_USEAVX2
 
@@ -3108,8 +2913,7 @@ template <> uint32_t impl::BVH8_CWBVH<float, uint32_t>::SlotPermutation( const i
 	const bvhvec3& nodeLo, const float rsx, const float rsy, const float rsz, uint8_t* const qbase ) const
 {
 	const MBVH<8, float, uint32_t>::MBVHNode* const orig = &mbvh8.mbvhNode[nodeIdx];
-	// An absent child reads node 0; its lane is masked out of the assignment and
-	// its slot is filled with an inverted box at the end.
+	// an absent child reads node 0; its lane is masked out of the assignment.
 	const __m256i childIdx = tinybvh_load8i( orig->child );
 	__m128 lo[8], hi[8];
 	for (uint32_t i = 0; i < 8; i++)
@@ -3166,8 +2970,7 @@ template <> uint32_t impl::BVH8_CWBVH<float, uint32_t>::SlotPermutation( const i
 		key[slot] = FULL;
 		busy = _mm256_or_si256( busy, _mm256_cmpeq_epi32( lane, _mm256_set1_epi32( (int)child ) ) );
 	}
-	// quantization: gather the eight nibbles of 'perm' into lane indices, move the
-	// bounds into slot order with one permute each, then scale and pack.
+	// quantize: the nibbles of 'perm' as lane indices put the bounds in slot order; then scale and pack.
 	const __m256i nib = _mm256_and_si256( _mm256_srlv_epi32( _mm256_set1_epi32( (int)perm ),
 		_mm256_setr_epi32( 0, 4, 8, 12, 16, 20, 24, 28 ) ), _mm256_set1_epi32( 15 ) );
 	const __m256i empty = _mm256_cmpeq_epi32( nib, _mm256_set1_epi32( 15 ) );
