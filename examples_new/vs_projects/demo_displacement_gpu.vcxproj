@@ -32,7 +32,11 @@
     <ClInclude Include="..\..\tiny_bvh_x86_float.h" />
   </ItemGroup>
   <ItemGroup>
+    <None Include="..\..\kernels\common.cl" />
+    <None Include="..\..\kernels\tinybvh.cl" />
+    <None Include="..\..\kernels\tlas.cl" />
     <None Include="..\..\kernels\tlasblas.cl" />
+    <None Include="..\..\kernels\traverse_bvh2.cl" />
     <None Include="..\..\kernels\traverse_displaced.cl" />
     <None Include="..\demo_displacement_gpu.cl" />
   </ItemGroup>

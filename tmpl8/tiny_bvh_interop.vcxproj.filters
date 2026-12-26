@@ -82,6 +82,12 @@
     <None Include="..\kernels\tools.cl">
       <Filter>kernels</Filter>
     </None>
+    <None Include="..\kernels\common.cl">
+      <Filter>kernels</Filter>
+    </None>
+    <None Include="..\kernels\tinybvh.cl">
+      <Filter>kernels</Filter>
+    </None>
     <None Include="..\kernels\traverse.cl">
       <Filter>kernels</Filter>
     </None>

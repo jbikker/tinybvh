@@ -156,6 +156,8 @@
   <ItemGroup>
     <None Include="..\kernels\raytracer.cl" />
     <None Include="..\kernels\tools.cl" />
+    <None Include="..\kernels\common.cl" />
+    <None Include="..\kernels\tinybvh.cl" />
     <None Include="..\kernels\traverse.cl" />
     <None Include="..\kernels\traverse_bvh2.cl" />
     <None Include="..\kernels\traverse_bvh4.cl" />

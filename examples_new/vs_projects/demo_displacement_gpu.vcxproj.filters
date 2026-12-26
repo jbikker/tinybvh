@@ -38,7 +38,19 @@
     </ClInclude>
   </ItemGroup>
   <ItemGroup>
+    <None Include="..\..\kernels\common.cl">
+      <Filter>kernels</Filter>
+    </None>
+    <None Include="..\..\kernels\tinybvh.cl">
+      <Filter>kernels</Filter>
+    </None>
+    <None Include="..\..\kernels\tlas.cl">
+      <Filter>kernels</Filter>
+    </None>
     <None Include="..\..\kernels\tlasblas.cl">
+      <Filter>kernels</Filter>
+    </None>
+    <None Include="..\..\kernels\traverse_bvh2.cl">
       <Filter>kernels</Filter>
     </None>
     <None Include="..\..\kernels\traverse_displaced.cl">
