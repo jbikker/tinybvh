@@ -43,7 +43,7 @@ using namespace tinyocl;
 //
 // ============================================================================
 
-// 64-byte GPU instance record, matching 'struct Instance' in kernels/common.cl (tom-037): rows 0-2 of
+// 64-byte GPU instance record, matching 'struct Instance' in kernels/common.cl: rows 0-2 of
 // BLASInstance::invTransform (affine: the fourth row must be 0, 0, 0, w), BLAS index, mask, instance index. One record per TLAS leaf slot, in leaf
 // order, so the kernel reads no index array and touches a third of the 192 bytes of a BLASInstance.
 struct GPUInstance

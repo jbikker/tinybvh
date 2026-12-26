@@ -322,12 +322,12 @@ struct VulkanRT::Impl
 	bool indexed = false;
 	float xf[12] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 };
 	VkDeviceSize blasBytes = 0;
-	std::vector<bvhvec4> hostVerts; // albert-006: the undeformed vertices, for the update study
+	std::vector<bvhvec4> hostVerts; // the undeformed vertices, for the update study
 	int lastQuality = 2;
 	bool studyDone = false;
 	double lastP50 = 0; // p50 of the last Trace's dispatch times, in seconds
 	double lastBuildMs = 0; // GPU time of the last BLAS build
-	std::vector<double> buildMs, copyMs; // tom-018: GPU times of the BLAS builds since the last ReportBuilds
+	std::vector<double> buildMs, copyMs; // GPU times of the BLAS builds since the last ReportBuilds
 	VkDeviceSize lastCompact = 0, lastFull = 0;
 	void BuildTlas( VkAccelerationStructureKHR blasAS, Buf& mem, VkAccelerationStructureKHR& as );
 	void FreeAS()
@@ -368,7 +368,7 @@ VulkanRT::~VulkanRT()
 
 uint64_t VulkanRT::BlasBytes() const { return impl->blasBytes; }
 
-// tom-018: one line for the BLAS builds since the last call: GPU times as p50 and IQR (stats.h), sizes of the last
+// one line for the BLAS builds since the last call: GPU times as p50 and IQR (stats.h), sizes of the last
 void VulkanRT::ReportBuilds( const bool print )
 {
 	Impl& m = *impl;
@@ -431,7 +431,7 @@ void VulkanRT::Build( const int quality )
 	qpi.queryType = VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR, qpi.queryCount = 1;
 	VkQueryPool sizePool;
 	VK_TRY( vkCreateQueryPool( device, &qpi, 0, &sizePool ) );
-	// albert-003: GPU time of the BLAS build (timestamps 0, 1) and of the compacting copy (2, 3)
+	// GPU time of the BLAS build (timestamps 0, 1) and of the compacting copy (2, 3)
 	VkCommandBuffer cb = Begin();
 	vkCmdResetQueryPool( cb, sizePool, 0, 1 );
 	vkCmdResetQueryPool( cb, queryPool, 0, 4 );
@@ -562,7 +562,7 @@ float VulkanRT::Trace( const char* rayData, const int rayCount, const bool anyHi
 	}
 	Submit( cb );
 	VK_TRY( vkGetQueryPoolResults( device, queryPool, 0, R * 2, sizeof( ts ), ts, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT ) );
-	// tom-018: every dispatch's time, summarized as p50 and IQR by the caller (stats.h)
+	// every dispatch's time, summarized as p50 and IQR by the caller (stats.h)
 	std::vector<double> runSeconds( R );
 	for (int i = 0; i < R; i++) runSeconds[i] = (double)((ts[i * 2 + 1] - ts[i * 2]) & timestampMask) * timestampPeriod * 1e-9;
 	m.lastP50 = Summarize( runSeconds ).p50;
@@ -586,7 +586,7 @@ float VulkanRT::Trace( const char* rayData, const int rayCount, const bool anyHi
 	return (float)m.lastP50;
 }
 
-// albert-006: BLAS update vs rebuild under a smooth synthetic deformation (VKRT_UPDATE=<trace rounds per level>)
+// BLAS update vs rebuild under a smooth synthetic deformation (VKRT_UPDATE=<trace rounds per level>)
 void VulkanRT::UpdateStudy( const char* rayData, const int rayCount, const bool anyHit, const int runs )
 {
 	Impl& m = *impl;

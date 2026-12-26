@@ -17,17 +17,17 @@
 
 Scene scene = CONFERENCE_ROOM;
 
-// TOM (tom-002): GPU layouts use SPATIALSPLITS | OPTIMIZE, VULKAN_RT uses HIGH.
+// GPU layouts use SPATIALSPLITS | OPTIMIZE, VULKAN_RT uses HIGH.
 Experiment* TomExperiment( BVHLayout layout, Scene prims, RaySet rays )
 {
 	if (layout == VULKAN_RT) return new Experiment( VULKAN_RT, HIGH, prims, rays );
-	// ruben-005: BENCH_BUILD=hq builds with the default high-quality builder (Bonsai HQ), no post-optimization
+	// BENCH_BUILD=hq builds with the default high-quality builder (Bonsai HQ), no post-optimization
 	const char* b = getenv( "BENCH_BUILD" );
 	if (b && !strcmp( b, "hq" )) return new Experiment( layout, BONSAI | SPATIALSPLITS, prims, rays, USE_GPU );
 	return new Experiment( layout, SPATIALSPLITS | OPTIMIZE, prims, rays, USE_GPU );
 }
 
-// TOM (tom-003): measurement mode; GPU clock, power and temperature (D3DKMT) sampled during each timed burst
+// measurement mode; GPU clock, power and temperature (D3DKMT) sampled during each timed burst
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN // no rpcndr.h 'byte', which clashes with std::byte
@@ -153,7 +153,7 @@ static void ReportBurst()
 	}
 	std::sort( mhz.begin(), mhz.end() ), std::sort( power.begin(), power.end() );
 	const size_t m = mhz.size();
-	std::vector<double> seconds; // tom-018: the dispatches' rates as p50 and IQR, in the result line's unit (stats.h)
+	std::vector<double> seconds; // the dispatches' rates as p50 and IQR, in the result line's unit (stats.h)
 	for (const uint64_t ns : burstNs) seconds.push_back( ns * 1e-9 );
 	const Spread rates = Rates( seconds, (double)burstRays );
 	char line[512];
@@ -178,18 +178,18 @@ static void BurstHook( int event, uint64_t value ) // trace experiments time nea
 	else if (event == 3) ReportBurst();
 }
 
-// Arguments: none runs block 5 below, as before. <repeat> runs the TOM block, layouts rotated by <repeat>.
-// <layout> <scene> <rays> [vendor] runs one TOM experiment; the numbers are the enum values in
+// Arguments: none runs block 5 below, as before. <repeat> runs the GPU comparison block, layouts rotated by <repeat>.
+// <layout> <scene> <rays> [vendor] runs one GPU experiment; the numbers are the enum values in
 // acc_struc.h (GPU_BVH4 5, CWBVH 6, VULKAN_RT 11), primitive_set.h (CRYTEK_SPONZA 0, BISTRO_EXTERIOR 1),
 // ray_distribution.h (PRIMARY_VIEW1 0, FIRST_BOUNCE 3, AO_RAYS 5). vendor: "AMD" selects the 890M.
-// <layouts> <scene> <rays> <vendor> <count> [warmup] [gap] [sample]: tom-003 measurement mode, count rounds in one process;
+// <layouts> <scene> <rays> <vendor> <count> [warmup] [gap] [sample]: measurement mode, count rounds in one process;
 // warmup and gap in s; sample: GPU state every sample ms (default 5), 0 only after each burst, negative on in even rounds only.
 int main( int argc, char** argv )
 {
 	if (argc == 3) { printf( "usage: %s <repeat> | <layout> <scene> <rays> [vendor [count [warmup [gap [sample]]]]]\n", argv[0] ); return 1; }
 	const bool single = argc >= 4;
 	const char* vendor = single && argc > 4 ? argv[4] : 0;
-	const int count = single && argc > 5 ? atoi( argv[5] ) : 0; // tom-003 measurement mode
+	const int count = single && argc > 5 ? atoi( argv[5] ) : 0; // measurement mode
 	const int sample = argc > 8 ? atoi( argv[8] ) : 5;
 	size_t roundSize = 1;
 	PrintHeader(); // see tools.cpp
@@ -411,7 +411,7 @@ int main( int argc, char** argv )
 	if (single)
 	{
 		vector<BVHLayout> list; // a layout list such as 6,11 runs rounds of all of them, the order rotated per round
-		vector<BuildFlags> vkQuality; // albert-003: 11l, 11m, 11h pick VULKAN_RT's LOW, MEDIUM, HIGH (default HIGH)
+		vector<BuildFlags> vkQuality; // 11l, 11m, 11h pick VULKAN_RT's LOW, MEDIUM, HIGH (default HIGH)
 		for (const char* p = argv[1]; *p;)
 		{
 			char* end;
@@ -433,7 +433,7 @@ int main( int argc, char** argv )
 			experiment.push_back( r > 0 && list[k] == VULKAN_RT ? TomExperiment( VULKAN_RT, (Scene)atoi( argv[2] ), (RaySet)atoi( argv[3] ), k ) : first[k] );
 		}
 	}
-	else if (argc == 2) // TOM block, tom-002: {GPU_BVH4, CWBVH, VULKAN_RT} x {Sponza, Bistro} x {primary, first bounce, AO}
+	else if (argc == 2) // GPU comparison block: {GPU_BVH4, CWBVH, VULKAN_RT} x {Sponza, Bistro} x {primary, first bounce, AO}
 	{
 		const int repeat = atoi( argv[1] );
 		const BVHLayout layout[3] = { GPU_BVH4, CWBVH, VULKAN_RT };

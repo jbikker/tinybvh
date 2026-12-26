@@ -108,7 +108,7 @@ static Buffer* accum[2] = {}, * pixels[2] = {}; // per HAIR_LIGHTING
 static std::string hairCache; // BVH_Hair's cache file; the baked visibility is cached next to it
 static uint32_t frame = 0; // frames since the last restart (light 2: both phases)
 // light 2: light 1 for HYBRID_L1 frames, then light 0 from a fresh start while light 1's last image stays on screen;
-// after HYBRID_L0 frames light 0's error is below light 1's in all three views (lisa-001), and it fades in.
+// after HYBRID_L0 frames light 0's error is below light 1's in all three views, and it fades in.
 constexpr uint32_t HYBRID_L1 = 64, HYBRID_L0 = 128, HYBRID_FADE = 16;
 static float exposure = 1.5f;
 static int bounces = 3; // diffuse bounces per path; the last one is a shadow ray to the sky
@@ -659,7 +659,7 @@ void Init()
 	if (headless && argc >= 5) bounces = tinybvh_max( 1, atoi( argv[4] ) );
 	if (headless && argc >= 6) exposure = (float)atof( argv[5] );
 	if (headless && argc >= 7) skyLight = (float)atof( argv[6] );
-	// default: explicit capsules, at most 2 pieces per leaf (tom-011)
+	// default: explicit capsules, at most 2 pieces per leaf
 	BuildHair( headless ? argv[2] : argc >= 2 ? argv[1] : "hairx:2" );
 	printf( "startup: %.2f s\n", std::chrono::duration<float>( std::chrono::high_resolution_clock::now() - t0 ).count() );
 	if (headless)

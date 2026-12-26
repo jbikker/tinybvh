@@ -8,7 +8,7 @@ static uint32_t seed = 0x12345678;
 static uint32_t RandomUInt() { seed ^= seed << 13, seed ^= seed >> 17, seed ^= seed << 5; return seed; }
 static float RandomFloat() { return RandomUInt() * 2.3283064365387e-10f; }
 
-// ruben-022: BENCH_TILE=<k> generates RAY_BATCH_SIZE / k rays and repeats them k times, so a 4M launch can
+// BENCH_TILE=<k> generates RAY_BATCH_SIZE / k rays and repeats them k times, so a 4M launch can
 // carry the 1M ray set (card fill without the denser, more coherent 4M set)
 static uint32_t RayTileCount() { const int k = getenv( "BENCH_TILE" ) ? atoi( getenv( "BENCH_TILE" ) ) : 1; return k > 1 ? (uint32_t)k : 1; }
 

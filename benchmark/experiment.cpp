@@ -115,9 +115,9 @@ Experiment::Experiment( BVHLayout layout, const char* baked, Scene prims, RaySet
 static bool lastWasTrav = false, firstExperiment = true;
 static constexpr uint32_t batchAmplifier = 1;
 static constexpr int ocl_runs = 50;
-static std::vector<double> runSeconds; // tom-018: the seconds of each timed run of the current measurement (stats.h)
+static std::vector<double> runSeconds; // the seconds of each timed run of the current measurement (stats.h)
 float gpuWarmup = 0.5f; // seconds of GPU time before each timed burst, OpenCL and VULKAN_RT
-void (*gpuTimingHook)( int event, uint64_t value ) = 0; // tom-003 measurement mode: 0 warm-up, 1 burst (rays), 2 dispatch (ns), 3 burst done
+void (*gpuTimingHook)( int event, uint64_t value ) = 0; // measurement mode: 0 warm-up, 1 burst (rays), 2 dispatch (ns), 3 burst done
 
 void Experiment::Run()
 {
@@ -132,7 +132,7 @@ void Experiment::Run()
 	bvh->ReleaseGPU();
 }
 
-// ruben-005: GPU results against a CPU BVH on the same rays. nearest: 16 bytes per ray (t, u, v, prim);
+// GPU results against a CPU BVH on the same rays. nearest: 16 bytes per ray (t, u, v, prim);
 // occl: one word per ray, nonzero when occluded, at occlStride words. Prints one 'hit check' line.
 static void HitCheck( PrimitiveSet* ps, const int scene, const int raySet, const char* rays, const int N,
 	const float* nearest, const uint32_t* occl, const int occlStride )
@@ -180,7 +180,7 @@ void Experiment::RunTraceExperiment()
 	// Traversal experiment.
 	// - Build once - time is irrelevant;
 	// - Trace on a single core;
-	// - Trace one million rays several times: p50 and IQR of the runs (tom-018, stats.h).
+	// - Trace one million rays several times: p50 and IQR of the runs (stats.h).
 	if (bakedBVH)
 	{
 		bvh->LoadBVH( bakedBVH );
@@ -224,7 +224,7 @@ void Experiment::RunTraceExperiment()
 		memcpy( extensionRays + 64 * i, &r, 64 );
 		memcpy( shadowRays + 64 * i, &s, 64 );
 	}
-	// albert-008: BENCH_DUMP=<dir> writes the scene's triangles (<scene>.bin: count, then 3 float4 per triangle) and the
+	// BENCH_DUMP=<dir> writes the scene's triangles (<scene>.bin: count, then 3 float4 per triangle) and the
 	// nearest-hit rays as the GPU layouts get them (<scene>_<rays>.rays: O, tmax, D, 0 per ray), for other tools.
 	if (const char* dir = getenv( "BENCH_DUMP" ))
 	{
@@ -246,7 +246,7 @@ void Experiment::RunTraceExperiment()
 		}
 		printf( "dumped %s (%u tris) and %i rays to %s\n", ps->shrt, ps->primCount, N, dir );
 	}
-	// tom-009: with BENCH_STEPS set, the per-ray work of the GPU layouts, from the CPU traversal of the same tree (its
+	// with BENCH_STEPS set, the per-ray work of the GPU layouts, from the CPU traversal of the same tree (its
 	// return value: c_trav per node visit plus c_int per triangle test); wave32 / wave64: the sum over groups of 32 or 64
 	// consecutive rays of the group's maximum, over the plain sum (what lockstep execution would cost)
 	if (getenv( "BENCH_STEPS" ) && (flags & USE_GPU))
@@ -411,10 +411,10 @@ void Experiment::RunTraceExperiment()
 		gpuNearest.assign( h, h + (size_t)N * 4 );
 	}
 #endif
-	// tom-018: rays per second as p50 and IQR over the runs, with the run count (stats.h)
+	// rays per second as p50 and IQR over the runs, with the run count (stats.h)
 	const double work = (gpuLayout && bvh->layout != VULKAN_RT) ? (double)N * batchAmplifier : (double)N;
 	const Spread nearest = Rates( runSeconds, work );
-	// tom-018: BENCH_OLD also prints the statistic used before, from the same runs: the fastest dispatch on the GPU, the
+	// BENCH_OLD also prints the statistic used before, from the same runs: the fastest dispatch on the GPU, the
 	// mean time on the CPU (rays per second in the result line's unit)
 	auto OldRate = [&]() {
 		if (runSeconds.empty()) return 0.0;
@@ -554,7 +554,7 @@ void Experiment::RunTraceExperiment()
 void Experiment::RunBuildExperiment()
 {
 	// Accstruc build experiment.
-	// - Build several times: p50 and IQR of the build times (tom-018);
+	// - Build several times: p50 and IQR of the build times;
 	// - Assess SAH and EPO.
 	if (bakedBVH)
 	{
@@ -594,7 +594,7 @@ void Experiment::RunBuildExperiment()
 		runSeconds.push_back( run.elapsed() );
 		if (t.elapsed() > 5.0f) break; // let's stop if builds take very long.
 	}
-	const Spread build = Summarize( runSeconds ); // tom-018: p50 and IQR of the builds (stats.h)
+	const Spread build = Summarize( runSeconds ); // p50 and IQR of the builds (stats.h)
 	buildTime = (float)build.p50;
 	bvh->PostBuild();
 	// report
@@ -605,7 +605,7 @@ void Experiment::RunBuildExperiment()
 	if (bvh->layout == EMBREE || bvh->layout == VULKAN_RT) printf( "SAH: n/a, EPO: n/a\n" );
 	else if (bvh->layout == MADMANN91) printf( "SAH: %.3f, EPO: n/a\n", sahCost );
 	else printf( "SAH: %.3f, EPO: %.2f\n", sahCost, epoCost );
-	if (getenv( "BENCH_OLD" )) // tom-018: the statistic used before, from the same builds
+	if (getenv( "BENCH_OLD" )) // the statistic used before, from the same builds
 	{
 		double sum = 0;
 		for (const double x : runSeconds) sum += x;
@@ -646,11 +646,11 @@ void Experiment::WriteImage( char* rays, const char* tracedHits )
 
 #ifdef ENABLE_OPENCL
 
-// tom-009: the node and triangle buffers. BENCH_DEVONLY=1 creates them without host access (CL_MEM_HOST_NO_ACCESS, data
+// the node and triangle buffers. BENCH_DEVONLY=1 creates them without host access (CL_MEM_HOST_NO_ACCESS, data
 // copied at creation), so the driver has to place them in device memory.
 static unsigned NodeBufferFlags() { return tinyocl::Buffer::READONLY | (getenv( "BENCH_DEVONLY" ) ? tinyocl::Buffer::DEVICEONLY : 0); }
 
-// tom-009: a node or triangle buffer for a run. By default a new one per run (freed afterwards, as before); with BENCH_KEEP
+// a node or triangle buffer for a run. By default a new one per run (freed afterwards, as before); with BENCH_KEEP
 // set, one per host array and size for the whole process, created and uploaded on first use, so later rounds allocate nothing.
 static std::vector<cl_mem> runMems; // the buffers of the current run, for BENCH_MIGRATE
 static tinyocl::Buffer* RunBuffer( const size_t bytes, void* host, std::unique_ptr<tinyocl::Buffer>& own )
@@ -677,7 +677,7 @@ static tinyocl::Buffer* RunBuffer( const size_t bytes, void* host, std::unique_p
 	return b;
 }
 
-// tom-009: with BENCH_ISA set, the sizes of the buffers a layout's kernel reads (bytes), once per layout and size
+// with BENCH_ISA set, the sizes of the buffers a layout's kernel reads (bytes), once per layout and size
 static void ReportBuffers( const char* layout, const size_t a, const size_t b = 0 )
 {
 	static char last[256] = "";
@@ -709,10 +709,10 @@ void PrepareRayData( char* raySet, const int N )
 }
 
 // the _packed kernels leave their input untouched, so passes need no reset in between
-// tom-018: every timed dispatch goes to runSeconds; traceTime is the fastest one, which is no longer reported
+// every timed dispatch goes to runSeconds; traceTime is the fastest one, which is no longer reported
 int ExperimentCore( tinyocl::Kernel* kernel, const int N, uint64_t& traceTime )
 {
-	// tom-009: with BENCH_MIGRATE set, ask the driver to move this run's buffers (nodes, triangles, rays, hits) to the device
+	// with BENCH_MIGRATE set, ask the driver to move this run's buffers (nodes, triangles, rays, hits) to the device
 	// before the warm-up: clEnqueueMigrateMemObjects with flags 0 (to the queue's device)
 	if (getenv( "BENCH_MIGRATE" ) && !runMems.empty())
 	{
@@ -746,12 +746,12 @@ int ExperimentCore( tinyocl::Kernel* kernel, const int N, uint64_t& traceTime )
 		clGetEventProfilingInfo( events[pass], CL_PROFILING_COMMAND_END, sizeof( cl_ulong ), &endTime, 0 );
 		uint64_t elapsed = endTime - startTime;
 		if (elapsed < traceTime) traceTime = elapsed;
-		runSeconds.push_back( elapsed * 1e-9 ); // tom-018: every dispatch, for the p50 and IQR
+		runSeconds.push_back( elapsed * 1e-9 ); // every dispatch, for the p50 and IQR
 		if (gpuTimingHook) gpuTimingHook( 2, elapsed );
 		clReleaseEvent( events[pass] );
 	}
 	if (gpuTimingHook) gpuTimingHook( 3, 0 );
-	// tom-009: with BENCH_BISECT set, once per kernel: time the kernel on the two halves of the ray range, follow the
+	// with BENCH_BISECT set, once per kernel: time the kernel on the two halves of the ray range, follow the
 	// slower half down to 64 rays, print the times and that range's rays; then restore the full set (and its hits)
 	static std::vector<tinyocl::Kernel*> bisected;
 	if (getenv( "BENCH_BISECT" ) && batchAmplifier == 1 && std::find( bisected.begin(), bisected.end(), kernel ) == bisected.end())
@@ -763,7 +763,7 @@ int ExperimentCore( tinyocl::Kernel* kernel, const int N, uint64_t& traceTime )
 		{
 			memcpy( host, full.data() + (size_t)first * 8, (size_t)count * 32 );
 			gpuRayData->CopyToDevice();
-			std::vector<double> ms; // tom-018: p50 of 5 dispatches
+			std::vector<double> ms; // p50 of 5 dispatches
 			for (int pass = 0; pass < 5; pass++)
 			{
 				cl_event e;

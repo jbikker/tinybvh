@@ -74,7 +74,7 @@ void PrintHeader()
 }
 
 #ifdef ENABLE_OPENCL
-// tom-009: with BENCH_ISA set, print VGPR, SGPR, VGPR spill and scratch (private segment) counts of every kernel in a
+// with BENCH_ISA set, print VGPR, SGPR, VGPR spill and scratch (private segment) counts of every kernel in a
 // program, from the AMD code object metadata (msgpack) in the program binary; other vendors print nothing.
 static uint32_t MsgpackUint( const uint8_t* p )
 {
@@ -95,7 +95,7 @@ void PrintKernelResources( tinyocl::Kernel* k, const char* label )
 	clGetProgramInfo( k->GetProgram(), CL_PROGRAM_BINARIES, sizeof( ptr ), &ptr, 0 );
 	if (size > 2 && bin[0] == '/' && bin[1] == '/')
 	{
-		// NVIDIA (tom-013): the binary is PTX text. Build it again with -cl-nv-verbose: the driver's ptxas then logs
+		// NVIDIA: the binary is PTX text. Build it again with -cl-nv-verbose: the driver's ptxas then logs
 		// registers, spill stores and local memory (lmem, the private stack) per kernel. The PTX goes to cache/.
 		cl_context ctx; cl_device_id dev;
 		clGetProgramInfo( k->GetProgram(), CL_PROGRAM_CONTEXT, sizeof( ctx ), &ctx, 0 );

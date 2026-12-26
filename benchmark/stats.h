@@ -1,6 +1,6 @@
 #pragma once
 
-// tom-018: one summary for every timing the benchmark reports: the median (p50) and the interquartile range (p25-p75)
+// one summary for every timing the benchmark reports: the median (p50) and the interquartile range (p25-p75)
 // of the individual runs, with the run count. Percentiles interpolate linearly between order statistics.
 
 #include <vector>

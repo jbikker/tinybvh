@@ -708,7 +708,7 @@ bool Optimizer::OptExTreelet( const uint32_t nodeIdx, const uint32_t maxL, State
 		// The slot now holds another subset, and its own area has to go with it: the treelets above
 		// this one in the same sweep, and the clustering on this node, price their boxes by it. Left
 		// stale, the EPO guide steered every sweep by the areas of subsets the slots no longer held,
-		// and its treelets raised SAH and EPO alike (don-025).
+		// and its treelets raised SAH and EPO alike.
 		st.ownArea[it.slot] = st.tOwn[it.set];
 	}
 	// refCount and height of the rewritten interior nodes, bottom-up over the treelet only, then
@@ -739,7 +739,7 @@ bool Optimizer::OptExTreelet( const uint32_t nodeIdx, const uint32_t maxL, State
 // a greedy one that was worse nearly every time it replaced one at all (on the bunny, 80 of 84
 // in a round's first sweep; on Dragon, 86% over a run). The temperature is a fraction of the
 // root's area, so on a large mesh the whole cost of a treelet sits far below it and every
-// clustering passed: that is why Dragon's hq rungs lost to their fast rungs (don-027).
+// clustering passed: that is why Dragon's hq rungs lost to their fast rungs.
 bool Optimizer::OptExTreeletAgglom( const uint32_t nodeIdx, const uint32_t maxL, State& st )
 {
 	Node& root = b.bvhNode[nodeIdx];
@@ -1196,7 +1196,7 @@ void Optimizer::OptExRebuildSubtrees( const Settings& s, State& st, float T0 )
 		// pool is in pre-order): every attempt overwrites them, so a subtree that is put back needs
 		// them again, and so does an ancestor rebuilt after it. The original is then priced as the
 		// attempts are, through EffArea: with the EPO guide on, pricing it by surface area alone held
-		// every rebuild to a cheaper standard than its own (don-025).
+		// every rebuild to a cheaper standard than its own.
 		auto restate = [&]()
 		{
 			for (uint32_t i = poolCount; i-- > 0; )
@@ -1963,7 +1963,7 @@ void Optimizer::Run( Ref* refBox, const uint32_t* vertIdx )
 	// exact bottoms, which minimize SAH, have to earn their place: the tree is first collapsed
 	// without them and scored, and that tree is kept unless the bottoms lower the metric. They never
 	// did on the bunny (24 hq rungs) and always did on Sponza, Conference and Dragon (9 hq rungs, by
-	// 0.2-0.6%), so neither choice can be made once for all (don-025).
+	// 0.2-0.6%), so neither choice can be made once for all.
 	auto collapse = [&]()
 	{
 		if (s.epoGate) OptExCollapseEPO( s.maxLeafPrims, st ); else OptExCollapse( s.maxLeafPrims, st );
@@ -3406,7 +3406,7 @@ static CostFit CalibrateCostModel( const uint32_t targetId, const TargetInfo& in
 // built without -sweep, so they must stay first.
 //
 // The third builder is the full sweep over presplit triangles, followed by the library's own
-// Optimize: in don-021's builder ranking the lowest-EPO tree in three of four scenes and the
+// Optimize: in an earlier builder ranking the lowest-EPO tree in three of four scenes and the
 // cheapest rays on Bistro. It has no knob sampled here. Its presplit budget is the library's
 // default, 0.3, which is what that ranking measured; the cost model calibration's 0.15 and 0.60
 // (g_calConfig) are spread on purpose to separate the two test counts, not tuned for quality.
@@ -4055,7 +4055,7 @@ static void PrepareCandidate( tinybvh::BVH& bvh, const std::vector<bvhvec4>& tri
 		// HQ. SBVH and the full sweep come out compacted, and Compact leaves them as they are. The
 		// optimizer's choices depend on node indices: OptimizeSerial ranks the nodes by cost with a
 		// sort that is not stable, so nodes of equal cost are tried in index order, and several stages
-		// seed per node. So the same command gave a different tree on every run (don-026); in
+		// seed per node. So the same command gave a different tree on every run; in
 		// depth-first order it gives the same tree.
 		bvh.Compact();
 	};
@@ -4089,7 +4089,7 @@ static void PrepareCandidate( tinybvh::BVH& bvh, const std::vector<bvhvec4>& tri
 	else build();
 	// The trees the rungs start from: the fast rung from the tree as built, the higher rungs from the
 	// tree after the prepass, which only hq and extreme spend. The fast rung of an hq or extreme run is
-	// then exactly the tree -profile fast makes of the same candidate (don-026: it used to start from
+	// then exactly the tree -profile fast makes of the same candidate (it used to start from
 	// the prepassed tree too, which -profile fast never sees).
 	const uint32_t builtUsed = bvh.usedNodes, builtIdx = bvh.idxCount;
 	std::vector<tinybvh::BVH::BVHNode> builtNode( bvh.bvhNode, bvh.bvhNode + builtUsed );

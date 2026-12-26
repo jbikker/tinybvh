@@ -45,7 +45,7 @@ endif()
 
 enable_testing()
 
-# Off: only the tests, examples_new and tiny_bvh_vk_minimal (the lab's compile recipe, fred-051); on: also the other
+# Off: only the tests, examples_new and tiny_bvh_vk_minimal (the lab's compile recipe); on: also the other
 # examples_old targets, the benchmarks and tools/research
 option(TINYBVH_LAB_EXTRAS "Also build examples_old, the benchmarks and tools/research" ON)
 
@@ -205,8 +205,8 @@ if (NOT APPLE AND NOT EMSCRIPTEN)
 	endif()
 endif()
 
-# tiny_bvh_benchmark on Linux (tom-001); Windows builds it from vcproj/tiny_bvh_benchmark.vcxproj, unchanged.
-# Built only where Embree 4 and an OpenCL ICD loader are present (Embree as in ruben-002's cpu_baseline). OpenCL uses
+# tiny_bvh_benchmark on Linux; Windows builds it from vcproj/tiny_bvh_benchmark.vcxproj, unchanged.
+# Built only where Embree 4 and an OpenCL ICD loader are present (Embree as in cpu_baseline). OpenCL uses
 # the vendored headers (copied to a CL/ folder) and the system loader (rusticl on fastcpu). VULKAN_RT loads libvulkan.so.1 at run time; without
 # the loader the layout is compiled out.
 set(embree_linux $ENV{HOME}/opt/embree-4.4.1)
@@ -232,7 +232,7 @@ if (TINYBVH_LAB_EXTRAS AND UNIX AND NOT APPLE AND NOT EMSCRIPTEN AND EXISTS ${em
 	endif()
 endif()
 
-# VoxelSet BLASses in kernels/tlasblas.cl (tom-005), headless; Linux only, where it reads the voxel files through gzip.
+# VoxelSet BLASses in kernels/tlasblas.cl, headless; Linux only, where it reads the voxel files through gzip.
 # Windows builds it from vcproj/tiny_bvh_voxel_gpu.vcxproj, which links the vendored zlib.
 if (TINYBVH_LAB_EXTRAS AND UNIX AND NOT APPLE AND NOT EMSCRIPTEN AND EXISTS ${CMAKE_CURRENT_LIST_DIR}/examples_old/tiny_bvh_voxel_gpu.cpp)
 	find_library(voxel_gpu_opencl NAMES OpenCL libOpenCL.so.1)
@@ -276,7 +276,7 @@ if (TARGET cpu_baseline)
 	target_link_options(cpu_baseline PRIVATE ${common_link_flags})
 endif()
 
-# OpenCL tests (fred-011): built where an OpenCL loader is found (the vendored one on Windows); they skip without a device
+# OpenCL tests: built where an OpenCL loader is found (the vendored one on Windows); they skip without a device
 set(gpu_tests hair_gpu_test displaced_gpu_test ocl_test cwbvh_shared_test)
 if (WIN32)
 	set(gpu_test_opencl ${CMAKE_CURRENT_LIST_DIR}/external/OpenCL/lib/OpenCL.lib)
@@ -349,7 +349,7 @@ foreach (t ${cpu_tests})
 	add_test(NAME "tests/tiny_bvh_${t}" COMMAND tiny_bvh_${t} WORKING_DIRECTORY ${CMAKE_CURRENT_LIST_DIR})
 endforeach()
 
-# Warnings on for our own targets (fred-013); TINYBVH_WERROR=ON (lab regress) turns them into errors.
+# Warnings on for our own targets; TINYBVH_WERROR=ON (lab regress) turns them into errors.
 option(TINYBVH_WERROR "Treat warnings as errors in the library's own targets" OFF)
 if (MSVC)
 	set(warn_flags /W4 $<$<BOOL:${TINYBVH_WERROR}>:/WX>)

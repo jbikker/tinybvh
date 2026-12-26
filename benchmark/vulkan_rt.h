@@ -26,11 +26,11 @@ public:
 	// prim bits) from the last dispatch, or 0.
 	float Trace( const char* rayData, const int rayCount, const bool anyHit, const int runs, float* hits = 0, std::vector<double>* seconds = 0 );
 	uint64_t BlasBytes() const;
-	// tom-018: prints the GPU times of the BLAS builds since the last call (p50, IQR, count) and starts over;
+	// prints the GPU times of the BLAS builds since the last call (p50, IQR, count) and starts over;
 	// print false: starts over without a line
 	void ReportBuilds( const bool print = true );
 private:
-	// albert-006: VKRT_UPDATE=1 runs, once per geometry and before the first trace, a study of BLAS updates under a
+	// VKRT_UPDATE=1 runs, once per geometry and before the first trace, a study of BLAS updates under a
 	// synthetic smooth deformation: update GPU time vs a FAST_TRACE rebuild, and trace speed vs the rebuilt BLAS.
 	void UpdateStudy( const char* rayData, const int rayCount, const bool anyHit, const int runs );
 	struct Impl;
