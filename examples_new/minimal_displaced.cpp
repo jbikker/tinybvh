@@ -1,9 +1,6 @@
-// Displacement mapping with TinyBVH: BVH_Displaced takes a textured mesh and a height map.
-// Here: a sphere of 3072 triangles, made from a cube, with a sci-fi panel (a colour texture and a
-// height map) on each of the six faces, shown four times: top left, textured only; top right, displaced
-// from the flat base triangles; bottom left, displaced from a curved base (curvedBase); bottom right, the
-// same untextured, so the geometry shows. Sphere 1 is a BVH_Displaced too, with heightScale 0: the base
-// mesh, traced by the same code. Build using:
+// Displacement mapping: BVH_Displaced takes a textured mesh and a height map. One sphere, four times: top left, not
+// displaced; top right, displaced from the flat base triangles; bottom left, from a curved base (curvedBase); bottom
+// right, the same without the texture. Build using:
 // Windows: cl /O2 /EHsc /std:c++17 /I. /I.. minimal_displaced.cpp user32.lib gdi32.lib
 // Linux:   g++ -O2 -std=c++17 -pthread -I. -I.. minimal_displaced.cpp -o minimal_displaced -lX11
 // Apple:   clang++ -O2 -std=c++17 -I. -I.. minimal_displaced.cpp -o minimal_displaced -framework Cocoa
@@ -69,8 +66,7 @@ static void MakeSphere()
 	}
 }
 
-// Load the mesh and the images. To use other data, replace this function: fill positions, normals, uvs, indices, the
-// colour texture and the height map (power-of-two sizes only).
+// Load the mesh and the images. For other data, fill the same vectors; the height map's sizes must be powers of two.
 static bool LoadData( const char* colorFile, const char* heightFile )
 {
 	MakeSphere();
@@ -97,24 +93,19 @@ void Init()
 		printf( "testdata/displacement/panel_color.png or panel_height.png: not found\n" );
 		exit( 1 );
 	}
-	// Spheres 2 and 3: each base triangle is split into 4^6 = 4096 micro-triangles, about 2 texels each; heights move
-	// the surface along the vertex normals. Sphere 3 adds curvedBase: displaced from a smooth surface through the
-	// vertices, not from the flat triangles. Sphere 1: heightScale 0 keeps the micro-triangles in the base triangles,
-	// so level 1 (4 per triangle) is enough.
+	// Sphere 1 is not displaced; 2 is displaced from the flat triangles, 3 from a smooth surface through the vertices.
 	for (int i = 0; i < 3; i++)
 	{
 		BVH_Displaced& bvh = spheres[i];
-		bvh.displacementSettings.level = i == 0 ? 1 : 6;
+		bvh.displacementSettings.level = i == 0 ? 1 : 6; // 4^level micro-triangles per triangle
 		bvh.displacementSettings.heightScale = i == 0 ? 0 : 0.03f; // the sphere has radius 1
 		bvh.displacementSettings.curvedBase = i == 2;
 		bvh.Build( positions.data(), normals.data(), uvs.data(), (uint32_t)positions.size(), indices.data(),
 			(uint32_t)indices.size() / 3, heights.data(), mapWidth, mapHeight );
 		printf( "sphere %d: %u triangles, level %u, %.1f MB\n", i + 1, bvh.triCount, bvh.Level(), bvh.Bytes() / 1e6 );
 	}
-	// The camera, fixed, a little above the equator, looking at the centre: the screen corners, one unit in front.
-	// The eye's distance makes the sphere (radius 1) 1.1 times as tall as its quarter, so it just reaches past the
-	// edges: seen from distance d it spans tan = 1 / sqrt( d^2 - 1 ) above the centre, the quarter 3/4 (its shape).
-	const float h = 1.1f * SCRHEIGHT / SCRWIDTH;
+	// The camera: the screen corners, one unit in front of the eye. The sphere is 1.1 times as tall as its quarter.
+	const float h = 1.1f * SCRHEIGHT / SCRWIDTH; // seen from distance d, the sphere's edge is at 1 / sqrt( d^2 - 1 )
 	eye = sqrtf( 1 + 1 / (h * h) ) * tinybvh_normalize( bvhvec3( 0, 0.6f, 2.2f ) );
 	view = tinybvh_normalize( bvhvec3( 0, 0, 0 ) - eye );
 	right = tinybvh_normalize( tinybvh_cross( view, bvhvec3( 0, 1, 0 ) ) ); // right-handed: right = view x up
@@ -137,15 +128,13 @@ static bvhvec3 Albedo( const Ray& ray )
 	return bvhvec3( (float)((c >> 16) & 255), (float)((c >> 8) & 255), (float)(c & 255) ) * (1 / 255.0f);
 }
 
-// The ball spins around the y axis. Instead of turning the ball, which would mean a new BVH every frame, turn the
-// rays and the light the other way: into the ball's own space. c, s: cosine and sine of minus the spin angle.
+// The ball spins, but its BVH stays as it is: the rays and the light turn the other way. c, s: of minus the angle.
 static bvhvec3 Turn( const bvhvec3 p, const float c, const float s )
 {
 	return bvhvec3( c * p.x + s * p.z, p.y, c * p.z - s * p.x );
 }
 
-// Render every step-th line of the screen, starting at line first. Each job renders its own lines.
-// toLight is in the ball's space already. Each quarter of the screen is a full view of one sphere.
+// Render every step-th line of the screen, starting at line first. toLight is in the ball's space already.
 static void RenderLines( uint32_t* buf, const bvhvec3 toLight, const float c, const float s, int first, int step )
 {
 	const int w = SCRWIDTH / 2, h = SCRHEIGHT / 2; // the size of a quarter
@@ -160,12 +149,11 @@ static void RenderLines( uint32_t* buf, const bvhvec3 toLight, const float c, co
 		if (ray.hit.t == BVH_FAR) { buf[x + y * SCRWIDTH] = 0; continue; } // the black background
 		// Light: the normal of the micro-triangle that was hit, and a shadow ray from the hit towards the light.
 		const bvhvec3 N = bvh.GetNormal( ray ), hit = ray.O + ray.hit.t * ray.D;
-		// The displaced surface follows the flat base triangles, which shows them on a coarse mesh. For smooth light,
-		// GetShadingNormal tilts that normal by the interpolated vertex normal minus the base triangle's normal.
+		// For smooth light on a coarse mesh: that normal, tilted as the interpolated vertex normals are.
 		const bvhvec3 Ns = bvh.GetShadingNormal( ray );
 		float light = tinybvh_max( 0.0f, tinybvh_dot( Ns, toLight ) ), highlight = 0;
-		// The shadow ray with its primary ray: from that hit, it skips the surface right around its start.
-		if (light > 0 && bvh.IsOccluded( Ray( hit + 0.0001f * N, toLight ), ray )) light = 0;
+		// The shadow ray starts just above the surface, or it would hit the surface right there.
+		if (light > 0 && bvh.IsOccluded( Ray( hit + 0.0001f * N, toLight ) )) light = 0;
 		// Blinn-Phong highlights: bright where the normal is close to halfway between the light and the eye.
 		const bvhvec3 halfway = tinybvh_normalize( toLight - ray.D );
 		if (light > 0) highlight = powf( tinybvh_max( 0.0f, tinybvh_dot( Ns, halfway ) ), 60 );
@@ -179,13 +167,11 @@ static void RenderLines( uint32_t* buf, const bvhvec3 toLight, const float c, co
 
 void Tick( float deltaTime, fenster&, uint32_t* buf ) // deltaTime: seconds since the previous frame
 {
-	// The ball turns once in 20 seconds. The camera and the light stay where they are (see Init).
 	static float time = 0;
 	time += deltaTime;
-	const float angle = time * 6.2831853f / 20, c = cosf( -angle ), s = sinf( -angle );
+	const float angle = time * 6.2831853f / 20, c = cosf( -angle ), s = sinf( -angle ); // one turn in 20 seconds
 	const bvhvec3 toLight = Turn( tinybvh_normalize( up - right - view ), c, s ); // from the upper left
-	// tinybvh_parallel_for runs a job for i = 0..63, on TinyBVH's thread pool if built with threads, otherwise serially;
-	// job i renders every 64th line.
+	// 64 jobs, on TinyBVH's thread pool if built with threads; job i renders every 64th line.
 	tinybvh_parallel_for( spheres[0].context, 64, [=]( uint32_t i ) { RenderLines( buf, toLight, c, s, (int)i, 64 ); } );
 	// A black cross, 2 pixels wide, between the four images.
 	for (int i = 0; i < SCRWIDTH; i++) buf[i + (SCRHEIGHT / 2 - 1) * SCRWIDTH] = buf[i + SCRHEIGHT / 2 * SCRWIDTH] = 0;

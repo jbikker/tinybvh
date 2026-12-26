@@ -27,9 +27,9 @@ kernel void render( global const float4* nodes, global const uint* faceList, glo
 	}
 	// The micro-triangle's normal, a shadow ray, Blinn-Phong; as minimal_subdiv.cpp.
 	const float3 N = disp_normal( m, hit, D ), P = O + hit.x * D, L = toLight.xyz;
-	float light = fmax( 0.0f, disp_dot( N, L ) ), highlight = 0;
+	float light = fmax( 0.0f, dot( N, L ) ), highlight = 0;
 	if (light > 0 && as_uint( disp_trace( m, P + 0.0001f * N, L, 1e30f, true ).w ) != ~0u) light = 0; // true: any hit will do
-	if (light > 0) highlight = pow( fmax( 0.0f, disp_dot( N, disp_normalize( L - D ) ) ), 60.0f );
+	if (light > 0) highlight = pow( fmax( 0.0f, dot( N, disp_normalize( L - D ) ) ), 60.0f );
 	const float3 color = ((float3)( 1, 0.75f, 0.45f ) * (0.25f + 0.8f * light) + (float3)( 0.6f * highlight )) * 255;
 	pixels[x + y * width] = ((uint)fmin( color.x, 255.0f ) << 16) + ((uint)fmin( color.y, 255.0f ) << 8) + (uint)fmin( color.z, 255.0f );
 }

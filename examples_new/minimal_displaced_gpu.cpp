@@ -1,8 +1,6 @@
-// Displacement mapping on the GPU: minimal_displaced.cpp, with the rays traced by OpenCL. The CPU builds the
-// BVH_Displaced as minimal_displaced.cpp does (a sphere of 3072 triangles, made from a cube, with a sci-fi panel on each face), whose data
-// the CPU and GPU traverse alike, shown four times as there: top left, textured only; top right, displaced from the flat
-// base triangles; bottom left, displaced from a curved base (curvedBase); bottom right, the same untextured. Sphere 1 is
-// a BVH_Displaced too, with heightScale 0: the base mesh, traced by the same kernel.
+// Displacement mapping on the GPU, with OpenCL: minimal_displaced.cpp, where the CPU only builds each BVH_Displaced. One
+// sphere, four times: top left, not displaced; top right, displaced from the flat base triangles; bottom left, from a
+// curved base (curvedBase); bottom right, the same without the texture.
 // Kernel code: minimal_displaced_gpu.cl / kernels/traverse_displaced.cl. Build using:
 // Windows: cl /O2 /EHsc /std:c++17 /I. /I.. /I../external/OpenCL/inc minimal_displaced_gpu.cpp user32.lib gdi32.lib ../external/OpenCL/lib/OpenCL.lib
 // Linux:   g++ -O2 -std=c++17 -pthread -I. -I.. minimal_displaced_gpu.cpp -o minimal_displaced_gpu -lX11 -lOpenCL
@@ -29,8 +27,7 @@
 
 using namespace tinybvh; // Or prepend tinybvh:: to every TinyBVH object.
 
-// The input of BVH_Displaced, as in minimal_displaced.cpp: an indexed mesh with normals and texture coordinates, and
-// a height map whose width and height are powers of two. Plus a colour texture, for shading.
+// The input of BVH_Displaced, as in minimal_displaced.cpp, and a colour texture.
 static std::vector<bvhvec4> positions;
 static std::vector<bvhvec3> normals;
 static std::vector<bvhvec2> uvs;
@@ -38,9 +35,8 @@ static std::vector<uint32_t> indices, texels; // three indices per triangle; tex
 static std::vector<float> heights; // 0..1, bottom row first
 static int textureWidth, textureHeight, mapWidth, mapHeight;
 static BVH_Displaced spheres[3]; // height 0 (the base mesh), displaced flat, displaced curved
-static bvhvec3 eye, side, up, view, topLeft, topRight, bottomLeft;
+static bvhvec3 eye, right, up, view, topLeft, topRight, bottomLeft;
 
-// The sphere from a cube and the data loading: the same as in minimal_displaced.cpp.
 static const int SPLITS = 4;
 static const bvhvec3 faces[6][3] = { // per face: n, a, b; a x b = n, so the triangles are counter-clockwise
 	{ { 1, 0, 0 }, { 0, 0, -1 }, { 0, 1, 0 } }, { { -1, 0, 0 }, { 0, 0, 1 }, { 0, 1, 0 } }, // seen from outside
@@ -91,8 +87,7 @@ static bool LoadData( const char* colorFile, const char* heightFile )
 	return true;
 }
 
-// The GPU side: per sphere a kernel, compiled for that BVH_Displaced, and buffers with its data; the colour texture and
-// the image.
+// On the GPU: per sphere a kernel, compiled for it, and its data; the colour texture and the image.
 struct GPUSphere { tinyocl::Kernel* render; tinyocl::Buffer* data[7]; };
 static GPUSphere gpu[3];
 static tinyocl::Buffer* gpuTexels = 0, * gpuImage = 0;
@@ -114,10 +109,7 @@ static void InitGPU()
 	}
 	const std::string text = source.str();
 	const char* src = text.c_str();
-	// GPUOptions() tells the kernel the data's sizes and variant: the levels of the per-triangle trees, its stack size,
-	// where the baked heights start (when Build stored every micro-vertex's height, displacementSettings.bakeLimitMB) and
-	// where the curved base's data starts (DISP_CURVED, curvedBase). They differ per BVH_Displaced, so each sphere
-	// gets its own program, from the same source. On an NVIDIA GPU GPUOptionsNVIDIA() adds a few NVIDIA-only kernel paths.
+	// GPUOptions() describes the data to the kernel. It differs per BVH_Displaced, so each sphere gets its own program.
 	const unsigned ro = tinyocl::Buffer::READONLY | tinyocl::Buffer::DEVICEONLY; // the data: copied to the GPU here, once
 	for (int i = 0; i < 3; i++)
 	{
@@ -132,9 +124,8 @@ static void InitGPU()
 			exit( 1 );
 		}
 		gpu[i].render = new tinyocl::Kernel( program, (char*)"render" );
-		// BVH_Displaced's GPU data, read-only on the GPU: the 4-wide tree over the base triangles and the triangle list its
-		// leaves index (or the tree over the items and the items: see displacementSettings.gpuItemLevel and band), per triangle
-		// its box and frame, its cells' child boxes, the corners, the heights, and the sizes and settings.
+		// The data: the nodes and the triangle list (or the items, see gpuItemLevel and band), the corners, the triangles'
+		// frames, their boxes, the heights, and the sizes and settings.
 		auto upload = [&]( uint64_t bytes, const void* data ) { return new tinyocl::Buffer( (unsigned)bytes, (void*)data, ro ); };
 		const bool items = bvh.GPUItemCount() > 0;
 		tinyocl::Buffer** gpuData = gpu[i].data;
@@ -159,42 +150,41 @@ void Init()
 		printf( "testdata/displacement/panel_color.png or panel_height.png: not found\n" );
 		exit( 1 );
 	}
-	// The three spheres, as in minimal_displaced.cpp: height 0 at level 1, then level 6 (4^6 = 4096 micro-triangles per
-	// base triangle) displaced from the flat base, and from the curved base.
+	// Sphere 1 is not displaced; 2 is displaced from the flat triangles, 3 from a smooth surface through the vertices.
 	for (int i = 0; i < 3; i++)
 	{
 		BVH_Displaced& bvh = spheres[i];
-		bvh.displacementSettings.level = i == 0 ? 1 : 6;
+		bvh.displacementSettings.level = i == 0 ? 1 : 6; // 4^level micro-triangles per triangle
 		bvh.displacementSettings.heightScale = i == 0 ? 0 : 0.03f; // the sphere has radius 1
 		bvh.displacementSettings.curvedBase = i == 2;
 		bvh.Build( positions.data(), normals.data(), uvs.data(), (uint32_t)positions.size(), indices.data(),
 			(uint32_t)indices.size() / 3, heights.data(), mapWidth, mapHeight );
 		printf( "sphere %d: %u triangles, level %u, %.1f MB\n", i + 1, bvh.triCount, bvh.Level(), bvh.Bytes() / 1e6 );
 	}
-	// The camera, as in minimal_displaced.cpp: the screen corners, one unit in front of the eye. Each quarter of the
-	// window has the window's shape, so the same corners serve every quarter. The sphere is 1.1 times as tall as its
-	// quarter, as there (here 16:9, so the eye is at 1.9).
+	// The camera, as in minimal_displaced.cpp. A quarter has the window's shape, so these corners serve all four.
 	const float h = 1.1f * SCRHEIGHT / SCRWIDTH;
 	eye = sqrtf( 1 + 1 / (h * h) ) * tinybvh_normalize( bvhvec3( 0, 0.6f, 2.2f ) );
 	view = tinybvh_normalize( bvhvec3( 0, 0, 0 ) - eye );
-	side = tinybvh_normalize( tinybvh_cross( view, bvhvec3( 0, 1, 0 ) ) ); // to the right
-	up = tinybvh_cross( side, view );
+	right = tinybvh_normalize( tinybvh_cross( view, bvhvec3( 0, 1, 0 ) ) );
+	up = tinybvh_cross( right, view );
 	const bvhvec3 center = eye + view, screenUp = ((float)SCRHEIGHT / SCRWIDTH) * up;
-	topLeft = center - side + screenUp, topRight = center + side + screenUp, bottomLeft = center - side - screenUp;
+	topLeft = center - right + screenUp, topRight = center + right + screenUp, bottomLeft = center - right - screenUp;
 	InitGPU();
 }
 
 // Turn a vector into the spinning ball's space (see minimal_displaced.cpp); c, s: of minus the spin angle.
-static bvhvec3 Turn( const bvhvec3 p, const float c, const float s ) { return bvhvec3( c * p.x + s * p.z, p.y, c * p.z - s * p.x ); }
+static bvhvec3 Turn( const bvhvec3 p, const float c, const float s )
+{
+	return bvhvec3( c * p.x + s * p.z, p.y, c * p.z - s * p.x );
+}
 
 void Tick( float deltaTime, fenster&, uint32_t* buf ) // deltaTime: seconds since the previous frame
 {
 	static float time = 0;
 	time += deltaTime;
 	const float angle = time * 6.2831853f / 20, c = cosf( -angle ), s = sinf( -angle );
-	const bvhvec3 toLight = Turn( tinybvh_normalize( up - side - view ), c, s ); // from the upper left
-	// One kernel run per quarter, one GPU thread per pixel; quarter 4 runs sphere 3's kernel again, untextured. The
-	// kernel gets its sphere's data, the texture, the quarter, the camera and the light.
+	const bvhvec3 toLight = Turn( tinybvh_normalize( up - right - view ), c, s ); // from the upper left
+	// One kernel run per quarter, one GPU thread per pixel; quarter 4 is sphere 3 again, untextured.
 	const Size texSize = { (uint32_t)textureWidth, (uint32_t)textureHeight };
 	for (uint32_t q = 0; q < 4; q++)
 	{
@@ -203,10 +193,7 @@ void Tick( float deltaTime, fenster&, uint32_t* buf ) // deltaTime: seconds sinc
 		g.render->SetArguments( g.data[0], g.data[1], g.data[2], g.data[3], g.data[4], g.data[5], g.data[6], gpuTexels,
 			gpuImage, texSize, quarter, q < 3 ? 1u : 0u, bvhvec4( eye, 0 ), bvhvec4( topLeft, 0 ), bvhvec4( topRight, 0 ),
 			bvhvec4( bottomLeft, 0 ), bvhvec4( toLight, 0 ), bvhvec2( c, s ) );
-		// Work-groups of 8 x 8 pixels. A group's threads go to waves (warps) in order, x first, so each wave of 32 threads
-		// traces an 8 x 4 tile: rays that stay close together walk mostly the same nodes, so the wave waits less than on
-		// a 32 x 1 row (the default 32 x 4 groups). A renderer should trace in small tiles like this. The groups may
-		// reach past the quarter (450 lines is not a multiple of 8); those threads stop at once.
+		// Groups of 8 x 8 pixels keep nearby rays together. They may reach past the quarter; the kernel skips those pixels.
 		g.render->Run2D( tinyocl::oclint2( SCRWIDTH / 2, (SCRHEIGHT / 2 + 7) / 8 * 8 ), tinyocl::oclint2( 8, 8 ) );
 	}
 	gpuImage->CopyFromDevice(); // waits for the kernel, then copies the image back
