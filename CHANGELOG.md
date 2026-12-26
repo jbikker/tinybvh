@@ -6,7 +6,30 @@ Overview of changes to TinyBVH on the `main` branch.
 
 ## Unreleased
 
+### Added
+- `kernels/tinybvh.cl`: one file to load or include for all OpenCL traversal
+  code. Pick the layouts with the `BLAS_*` switches (new: `BLAS_BVH4`,
+  `BLAS_DOBB`); `TINYBVH_TLAS 1` adds a TLAS over them, and
+  `TINYBVH_FUNCTIONS_ONLY` leaves out the batch kernels. Each BVH type has its own
+  file, which also works alone; `common.cl` holds what they share and `tlas.cl`
+  the TLAS. `traverse.cl`, `traverse_amd_hw.cl` and `tlasblas.cl` stay, with the
+  same kernels and arguments, and compile to the same code.
+- `batch_voxelset_packed` and `batch_voxelset_any_packed`: `VoxelSet` on the GPU
+  without a TLAS (`kernels/traverse_voxelset.cl`).
+- `tiny_ocl.h`: `Kernel::ReadSource` returns a cl file with its includes pasted in.
+- `kernels/tlasblas.cl`: `BVH_Displaced` objects as a BLAS type, behind
+  `BLAS_DISPLACED` (default 0: existing scenes compile to the same code). Objects
+  of different subdivision levels share one program; `displaced_normal` and
+  `displaced_shading_normal` give a hit's normals in world space. All displaced
+  objects of a TLAS need the same band, item level, slab and box format (see
+  `kernels/traverse_displaced.cl`). `disp_hit_micro` in `kernels/traverse_displaced.cl` now
+  takes the mesh as its first argument.
+
 ### Changed
+- `tiny_ocl.h` pastes included files itself for every vendor, not only AMD:
+  nested includes work, a name is relative to the including file, and errors name
+  the right file and line. A `TINYOCL_NV_MAXRREGCOUNT` in an included file has no
+  effect; it counts in the program file and in the defines, as before.
 - `BVH_DOBB` (with `DOBB_LUT`) moved from `tiny_bvh_base.h` to
   `tiny_bvh_experimental.h`. `tiny_bvh.h` includes it, so existing code is
   unaffected; a DOBB BLAS in a TLAS works as before.
@@ -34,26 +57,40 @@ Overview of changes to TinyBVH on the `main` branch.
   and instance index, one per TLAS leaf slot in leaf order. The kernels no
   longer take the TLAS index array. `BLASInstance` is unchanged; hosts pack the
   records on upload (see `GPUTLAS` in `examples/tiny_bvh_tlas_gpu.cpp`). With
-  many instances this keeps the TLAS walk in cache (tom-036, tom-037).
+  many instances this keeps the TLAS walk in cache.
+- `BVH_Displaced`: the GPU's base tree can hold one whole base triangle per leaf
+  with a height band, two parallel planes around its surface
+  (`displacementSettings.band`). By default Build turns it on for curved and
+  turned meshes: 1.15x (R9700) and 1.17x (RTX 5080 laptop) faster rays there, and a
+  base tree of a third of the size. `gpuItemLevel` now defaults to `ITEMS_AUTO` (0 with the
+  band, else 1 as before). `GetGPUItems()` returns `const void*`: `GPUItem`s, or
+  `GPUBandItem`s with the band. Bind the items when `GPUItemCount() > 0`, and
+  build the kernel with `GPUOptions()`, as before.
 - `BVH_Displaced` stores each zero-tree cell's four child boxes instead of
-  computing them during traversal: 8-bit boxes by default (40 bytes per cell, about
-  7 bytes per micro-triangle, 1.13x faster on the R9700 for a 528-face sphere), or floats with
-  `displacementSettings.exactBoxes` (about 19 bytes, 1.22x; the boxes the GPU
-  kernel computed before, bit for bit). `GetGPURanges()`, `GPURangesPerFace()`
-  and `GPURangeBytes()` are replaced by `GetGPUBoxes()`, `GPUBoxesPerFace()`,
-  `GPUBoxBytes()` and `GPUBoxRecordBytes()`; `kernels/traverse_displaced.cl` takes
-  the boxes in the argument slot of the ranges (`uint`), and `GPUOptions()` adds
-  `DISP_EXACT_BOXES` for exact boxes. `GPUFace::trimXY` and `GPUItem::Pl` / `Ph`
-  are unused (tom-047, tom-048, tom-049, tom-050).
+  computing them during traversal: compact records of 16 bytes per cell by default,
+  or 8-bit boxes with `displacementSettings.compactBoxes = false` (40 bytes per cell,
+  about 7 bytes per micro-triangle, 1.13x faster than computing them on the R9700 for
+  a 528-face sphere). `GetGPURanges()`, `GPURangesPerFace()` and `GPURangeBytes()`
+  are replaced by `GetGPUBoxes()`, `GPUBoxesPerFace()`, `GPUBoxBytes()` and
+  `GPUBoxRecordBytes()`; `kernels/traverse_displaced.cl` takes the boxes in the
+  argument slot of the ranges (`uint`).
 - `kernels/traverse_displaced.cl` computes a box plane's distance with one fma,
   and a face cell's planes straight from its 8-bit record (no decoded boxes):
-  R9700 1.049x over 24 cells (sphere-1k 1.079), exact boxes 1.026x (sphere-1k 1.028),
-  same hits and VGPRs. New: `BVH_Displaced::GPU_OPTIONS_NVIDIA`, for an
+  R9700 1.049x over 24 cells (sphere-1k 1.079), same hits and VGPRs. New: `BVH_Displaced::GPU_OPTIONS_NVIDIA`, for an
   application to append to `GPUOptions()` on an NVIDIA device (e.g. when
   `tinyocl::Kernel::isNVidia`): an 8-byte stack entry, bytes to float through PTX
   `prmt` and 64 registers per thread (RTX 5080: 1.134x main over 24 cells,
   sphere-1k 1.136, of which 1.045x from these options); other vendors build
-  without it (tom-051, don-042, tom-053).
+  without it.
+
+### Removed
+- `BVH4_GPU_COMPRESSED_TRIS`: `BVH4_GPU` always stores plain triangles.
+- `CWBVH_REPORT_FULLNESS`, a statistics print in the CWBVH builder.
+- `BVH4_GPU::BVHNode`, which only showed the layout of `bvh4Data` (now a comment),
+  and `BVH_GPU::BVHNode::isLeaf`.
+- `kernels/traverse_bvh4cw.cl` (`batch_cw4_packed`, `batch_cw4_any_packed`) and the
+  benchmark layout `GPU_CWBVH4`, an experimental 48-byte 4-wide node that was
+  slower than `BVH8_CWBVH`.
 
 ---
 
