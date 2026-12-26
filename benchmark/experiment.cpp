@@ -1,5 +1,4 @@
 #include "headers.h"
-#include "cwbvh4_scratch.h"
 #include <algorithm>
 #include <memory>
 
@@ -311,7 +310,7 @@ void Experiment::RunTraceExperiment()
 	std::vector<float> gpuNearest; // GPU layouts: nearest hits and occlusion words for HitCheck
 	std::vector<uint32_t> occlWords;
 	const bool gpuLayout = bvh->layout == VULKAN_RT || ((flags & USE_GPU) && (bvh->layout == GPU_BVH || bvh->layout == GPU_BVH4 ||
-		bvh->layout == GPU_CWBVH4 || bvh->layout == CWBVH || bvh->layout == AMD_HWRT || bvh->layout == AMD_HWRT8));
+		bvh->layout == CWBVH || bvh->layout == AMD_HWRT || bvh->layout == AMD_HWRT8));
 	if (bvh->layout == VULKAN_RT)
 	{
 		// ocl_runs dispatches after a warm-up, as for the OpenCL kernels; each one timed
@@ -330,11 +329,6 @@ void Experiment::RunTraceExperiment()
 	else if (flags & USE_GPU && bvh->layout == GPU_BVH4)
 	{
 		RunGPU_BVH4( extensionRays, N, false );
-		if (tgaFile) WriteImage( 0, (char*)gpuHitData->GetHostPtr() );
-	}
-	else if (flags & USE_GPU && bvh->layout == GPU_CWBVH4)
-	{
-		RunGPU_CWBVH4( extensionRays, N, false );
 		if (tgaFile) WriteImage( 0, (char*)gpuHitData->GetHostPtr() );
 	}
 	else if (flags & USE_GPU && bvh->layout == CWBVH)
@@ -464,10 +458,6 @@ void Experiment::RunTraceExperiment()
 		else if (flags & USE_GPU && bvh->layout == GPU_BVH4)
 		{
 			RunGPU_BVH4( extensionRays, N, true );
-		}
-		else if (flags & USE_GPU && bvh->layout == GPU_CWBVH4)
-		{
-			RunGPU_CWBVH4( extensionRays, N, true );
 		}
 		else if (flags & USE_GPU && bvh->layout == CWBVH)
 		{
@@ -858,35 +848,6 @@ float Experiment::RunGPU_BVH4( char* rayData, const int N, bool anyHit )
 	else kernel->SetArguments( gpuNodes, gpuRayData, gpuHitData );
 	ExperimentCore( kernel, N, traceTime );
 	// get results from GPU for verification.
-	gpuHitData->CopyFromDevice(); // after timing: nearest hits, or occlusion words, for HitCheck
-	return (float)traceTime * 1e-9f;
-}
-
-float Experiment::RunGPU_CWBVH4( char* rayData, const int N, bool anyHit )
-{
-	static tinyocl::Kernel* cw4_kernel = 0, * cw4_kernel_any = 0;
-	if (!cw4_kernel) cw4_kernel = new tinyocl::Kernel( "kernels/traverse.cl", "batch_cw4_packed" );
-	if (!cw4_kernel_any) cw4_kernel_any = new tinyocl::Kernel( "kernels/traverse.cl", "batch_cw4_any_packed" );
-	BVH4_GPU* bvh4_gpu = (BVH4_GPU*)bvh->GetBVH();
-	if (bvh4_gpu->isOriented()) { printf( "CW4: ROTATE not supported\n" ); exit( 1 ); }
-	// convert before the node buffer is created, so the node buffer is the first allocation of this run
-	std::vector<bvhvec4> data;
-	CW4Stats stats;
-	if (!ConvertCW4( bvh4_gpu->bvh4, data, stats )) { printf( "CW4: conversion failed (max leaf %u, max node tris %u)\n", stats.maxLeaf, stats.maxNodeTris ); exit( 1 ); }
-	static bool reported = false;
-	if (!reported) printf( "CW4: %u nodes, %u tris, %.1f MB (BVH4_GPU: %.1f MB), max leaf %u, max node tris %u\n", stats.nodes, stats.tris,
-		data.size() * 16.0 / 1048576.0, bvh4_gpu->usedBlocks * 16.0 / 1048576.0, stats.maxLeaf, stats.maxNodeTris ), reported = true;
-	static std::vector<std::vector<bvhvec4>*> keptData; // BENCH_KEEP: the buffer may outlive this run, so its host data does too
-	std::vector<bvhvec4>* hostData = &data;
-	if (getenv( "BENCH_KEEP" )) keptData.push_back( new std::vector<bvhvec4>( data ) ), hostData = keptData.back();
-	std::unique_ptr<tinyocl::Buffer> ownNodes;
-	tinyocl::Buffer* gpuNodes = RunBuffer( hostData->size() * sizeof( tinybvh::bvhvec4 ), hostData->data(), ownNodes );
-	ReportBuffers( "GPU_CWBVH4", gpuNodes->size );
-	PrepareRayData( rayData, N );
-	uint64_t traceTime = 0;
-	tinyocl::Kernel* kernel = anyHit ? cw4_kernel_any : cw4_kernel;
-	kernel->SetArguments( gpuNodes, gpuRayData, gpuHitData );
-	ExperimentCore( kernel, N, traceTime );
 	gpuHitData->CopyFromDevice(); // after timing: nearest hits, or occlusion words, for HitCheck
 	return (float)traceTime * 1e-9f;
 }
