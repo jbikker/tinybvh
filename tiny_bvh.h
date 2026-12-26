@@ -265,10 +265,6 @@ THE SOFTWARE.
 
 // CWBVH triangle format - doesn't seem to help on GPU?
 // #define CWBVH_COMPRESSED_TRIS
-// BVH4 triangle format
-// #define BVH4_GPU_COMPRESSED_TRIS
-// Optimization statistics for CWBVH construction
-// #define CWBVH_REPORT_FULLNESS
 // Variations for BVH8_CPU traversal
 #define BVH8_USE_PREFETCHING // small gain on Linux, unclear on Windows?
 #define BVH8_2VALIDNODES // make 2 valid nodes a special case
