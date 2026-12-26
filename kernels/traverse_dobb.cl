@@ -4,7 +4,11 @@
 // 
 // ============================================================================
 
-// preliminaries
+#ifndef TRAVERSE_DOBB_CL
+#define TRAVERSE_DOBB_CL
+
+#include "common.cl"
+#include "traverse_cwbvh.cl" // the CWBVH node decode
 
 #define DOBB_STACK 24
 #define DOBB_TRI_STRIDE 3
@@ -453,6 +457,8 @@ bool isoccluded_dobb( global const float4* dobbNodes, global const float4* dobbT
 	return false; // no occlusion found.
 }
 
+#if !defined TINYBVH_FUNCTIONS_ONLY && !TINYBVH_TLAS
+
 void kernel batch_dobb_packed( global const float4* dobbNodes, global const float4* dobbTris, global const float* rotationValues, global const uchar* rotationIndices, const global float4* rays, global float4* hits )
 {
 	const unsigned threadId = get_global_id( 0 );
@@ -476,3 +482,7 @@ void kernel batch_dobb_any_packed( global const float4* dobbNodes, global const 
 	occluded[threadId] = isoccluded_dobb( dobbNodes, dobbTris, rotationValues, rotationIndices, O.xyz, D.xyz, rD, O.w ) ? 1 : 0;
 #endif
 }
+
+#endif // batch kernels
+
+#endif // TRAVERSE_DOBB_CL

@@ -1,16 +1,4 @@
-struct Ray
-{
-	float4 O, D, rD; // 48 byte
-	float4 hit; // 16 byte
-};
-
-struct BVHNode
-{
-	float4 lmin; // unsigned left in w
-	float4 lmax; // unsigned right in w
-	float4 rmin; // unsigned triCount in w
-	float4 rmax; // unsigned firstTri in w
-};
+#include "common.cl" // the vendor settings, struct Ray and struct BVHNode
 
 struct Instance
 {
@@ -83,23 +71,7 @@ global uint2 skySize;				// sky dome image data size
 global float* skyPixels;			// HDR sky image data, 12 bytes per pixel
 global float4* IBL;					// IBL data
 
-// Low-level CWBVH traversal optimizations for specific platforms
-#ifdef ISINTEL // Iris Xe, Arc, ..
-// #define USE_VLOAD_VSTORE
-#define SIMD_AABBTEST
-#elif defined ISNVIDIA // 2080, 3080, 4080, ..
-#define USE_VLOAD_VSTORE
-// #define SIMD_AABBTEST
-#elif defined ISAMD
-#define USE_VLOAD_VSTORE
-// #define SIMD_AABBTEST
-#else // unkown GPU
-// #define USE_VLOAD_VSTORE
-#define SIMD_AABBTEST
-#endif
-
 // traversal kernels.
-#define STACK_SIZE 32
 #define TINYOCL_NV_MAXRREGCOUNT 56 // NVIDIA register cap, applied by tiny_ocl
 #define CWBVH_TEX 0 // the BLAS nodes are a program-scope pointer (traverse_tlas.cl)
 #include "tools.cl"

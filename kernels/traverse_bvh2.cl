@@ -4,18 +4,18 @@
 // 
 // ============================================================================
 
-#ifndef TINYBVH_SAFE_RCP
-#define TINYBVH_SAFE_RCP
-// 1 / x, or +/-2^100 for a (near) zero x, as tinybvh_safercp on the host.
-inline float safe_rcp( const float x ) { return fabs( x ) >= 0x1p-100f ? 1.0f / x : copysign( 0x1p100f, x ); }
-inline float3 safe_rcp3( const float3 d ) { return (float3)( safe_rcp( d.x ), safe_rcp( d.y ), safe_rcp( d.z ) ); }
-#endif
+#ifndef TRAVERSE_BVH2_CL
+#define TRAVERSE_BVH2_CL
+
+#include "common.cl"
+#include "traverse_filter.cl"
 
 // Per-vendor choices, timed on a Radeon 890M (RDNA3.5) and an RTX 5080 (Blackwell):
 // AMD: the batch kernels keep the first BVH2_LOCAL_STACK stack entries of each lane in local memory
 // (private memory is slow scratch), for 1D workgroups of up to BVH2_LOCAL_LANES lanes.
+// Not in a TLAS with a hardware BLAS layout: those use local memory.
 // NVIDIA: one set of loads for leaf and interior lanes, and a branchless triangle test.
-#if defined ISAMD && STACK_SIZE > 16
+#if defined ISAMD && STACK_SIZE > 16 && !(TINYBVH_TLAS && (BLAS_AMD_HW_BVH4 || BLAS_AMD_HW_CWBVH8))
 #define BVH2_LOCAL_STACK 16
 #define BVH2_LOCAL_LANES 64
 #elif defined ISNVIDIA
@@ -23,8 +23,6 @@ inline float3 safe_rcp3( const float3 d ) { return (float3)( safe_rcp( d.x ), sa
 #define BVH2_BRANCHLESS_TRI
 #endif
 #define BVH2_DONE 0x7fffffffu // no node: interior nodes are below it, leaf references have the msb set
-
-#include "traverse_filter.cl"
 
 // Moller-Trumbore in accept form; with IEEE compares this also rejects the NaNs of degenerate triangles.
 // Order: triangle test, culling (f has the determinant's sign), opacity map, filter hook.
@@ -165,6 +163,8 @@ bool isoccluded(
 	return traverse_bvh2( bvhNode, orderedVerts, opmap, O, D, rD, tmax, true, 0, false, 0 TINYBVH_FILTER_ARGS ).x < tmax;
 }
 
+#if !defined TINYBVH_FUNCTIONS_ONLY && !TINYBVH_TLAS
+
 // The batch kernels below: on AMD with the local stack, when the workgroup fits it.
 #ifdef BVH2_LOCAL_STACK
 #define BVH2_LOCAL_STACK_ARRAY local uint lstack[BVH2_LOCAL_STACK * BVH2_LOCAL_LANES]
@@ -221,9 +221,6 @@ void kernel batch_nearest_packed( const global struct BVHNode* bvhNode, const gl
 	hits[threadId] = batch_traverse_bvh2( bvhNode, orderedVerts, O.xyz, D.xyz, safe_rcp3( D.xyz ), O.w, false, BVH2_LOCAL_STACK_PTR TINYBVH_FILTER_KERNEL_ARGS );
 }
 
-#ifndef OCCLUDED_T
-#define OCCLUDED_T uint // the packed any-hit output; tiny_bvh_ocl.h compiles these kernels with uchar
-#endif
 void kernel batch_any_packed( const global struct BVHNode* bvhNode, const global float4* orderedVerts, const global float4* rays, global OCCLUDED_T* occluded TINYBVH_FILTER_KERNEL_PARAMS )
 {
 	const uint threadId = get_global_id( 0 );
@@ -260,10 +257,78 @@ void kernel reset_rays( global struct Ray* rayData, float d )
 	rayData[threadId].hit.x = d;
 }
 
-#undef BVH2_LOCAL_STACK
-#undef BVH2_LOCAL_LANES
-#undef BVH2_UNIFIED_FETCH
-#undef BVH2_BRANCHLESS_TRI
-#undef BVH2_DONE
-#undef BVH2_LOCAL_STACK_ARRAY
-#undef BVH2_LOCAL_STACK_PTR
+#endif // batch kernels
+
+#if TINYBVH_TLAS
+
+// Any hit for a TLAS: a loop over whole leaves, as the loop of traverse_bvh2 is slower there.
+bool isoccluded_bvh2_leaves( const global struct BVHNode* bvhNode, const global float4* orderedVerts,
+	const float3 O, const float3 D, const float3 rD, const float tmax )
+{
+	const float3 rO = O * -rD;
+	uint nodeIdx = 0, stack[STACK_SIZE], stackPtr = 0;
+	while (1)
+	{
+		if (nodeIdx & 0x80000000)
+		{
+			const uint triCount = (nodeIdx >> 24) & 127;
+			uint firstVert = (nodeIdx & 0xffffff) * 3;
+			for (uint i = 0; i < triCount; i++, firstVert += 3)
+			{
+				const float4 vert0 = orderedVerts[firstVert];
+				const float4 edge1 = orderedVerts[firstVert + 1];
+				const float4 edge2 = orderedVerts[firstVert + 2];
+				const float3 h = cross( D, edge2.xyz );
+				const float f = native_recip( dot( edge1.xyz, h ) );
+				const float3 s = O - vert0.xyz;
+				const float u = f * dot( s, h );
+				const float3 q = cross( s, edge1.xyz );
+				const float v = f * dot( D, q );
+				if (u < 0 || v < 0 || u + v > 1) continue;
+				if (!(true TINYBVH_AND_FACING( f ))) continue;
+				const float d = f * dot( edge2.xyz, q );
+				if (d <= 0.0f || d >= tmax) continue;
+				return true;
+			}
+			if (stackPtr == 0) break;
+			nodeIdx = stack[--stackPtr];
+			continue;
+		}
+		const float4 lmin = bvhNode[nodeIdx].lmin, lmax = bvhNode[nodeIdx].lmax;
+		const float4 rmin = bvhNode[nodeIdx].rmin, rmax = bvhNode[nodeIdx].rmax;
+		uint left = as_uint( lmin.w ), right = as_uint( lmax.w );
+		const float3 t1a = fma( lmin.xyz, rD, rO ), t2a = fma( lmax.xyz, rD, rO );
+		const float3 t1b = fma( rmin.xyz, rD, rO ), t2b = fma( rmax.xyz, rD, rO );
+		const float3 minta = fmin( t1a, t2a ), maxta = fmax( t1a, t2a );
+		const float3 mintb = fmin( t1b, t2b ), maxtb = fmax( t1b, t2b );
+		const float tmina = fmax( fmax( fmax( minta.x, minta.y ), minta.z ), 0 );
+		const float tminb = fmax( fmax( fmax( mintb.x, mintb.y ), mintb.z ), 0 );
+		const float tmaxa = fmin( fmin( fmin( maxta.x, maxta.y ), maxta.z ), tmax );
+		const float tmaxb = fmin( fmin( fmin( maxtb.x, maxtb.y ), maxtb.z ), tmax );
+		const bool hitA = tmina <= tmaxa, hitB = tminb <= tmaxb;
+		if (hitA && hitB)
+		{
+			uint near = left, far = right;
+			if (tminb < tmina) near = right, far = left;
+			stack[stackPtr++] = far, nodeIdx = near;
+		}
+		else if (hitA) nodeIdx = left;
+		else if (hitB) nodeIdx = right;
+		else { if (stackPtr == 0) break; nodeIdx = stack[--stackPtr]; }
+	}
+	return false;
+}
+
+// The BVH_GPU BLAS of a TLAS: pools alNodes and alTris. Macros, for the same code on AMD as without them.
+#ifdef BVH2_LOCAL_STACK
+#define BVH2_BLAS_STACK lstack, localStack
+#else
+#define BVH2_BLAS_STACK 0, false
+#endif
+#define BVH2_BLAS_DATA( desc ) (const global struct BVHNode*)(alNodes + desc->nodeOffset), alTris + desc->primOffset
+#define BVH2_BLAS( desc, O, D, rD, tmax ) traverse_bvh2( BVH2_BLAS_DATA( desc ), 0, O, D, rD, tmax, false, BVH2_BLAS_STACK, 0 )
+#define BVH2_BLAS_ANY( desc, O, D, rD, tmax ) isoccluded_bvh2_leaves( BVH2_BLAS_DATA( desc ), O, D, rD, tmax )
+
+#endif // TINYBVH_TLAS
+
+#endif // TRAVERSE_BVH2_CL

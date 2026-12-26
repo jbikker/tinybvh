@@ -4,6 +4,11 @@
 //
 // ============================================================================
 
+#ifndef TRAVERSE_AMD_HW_BVH4_CL
+#define TRAVERSE_AMD_HW_BVH4_CL
+
+#include "common.cl"
+
 // Node pointer encoding follows Mesa RADV (src/amd/vulkan/nir/radv_nir_rt_common.c).
 
 inline uint id_to_offset( uint id ) { return ( id & ( ~7u ) ) << 3; }
@@ -220,6 +225,8 @@ bool isoccluded_gpu4wayHW( const global float4* alt4Node, const float4 O, const 
 	return false;
 }
 
+#if !defined TINYBVH_FUNCTIONS_ONLY && !TINYBVH_TLAS
+
 __attribute__(( reqd_work_group_size( HW_BVH_WORKGROUP_SIZE, 1, 1 ) ))
 void kernel batch_gpu4wayHW( const global float4* alt4Node, global struct Ray* rayData )
 {
@@ -234,13 +241,6 @@ void kernel batch_gpu4wayHW( const global float4* alt4Node, global struct Ray* r
 
 	rayData[threadId].hit = hit;
 }
-
-#ifndef TINYBVH_SAFE_RCP
-#define TINYBVH_SAFE_RCP
-// 1 / x, or +/-2^100 for a (near) zero x, as tinybvh_safercp on the host.
-inline float safe_rcp( const float x ) { return fabs( x ) >= 0x1p-100f ? 1.0f / x : copysign( 0x1p100f, x ); }
-inline float3 safe_rcp3( const float3 d ) { return (float3)( safe_rcp( d.x ), safe_rcp( d.y ), safe_rcp( d.z ) ); }
-#endif
 
 // Packed variants: rays are 32 bytes (O.xyz, tmax; D.xyz, unused); hits are 16 bytes (t, u, v, prim), or one
 // occlusion word (1: occluded) for _any, in a separate array. Much faster than batch_gpu4wayHW on RDNA3.5: a
@@ -272,9 +272,6 @@ void kernel batch_gpu4wayHW_any( const global float4* alt4Node, global struct Ra
 	rayData[threadId].hit = hit;
 }
 
-#ifndef OCCLUDED_T
-#define OCCLUDED_T uint // the packed any-hit output; tiny_bvh_ocl.h compiles these kernels with uchar
-#endif
 __attribute__(( reqd_work_group_size( HW_BVH_WORKGROUP_SIZE, 1, 1 ) ))
 void kernel batch_gpu4wayHW_any_packed( const global float4* alt4Node, const global float4* rays, global OCCLUDED_T* occluded )
 {
@@ -285,3 +282,16 @@ void kernel batch_gpu4wayHW_any_packed( const global float4* alt4Node, const glo
 	__local uint hwStack[HW_BVH_WORKGROUP_SIZE * HW_BVH_STACK_ENTRIES];
 	occluded[threadId] = isoccluded_gpu4wayHW( alt4Node, O, D, rD, O.w, hwStack ) ? 1 : 0;
 }
+
+#endif // batch kernels
+
+#if TINYBVH_TLAS
+
+// The BVH4_AMD_HW BLAS of a TLAS: pool amd4Nodes.
+#define AMD4_BLAS_ARGS( desc, O, D, rD, tmax ) amd4Nodes + desc->nodeOffset, (float4)( O, 1 ), (float4)( D, 0 ), (float4)( rD, 1 ), tmax, hwStack
+#define AMD4_BLAS( desc, O, D, rD, tmax ) traverse_gpu4wayHW( AMD4_BLAS_ARGS( desc, O, D, rD, tmax ) )
+#define AMD4_BLAS_ANY( desc, O, D, rD, tmax ) isoccluded_gpu4wayHW( AMD4_BLAS_ARGS( desc, O, D, rD, tmax ) )
+
+#endif // TINYBVH_TLAS
+
+#endif // TRAVERSE_AMD_HW_BVH4_CL

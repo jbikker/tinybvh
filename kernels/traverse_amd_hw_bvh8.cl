@@ -4,6 +4,11 @@
 //
 // ============================================================================
 
+#ifndef TRAVERSE_AMD_HW_BVH8_CL
+#define TRAVERSE_AMD_HW_BVH8_CL
+
+#include "common.cl"
+
 // Node pointer encoding follows Mesa RADV (src/amd/vulkan/nir/radv_nir_rt_common.c).
 
 inline uint bvh8_id_to_offset( uint id ) { return ( id & ( ~7u ) ) << 3; }
@@ -211,6 +216,8 @@ bool isoccluded_gpu8wayHW( const global float4* alt4Node, const float4 O, const 
 	return false;
 }
 
+#if !defined TINYBVH_FUNCTIONS_ONLY && !TINYBVH_TLAS
+
 __attribute__(( reqd_work_group_size( HW_BVH_WORKGROUP_SIZE, 1, 1 ) ))
 void kernel batch_gpu8wayHW( const global float4* alt4Node, global struct Ray* rayData )
 {
@@ -242,7 +249,7 @@ void kernel batch_gpu8wayHW_any( const global float4* alt4Node, global struct Ra
 	rayData[threadId].hit = hit;
 }
 
-// Packed variants, as batch_gpu4wayHW_packed (safe_rcp3 comes from traverse_amd_hw_bvh4.cl).
+// Packed variants, as batch_gpu4wayHW_packed.
 __attribute__(( reqd_work_group_size( HW_BVH_WORKGROUP_SIZE, 1, 1 ) ))
 void kernel batch_gpu8wayHW_packed( const global float4* alt4Node, const global float4* rays, global float4* hits )
 {
@@ -254,9 +261,6 @@ void kernel batch_gpu8wayHW_packed( const global float4* alt4Node, const global 
 	hits[threadId] = traverse_gpu8wayHW( alt4Node, O, D, rD, O.w, hwStack );
 }
 
-#ifndef OCCLUDED_T
-#define OCCLUDED_T uint // the packed any-hit output; tiny_bvh_ocl.h compiles these kernels with uchar
-#endif
 __attribute__(( reqd_work_group_size( HW_BVH_WORKGROUP_SIZE, 1, 1 ) ))
 void kernel batch_gpu8wayHW_any_packed( const global float4* alt4Node, const global float4* rays, global OCCLUDED_T* occluded )
 {
@@ -267,3 +271,16 @@ void kernel batch_gpu8wayHW_any_packed( const global float4* alt4Node, const glo
 	__local uint hwStack[HW_BVH_WORKGROUP_SIZE * HW_BVH_STACK_ENTRIES];
 	occluded[threadId] = isoccluded_gpu8wayHW( alt4Node, O, D, rD, O.w, hwStack ) ? 1 : 0;
 }
+
+#endif // batch kernels
+
+#if TINYBVH_TLAS
+
+// The CWBVH8_AMD_HW BLAS of a TLAS: pool amd8Nodes.
+#define AMD8_BLAS_ARGS( desc, O, D, rD, tmax ) amd8Nodes + desc->nodeOffset, (float4)( O, 1 ), (float4)( D, 0 ), (float4)( rD, 1 ), tmax, hwStack
+#define AMD8_BLAS( desc, O, D, rD, tmax ) traverse_gpu8wayHW( AMD8_BLAS_ARGS( desc, O, D, rD, tmax ) )
+#define AMD8_BLAS_ANY( desc, O, D, rD, tmax ) isoccluded_gpu8wayHW( AMD8_BLAS_ARGS( desc, O, D, rD, tmax ) )
+
+#endif // TINYBVH_TLAS
+
+#endif // TRAVERSE_AMD_HW_BVH8_CL

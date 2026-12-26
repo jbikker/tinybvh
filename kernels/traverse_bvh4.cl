@@ -4,26 +4,15 @@
 // 
 // ============================================================================
 
-#ifdef BVH4_GPU_COMPRESSED_TRIS
-#define STRIDE 4
-#else
-#define STRIDE 3
-#endif
+#ifndef TRAVERSE_BVH4_CL
+#define TRAVERSE_BVH4_CL
+
+#include "common.cl"
+
+#define STRIDE 3 // 16-byte blocks per triangle
 
 void IntersectTri( const unsigned vertIdx, const float3* O, const float3* D, float4* hit, const global float4* alt4Node ) 
 {
-#ifdef BVH4_GPU_COMPRESSED_TRIS
-	const float4 T2 = alt4Node[vertIdx + 2];
-	const float transS = T2.x * O->x + T2.y * O->y + T2.z * O->z + T2.w;
-	const float transD = T2.x * D->x + T2.y * D->y + T2.z * D->z, d = -transS / transD;
-	if (d <= 0 || d >= hit->x) return;
-	const float4 T0 = alt4Node[vertIdx + 0], T1 = alt4Node[vertIdx + 1];
-	const float3 I = *O + d * *D;
-	const float u = T0.x * I.x + T0.y * I.y + T0.z * I.z + T0.w;
-	const float v = T1.x * I.x + T1.y * I.y + T1.z * I.z + T1.w;
-	const bool trihit = u >= 0 && v >= 0 && u + v < 1;
-	if (trihit) *hit = (float4)(d, u, v, as_uint( alt4Node[vertIdx + 3].w ) );
-#else
 	const float4 edge2 = alt4Node[vertIdx + 2];
 	const float4 edge1 = alt4Node[vertIdx + 1];
 	const float4 v0 = alt4Node[vertIdx];
@@ -38,22 +27,10 @@ void IntersectTri( const unsigned vertIdx, const float3* O, const float3* D, flo
 	if (u < 0 || v < 0 || u + v > 1) return;
 	const float d = f * dot( edge2.xyz, q );
 	if (d > 0.0f && d < hit->x) *hit = (float4)(d, u, v, v0.w);
-#endif
 }
 
 bool TriOccluded( const unsigned vertIdx, const float3* O, const float3* D, float tmax, const global float4* alt4Node ) 
 {
-#ifdef BVH4_GPU_COMPRESSED_TRIS
-	const float4 T2 = alt4Node[vertIdx + 2];
-	const float transS = T2.x * O->x + T2.y * O->y + T2.z * O->z + T2.w;
-	const float transD = T2.x * D->x + T2.y * D->y + T2.z * D->z, d = -transS / transD;
-	if (d <= 0 || d >= tmax) return false;
-	const float4 T0 = alt4Node[vertIdx + 0], T1 = alt4Node[vertIdx + 1];
-	const float3 I = *O + d * *D;
-	const float u = T0.x * I.x + T0.y * I.y + T0.z * I.z + T0.w;
-	const float v = T1.x * I.x + T1.y * I.y + T1.z * I.z + T1.w;
-	return u >= 0 && v >= 0 && u + v < 1;
-#else
 	const float4 edge2 = alt4Node[vertIdx + 2];
 	const float4 edge1 = alt4Node[vertIdx + 1];
 	const float4 v0 = alt4Node[vertIdx];
@@ -68,7 +45,6 @@ bool TriOccluded( const unsigned vertIdx, const float3* O, const float3* D, floa
 	if (u < 0 || v < 0 || u + v > 1) return false;
 	const float d = f * dot( edge2.xyz, q );
 	return d > 0.0f && d < tmax;
-#endif
 }
 
 float4 traverse_gpu4way( const global float4* alt4Node, const float3 O, const float3 D, const float3 rD, const float tmax )
@@ -274,6 +250,8 @@ bool isoccluded_gpu4way( const global float4* alt4Node, const float3 O, const fl
 	return false;
 }
 
+#if !defined TINYBVH_FUNCTIONS_ONLY && !TINYBVH_TLAS
+
 void kernel batch_gpu4way( const global float4* alt4Node, global struct Ray* rayData )
 {
 	// fetch ray
@@ -306,9 +284,6 @@ void kernel batch_gpu4way_packed( const global float4* alt4Node, const global fl
 	hits[threadId] = traverse_gpu4way( alt4Node, O.xyz, D.xyz, safe_rcp3( D.xyz ), O.w );
 }
 
-#ifndef OCCLUDED_T
-#define OCCLUDED_T uint // the packed any-hit output; tiny_bvh_ocl.h compiles these kernels with uchar
-#endif
 void kernel batch_gpu4way_any_packed( const global float4* alt4Node, const global float4* rays, global OCCLUDED_T* occluded )
 {
 	const unsigned threadId = get_global_id( 0 );
@@ -334,3 +309,7 @@ void kernel batch_gpu4way_any_rotated_packed( const global float4* alt4Node, con
 	const float3 D = (float3)( dot( r0.xyz, D4.xyz ), dot( r1.xyz, D4.xyz ), dot( r2.xyz, D4.xyz ) );
 	occluded[threadId] = isoccluded_gpu4way( alt4Node, O, D, safe_rcp3( D ), O4.w ) ? 1 : 0;
 }
+
+#endif // batch kernels
+
+#endif // TRAVERSE_BVH4_CL

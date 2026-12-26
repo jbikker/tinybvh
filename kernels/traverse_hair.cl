@@ -10,6 +10,9 @@
 // Leaf test: BVH_Hair::PieceHit's (two end spheres and their tangent cone; the nearest root, entry or exit, with
 // t > 1e-3 * r, r the radius at the root: the self-hit rule). D must be a unit vector.
 
+#ifndef TRAVERSE_HAIR_CL
+#define TRAVERSE_HAIR_CL
+
 #ifndef HAIR_COMPACT
 #define HAIR_COMPACT 1
 #endif
@@ -48,7 +51,7 @@ void hair_piece_ends( const uint i, const global float4* pieces, const global fl
 #endif
 }
 
-// The capsule leaf test of BVH_Hair::PieceHit (ruben-007), ported as is. The capsule is the spheres (A, A.w) and
+// The capsule leaf test of BVH_Hair::PieceHit, ported as is. The capsule is the spheres (A, A.w) and
 // (B, B.w) and their tangent cone. Every root, entry and exit, of the body and of both spheres is considered; the
 // nearest with 1e-3 * r < d < dmax wins (r the radius at the root: the self-hit rule), so a ray that starts inside a
 // capsule finds its exit. The origin is first moved along the ray to its closest approach to the axis line, and the
@@ -82,10 +85,10 @@ bool hair_capsule( const float3 O, const float3 rd, const float4 A, const float4
 	const float ra = A.w, rb = B.w;
 	const float3 ba = pb - pa, w0 = O - pa;
 	const float c0 = dot( rd, ba ), c1 = dot( ba, ba ), denom = c1 - c0 * c0, rmax = fmax( ra, rb );
-	// Early out (tom-012): the distance between the ray's line and the axis line is |w0 . (ba x rd)| / |ba x rd|, and
+	// Early out: the distance between the ray's line and the axis line is |w0 . (ba x rd)| / |ba x rd|, and
 	// |ba x rd|^2 is denom for a unit rd. If it exceeds rmax, the line misses the capsule. It runs before the division
 	// below, only off the near-parallel branch (well conditioned there), with a 5% margin over the rounding of w0. It
-	// rejects only pieces that the full test cannot hit, so the hits are unchanged (renders identical to ca88ba5).
+	// rejects only pieces that the full test cannot hit, so the hits are unchanged.
 	const float3 baXrd = cross( ba, rd );
 	const float lw = dot( w0, baXrd );
 	if (denom > 1e-4f * c1 && lw * lw > 1.05f * rmax * rmax * denom) return false;
@@ -184,6 +187,8 @@ float hair_curve_u( const global uint2* table, const float4 hit )
 	return mix( range.x, range.y, hit.y );
 }
 
+#ifndef TINYBVH_FUNCTIONS_ONLY
+
 // Batch entry points, packed rays: rays[2 i] = (O, tmax), rays[2 i + 1] = (D, 0).
 // Nearest: hits[i] = (t, u along the curve, 0, piece as uint; ~0 on a miss). Any hit: occluded[i] = 1 or 0.
 void kernel batch_hair_packed( const global struct HairNode* nodes, const global float4* pieces, const global uint2* table,
@@ -203,3 +208,31 @@ void kernel batch_hair_any_packed( const global struct HairNode* nodes, const gl
 	const float4 O4 = rays[2 * i], D4 = rays[2 * i + 1];
 	occluded[i] = as_uint( hair_trace( nodes, pieces, curves, O4.xyz, D4.xyz, O4.w, true ).w ) != ~0u ? 1 : 0;
 }
+
+#endif // batch kernels
+
+#if TINYBVH_TLAS
+
+// The BVH_Hair BLAS of a TLAS. hit.y is u along the curve, hit.z is zero, and the primitive index is the piece index (leaf
+// order; BVH_Hair::GetCurve gives the curve). HAIR_COMPACT is the storage form of every hair BLAS. BLASDesc: nodeOffset into
+// hrNodes, primOffset into hrPieces (the capsules; explicit storage only), dummy[0] into hrTable, dummy[1] into hrCurves.
+#define BLAS_HAIR_PARAMS , const global float4* hrNodes, const global float4* hrPieces, const global float4* hrTable, const global float4* hrCurves
+#define BLAS_HAIR_ARGS , hrNodes, hrPieces, hrTable, hrCurves
+// In BLAS space: the capsule test needs a unit direction, so t is scaled in and out
+float4 hair_blas( const global struct BLASDesc* desc BLAS_HAIR_PARAMS, const float3 O, const float3 D, const float tmax, const bool anyHit )
+{
+	const float len = length( D ), scale = 1 / len;
+	const global uint2* table = (const global uint2*)(hrTable + desc->dummy[0]);
+#if HAIR_COMPACT
+	const global float4* pieces = hrTable + desc->dummy[0];
+#else
+	const global float4* pieces = hrPieces + desc->primOffset;
+#endif
+	float4 hit = hair_trace( (const global struct HairNode*)(hrNodes + desc->nodeOffset), pieces, hrCurves + desc->dummy[1], O, D * scale, tmax * len, anyHit );
+	if (as_uint( hit.w ) == ~0u) return (float4)( tmax, 0, 0, 0 );
+	return (float4)( hit.x * scale, hair_curve_u( table, hit ), 0, hit.w );
+}
+
+#endif // TINYBVH_TLAS
+
+#endif // TRAVERSE_HAIR_CL

@@ -281,7 +281,7 @@ float3 sky_irradiance_cone( const global float4* irr, const float3 N, const floa
 //   0: the cosine-weighted bounce ray finds the sky; the last bounce is a shadow ray to the sky.
 //   1: hair: the sky through the open cone of the hit's side of the piece (kernel Visibility bakes it), from the cone
 //      irradiance maps; bounce rays carry light from other surfaces only. Body: the irradiance map, if the bounce ray
-//      escapes. Much less noise in the first frames, but it converges to a slightly different image (tom-014).
+//      escapes. Much less noise in the first frames, but it converges to a slightly different image.
 // Accumulated while frame > 0.
 #ifndef HAIR_BOUNCES
 #define HAIR_BOUNCES 3
