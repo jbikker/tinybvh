@@ -114,7 +114,7 @@ THE SOFTWARE.
 #define TINY_BVH_VERSION_SUB	0
 
 // Cached BVH file version - increases only when file layout changes.
-#define TINY_BVH_CACHE_VERSION	19307
+#define TINY_BVH_CACHE_VERSION	19308
 
 // Features
 #ifndef NO_DOUBLE_PRECISION_SUPPORT

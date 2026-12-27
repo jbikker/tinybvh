@@ -272,6 +272,33 @@ void kernel batch_gpu8wayHW_any_packed( const global float4* alt4Node, const glo
 	occluded[threadId] = isoccluded_gpu8wayHW( alt4Node, O, D, rD, O.w, hwStack ) ? 1 : 0;
 }
 
+// CWBVH8_AMD_HW built with settings.autoOrient: r0..r2 are the top three rows of CWBVH8_AMD_HW::orientation.
+__attribute__(( reqd_work_group_size( HW_BVH_WORKGROUP_SIZE, 1, 1 ) ))
+void kernel batch_gpu8wayHW_rotated_packed( const global float4* alt4Node, const global float4* rays, global float4* hits, const float4 r0, const float4 r1, const float4 r2 )
+{
+	const unsigned threadId = get_global_id( 0 );
+	const float4 O4 = rays[threadId * 2], D4 = rays[threadId * 2 + 1];
+	const float4 O = (float4)( dot( r0.xyz, O4.xyz ), dot( r1.xyz, O4.xyz ), dot( r2.xyz, O4.xyz ), 1 );
+	const float4 D = (float4)( dot( r0.xyz, D4.xyz ), dot( r1.xyz, D4.xyz ), dot( r2.xyz, D4.xyz ), 0 );
+	const float4 rD = (float4)( safe_rcp3( D.xyz ), 0 );
+
+	__local uint hwStack[HW_BVH_WORKGROUP_SIZE * HW_BVH_STACK_ENTRIES];
+	hits[threadId] = traverse_gpu8wayHW( alt4Node, O, D, rD, O4.w, hwStack );
+}
+
+__attribute__(( reqd_work_group_size( HW_BVH_WORKGROUP_SIZE, 1, 1 ) ))
+void kernel batch_gpu8wayHW_any_rotated_packed( const global float4* alt4Node, const global float4* rays, global OCCLUDED_T* occluded, const float4 r0, const float4 r1, const float4 r2 )
+{
+	const unsigned threadId = get_global_id( 0 );
+	const float4 O4 = rays[threadId * 2], D4 = rays[threadId * 2 + 1];
+	const float4 O = (float4)( dot( r0.xyz, O4.xyz ), dot( r1.xyz, O4.xyz ), dot( r2.xyz, O4.xyz ), 1 );
+	const float4 D = (float4)( dot( r0.xyz, D4.xyz ), dot( r1.xyz, D4.xyz ), dot( r2.xyz, D4.xyz ), 0 );
+	const float4 rD = (float4)( safe_rcp3( D.xyz ), 0 );
+
+	__local uint hwStack[HW_BVH_WORKGROUP_SIZE * HW_BVH_STACK_ENTRIES];
+	occluded[threadId] = isoccluded_gpu8wayHW( alt4Node, O, D, rD, O4.w, hwStack ) ? 1 : 0;
+}
+
 #endif // batch kernels
 
 #if TINYBVH_TLAS

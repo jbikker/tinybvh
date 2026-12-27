@@ -726,7 +726,8 @@ struct BVHBuildSettings
 	int optimizeIterations = 25;	// default optimization iterations.
 	bool useSIMDifavailable = true;	// set to false to use the scalar reference builder, or SBVH with useSpatialSplits.
 	// BVH triangle builds: build in the rotation about x, y or z that tightens the boxes most, if that gains enough; see
-	// BVH::orientation. Also for BVH_GPU, BVH4_GPU, BVH8_CWBVH, BVH4_CPU, BVH8_CPU and BVH12_NVIDIA_HW; others ignore it.
+	// BVH::orientation. Also for BVH_GPU, BVH4_GPU, BVH8_CWBVH, BVH4_CPU, BVH8_CPU, CWBVH8_AMD_HW and
+	// BVH12_NVIDIA_HW; others ignore it.
 	bool autoOrient = false;
 #ifdef ENABLE_THREADED_BUILDS
 	bool enableThreading = true;	// default to threaded builds.

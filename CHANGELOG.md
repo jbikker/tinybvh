@@ -14,6 +14,11 @@ Overview of changes to TinyBVH on the `main` branch.
   file, which also works alone; `common.cl` holds what they share and `tlas.cl`
   the TLAS. `traverse.cl`, `traverse_amd_hw.cl` and `tlasblas.cl` stay, with the
   same kernels and arguments, and compile to the same code.
+- `settings.autoOrient` for `CWBVH8_AMD_HW` (default off): `Intersect` takes world
+  space as before, GPU rays go through the new kernels `batch_gpu8wayHW_rotated_packed`
+  and `batch_gpu8wayHW_any_rotated_packed` when `isOriented()`. With `BuildHQ`,
+  R9700, Bistro exterior: 1.17x to 1.43x over `BuildHQ` alone; other scenes keep
+  their tree.
 - `batch_voxelset_packed` and `batch_voxelset_any_packed`: `VoxelSet` on the GPU
   without a TLAS (`kernels/traverse_voxelset.cl`).
 - `tiny_ocl.h`: `Kernel::ReadSource` returns a cl file with its includes pasted in.

@@ -248,6 +248,7 @@ public:
 	using Base::settings;
 	using typename Base::Ray;
 	using typename Base::Slice;
+	using typename Base::Mat4;
 	using typename Base::Vec3;
 protected:
 	using Base::AlignedAlloc;
@@ -311,7 +312,12 @@ public:
 	bool pairEdges = true; // Build: pair triangles that share an edge before building (BVH::BuildPairs).
 	float pairGrowth = 1.5f; // Build: maximum union surface area of a pair, relative to the mean of its triangles.
 	uint32_t recordLookahead = 16; // ConvertFrom: box nodes considered for continuing an open primitive record.
+	// settings.autoOrient: the tree is in orientation * world space; GPU kernels: batch_gpu8wayHW_*_rotated_packed.
+	Mat4 orientation;
+	bool isOriented() const { return oriented; }
 private:
+	bool oriented = false;
+	int32_t Traverse( Ray& ray ) const;
 	static constexpr uint32_t NODE_TRIANGLE = 0, NODE_BOX32 = 5;
 	static uint32_t PackNodeID( uint32_t offset, uint32_t type ) { return (offset >> 3) | type; }
 	// A primitive record being filled by ConvertFrom. The bit fields are masks; computeNewNodeSize turns them into widths.
@@ -1707,6 +1713,7 @@ TEMPLATED void CWBVH8_AMD_HW<Float, Index>::Build( const Slice& vertices, const 
 {
 	if (!ownBVH8) bvh8.DropReference( context ), ownBVH8 = true;
 	this->PassSettingsTo( bvh8 ), this->PassSettingsTo( bvh8.bvh );
+	bvh8.bvh.settings.autoOrient = settings.autoOrient, bvh8.acceptOriented = true; // the rotation is carried here
 	// leaves of one triangle pair: edge-sharing pairs found before the build, or (spatial splits, which
 	// cannot clip a pair) leaves of one triangle with exact boxes. Sibling triangles become pairs as well.
 	if (pairEdges && !settings.useSpatialSplits) bvh8.bvh.BuildPairs( vertices, indices, prims, pairGrowth );
@@ -1989,6 +1996,7 @@ TEMPLATED void CWBVH8_AMD_HW<Float, Index>::ConvertFrom( const MBVH<8, Float, In
 		ownBVH8 = false; // bvh isn't ours; don't delete in destructor.
 	}
 	bvh8.ReferenceFrom( original );
+	oriented = bvh8.bvh.isOriented(), orientation = bvh8.bvh.orientation; // the identity when not oriented
 	CopyBasePropertiesFrom( bvh8 );
 	typedef typename MBVH<8, Float, Index>::MBVHNode Node;
 	const Node* node = bvh8.mbvhNode;
@@ -2252,6 +2260,15 @@ TEMPLATED uint32_t CWBVH8_AMD_HW<Float, Index>::RecordPair( const AMDTriangleNod
 }
 
 TEMPLATED int32_t CWBVH8_AMD_HW<Float, Index>::Intersect( Ray& ray ) const
+{
+	if (!oriented) return Traverse( ray );
+	Ray local = tinybvh_rotated_ray( ray, orientation );
+	const int32_t cost = Traverse( local );
+	ray.hit = local.hit;
+	return cost;
+}
+
+TEMPLATED int32_t CWBVH8_AMD_HW<Float, Index>::Traverse( Ray& ray ) const
 {
 	struct Entry { uint32_t id; float t; } stack[TINYBVH_STACK_SIZE * 8], hit[8];
 	const uint8_t* base = (const uint8_t*)bvh8Data;
@@ -2883,6 +2900,7 @@ TEMPLATED CWBVH8_AMD_HW<Float, Index> CWBVH8_AMD_HW<Float, Index>::Load( const c
 	CWBVH8_AMD_HW result( ctx );
 	Base::LoadLayout( fileName, ctx, result, result.bvh8, [&]
 	{
+		result.bvh8.acceptOriented = true; // the rotation is carried here
 		result.bvh8.bvh.SplitLeafs( 2 ); // at most one triangle pair per leaf; Build also pairs edge-sharing triangles
 		result.bvh8.leafPrimLimit = 2;
 		result.bvh8.ConvertFrom( result.bvh8.bvh );

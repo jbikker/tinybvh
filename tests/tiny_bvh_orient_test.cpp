@@ -222,6 +222,33 @@ int main( int argc, char** argv )
 		Check( worst <= absTol, "BVH_GPU instance invTransform does not map the world onto the tree" );
 	}
 
+	// CWBVH8_AMD_HW carries the rotation: Build (over triangle pairs), BuildHQ, indexed, Optimize and Load
+	{
+		CWBVH8_AMD_HW g, h, gi, d;
+		g.settings.autoOrient = h.settings.autoOrient = gi.settings.autoOrient = true;
+		g.Build( city.data(), cityTris ), h.BuildHQ( city.data(), cityTris ), d.Build( city.data(), cityTris );
+		std::vector<uint32_t> idx( city.size() );
+		for (uint32_t i = 0; i < idx.size(); i++) idx[i] = i;
+		gi.Build( city.data(), idx.data(), cityTris );
+		Check( g.isOriented() && h.isOriented() && gi.isOriented(), "CWBVH8_AMD_HW not oriented" );
+		Check( !d.isOriented() && IsIdentity( d.orientation ), "CWBVH8_AMD_HW default build is not the identity" );
+		Compare( "CWBVH8_AMD_HW Build", plain, g, rays );
+		Compare( "CWBVH8_AMD_HW BuildHQ", plain, h, rays );
+		Compare( "CWBVH8_AMD_HW indexed Build", plain, gi, rays );
+		// the pairs are found on the rotated vertices: as many as without the rotation
+		auto pairs = []( const CWBVH8_AMD_HW& hw ) { uint32_t n = 0; for (uint32_t i = 0; i < hw.bvh8.usedNodes; i++) n += hw.bvh8.mbvhNode[i].isLeaf() && hw.bvh8.mbvhNode[i].triCount == 2; return n; };
+		printf( "%-44s %u rotated, %u not rotated\n", "CWBVH8_AMD_HW triangle pairs", pairs( g ), pairs( d ) );
+		Check( pairs( g ) * 20 >= pairs( d ) * 19, "CWBVH8_AMD_HW finds fewer triangle pairs in a rotated build" );
+		h.Optimize( 5 );
+		Check( h.isOriented(), "CWBVH8_AMD_HW Optimize lost the orientation" );
+		Compare( "CWBVH8_AMD_HW BuildHQ, Optimize", plain, h, rays );
+		Check( g.Save( "orient_test_amd.bin" ), "CWBVH8_AMD_HW Save" );
+		CWBVH8_AMD_HW l;
+		Check( l.Load( "orient_test_amd.bin", cityTris ) && l.isOriented(), "CWBVH8_AMD_HW Load lost the orientation" );
+		Compare( "CWBVH8_AMD_HW Load", plain, l, rays );
+		remove( "orient_test_amd.bin" );
+	}
+
 	// a TLAS over an oriented BLAS, instanced with a rotation and translation
 	{
 		BVH ob, pb;
