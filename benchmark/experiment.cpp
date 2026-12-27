@@ -10,6 +10,7 @@
 #endif
 
 #ifdef ENABLE_OPENCL
+#include "bufcheck.h"
 extern tinyocl::Kernel* kernel_nearest;
 extern tinyocl::Kernel* kernel_any;
 extern tinyocl::Kernel* gpu4way_kernel;
@@ -44,6 +45,10 @@ extern FILE* csv;
 
 namespace tinybvh
 {
+
+#ifdef ENABLE_OPENCL
+static void ReportBufferCheck(); // BENCH_BUFCHECK
+#endif
 
 extern RTCScene embreeScene;
 
@@ -535,6 +540,9 @@ void Experiment::RunTraceExperiment()
 #endif
 		if (gpuLayout) HitCheck( cachedPrimSet[primSet], primSet, raySet, extensionRays, N, gpuNearest.size() == (size_t)N * 4 ? gpuNearest.data() : 0,
 			occlWords.size() == (size_t)N ? occlWords.data() : 0, 1 );
+#ifdef ENABLE_OPENCL
+		ReportBufferCheck();
+#endif
 		if (csv)
 		{
 			fprintf( csv, "%.2f,%.2f,%.2f,%i,%s\n", any.p50 / scale, any.p25 / scale, any.p75 / scale, any.n, scale == 1e3 ? "K" : "M" );
@@ -650,6 +658,39 @@ void Experiment::WriteImage( char* rays, const char* tracedHits )
 // copied at creation), so the driver has to place them in device memory.
 static unsigned NodeBufferFlags() { return tinyocl::Buffer::READONLY | (getenv( "BENCH_DEVONLY" ) ? tinyocl::Buffer::DEVICEONLY : 0); }
 
+// BENCH_MINBUF=<MB>: OpenCL buffers are made at least this large. On the R9700 PC, buffers under 128 MB can end up in
+// slow memory once a process holds some 170 MB of them; 160 avoids it.
+static void Enlarge( tinyocl::Buffer* b )
+{
+	static const size_t minBytes = getenv( "BENCH_MINBUF" ) ? (size_t)atoi( getenv( "BENCH_MINBUF" ) ) << 20 : 0;
+	if (b->size >= minBytes || !b->deviceBuffer) return;
+	cl_mem_flags flags = 0;
+	clGetMemObjectInfo( b->deviceBuffer, CL_MEM_FLAGS, sizeof( flags ), &flags, 0 );
+	if (flags & CL_MEM_COPY_HOST_PTR) return; // BENCH_DEVONLY: filled at creation
+	clReleaseMemObject( b->deviceBuffer );
+	b->deviceBuffer = clCreateBuffer( tinyocl::Kernel::GetContext(), flags, minBytes, 0, 0 );
+}
+
+// BENCH_BUFCHECK=1: the read speed of every buffer of a run, before its warm-up. A buffer below 30 GB/s is in slow
+// memory, and timings that read it are not valid. The result goes out after the timings.
+static int checkedBuffers = 0, slowBuffers = 0;
+static double slowestRead = 1e30;
+static void CheckBuffers( const std::vector<cl_mem>& mems )
+{
+	if (!getenv( "BENCH_BUFCHECK" )) return;
+	for (cl_mem m : mems)
+	{
+		const double gbs = bufcheck::Speed( m );
+		checkedBuffers++, slowestRead = tinybvh_min( slowestRead, gbs );
+		if (gbs < 30) slowBuffers++;
+	}
+}
+static void ReportBufferCheck()
+{
+	if (checkedBuffers) printf( "buffer check: %i buffers, slowest %.0f GB/s, %i slow\n", checkedBuffers, slowestRead, slowBuffers );
+	checkedBuffers = slowBuffers = 0, slowestRead = 1e30;
+}
+
 // a node or triangle buffer for a run. By default a new one per run (freed afterwards, as before); with BENCH_KEEP
 // set, one per host array and size for the whole process, created and uploaded on first use, so later rounds allocate nothing.
 static std::vector<cl_mem> runMems; // the buffers of the current run, for BENCH_MIGRATE
@@ -663,6 +704,7 @@ static tinyocl::Buffer* RunBuffer( const size_t bytes, void* host, std::unique_p
 		if (!b)
 		{
 			b = new tinyocl::Buffer( (uint32_t)bytes, host, NodeBufferFlags() );
+			Enlarge( b );
 			b->CopyToDevice();
 			kept.push_back( { { host, bytes }, b } );
 		}
@@ -670,6 +712,7 @@ static tinyocl::Buffer* RunBuffer( const size_t bytes, void* host, std::unique_p
 	else
 	{
 		own.reset( new tinyocl::Buffer( (uint32_t)bytes, host, NodeBufferFlags() ) );
+		Enlarge( own.get() );
 		own->CopyToDevice();
 		b = own.get();
 	}
@@ -694,6 +737,7 @@ void PrepareRayData( char* raySet, const int N )
 	{
 		gpuRayData = new tinyocl::Buffer( N * 32 * batchAmplifier );
 		gpuHitData = new tinyocl::Buffer( N * 16 * batchAmplifier );
+		Enlarge( gpuRayData ), Enlarge( gpuHitData );
 		gpuHitData->GetHostPtr(); // host copy for the results
 	}
 	// the ray set holds 64-byte records with a Ray's leading fields (O, D, rD, hit.t)
@@ -721,6 +765,7 @@ int ExperimentCore( tinyocl::Kernel* kernel, const int N, uint64_t& traceTime )
 		static bool told = false;
 		if (!told) printf( "migrate: %zu buffers, error %d\n", runMems.size(), err ), told = true;
 	}
+	CheckBuffers( runMems );
 	runMems.clear();
 	// warm up for gpuWarmup (0.5 s) of GPU time: laptop GPUs need that to reach their sustained clocks (20 short passes left
 	// timings 25% apart from run to run); the same rule as the VULKAN_RT layout

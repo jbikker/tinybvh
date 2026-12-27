@@ -41,6 +41,9 @@
     <ClInclude Include="..\benchmark\acc_struc.h">
       <Filter>tool</Filter>
     </ClInclude>
+    <ClInclude Include="..\benchmark\bufcheck.h">
+      <Filter>tool</Filter>
+    </ClInclude>
     <ClInclude Include="..\benchmark\experiment.h">
       <Filter>tool</Filter>
     </ClInclude>
