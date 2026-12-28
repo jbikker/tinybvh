@@ -14,6 +14,12 @@ Overview of changes to TinyBVH on the `main` branch.
   file, which also works alone; `common.cl` holds what they share and `tlas.cl`
   the TLAS. `traverse.cl`, `traverse_amd_hw.cl` and `tlasblas.cl` stay, with the
   same kernels and arguments, and compile to the same code.
+- `TINYBVH_FILTER` in a TLAS (`kernels/tlas.cl`), for `BVH_GPU`, `CWBVH` and both AMD
+  hardware layouts, which now also take the hook without a TLAS. The hook's `ray`
+  argument is then the last word of the instance record, e.g. a material.
+  `TINYBVH_TLAS_RECORD` returns the instance record's index in its own word, so
+  `hit.w` holds the primitive alone. Without these options the kernels compile to
+  the same code.
 - `settings.autoOrient` for `CWBVH8_AMD_HW` (default off): `Intersect` takes world
   space as before, GPU rays go through the new kernels `batch_gpu8wayHW_rotated_packed`
   and `batch_gpu8wayHW_any_rotated_packed` when `isOriented()`. With `BuildHQ`,
