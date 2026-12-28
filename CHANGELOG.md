@@ -96,6 +96,9 @@ Overview of changes to TinyBVH on the `main` branch.
   about 89 and 44 million triangles, so the conversion wrote past its buffer.
 
 ### Removed
+- Ten old demos in `examples_old`, with their Visual Studio projects: custom, custom_double,
+  gpu_hair, minimal, minimal_gpu, motion, pt, speedtest, voxel and voxel_gpu. `examples_new`
+  covers most of these features.
 - `BVH4_GPU_COMPRESSED_TRIS`: `BVH4_GPU` always stores plain triangles.
 - `CWBVH_REPORT_FULLNESS`, a statistics print in the CWBVH builder.
 - `BVH4_GPU::BVHNode`, which only showed the layout of `bvh4Data` (now a comment),
