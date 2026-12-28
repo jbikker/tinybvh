@@ -91,6 +91,10 @@ Overview of changes to TinyBVH on the `main` branch.
   sphere-1k 1.136, of which 1.045x from these options); other vendors build
   without it.
 
+### Fixed
+- `BVH8_CWBVH` and `BVH4_GPU`: buffer sizes were computed in 32 bits and wrapped above
+  about 89 and 44 million triangles, so the conversion wrote past its buffer.
+
 ### Removed
 - `BVH4_GPU_COMPRESSED_TRIS`: `BVH4_GPU` always stores plain triangles.
 - `CWBVH_REPORT_FULLNESS`, a statistics print in the CWBVH builder.
