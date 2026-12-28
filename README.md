@@ -11,11 +11,11 @@ TinyBVH is _fast_. Here is, in a nutshell, how it compares to [Intel's Embree](h
 
 ![Performance](images/perfgraphs.svg)
 
-TinyBVH builds a SAH BVH faster than Embree and Madmann91, and traces individual primary and occlusion rays faster than those libraries. These results come from `tiny_bvh_benchmark.cpp`, with TinyBVH and Madmann91 compiled using clang for the build times, and are cautiously presented as 'preliminary'; single-ray traversal is only a small part of Embree. If you suspect an imperfection in the experiment setup, please [let me know](mailto:bikker.j@protonmail.com).
+TinyBVH builds a SAH BVH faster than Embree and Madmann91, and in Crytek's Sponza it traces individual primary and occlusion rays faster than those libraries. These results come from `tiny_bvh_benchmark.cpp`, with TinyBVH and Madmann91 compiled using clang for the build times, and are cautiously presented as 'preliminary'; single-ray traversal is only a small part of Embree. If you suspect an imperfection in the experiment setup, please [let me know](mailto:bikker.j@protonmail.com).
 
 ![Performance](images/cpu_vs_gpu.svg)
 
-On the GPU, (multicore) CPU performance is dwarfed: TinyBVH traces up to _5 billion rays_ per second on a RTX5080 laptop GPU in Crytek's Sponza using the basic binary BVH format, regardless of graphics API and without relying on ray tracing hardware. That is 5 rays per pixel at 4k@120Hz.
+On the GPU, (multicore) CPU performance is dwarfed: TinyBVH traces _2 to 4 billion primary rays_ per second on a RTX5080 laptop GPU in Crytek's Sponza using the basic binary BVH format, in OpenCL and without relying on ray tracing hardware. That is 2 to 4 rays per pixel at 4k@120Hz.
 
 ---
 
@@ -235,12 +235,13 @@ A Visual Studio solution and a CMake file are included, but most examples are a 
 g++ -std=c++17 -I. examples_new/minimal_tinybvh.cpp -o minimal_tinybvh
 g++ -mwindows -O3 -std=c++17 examples_new/minimal_render.cpp -I. -o minimal_render       # CPU ray tracing renderer
 g++ -mwindows -O3 -mavx2 -mfma -std=c++17 examples_new/demo_crown.cpp -I. -o demo_crown   # path tracer: a crown on a cloth with 500,000 hairs
-g++ -mwindows -O3 -mavx2 -mfma -std=c++17 examples_new/demo_instancing_cpu.cpp -I. -o demo_instancing_cpu   # instancing: a flock of 512 spaceships around the Moon
+g++ -mwindows -O3 -mavx2 -mfma -std=c++17 examples_new/demo_instancing_cpu.cpp -I. -o demo_instancing_cpu   # instancing: two flocks of spaceships near the Moon; needs 1.7 GB of memory, 2.7 GB while it starts
+g++ -mwindows -O3 -mavx2 -mfma -std=c++17 examples_new/demo_instancing_gpu.cpp -I. -Iexternal/OpenCL/inc -o demo_instancing_gpu external/OpenCL/lib/OpenCL.lib   # the same on the GPU, with OpenCL
 ```
 
 The crown of `demo_crown.cpp` is in `testdata/crown.z`, made by `tools/pack_crown.cpp` from [pbrt-v4-scenes](https://github.com/mmp/pbrt-v4-scenes). Model courtesy of Martin Lubich, www.loramel.net.
 
-The files of `demo_instancing_cpu.cpp` are in `testdata/instancing`. Ship: [Northstar fighter ship](https://sketchfab.com/3d-models/northstar-fighter-ship-a45170bb77fc4c568b7d94050ecbf54c) by Mark Bai, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), converted. Earth: [Solar System Scope](https://www.solarsystemscope.com/textures/), CC BY 4.0, clouds added. Moon ([CGI Moon Kit](https://svs.gsfc.nasa.gov/4720)) and stars ([Deep Star Maps 2020](https://svs.gsfc.nasa.gov/4851)): NASA's Scientific Visualization Studio.
+The files of `demo_instancing_cpu.cpp` and `demo_instancing_gpu.cpp` are in `testdata/instancing`; `tools/pack_instancing.cpp` made the images small. Ship: [Northstar fighter ship](https://sketchfab.com/3d-models/northstar-fighter-ship-a45170bb77fc4c568b7d94050ecbf54c) by Mark Bai, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), converted. Earth: [Solar System Scope](https://www.solarsystemscope.com/textures/), CC BY 4.0, clouds added. Moon ([CGI Moon Kit](https://svs.gsfc.nasa.gov/4720)) and stars ([Deep Star Maps 2020](https://svs.gsfc.nasa.gov/4851)): NASA's Scientific Visualization Studio.
 
 On macOS, use `c++ --std=c++17 -framework Cocoa` for the windowed examples and `-framework OpenCL` for the OpenCL examples. The benchmark tool, which times and validates all builders and traversal kernels, builds with [build.bat](https://github.com/jbikker/tinybvh/tree/main/build.bat) / [build.sh](https://github.com/jbikker/tinybvh/tree/main/build.sh).
 
