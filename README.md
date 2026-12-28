@@ -237,11 +237,14 @@ g++ -mwindows -O3 -std=c++17 examples_new/minimal_render.cpp -I. -o minimal_rend
 g++ -mwindows -O3 -mavx2 -mfma -std=c++17 examples_new/demo_crown.cpp -I. -o demo_crown   # path tracer: a crown on a cloth with 500,000 hairs
 g++ -mwindows -O3 -mavx2 -mfma -std=c++17 examples_new/demo_instancing_cpu.cpp -I. -o demo_instancing_cpu   # instancing: two flocks of spaceships near the Moon; needs 1.7 GB of memory, 2.7 GB while it starts
 g++ -mwindows -O3 -mavx2 -mfma -std=c++17 examples_new/demo_instancing_gpu.cpp -I. -Iexternal/OpenCL/inc -o demo_instancing_gpu external/OpenCL/lib/OpenCL.lib   # the same on the GPU, with OpenCL
+g++ -mwindows -O3 -mavx2 -mfma -std=c++17 examples_new/demo_landscape_gpu.cpp -I. -Iexternal/OpenCL/inc -o demo_landscape_gpu external/OpenCL/lib/OpenCL.lib   # a meadow with 30,000 plants, on the GPU; needs 3 GB on the GPU, and a download
 ```
 
 The crown of `demo_crown.cpp` is in `testdata/crown.z`, made by `tools/pack_crown.cpp` from [pbrt-v4-scenes](https://github.com/mmp/pbrt-v4-scenes). Model courtesy of Martin Lubich, www.loramel.net.
 
 The files of `demo_instancing_cpu.cpp` and `demo_instancing_gpu.cpp` are in `testdata/instancing`; `tools/glb2ship.py` made the ships and `tools/pack_instancing.cpp` the images. Hunters: [Gatchaman / Phoenix](https://sketchfab.com/3d-models/gatchaman-phoenix-57333ab452684e63a70cb58e233b61a2) by timblewee, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), converted. The large flock: [Verta Flat Wing](https://sketchfab.com/3d-models/verta-flat-wing-aab2d7be4ecd4dd2a16bbe1670a69ef4) by VertaScan, CC BY 4.0, converted. Earth: [Solar System Scope](https://www.solarsystemscope.com/textures/), CC BY 4.0, clouds added. Moon ([CGI Moon Kit](https://svs.gsfc.nasa.gov/4720)) and stars ([Deep Star Maps 2020](https://svs.gsfc.nasa.gov/4851)): NASA's Scientific Visualization Studio.
+
+The scene of `demo_landscape_gpu.cpp` is not in the repository: unpack [gltf_research_scenes_landscape.zip](https://github.com/ErfanMo77/gltf-research-scenes/releases/tag/v1.4.0) (447 MB) in `testdata`. "Landscape" by Jan-Walter Schliep, Burak Kahraman and Timm Dapper of [Laubwerk](https://www.laubwerk.com), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), from the PBRT scenes; sky "Qwantani (Pure Sky)" by Greg Zaal and Jarod Guest, [Poly Haven](https://polyhaven.com), CC0.
 
 On macOS, use `c++ --std=c++17 -framework Cocoa` for the windowed examples and `-framework OpenCL` for the OpenCL examples. The benchmark tool, which times and validates all builders and traversal kernels, builds with [build.bat](https://github.com/jbikker/tinybvh/tree/main/build.bat) / [build.sh](https://github.com/jbikker/tinybvh/tree/main/build.sh).
 

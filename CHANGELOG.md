@@ -20,6 +20,9 @@ Overview of changes to TinyBVH on the `main` branch.
   `TINYBVH_TLAS_RECORD` returns the instance record's index in its own word, so
   `hit.w` holds the primitive alone. Without these options the kernels compile to
   the same code.
+- `examples_new/demo_landscape_gpu.cpp`: a camera moves through a meadow with 30,000
+  plants, 4 billion triangles with alpha tests, on the GPU (OpenCL). The scene is a
+  separate download; the demo says where.
 - `settings.autoOrient` for `CWBVH8_AMD_HW` (default off): `Intersect` takes world
   space as before, GPU rays go through the new kernels `batch_gpu8wayHW_rotated_packed`
   and `batch_gpu8wayHW_any_rotated_packed` when `isOriented()`. With `BuildHQ`,

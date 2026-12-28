@@ -55,6 +55,8 @@ Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "demo_instancing_cpu", "exam
 EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "demo_instancing_gpu", "examples_new\vs_projects\demo_instancing_gpu.vcxproj", "{A944FBCD-81AD-4AB9-9337-387CD4925B6D}"
 EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "demo_landscape_gpu", "examples_new\vs_projects\demo_landscape_gpu.vcxproj", "{B88811B8-30D2-42CA-9F33-869295C02E60}"
+EndProject
 Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "demos", "demos", "{69AB919B-7EDF-4EFA-B3D1-B7441ED158B5}"
 EndProject
 Global
@@ -265,6 +267,14 @@ Global
 		{A944FBCD-81AD-4AB9-9337-387CD4925B6D}.Release|x64.Build.0 = Release|x64
 		{A944FBCD-81AD-4AB9-9337-387CD4925B6D}.Release|x86.ActiveCfg = Release|Win32
 		{A944FBCD-81AD-4AB9-9337-387CD4925B6D}.Release|x86.Build.0 = Release|Win32
+		{B88811B8-30D2-42CA-9F33-869295C02E60}.Debug|x64.ActiveCfg = Debug|x64
+		{B88811B8-30D2-42CA-9F33-869295C02E60}.Debug|x64.Build.0 = Debug|x64
+		{B88811B8-30D2-42CA-9F33-869295C02E60}.Debug|x86.ActiveCfg = Debug|Win32
+		{B88811B8-30D2-42CA-9F33-869295C02E60}.Debug|x86.Build.0 = Debug|Win32
+		{B88811B8-30D2-42CA-9F33-869295C02E60}.Release|x64.ActiveCfg = Release|x64
+		{B88811B8-30D2-42CA-9F33-869295C02E60}.Release|x64.Build.0 = Release|x64
+		{B88811B8-30D2-42CA-9F33-869295C02E60}.Release|x86.ActiveCfg = Release|Win32
+		{B88811B8-30D2-42CA-9F33-869295C02E60}.Release|x86.Build.0 = Release|Win32
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
@@ -294,6 +304,7 @@ Global
 		{B0EAF30D-8E52-4550-83E7-87DA21D9D7C2} = {69AB919B-7EDF-4EFA-B3D1-B7441ED158B5}
 		{F696A27A-ED39-4CB5-9180-05B61F3A90BF} = {69AB919B-7EDF-4EFA-B3D1-B7441ED158B5}
 		{A944FBCD-81AD-4AB9-9337-387CD4925B6D} = {69AB919B-7EDF-4EFA-B3D1-B7441ED158B5}
+		{B88811B8-30D2-42CA-9F33-869295C02E60} = {69AB919B-7EDF-4EFA-B3D1-B7441ED158B5}
 	EndGlobalSection
 	GlobalSection(ExtensibilityGlobals) = postSolution
 		SolutionGuid = {B8CD9F5E-E80D-4869-8EAF-4CB3274EB183}

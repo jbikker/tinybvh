@@ -1,0 +1,7 @@
+The scene is not in the repository. 
+Download gltf_research_scenes_landscape.zip (447 MB) from:
+
+https://github.com/ErfanMo77/gltf-research-scenes/releases/tag/v1.4.0
+
+and unpack it in testdata, 
+so that testdata/landscape/gltf/landscape_extended.gltf exists.
