@@ -182,8 +182,8 @@ void AccStruc::PrepareBuild()
 		if (flags & HIGH) q = RTC_BUILD_QUALITY_HIGH;
 		rtcSetGeometryBuildQuality( embreeGeom, q );
 		rtcCommitGeometry( embreeGeom );
-		rtcAttachGeometry( embreeScene, embreeGeom );
-		rtcReleaseGeometry( embreeGeom );
+		static RTCScene attached = 0; // once per scene, or Embree builds several copies
+		if (attached != embreeScene) rtcAttachGeometry( embreeScene, embreeGeom ), attached = embreeScene;
 		rtcSetSceneBuildQuality( embreeScene, q );
 		rtcSetSceneFlags( embreeScene, RTC_SCENE_FLAG_NONE );
 	}
