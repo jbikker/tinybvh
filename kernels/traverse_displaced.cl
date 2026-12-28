@@ -13,8 +13,9 @@
 // - DISP_COMPACT_BOXES: compact box records, else 8-bit ones. DISP_SLAB: they end with the slab words.
 // - DISP_NVIDIA: BVH_Displaced::GPUOptionsNVIDIA(), or ISNVIDIA from tinyocl: the same hits, faster on NVIDIA only.
 // - DISP_MIXED: set in a TLAS, for meshes of several levels: level, face count and height codes come from the mesh
-//   (disp_mesh_mixed). Needs baked heights; no curved base in the map buffer, no batch kernels. DISP_REF64: 64-bit
-//   references, for a mesh that does not fit 32 bits.
+//   (disp_mesh_mixed). Needs baked heights; no batch kernels. DISP_CURVED is one offset for all meshes, so it works with
+//   one displaced mesh; here only the shading normals use it. DISP_REF64: 64-bit references, for a mesh that does not
+//   fit 32 bits.
 //
 // Buffers: nodes GetGPUNodes(), faceList GetGPUFaceList() (or GetGPUItemNodes() and GetGPUItems() when GPUItemCount() > 0),
 // corners GetGPUCorners(), faces GetGPUFaces(), boxes GetGPUBoxes(), map GetGPUHeights(), meta GetGPUMeta().
