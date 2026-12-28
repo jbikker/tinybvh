@@ -51,6 +51,8 @@ Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "demo_displacement_gpu", "ex
 EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "demo_crown", "examples_new\vs_projects\demo_crown.vcxproj", "{B0EAF30D-8E52-4550-83E7-87DA21D9D7C2}"
 EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "demo_instancing_cpu", "examples_new\vs_projects\demo_instancing_cpu.vcxproj", "{F696A27A-ED39-4CB5-9180-05B61F3A90BF}"
+EndProject
 Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "demos", "demos", "{69AB919B-7EDF-4EFA-B3D1-B7441ED158B5}"
 EndProject
 Global
@@ -245,6 +247,14 @@ Global
 		{B0EAF30D-8E52-4550-83E7-87DA21D9D7C2}.Release|x64.Build.0 = Release|x64
 		{B0EAF30D-8E52-4550-83E7-87DA21D9D7C2}.Release|x86.ActiveCfg = Release|Win32
 		{B0EAF30D-8E52-4550-83E7-87DA21D9D7C2}.Release|x86.Build.0 = Release|Win32
+		{F696A27A-ED39-4CB5-9180-05B61F3A90BF}.Debug|x64.ActiveCfg = Debug|x64
+		{F696A27A-ED39-4CB5-9180-05B61F3A90BF}.Debug|x64.Build.0 = Debug|x64
+		{F696A27A-ED39-4CB5-9180-05B61F3A90BF}.Debug|x86.ActiveCfg = Debug|Win32
+		{F696A27A-ED39-4CB5-9180-05B61F3A90BF}.Debug|x86.Build.0 = Debug|Win32
+		{F696A27A-ED39-4CB5-9180-05B61F3A90BF}.Release|x64.ActiveCfg = Release|x64
+		{F696A27A-ED39-4CB5-9180-05B61F3A90BF}.Release|x64.Build.0 = Release|x64
+		{F696A27A-ED39-4CB5-9180-05B61F3A90BF}.Release|x86.ActiveCfg = Release|Win32
+		{F696A27A-ED39-4CB5-9180-05B61F3A90BF}.Release|x86.Build.0 = Release|Win32
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
@@ -272,6 +282,7 @@ Global
 		{1DFFC029-0819-4FCD-95FD-45B7EE4A150E} = {69AB919B-7EDF-4EFA-B3D1-B7441ED158B5}
 		{4B78D91D-66A4-41E2-97DC-FA2556CD732D} = {69AB919B-7EDF-4EFA-B3D1-B7441ED158B5}
 		{B0EAF30D-8E52-4550-83E7-87DA21D9D7C2} = {69AB919B-7EDF-4EFA-B3D1-B7441ED158B5}
+		{F696A27A-ED39-4CB5-9180-05B61F3A90BF} = {69AB919B-7EDF-4EFA-B3D1-B7441ED158B5}
 	EndGlobalSection
 	GlobalSection(ExtensibilityGlobals) = postSolution
 		SolutionGuid = {B8CD9F5E-E80D-4869-8EAF-4CB3274EB183}
