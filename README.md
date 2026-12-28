@@ -234,9 +234,12 @@ A Visual Studio solution and a CMake file are included, but most examples are a 
 ```
 g++ -std=c++17 -I. examples_new/minimal_tinybvh.cpp -o minimal_tinybvh
 g++ -mwindows -O3 -std=c++17 examples_new/minimal_render.cpp -I. -o minimal_render       # CPU ray tracing renderer
+g++ -mwindows -O3 -mavx2 -mfma -std=c++17 examples_new/demo_crown.cpp -I. -o demo_crown   # path tracer: a crown on a cloth with 500,000 hairs
 g++ -mwindows -O3 examples_old/tiny_bvh_pt.cpp -I. -o tiny_bvh_pt                       # multi-threaded path tracer
 g++ -mavx2 -mfma -Ofast examples_old/tiny_bvh_speedtest.cpp -I. -o tiny_bvh_speedtest   # performance measurement
 ```
+
+The crown of `demo_crown.cpp` is in `testdata/crown.z`, made by `tools/pack_crown.cpp` from [pbrt-v4-scenes](https://github.com/mmp/pbrt-v4-scenes). Model courtesy of Martin Lubich, www.loramel.net.
 
 On macOS, use `c++ --std=c++17 -framework Cocoa` for the windowed examples and `-framework OpenCL` for the speedtest. The benchmark tool, which times and validates all builders and traversal kernels, builds with [build.bat](https://github.com/jbikker/tinybvh/tree/main/build.bat) / [build.sh](https://github.com/jbikker/tinybvh/tree/main/build.sh).
 
