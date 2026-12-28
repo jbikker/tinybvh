@@ -3,6 +3,7 @@
 // Console app. Build using:
 // Windows: cl /O2 /EHsc /std:c++17 /I. /I.. /I../external/OpenCL/inc minimal_gpu.cpp user32.lib
 // Linux:   g++ -O2 -std=c++17 -pthread -I. -I.. minimal_gpu.cpp -o minimal_gpu -lOpenCL
+//          (needs your distribution's OpenCL headers and library)
 // Apple:   clang++ -O2 -std=c++17 -I. -I.. minimal_gpu.cpp -o minimal_gpu -framework OpenCL
 
 #define TINYBVH_IMPLEMENTATION // Add this line to one source file in your project.

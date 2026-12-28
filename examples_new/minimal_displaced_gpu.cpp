@@ -4,6 +4,7 @@
 // Kernel code: minimal_displaced_gpu.cl / kernels/traverse_displaced.cl. Build using:
 // Windows: cl /O2 /EHsc /std:c++17 /I. /I.. /I../external/OpenCL/inc minimal_displaced_gpu.cpp user32.lib gdi32.lib ../external/OpenCL/lib/OpenCL.lib
 // Linux:   g++ -O2 -std=c++17 -pthread -I. -I.. minimal_displaced_gpu.cpp -o minimal_displaced_gpu -lX11 -lOpenCL
+//          (needs your distribution's OpenCL headers and library)
 // Apple:   clang++ -O2 -std=c++17 -I. -I.. minimal_displaced_gpu.cpp -o minimal_displaced_gpu -framework Cocoa -framework OpenCL
 
 #define FENSTER_APP_IMPLEMENTATION // fenster opens the window and calls Init, Tick and Shutdown.

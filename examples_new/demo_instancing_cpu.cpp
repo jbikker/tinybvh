@@ -1,7 +1,7 @@
 // Instancing demo: two flocks of spaceships near the Moon; the small one hunts the large one. All ships share one BLAS. Each
-// frame moves the ships, writes one matrix per ship and builds a new TLAS over them; see Tick. The Moon is a coarse sphere
-// with a height map (BVH_Displaced). Four cameras take turns: an overview, on a hunter, on the Moon,
-// and near a passing ship. Build using:
+// frame moves the ships, writes one matrix per ship and builds a new TLAS over them; see Tick. The Moon is a mesh of
+// 16.8 million triangles, made from a height map at start-up: the demo needs 1.7 GB of memory, and 2.7 GB while it starts.
+// Four cameras take turns: an overview, on a hunter, on the Moon, and near a passing ship. Build using:
 // Windows: cl /O2 /EHsc /std:c++17 /arch:AVX2 /I. /I.. demo_instancing_cpu.cpp user32.lib gdi32.lib
 // Linux:   g++ -O2 -std=c++17 -mavx2 -mfma -pthread -I. -I.. demo_instancing_cpu.cpp -o demo_instancing_cpu -lX11
 // Apple:   clang++ -O2 -std=c++17 -I. -I.. demo_instancing_cpu.cpp -o demo_instancing_cpu -framework Cocoa
@@ -20,6 +20,7 @@
 #include <cstdio> // printf
 #include <cstdlib> // exit
 #include <fstream> // ifstream, to load the ship
+#include <new> // set_new_handler
 #include <string> // string
 #include <vector> // vector
 
@@ -73,6 +74,7 @@ static Texture Load( const char* file, const bool linear = false ) // linear: th
 {
 	int w, h, n;
 	stbi_ldr_to_hdr_gamma( linear ? 1.0f : 2.2f );
+	stbi_ldr_to_hdr_scale( std::string( file ) == "sky.jpg" ? 2.0f : 1.0f ); // the bright stars are brighter than white
 	float* d = stbi_loadf( Find( file ).c_str(), &w, &h, &n, 3 );
 	Texture t;
 	t.levels.push_back( { w, h, std::vector<bvhvec3>( (bvhvec3*)d, (bvhvec3*)d + w * h ) } );
@@ -89,48 +91,46 @@ static std::vector<uint32_t> shipIndices;
 static std::vector<uint8_t> shipMaterial; // per triangle
 static Material materials[4];
 static Texture moonColor, earth, sky;
-static BVH_Displaced moonBVH;
-static BVH8_CPU shipBVH;
+static BVH8_CPU moonBVH, shipBVH;
+static std::vector<bvhvec4> moonPoints; // a grid from the south pole up, with one point per pixel of the height map
+static int moonW; // triangles 2 * i and 2 * i + 1 form square i of this grid, which has moonW squares per row
 static BVHBase* blasses[] = { &moonBVH, &shipBVH };
 static std::vector<BLASInstance> instances; // 0: the Moon; 1 and up: the ships
 static BVH tlas;
 
 struct Ship { bvhvec3 P, V, up, force; int neighbours; };
 static std::vector<Ship> ships( SHIPS );
-struct Shot { bvhvec3 P, V; float life; }; // life: seconds until it reaches its target
+struct Shot { bvhvec3 P, V, D; float life; }; // D: direction; life: seconds until it reaches its target
 static Shot shots[SHOTS];
 static float now = 0; // seconds since the start
 
+static void MoonCorners( const uint32_t triangle, uint32_t* corner )
+{
+	const uint32_t square = triangle / 2, i = square + square / moonW; // a row has one point more than it has squares
+	corner[0] = i, corner[1] = triangle & 1 ? i + moonW + 2 : i + 1, corner[2] = triangle & 1 ? i + moonW + 1 : i + moonW + 2;
+}
 static void MakeMoon()
 {
 	int w, h, n;
-	uint16_t* map = stbi_load_16( Find( "moon_height.png" ).c_str(), &w, &h, &n, 1 );
-	std::vector<float> heights( w * h ); // bottom row first
-	for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) heights[x + (h - 1 - y) * w] = map[x + y * w] / 65535.0f;
-	for (int x = 0; x < w; x++) heights[x] = heights[x + (h - 1) * w] = 0.3f; // one height at each pole
-	stbi_image_free( map );
-	const int U = 128, V = 64; // the coarse sphere
-	std::vector<bvhvec4> P;
-	std::vector<bvhvec3> N;
-	std::vector<bvhvec2> uv;
-	std::vector<uint32_t> index;
-	for (int y = 0; y <= V; y++) for (int x = 0; x <= U; x++)
+	uint8_t* map = stbi_load( Find( "moon_relief.png" ).c_str(), &w, &h, &n, 1 );
+	auto height = [&]( const int x, const int y ) // the map holds steps of 80 metres above 9 km below the mean radius of 1737.4 km
 	{
-		const float a = 2 * PI * ((float)(x % U) / U - 0.5f), b = PI * ((float)y / V - 0.5f), r = y % V ? cosf( b ) : 0;
-		N.push_back( bvhvec3( r * cosf( a ), sinf( b ), -r * sinf( a ) ) ), P.push_back( bvhvec4( N.back(), 0 ) );
-		uv.push_back( bvhvec2( (float)x / U, (float)y / V ) );
-		const uint32_t i = x + y * (U + 1);
-		if (x == U || y == V) continue;
-		if (y > 0) index.insert( index.end(), { i, i + 1, i + U + 2 } );
-		if (y < V - 1) index.insert( index.end(), { i, i + U + 2, i + U + 1 } );
-	}
-	// The map holds half metres above 10 km below the Moon's mean radius of 1737.4 km.
-	moonBVH.displacementSettings.heightScale = RELIEF * 65535 * 0.5f / 1737400;
-	moonBVH.displacementSettings.heightOffset = RELIEF * -10000.0f / 1737400;
-	moonBVH.displacementSettings.level = 5; // 4^5 small triangles in each large one
-	moonBVH.displacementSettings.curvedBase = true; // so it is round between the corners
-	moonBVH.Build( P.data(), N.data(), uv.data(), (uint32_t)P.size(), index.data(), (uint32_t)index.size() / 3, heights.data(), w, h );
-	printf( "Moon: %zu triangles, displaced to %.1f million, %.0f MB\n", index.size() / 3, index.size() / 3 * 1024 / 1e6f, moonBVH.Bytes() / 1e6f );
+		const float steps = y < 1 || y > h - 2 ? 110.0f : map[(x + w) % w + (h - 1 - y) * w]; // one height at each pole
+		return RELIEF * (steps * 80 - 9000) / 1737400;
+	};
+	moonW = w, moonPoints.resize( (w + 1) * (h + 1) );
+	tinybvh_parallel_for( moonBVH.context, h + 1, [&]( uint32_t row ) { for (int x = 0, y = row; x <= w; x++)
+	{
+		const float a = 2 * PI * ((float)(x % w) / w - 0.5f), b = PI * ((float)y / h - 0.5f), r = y % h ? cosf( b ) : 0;
+		const float up = 0.25f * (height( x - 1, y - 1 ) + height( x, y - 1 ) + height( x - 1, y ) + height( x, y )); // between 4 pixels
+		moonPoints[x + y * (w + 1)] = (1 + up) * bvhvec3( r * cosf( a ), sinf( b ), -r * sinf( a ) );
+	} } );
+	stbi_image_free( map );
+	std::vector<uint32_t> index( (size_t)w * h * 6 ); // only for the build: the BVH keeps a copy of its triangles
+	for (int i = 0; i < w * h * 2; i++) MoonCorners( i, &index[i * 3] );
+	moonBVH.settings.discardIntermediates = true; // saves 2 GB
+	moonBVH.Build( moonPoints.data(), index.data(), w * h * 2 );
+	printf( "Moon: %.1f million triangles, %.0f MB\n", w * h * 2 / 1e6f, (moonBVH.usedBlocks * 64.0f + moonPoints.size() * 16) / 1e6f );
 }
 
 static void LoadShip()
@@ -144,10 +144,10 @@ static void LoadShip()
 	for (uint32_t i : shipIndices) shipTriangles.push_back( bvhvec4( shipVertices[i].P, 0 ) );
 	shipBVH.Build( shipTriangles.data(), size[1] );
 	printf( "Ship: %u triangles, %d times\n", size[1], SHIPS );
-	materials[0] = { Load( "ship0_color.jpg" ), Load( "ship0_metal.png", true ) };
-	materials[1] = { Load( "ship1_color.png" ), Load( "ship1_metal.png", true ) };
+	materials[0] = { Load( "ship0_color.jpg" ), Load( "ship0_metal.jpg", true ) };
+	materials[1] = { Load( "ship1_color.jpg" ), Load( "ship1_metal.jpg", true ) };
 	materials[2] = { Load( "ship2_color.png" ), Load( "ship2_metal.png", true ) };
-	materials[3] = { Load( "ship3_color.jpg" ), Load( "ship3_metal.png", true ) };
+	materials[3] = { Load( "ship3_color.jpg" ), Load( "ship3_metal.jpg", true ) };
 }
 
 // The route of the large flock: loops over the sunny side, with a climb to 3.6 times the Moon's radius every 40 s.
@@ -169,9 +169,10 @@ static float Random() // -1..1
 
 void Init()
 {
+	std::set_new_handler( [] { BVH_FATAL_ERROR( "out of memory" ); } ); // as TinyBVH does
+	tinybvh_set_fatal_error_handler( []( const char* text ) { printf( "%sThis demo needs 2.7 GB of memory while it starts.\n", text ); } );
 	MakeMoon(), LoadShip();
-	moonColor = Load( "moon_color.jpg" ), earth = Load( "earth.jpg" ), sky = Load( "sky.hdr" );
-	for (Texture::Level& l : sky.levels) for (bvhvec3& c : l.texels) c = c * (2.4f * c.y / (c.y + 0.35f)); // a darker background
+	moonColor = Load( "moon_color.jpg" ), earth = Load( "earth.jpg" ), sky = Load( "sky.jpg" );
 	for (int i = 0; i < SHIPS; i++)
 	{
 		Ship& s = ships[i];
@@ -235,7 +236,7 @@ static void MoveShots( const float dt )
 		const float l = tinybvh_length( d ), t = l / SPEED;
 		if (l > 1.4f || tinybvh_dot( d, a.V ) < 0.7f * l * tinybvh_length( a.V )) continue;
 		s.V = a.V + SPEED * tinybvh_normalize( d + t * (b.V - a.V) ); // aim at where it will be
-		s.P = a.P + 4 * SHIP_SIZE * tinybvh_normalize( s.V ), s.life = t, wait = 0.08f;
+		s.D = tinybvh_normalize( s.V ), s.P = a.P + 4 * SHIP_SIZE * s.D, s.life = t, wait = 0.08f;
 	}
 }
 
@@ -351,9 +352,11 @@ static bvhvec3 Glow( const Ray& ray, const float pixel )
 	float sum = 0;
 	for (const Shot& s : shots) if (s.life > 0)
 	{
-		const bvhvec3 A = tinybvh_normalize( s.V ), w = s.P - ray.O; // the point on the line that is closest to the ray
-		const float b = tinybvh_dot( ray.D, A ), k = (b * tinybvh_dot( w, ray.D ) - tinybvh_dot( w, A )) / (1.0001f - b * b);
-		const bvhvec3 q = w + tinybvh_clamp( k, -0.03f, 0.0f ) * A;
+		const bvhvec3 w = s.P - ray.O;
+		const float m = tinybvh_dot( w, ray.D ), reach = 0.03f + tinybvh_max( 0.012f, 14 * pixel * (m + 0.03f) );
+		if (tinybvh_dot( w, w ) - m * m > reach * reach) continue; // the ray stays more than 12 times r from the line: no glow
+		const float b = tinybvh_dot( ray.D, s.D ), k = (b * m - tinybvh_dot( w, s.D )) / (1.0001f - b * b);
+		const bvhvec3 q = w + tinybvh_clamp( k, -0.03f, 0.0f ) * s.D; // the point on the line that is closest to the ray
 		const float t = tinybvh_dot( q, ray.D ), r = tinybvh_max( 0.001f, 1.2f * pixel * t );
 		if (t < 0 || t > ray.hit.t) continue;
 		const bvhvec3 d = q - t * ray.D;
@@ -389,8 +392,10 @@ static bvhvec3 Trace( Ray& ray, const float pixel )
 	if (ray.hit.inst == 0) // the Moon
 	{
 		const float u = 0.5f + atan2f( -out.z, out.x ) / (2 * PI), v = 0.5f - asinf( tinybvh_clamp( out.y, -1.0f, 1.0f ) ) / PI;
-		bvhvec3 N = moonBVH.GetShadingNormal( ray ), color = moonColor.Sample( u, v, size / (2 * PI) );
-		const bvhvec3 G = moonBVH.GetNormal( ray );
+		uint32_t i[3];
+		MoonCorners( ray.hit.prim, i );
+		const bvhvec3 A = moonPoints[i[0]], B = moonPoints[i[1]], C = moonPoints[i[2]], G = tinybvh_normalize( tinybvh_cross( B - A, C - A ) );
+		bvhvec3 N = G, color = moonColor.Sample( u, v, size / (2 * PI) ); // the triangles are small enough to be flat
 		// Up close the maps are too coarse: add small bumps, but none that are smaller than a pixel.
 		for (float f = 300, a = 0.45f; f < 60000 && f * size < 0.5f; f *= 2.3f, a *= 0.85f)
 		{
@@ -433,26 +438,67 @@ static bvhvec3 Trace( Ray& ray, const float pixel )
 	return light;
 }
 
+// A picture starts with one ray per pixel. Only pixels that need it get three more; see Tick.
+struct Pixel { bvhvec3 light, shown; uint32_t instance; bool detail; }; // shown: the colour on the screen, 0..255
+static std::vector<Pixel> pixels( SCRWIDTH * SCRHEIGHT );
+static bvhvec3 Shown( const bvhvec3& light )
+{
+	auto tone = []( float q ) { return 255 * tinybvh_min( 1.0f, powf( q / (1 + 0.25f * q) * 1.15f, 1 / 2.2f ) ); };
+	return bvhvec3( tone( light.x ), tone( light.y ), tone( light.z ) );
+}
+static bool Differs( const Pixel& a, const Pixel& b )
+{
+	const bvhvec3 d = a.shown - b.shown;
+	return a.instance != b.instance || tinybvh_max( fabsf( d.x ), tinybvh_max( fabsf( d.y ), fabsf( d.z ) ) ) > 16;
+}
+
 void Tick( float deltaTime, fenster&, uint32_t* buf ) // deltaTime: seconds since the previous frame
 {
 	for (float t = tinybvh_min( deltaTime, 0.5f ); t > 0; t -= 0.04f) MoveShips( tinybvh_min( t, 0.04f ) ), MoveShots( tinybvh_min( t, 0.04f ) );
 	BuildTLAS();
 	const Camera c = MoveCamera();
 	const bvhvec3 right = tinybvh_normalize( tinybvh_cross( c.ahead, c.up ) ), up = tinybvh_cross( right, c.ahead );
+	const float pixel = 2 / (c.zoom * SCRHEIGHT);
+	auto light = [&]( const int x, const int y, const int i, uint32_t& instance ) // along ray i of the 4 in a pixel
+	{
+		const float dx = (i & 1) * 0.5f + (i >> 1) * 0.25f + 0.125f, dy = (i >> 1) * 0.5f + (i & 1) * 0.25f + 0.125f;
+		const float px = ((x + dx) * 2 - SCRWIDTH) / SCRHEIGHT, py = 1 - (y + dy) / SCRHEIGHT * 2;
+		Ray ray( c.eye, tinybvh_normalize( c.zoom * c.ahead + px * right + py * up ) );
+		const bvhvec3 l = Trace( ray, pixel ); // sets the distance in the ray, for Glow
+		instance = ray.hit.t == BVH_FAR ? SHIPS + 1 : ray.hit.inst;
+		return tinybvh_min( l + Glow( ray, pixel ), bvhvec3( 2 ) );
+	};
+	// First one ray per pixel: number 1, which is close to the centre.
 	tinybvh_parallel_for( tlas.context, SCRHEIGHT, [&]( uint32_t y ) { for (int x = 0; x < SCRWIDTH; x++)
 	{
-		bvhvec3 sum( 0 );
-		for (int i = 0; i < 4; i++) // 4 rays per pixel
+		Pixel& p = pixels[x + y * SCRWIDTH];
+		p.light = light( x, y, 1, p.instance ), p.shown = Shown( p.light ), p.detail = false;
+	} } );
+	// One ray can miss a small ship, which would then blink: the pixels around the centre of each ship always get four.
+	for (const Ship& s : ships)
+	{
+		const bvhvec3 d = s.P - c.eye;
+		const float z = tinybvh_dot( d, c.ahead ) / c.zoom;
+		if (z < SHIP_SIZE) continue; // behind the camera
+		const int sx = (int)(tinybvh_dot( d, right ) / z * SCRHEIGHT + SCRWIDTH) / 2, sy = (int)((1 - tinybvh_dot( d, up ) / z) * SCRHEIGHT) / 2;
+		for (int y = tinybvh_max( 0, sy - 3 ); y <= tinybvh_min( SCRHEIGHT - 1, sy + 3 ); y++)
+			for (int x = tinybvh_max( 0, sx - 3 ); x <= tinybvh_min( SCRWIDTH - 1, sx + 3 ); x++) pixels[x + y * SCRWIDTH].detail = true;
+	}
+	// Then the other three rays, for these pixels and for pixels that differ from one of their 8 neighbours.
+	tinybvh_parallel_for( tlas.context, SCRHEIGHT, [&]( uint32_t row ) { for (int x = 0, y = row; x < SCRWIDTH; x++)
+	{
+		const Pixel& p = pixels[x + y * SCRWIDTH];
+		bool detail = p.detail;
+		for (int v = tinybvh_max( 0, y - 1 ); v <= tinybvh_min( SCRHEIGHT - 1, y + 1 ); v++)
+			for (int u = tinybvh_max( 0, x - 1 ); u <= tinybvh_min( SCRWIDTH - 1, x + 1 ); u++) detail |= Differs( p, pixels[u + v * SCRWIDTH] );
+		bvhvec3 color = p.shown, sum = p.light;
+		uint32_t unused;
+		if (detail)
 		{
-			const float dx = (i & 1) * 0.5f + (i >> 1) * 0.25f + 0.125f, dy = (i >> 1) * 0.5f + (i & 1) * 0.25f + 0.125f;
-			const float px = ((x + dx) * 2 - SCRWIDTH) / SCRHEIGHT, py = 1 - (y + dy) / SCRHEIGHT * 2;
-			const float pixel = 2 / (c.zoom * SCRHEIGHT);
-			Ray ray( c.eye, tinybvh_normalize( c.zoom * c.ahead + px * right + py * up ) );
-			const bvhvec3 l = Trace( ray, pixel ); // sets the distance in the ray, for Glow
-			sum += tinybvh_min( l + Glow( ray, pixel ), bvhvec3( 2 ) );
+			for (int i : { 0, 2, 3 }) sum += light( x, y, i, unused );
+			color = Shown( 0.25f * sum );
 		}
-		auto tone = []( float q ) { return (uint32_t)(255 * tinybvh_min( 1.0f, powf( q / (1 + 0.25f * q) * 1.15f, 1 / 2.2f ) )); };
-		sum *= 0.25f, buf[x + y * SCRWIDTH] = (tone( sum.x ) << 16) + (tone( sum.y ) << 8) + tone( sum.z );
+		buf[x + y * SCRWIDTH] = ((uint32_t)color.x << 16) + ((uint32_t)color.y << 8) + (uint32_t)color.z;
 	} } );
 }
 

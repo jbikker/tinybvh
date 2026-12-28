@@ -7,6 +7,7 @@
 // Build using:
 // Windows: cl /O2 /EHsc /std:c++17 /arch:AVX2 /I. /I.. /I../external/OpenCL/inc demo_displacement_gpu.cpp user32.lib gdi32.lib ../external/OpenCL/lib/OpenCL.lib
 // Linux:   g++ -O2 -std=c++17 -mavx2 -mfma -pthread -I. -I.. demo_displacement_gpu.cpp -o demo_displacement_gpu -lX11 -lOpenCL
+//          (needs your distribution's OpenCL headers and library)
 // Apple:   clang++ -O2 -std=c++17 -I. -I.. demo_displacement_gpu.cpp -o demo_displacement_gpu -framework Cocoa -framework OpenCL
 
 #define TINYBVH_IMPLEMENTATION // Add this line to one source file in your project.
