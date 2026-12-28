@@ -1,7 +1,8 @@
-// Path tracing demo: the Austrian Imperial Crown on a white cloth with long, soft hairs. The crown is a BVH4_CPU and the
-// hairs, Bezier curves, are a BVH_Hair; both are in one TLAS. Rendered on the CPU.
+// Path tracing demo: the Austrian Imperial Crown on a white cloth with long, soft hairs. One TLAS holds three kinds
+// of geometry: triangles in a BVH4_CPU, Bezier curves for the hairs in a BVH_Hair, and pearls, which are ellipsoids, as
+// custom primitives in a BVH. Rendered on the CPU.
 // SPACE shows the next view; the image gets better as long as the view stays.
-// Needs testdata/crown: the folder 'crown' of github.com/mmp/pbrt-v4-scenes. It is not part of TinyBVH.
+// Needs testdata/crown.z. tools/pack_crown.cpp makes it from the crown of github.com/mmp/pbrt-v4-scenes.
 // Model courtesy of Martin Lubich, www.loramel.net.
 // Build using:
 // Windows: cl /O2 /EHsc /std:c++17 /arch:AVX2 /I. /I.. demo_crown.cpp user32.lib gdi32.lib
@@ -14,7 +15,7 @@
 #include "external/fenster.h" // Header-only, cross-platform graphics.
 #define TINYBVH_IMPLEMENTATION // Add this line to one source file in your project.
 #include "tiny_bvh.h"
-#define STB_IMAGE_IMPLEMENTATION // stb_image loads the textures.
+#define STB_IMAGE_IMPLEMENTATION // stb_image unpacks the crown and its textures.
 #include "external/stb_image.h"
 #include <cmath> // sinf, cosf, powf, expf, sqrtf, floorf, atan2f
 #include <cstdio> // printf
@@ -55,12 +56,11 @@ struct Texture
 enum Kind { GOLD, DIFFUSE, COATED, STONE }; // COATED: diffuse with a thin layer of varnish
 struct Material
 {
-	const char* name; // in crown.pbrt
+	const char* name; // in crown.z
 	Kind kind;
 	bvhvec3 color; // STONE: how fast it absorbs light, per unit of length
-	const char* file = 0; // GOLD: a mask, white for gold, black for enamel of this colour; others: times this colour
 	float rough = 0.05f; // GOLD: 0 for a mirror
-	Texture texture = {};
+	Texture texture = {}; // GOLD: a mask, white for gold, black for enamel of this color; others: times this color
 };
 static const bvhvec3 ENAMEL( 0.6f, 0.025f, 0.025f );
 static Material materials[] = {
@@ -68,18 +68,20 @@ static Material materials[] = {
 	{ "pearl", COATED, { 0.65f, 0.6f, 0.6f } }, { "pearl_rosetta", COATED, { 0.65f, 0.6f, 0.6f } },
 	{ "pearl_rosetta_tray_front_normal", COATED, { 0.65f, 0.6f, 0.6f } },
 	{ "crack", DIFFUSE, { 0.8f, 0.8f, 0.8f } }, { "velvet", DIFFUSE, { 0.15f, 0.0015f, 0.0015f } },
-	{ "mitra_inlay", COATED, { 1.5f, 1.5f, 1.5f }, "mitra/mitra_border_color.png" },
-	{ "mitra_right_front", GOLD, ENAMEL, 0, 0.2f }, { "mitra_right_back", GOLD, ENAMEL, 0, 0.2f },
-	{ "arc_rosetta_red", COATED, ENAMEL },
-	{ "bl_clamp_a", GOLD, ENAMEL, "b_lily/clamp_mask.png" }, { "b_lily_arc", GOLD, ENAMEL, "b_lily/arc_mask.png" },
-	{ "gold_lower_arc", GOLD, ENAMEL, "s_lily/lower_arc_mask.png" },
-	{ "gold_upper_arc", GOLD, ENAMEL, "s_lily/upper_arc_mask.png" },
-	{ "socket_clamp", GOLD, ENAMEL, "s_lily/socket_clamp_mask.png" },
-	{ "socket_clamp1", GOLD, ENAMEL, "s_lily/socket_clamp1_mask.png" },
-	{ "rosetta_deco_deco_mask.png", GOLD, { 0.7f, 0.7f, 0.7f }, "pearl_tray/deco_mask.png" },
+	{ "mitra_inlay", COATED, { 1.5f, 1.5f, 1.5f } }, { "arc_rosetta_red", COATED, ENAMEL },
+	{ "mitra_right_front", GOLD, ENAMEL, 0.2f }, { "mitra_right_back", GOLD, ENAMEL, 0.2f },
+	{ "bl_clamp_a", GOLD, ENAMEL }, { "b_lily_arc", GOLD, ENAMEL }, { "gold_lower_arc", GOLD, ENAMEL },
+	{ "gold_upper_arc", GOLD, ENAMEL }, { "socket_clamp", GOLD, ENAMEL }, { "socket_clamp1", GOLD, ENAMEL },
+	{ "rosetta_deco_deco_mask.png", GOLD, { 0.7f, 0.7f, 0.7f } },
 	{ "big_ruby", STONE, { 0.3f, 9, 8 } }, { "small_ruby", STONE, { 0.3f, 14, 12 } },
 	{ "saphire", STONE, { 2.2f, 1.1f, 0.12f } }, { "zirkon", STONE, { 0.1f, 0.1f, 0.1f } },
 	{ "diamond", STONE, { 0.1f, 0.1f, 0.1f } }, { "diamond_tray_normal_SPEC.", STONE, { 0.1f, 0.1f, 0.1f } } };
+static uint8_t FindMaterial( const char* name )
+{
+	const int n = sizeof( materials ) / sizeof( Material );
+	for (int i = 1; i < n; i++) if (!strcmp( name, materials[i].name )) return (uint8_t)i;
+	return 0;
+}
 
 struct Mesh // indexed triangles
 {
@@ -92,73 +94,151 @@ struct Mesh // indexed triangles
 struct Light { bvhvec3 corner, side1, side2, N; float area; };
 static Mesh crown, cloth;
 static std::vector<Light> lights;
-static std::string folder; // where the crown is
 
-static void AddPly( const std::string& name, const uint8_t material )
+struct Pearl // an ellipsoid; ToUnit makes it a unit sphere around the origin
 {
-	std::ifstream file( folder + name, std::ios::binary );
-	uint32_t vertices = 0, faces = 0, floats = 0; // per vertex: position, normal and sometimes uv
-	for (std::string word; file >> word && word != "end_header";)
-		if (word == "vertex") file >> vertices; else if (word == "face") file >> faces; else if (word == "float") floats++;
-	file.get(); // the end of the line
-	std::vector<float> v( vertices * floats );
-	std::vector<char> f( faces * 13 ); // a byte, always 3, and three indices
-	if (!file.read( (char*)v.data(), v.size() * 4 ) || !file.read( f.data(), f.size() ))
-		printf( "%s%s: can't be read\n", folder.c_str(), name.c_str() ), exit( 1 );
-	const uint32_t first = (uint32_t)crown.P.size();
-	for (const float* p = v.data(); p < v.data() + v.size(); p += floats)
-		crown.P.push_back( bvhvec4( p[0], p[1], p[2], 0 ) ), crown.N.push_back( bvhvec3( p[3], p[4], p[5] ) ),
-		crown.uv.push_back( floats == 8 ? bvhvec2( p[6], p[7] ) : bvhvec2( 0, 0 ) );
-	for (uint32_t i = 0; i < faces; i++)
+	bvhvec3 center;
+	float a, b, c, d, e, f;
+	bvhvec3 ToUnit( const bvhvec3& v ) const { return bvhvec3( a * v.x + b * v.y + c * v.z, d * v.y + e * v.z, f * v.z ); }
+	bvhvec3 Normal( const bvhvec3& p ) const
 	{
-		uint32_t t[3];
-		memcpy( t, &f[i * 13 + 1], 12 ), crown.material.push_back( material );
-		for (uint32_t k : t) crown.index.push_back( first + k );
+		const bvhvec3 u = ToUnit( p - center );
+		return tinybvh_normalize( bvhvec3( a * u.x, b * u.x + d * u.y, c * u.x + e * u.y + f * u.z ) );
 	}
+};
+static std::vector<Pearl> pearls;
+
+// TinyBVH calls these three functions for the pearls: bounds for the build, the nearest hit, and any hit.
+static void PearlBounds( const uint32_t i, bvhvec3& lo, bvhvec3& hi, void* )
+{
+	const Pearl& p = pearls[i]; // the inverse of ToUnit has these rows: (A, B, C), (0, D, E) and (0, 0, F)
+	const float A = 1 / p.a, D = 1 / p.d, F = 1 / p.f, B = -p.b * A * D, E = -p.e * D * F, C = (p.b * p.e * D - p.c) * A * F;
+	const bvhvec3 h = 1.0001f * bvhvec3( sqrtf( A * A + B * B + C * C ), sqrtf( D * D + E * E ), F );
+	lo = p.center - h, hi = p.center + h;
+}
+static bool PearlHit( const Ray& ray, const uint32_t i, float& t )
+{
+	const bvhvec3 O = pearls[i].ToUnit( ray.O - pearls[i].center ), D = pearls[i].ToUnit( ray.D ); // t stays the same
+	const float a = 1 / tinybvh_dot( D, D ), b = tinybvh_dot( O, D ) * a;
+	const bvhvec3 nearest = O - b * D; // of the points on the ray, to the origin
+	const float h = (1 - tinybvh_dot( nearest, nearest )) * a;
+	if (h <= 0) return false;
+	t = -b - sqrtf( h );
+	if (t <= 0) t = -b + sqrtf( h ); // from the inside
+	return t > 0 && t < ray.hit.t;
+}
+static bool PearlIntersect( Ray& ray, const uint32_t i, void* )
+{
+	float t;
+	if (!PearlHit( ray, i, t )) return false;
+	ray.hit.t = t, ray.hit.prim = i;
+	return true;
+}
+static bool PearlOccluded( const Ray& ray, const uint32_t i, void* ) { float t; return PearlHit( ray, i, t ); }
+
+struct Shape { uint32_t vertices, triangles; bvhvec3 corner; float step; };
+struct Copy { bvhmat4 T; uint32_t shape; char material[32]; }; // a shape, moved and turned
+
+static const uint8_t* in; // where we are in the unpacked file
+template <class T> static std::vector<T> List()
+{
+	uint32_t n;
+	memcpy( &n, in, 4 );
+	std::vector<T> v( n );
+	memcpy( v.data(), in + 4, n * sizeof( T ) ), in += 4 + n * sizeof( T );
+	return v;
+}
+static std::vector<int> Numbers() // 24 bits each: first all low bytes, then the middle ones, then the high ones
+{
+	uint32_t n;
+	memcpy( &n, in, 4 ), in += 4;
+	std::vector<int> v( n );
+	for (uint32_t i = 0; i < n; i++) v[i] = in[i] + (in[i + n] << 8) + (in[i + 2 * n] << 16);
+	in += 3 * n;
+	return v;
 }
 
-// The scene file has no transforms: we need the area lights, and the material and file name of each mesh.
-static void LoadCrown()
+static void LoadCrown() // tools/pack_crown.cpp describes the file
 {
-	std::ifstream file( folder + "crown.pbrt" );
-	uint8_t material = 0;
-	bvhvec3 N, P[4];
-	auto read = [&]( bvhvec3& v ) { file >> v.x >> v.y >> v.z; };
-	for (std::string word; file >> word;)
+	std::string z;
+	for (const char* p : { "", "../", "../../" }) if (z.empty())
 	{
-		const std::string name = word.size() > 2 ? word.substr( 1, word.size() - 2 ) : ""; // without the quotes
-		if (word == "\"normal") file >> word >> word, read( N );
-		else if (word == "\"point3")
-		{
-			file >> word >> word;
-			for (bvhvec3& p : P) read( p );
-			const bvhvec3 a = P[1] - P[0], b = P[3] - P[0];
-			lights.push_back( { P[0], a, b, tinybvh_normalize( N ), tinybvh_length( tinybvh_cross( a, b ) ) } );
-		}
-		else if (word == "NamedMaterial")
-		{
-			file >> word, material = 0;
-			for (size_t i = 1; i < sizeof( materials ) / sizeof( Material ); i++)
-				if (word == "\"" + std::string( materials[i].name ) + "\"") material = (uint8_t)i;
-			if (word == "\"dark_velvet\"") material = 255; // the cushion: our cloth replaces it
-		}
-		else if (name.find( ".ply" ) != std::string::npos && material != 255) AddPly( name, material );
+		std::ifstream file( p + std::string( "testdata/crown.z" ), std::ios::binary );
+		z.assign( std::istreambuf_iterator<char>( file ), std::istreambuf_iterator<char>() );
 	}
-	lights.erase( lights.begin() ); // this one only lights the backdrop, and that is a function here
-	for (Material& m : materials) if (m.file)
+	if (z.empty()) printf( "testdata/crown.z not found\n" ), exit( 1 );
+	int size = 0;
+	uint8_t* data = (uint8_t*)stbi_zlib_decode_malloc_guesssize( z.data(), (int)z.size(), 32 << 20, &size );
+	uint32_t a = 1, b = 0, sum = 0; // the checksum that ends the file; stb_image doesn't look at it
+	for (int i = 0; i < size; i++) a = (a + data[i]) % 65521, b = (b + a) % 65521;
+	for (size_t i = z.size() < 4 ? 0 : z.size() - 4; i < z.size(); i++) sum = (sum << 8) + (uint8_t)z[i];
+	if (!data || sum != (b << 16) + a) printf( "testdata/crown.z is damaged: get it again\n" ), exit( 1 );
+	in = data;
+	lights = List<Light>(), pearls = List<Pearl>();
+	const std::vector<Shape> shapes = List<Shape>();
+	const std::vector<Copy> copies = List<Copy>();
+	std::vector<int> corner[3], delta[7]; // of all triangles; of all vertices: position, normal and uv, minus a guess
+	for (std::vector<int>& c : corner) c = Numbers();
+	for (std::vector<int>& d : delta) d = Numbers();
+	std::vector<Mesh> meshes;
+	uint32_t t = 0, v = 0;
+	for (const Shape& s : shapes)
 	{
-		int n;
-		Texture& t = m.texture;
-		stbi_set_flip_vertically_on_load( 1 );
-		unsigned char* c = stbi_load( (folder + "textures/" + m.file).c_str(), &t.w, &t.h, &n, 3 );
-		if (!c) printf( "%s: not found\n", m.file ), exit( 1 );
-		for (int i = 0; i < t.w * t.h * 3; i += 3)
+		Mesh m;
+		std::vector<int> q[7]; // the numbers that delta stands for
+		int last[3] = {}, n[3]; // the previous triangle and this one
+		for (const uint32_t end = t + s.triangles; t < end; t++, memcpy( last, n, 12 )) for (int k = 0; k < 3; k++)
 		{
-			const bvhvec3 s = bvhvec3( c[i], c[i + 1], c[i + 2] ) * (1 / 255.0f);
-			t.texels.push_back( s * s );
+			// 0: a new vertex; 1..3: one of the previous triangle; more: an older one.
+			const int c = corner[k][t], count = (int)q[0].size();
+			n[k] = c == 0 ? count : c < 4 ? last[c - 1] : count + 3 - c, m.index.push_back( n[k] );
+			if (c) continue;
+			// The guess is the previous vertex, or a parallelogram over the edge that we share with the previous triangle.
+			const bool shared = k == 2 && corner[0][t] && corner[0][t] < 4 && corner[1][t] && corner[1][t] < 4;
+			const int other = last[0] + last[1] + last[2] - n[0] - n[1];
+			for (int i = 0; i < 7; i++)
+			{
+				const int d = delta[i][v], guess = shared ? q[i][n[0]] + q[i][n[1]] - q[i][other] : count ? q[i].back() : 0;
+				q[i].push_back( guess + (d & 1 ? -(d + 1) / 2 : d / 2) );
+			}
+			v++;
+		}
+		for (uint32_t i = 0; i < s.vertices; i++)
+		{
+			m.P.push_back( s.corner + s.step * bvhvec3( (float)q[0][i], (float)q[1][i], (float)q[2][i] ) );
+			bvhvec3 N( q[3][i] / 2047.0f, q[4][i] / 2047.0f, 0 ); // a point on an octahedron, unfolded
+			N.z = 1 - fabsf( N.x ) - fabsf( N.y );
+			const float fold = tinybvh_max( 0.0f, -N.z );
+			N.x += N.x < 0 ? fold : -fold, N.y += N.y < 0 ? fold : -fold;
+			m.N.push_back( N ), m.uv.push_back( bvhvec2( q[5][i] / 4096.0f, q[6][i] / 4096.0f ) );
+		}
+		meshes.push_back( m );
+	}
+	for (const Copy& c : copies)
+	{
+		const Mesh& m = meshes[c.shape];
+		for (uint32_t i : m.index) crown.index.push_back( (uint32_t)crown.P.size() + i );
+		for (const bvhvec4& P : m.P) crown.P.push_back( tinybvh_transform_point( P, c.T ) );
+		for (const bvhvec3& N : m.N) crown.N.push_back( tinybvh_normalize( tinybvh_transform_vector( N, c.T ) ) );
+		crown.uv.insert( crown.uv.end(), m.uv.begin(), m.uv.end() );
+		crown.material.insert( crown.material.end(), m.index.size() / 3, FindMaterial( c.material ) );
+	}
+	stbi_set_flip_vertically_on_load( 1 );
+	while (in < data + size)
+	{
+		Texture& x = materials[FindMaterial( (const char*)in )].texture;
+		in += 32;
+		const std::vector<uint8_t> file = List<uint8_t>(); // png or jpeg
+		int n;
+		uint8_t* c = stbi_load_from_memory( file.data(), (int)file.size(), &x.w, &x.h, &n, 3 );
+		for (int i = 0; i < x.w * x.h * 3; i += 3)
+		{
+			const bvhvec3 color = bvhvec3( c[i], c[i + 1], c[i + 2] ) * (1 / 255.0f);
+			x.texels.push_back( color * color );
 		}
 		stbi_image_free( c );
 	}
+	stbi_image_free( data );
 }
 
 // ---- The cloth and its hairs ----
@@ -199,7 +279,7 @@ static void MakeCloth()
 }
 
 // Hairs grow in tufts. The hairs of a tuft rise, bend over in about the same direction, and lie down on their neighbours.
-static std::vector<bvhvec4> MakeHairs( const BVH4_CPU& crownBVH )
+static std::vector<bvhvec4> MakeHairs( const BVH4_CPU& crownBVH, const BVH& pearlBVH )
 {
 	const float SPACING = 0.4f, REACH = 18; // between tufts; how far from the crown's centre there are hairs
 	const int HAIRS = 90; // per tuft
@@ -245,7 +325,8 @@ static std::vector<bvhvec4> MakeHairs( const BVH4_CPU& crownBVH )
 		const bvhvec3 a = BVH_Hair::CurvePoint( &curves[i * 4], s / 12.0f );
 		const bvhvec3 b = BVH_Hair::CurvePoint( &curves[i * 4], (s + 1) / 12.0f );
 		const float l = tinybvh_length( b - a );
-		if (crownBVH.IsOccluded( Ray( a, (b - a) * (1 / l), l ) )) keep[i] = 0;
+		const Ray ray( a, (b - a) * (1 / l), l );
+		if (crownBVH.IsOccluded( ray ) || pearlBVH.IsOccluded( ray )) keep[i] = 0;
 	} } );
 	std::vector<bvhvec4> kept;
 	for (uint32_t i = 0; i < count; i++) if (keep[i]) kept.insert( kept.end(), &curves[i * 4], &curves[i * 4] + 4 );
@@ -262,23 +343,22 @@ static int view = 0, frame = 0; // frame: frames rendered for this view
 static std::vector<bvhvec3> sums( SCRWIDTH * SCRHEIGHT ); // the sum of those frames
 static BVH4_CPU crownBVH, clothBVH;
 static BVH_Hair hairBVH;
-static BVH tlas;
-static BVHBase* blasses[] = { &crownBVH, &clothBVH, &hairBVH };
-static BLASInstance instances[] = { BLASInstance( 0 ), BLASInstance( 1 ), BLASInstance( 2 ) };
+static BVH pearlBVH, tlas; // custom primitives need this layout
+static BVHBase* blasses[] = { &crownBVH, &clothBVH, &hairBVH, &pearlBVH };
+static BLASInstance instances[] = { BLASInstance( 0 ), BLASInstance( 1 ), BLASInstance( 2 ), BLASInstance( 3 ) };
 
 void Init()
 {
-	for (const char* p : { "../../", "../", "" })
-		if (std::ifstream( p + std::string( "testdata/crown/crown.pbrt" ) )) folder = p + std::string( "testdata/crown/" );
-	if (folder.empty())
-		printf( "testdata/crown/crown.pbrt not found: get the folder 'crown' of github.com/mmp/pbrt-v4-scenes\n" ), exit( 1 );
 	Timer timer;
 	LoadCrown(), MakeCloth();
-	printf( "crown: %zu triangles, loaded in %.1f s\n", crown.index.size() / 3, timer.elapsed() ), timer.reset();
+	printf( "crown: %zu triangles and %zu pearls, loaded in %.1f s\n", crown.index.size() / 3, pearls.size(), timer.elapsed() );
+	timer.reset();
 	crownBVH.Build( crown.P.data(), crown.index.data(), (uint32_t)crown.index.size() / 3 );
 	clothBVH.Build( cloth.P.data(), cloth.index.data(), (uint32_t)cloth.index.size() / 3 );
 	printf( "crown and cloth: built in %.1f s\n", timer.elapsed() ), timer.reset();
-	const std::vector<bvhvec4> curves = MakeHairs( crownBVH );
+	pearlBVH.Build( PearlBounds, (uint32_t)pearls.size() );
+	pearlBVH.customIntersect = PearlIntersect, pearlBVH.customIsOccluded = PearlOccluded;
+	const std::vector<bvhvec4> curves = MakeHairs( crownBVH, pearlBVH );
 	const uint32_t hairs = (uint32_t)curves.size() / 4;
 	printf( "hairs: %u, made in %.1f s\n", hairs, timer.elapsed() ), timer.reset();
 	hairBVH.hairSettings.chordTolerance = 1; // coarser pieces than the default: half the memory
@@ -287,7 +367,7 @@ void Init()
 	const float bytes = hairs * 4.0f * sizeof( bvhvec4 ) + pieces * (piece + sizeof( BVH_Hair::Piece )) +
 		(float)hairBVH.usedNodes * sizeof( BVH_Hair::Node );
 	printf( "hairs: %u pieces, built in %.1f s, %.0f MB\n", hairBVH.PieceCount(), buildTime, bytes / 1e6f );
-	tlas.Build( instances, 3, blasses, 3 );
+	tlas.Build( instances, 4, blasses, 4 );
 }
 
 static bvhvec3 Backdrop( const bvhvec3& D ) // dark blue-grey, with a glow behind the crown
@@ -348,18 +428,26 @@ static bvhvec3 Trace( const Ray& first, Random& random )
 		}
 		else
 		{
-			const Mesh& mesh = ray.hit.inst == 0 ? crown : cloth;
-			const uint32_t* i = &mesh.index[ray.hit.prim * 3];
-			const float u = ray.hit.u, v = ray.hit.v, w = 1 - u - v;
-			N = tinybvh_normalize( w * mesh.N[i[0]] + u * mesh.N[i[1]] + v * mesh.N[i[2]] );
-			const bvhvec3 e1 = mesh.P[i[1]] - mesh.P[i[0]], e2 = mesh.P[i[2]] - mesh.P[i[0]];
-			bvhvec3 G = tinybvh_normalize( tinybvh_cross( e1, e2 ) );
-			if (tinybvh_dot( G, N ) < 0) G = -G;
+			static const uint8_t PEARL = FindMaterial( "pearl" );
+			const Material& m = materials[ray.hit.inst == 0 ? crown.material[ray.hit.prim] : PEARL]; // not for the cloth
+			bvhvec3 G; // the normal of the triangle; N is the smooth one
+			bvhvec2 uv( 0, 0 );
+			if (ray.hit.inst == 3) N = G = pearls[ray.hit.prim].Normal( hit );
+			else
+			{
+				const Mesh& mesh = ray.hit.inst == 0 ? crown : cloth;
+				const uint32_t* i = &mesh.index[ray.hit.prim * 3];
+				const float u = ray.hit.u, v = ray.hit.v, w = 1 - u - v;
+				N = tinybvh_normalize( w * mesh.N[i[0]] + u * mesh.N[i[1]] + v * mesh.N[i[2]] );
+				const bvhvec3 e1 = mesh.P[i[1]] - mesh.P[i[0]], e2 = mesh.P[i[2]] - mesh.P[i[0]];
+				G = tinybvh_normalize( tinybvh_cross( e1, e2 ) );
+				if (tinybvh_dot( G, N ) < 0) G = -G;
+				if (ray.hit.inst == 0) uv = w * mesh.uv[i[0]] + u * mesh.uv[i[1]] + v * mesh.uv[i[2]];
+			}
 			const bool inside = tinybvh_dot( G, ray.D ) > 0;
 			color = bvhvec3( 0.8f );
-			if (ray.hit.inst == 0)
+			if (ray.hit.inst != 1)
 			{
-				const Material& m = materials[mesh.material[ray.hit.prim]];
 				if (m.kind == STONE) // flat facets; the path goes on, through the surface or back
 				{
 					if (inside) through = through * bvhvec3( expf( -m.color.x * ray.hit.t ), expf( -m.color.y * ray.hit.t ),
@@ -373,9 +461,8 @@ static bvhvec3 Trace( const Ray& first, Random& random )
 					continue;
 				}
 				if (inside) G = -G, N = -N;
-				bvhvec2 uv = w * mesh.uv[i[0]] + u * mesh.uv[i[1]] + v * mesh.uv[i[2]];
-				const bool gold = m.kind == GOLD && (!m.file || m.texture.Color( uv ).x > 0.25f);
-				color = m.file && m.kind != GOLD ? m.color * m.texture.Color( uv ) : m.color;
+				const bool gold = m.kind == GOLD && (!m.texture.w || m.texture.Color( uv ).x > 0.25f);
+				color = m.texture.w && m.kind != GOLD ? m.color * m.texture.Color( uv ) : m.color;
 				const float c = 1 - tinybvh_max( 0.0f, -tinybvh_dot( N, ray.D ) ), schlick = c * c * c * c * c;
 				if (gold || (m.kind != DIFFUSE && random() < 0.04f + 0.96f * schlick)) // a mirror; the gold is a bit rough
 				{
@@ -409,7 +496,7 @@ static bvhvec3 Trace( const Ray& first, Random& random )
 		bvhvec3 toLight( 0 );
 		for (const Light& l : lights)
 		{
-		const bvhvec3 L = l.corner + random() * l.side1 + random() * l.side2 - hit;
+			const bvhvec3 L = l.corner + random() * l.side1 + random() * l.side2 - hit;
 			const float d = tinybvh_length( L );
 			const bvhvec3 dir = L * (1 / d);
 			const float s = -tinybvh_dot( dir, l.N ) * scatter( dir ) * l.area / (d * d);
