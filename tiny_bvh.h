@@ -44,7 +44,7 @@ THE SOFTWARE.
 //   bvh.Intersect( ray );
 // After this, intersection information is in ray.hit. myVerts holds 3 vertices per triangle, each
 // four floats: x, y, z and a dummy value that exists purely for a more efficient memory layout.
-// See tiny_bvh_minimal.cpp for basic usage.
+// See minimal_tinybvh.cpp for basic usage.
 
 // TinyBVH can use custom vector types by defining TINYBVH_USE_CUSTOM_VECTOR_TYPES once before inclusion.
 // To define custom vector types create a tinybvh namespace with the appropriate using directives, e.g.:
