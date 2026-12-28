@@ -253,7 +253,7 @@ foreach (t ${gpu_tests})
 endforeach()
 # OpenCL examples with a window (fenster): where an OpenCL loader is found and a window can open
 if (gpu_test_opencl AND (WIN32 OR (UNIX AND X11_FOUND AND NOT APPLE AND NOT EMSCRIPTEN)))
-	foreach (t minimal_subdiv_gpu)
+	foreach (t minimal_subdiv_gpu demo_instancing_gpu)
 		add_executable(${t} examples_new/${t}.cpp)
 		list(APPEND own_targets ${t})
 		target_include_directories(${t} PRIVATE ${CMAKE_CURRENT_LIST_DIR} ${CMAKE_CURRENT_LIST_DIR}/external/OpenCL/inc)
