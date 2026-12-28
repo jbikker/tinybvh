@@ -173,6 +173,10 @@ BLAS_INLINE bool IsOccludedBLAS( const global struct BLASDesc* desc, BLAS_POOL_P
 // proposed by Aila & Laine, chosen for its balance between efficient
 // construction - it is rebuilt whenever an instance moves - and traversal.
 
+// Rays first walk on to their next instance, then all enter their BLASses: on a
+// GPU, rays in a group wait for each other, so it pays to start together.
+#define TLAS_DONE 0xffffffffu // no node left: ends the walk
+
 BLAS_INLINE float4 traverse_tlas(
 	const global struct BVHNode* tlasNodes,
 	const global struct Instance* instances, const global struct BLASDesc* blasDesc,
@@ -212,8 +216,9 @@ BLAS_INLINE float4 traverse_tlas(
 				}
 			}
 			if (stackPtr == 0) break; else nodeIdx = stack[--stackPtr];
-			continue;
 		}
+		while (!(nodeIdx & 0x80000000)) // interior nodes, up to the next leaf
+		{
 		const float4 lmin = tlasNodes[nodeIdx].lmin, lmax = tlasNodes[nodeIdx].lmax;
 		const float4 rmin = tlasNodes[nodeIdx].rmin, rmax = tlasNodes[nodeIdx].rmax;
 		uint left = as_uint( lmin.w ), right = as_uint( lmax.w );
@@ -234,8 +239,10 @@ BLAS_INLINE float4 traverse_tlas(
 			float h = dist1; dist1 = dist2; dist2 = h;
 			uint t = left; left = right; right = t;
 		}
-		if (dist1 == 1e30f) { if (stackPtr == 0) break; else nodeIdx = stack[--stackPtr]; }
+			if (dist1 == 1e30f) { if (stackPtr == 0) { nodeIdx = TLAS_DONE; break; } else nodeIdx = stack[--stackPtr]; }
 		else { nodeIdx = left; if (dist2 != 1e30f) stack[stackPtr++] = right; }
+	}
+		if (nodeIdx == TLAS_DONE) break;
 	}
 	return hit;
 }
@@ -272,8 +279,9 @@ BLAS_INLINE bool isoccluded_tlas(
 					Oblas, Dblas, rDblas, tmax BLAS_STACK_ARG )) return true;
 			}
 			if (stackPtr == 0) break; else nodeIdx = stack[--stackPtr];
-			continue;
 		}
+		while (!(nodeIdx & 0x80000000)) // interior nodes, up to the next leaf
+		{
 		const float4 lmin = tlasNodes[nodeIdx].lmin, lmax = tlasNodes[nodeIdx].lmax;
 		const float4 rmin = tlasNodes[nodeIdx].rmin, rmax = tlasNodes[nodeIdx].rmax;
 		uint left = as_uint( lmin.w ), right = as_uint( lmax.w );
@@ -295,7 +303,9 @@ BLAS_INLINE bool isoccluded_tlas(
 		}
 		else if (hitA) nodeIdx = left;
 		else if (hitB) nodeIdx = right;
-		else { if (stackPtr == 0) break; nodeIdx = stack[--stackPtr]; }
+			else { if (stackPtr == 0) { nodeIdx = TLAS_DONE; break; } nodeIdx = stack[--stackPtr]; }
+		}
+		if (nodeIdx == TLAS_DONE) break;
 	}
 	return false;
 }

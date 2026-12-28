@@ -31,6 +31,10 @@ Overview of changes to TinyBVH on the `main` branch.
   takes the mesh as its first argument.
 
 ### Changed
+- `kernels/tlas.cl`: rays walk on to their next instance before they enter it, so
+  that the rays of a group enter their BLASses together. Same hits, 4 to 39% less
+  time on an RTX 5080 laptop and an R9700, for `BVH_GPU`, and on the R9700 also for
+  `CWBVH` and `CWBVH8_AMD_HW`.
 - `tiny_ocl.h` no longer links `OpenCL.lib` on Windows: add it to your project's
   linker input (it is in `external/OpenCL/lib`). All projects in this repository
   that use `tiny_ocl.h` link it.
