@@ -27,8 +27,33 @@
 #ifndef TINYBVH_TLAS_CL
 #define TINYBVH_TLAS_CL
 
+#include "traverse_filter.cl"
+
+// Options, for the whole program:
+//
+// TINYBVH_FILTER: the filter hook of traverse_filter.cl, for the triangles of BVH_GPU, CWBVH, BVH4_AMD_HW and
+// CWBVH8_AMD_HW BLASses. Its 'ray' argument is the last word of the instance record (Instance::dummy), its O and D are
+// in BLAS space. traverse_tlas, isoccluded_tlas and the kernels take the hook's userData as their last argument.
+//
+// TINYBVH_TLAS_RECORD: for scenes where primitive and instance do not fit in 32 bits together. traverse_tlas takes one
+// more argument, uint* hitRecord, in front of the userData. A hit sets it to the index of the instance record, and hit.w
+// is the primitive index alone. Needs TINYBVH_FUNCTIONS_ONLY: the kernels have no place for it.
 #ifdef TINYBVH_FILTER
-#error "TINYBVH_FILTER: a TLAS has no filter hook"
+#define TLAS_FILTER_PARAM , global void* filterData_
+#define TLAS_FILTER_ARG , filterData_
+#define TLAS_BLAS_FILTER_ARGS , meta.w, filterData_
+#else
+#define TLAS_FILTER_PARAM
+#define TLAS_FILTER_ARG
+#define TLAS_BLAS_FILTER_ARGS
+#endif
+#ifdef TINYBVH_TLAS_RECORD
+#ifndef TINYBVH_FUNCTIONS_ONLY
+#error "TINYBVH_TLAS_RECORD needs TINYBVH_FUNCTIONS_ONLY"
+#endif
+#define TLAS_RECORD_PARAM , uint* hitRecord
+#else
+#define TLAS_RECORD_PARAM
 #endif
 
 // TransformPoint - apply an affine 3x4 transform (rows m0, m1, m2) to a 3D position.
@@ -107,7 +132,7 @@ float3 TransformVector( const float3 v, const float4 m0, const float4 m1, const 
 // IntersectBLAS: 'find nearest' against a single BLAS, in BLAS space.
 // Returns (t, u, v, as_float( primIdx )); t is tmax when nothing was hit.
 BLAS_INLINE float4 IntersectBLAS( const global struct BLASDesc* desc, BLAS_POOL_PARAMS,
-	const float3 O, const float3 D, const float3 rD, const float tmax BLAS_STACK_PARAM )
+	const float3 O, const float3 D, const float3 rD, const float tmax BLAS_STACK_PARAM TINYBVH_FILTER_PARAMS )
 {
 	const uint blasType = desc->blasType;
 #if BLAS_AILALAINE
@@ -136,7 +161,7 @@ BLAS_INLINE float4 IntersectBLAS( const global struct BLASDesc* desc, BLAS_POOL_
 
 // IsOccludedBLAS: 'any hit' against a single BLAS, in BLAS space.
 BLAS_INLINE bool IsOccludedBLAS( const global struct BLASDesc* desc, BLAS_POOL_PARAMS,
-	const float3 O, const float3 D, const float3 rD, const float tmax BLAS_STACK_PARAM )
+	const float3 O, const float3 D, const float3 rD, const float tmax BLAS_STACK_PARAM TINYBVH_FILTER_PARAMS )
 {
 	const uint blasType = desc->blasType;
 #if BLAS_AILALAINE
@@ -181,7 +206,7 @@ BLAS_INLINE float4 traverse_tlas(
 	const global struct BVHNode* tlasNodes,
 	const global struct Instance* instances, const global struct BLASDesc* blasDesc,
 	BLAS_POOL_PARAMS, const float3 O, const float3 D, const float3 rD,
-	const uint rayMask, const float tmax BLAS_STACK_PARAM )
+	const uint rayMask, const float tmax BLAS_STACK_PARAM TLAS_RECORD_PARAM TLAS_FILTER_PARAM )
 {
 	float4 hit = (float4)(tmax, 0, 0, 0);
 	// safety net
@@ -208,11 +233,15 @@ BLAS_INLINE float4 traverse_tlas(
 				const float3 Dblas = TransformVector( D, m0, m1, m2 );
 				const float3 rDblas = native_recip( Dblas );
 				const float4 blasHit = IntersectBLAS( desc, BLAS_POOL_ARGS,
-					Oblas, Dblas, rDblas, hit.x BLAS_STACK_ARG );
+					Oblas, Dblas, rDblas, hit.x BLAS_STACK_ARG TLAS_BLAS_FILTER_ARGS );
 				if (blasHit.x < hit.x)
 				{
 					hit = blasHit;
+				#ifdef TINYBVH_TLAS_RECORD
+					*hitRecord = firstInst + i;
+				#else
 					hit.w = as_float( (as_uint( hit.w ) & PRIM_IDX_MASK) + (instIdx << INST_IDX_SHFT) );
+				#endif
 				}
 			}
 			if (stackPtr == 0) break; else nodeIdx = stack[--stackPtr];
@@ -251,7 +280,7 @@ BLAS_INLINE bool isoccluded_tlas(
 	const global struct BVHNode* tlasNodes,
 	const global struct Instance* instances, const global struct BLASDesc* blasDesc,
 	BLAS_POOL_PARAMS, const float3 O, const float3 D, const float3 rD,
-	const uint rayMask, const float tmax BLAS_STACK_PARAM )
+	const uint rayMask, const float tmax BLAS_STACK_PARAM TLAS_FILTER_PARAM )
 {
 	// safety net
 	if (isnan( O.x + O.y + O.z + D.x + D.y + D.z )) return true;
@@ -276,7 +305,7 @@ BLAS_INLINE bool isoccluded_tlas(
 				const float3 Dblas = TransformVector( D, m0, m1, m2 );
 				const float3 rDblas = native_recip( Dblas );
 				if (IsOccludedBLAS( desc, BLAS_POOL_ARGS,
-					Oblas, Dblas, rDblas, tmax BLAS_STACK_ARG )) return true;
+					Oblas, Dblas, rDblas, tmax BLAS_STACK_ARG TLAS_BLAS_FILTER_ARGS )) return true;
 			}
 			if (stackPtr == 0) break; else nodeIdx = stack[--stackPtr];
 		}
@@ -324,7 +353,7 @@ __attribute__(( reqd_work_group_size( HW_BVH_WORKGROUP_SIZE, 1, 1 ) ))
 void kernel batch_nearest_tlas(
 	const global struct BVHNode* tlasNodes,
 	const global struct Instance* instances, const global struct BLASDesc* blasDesc,
-	BLAS_POOL_PARAMS, global struct Ray* rayData, const uint rayCount )
+	BLAS_POOL_PARAMS, global struct Ray* rayData, const uint rayCount TLAS_FILTER_PARAM )
 {
 	const uint threadId = get_global_id( 0 );
 	if (threadId >= rayCount) return;
@@ -337,7 +366,7 @@ void kernel batch_nearest_tlas(
 	const float3 rD = native_recip( D4.xyz );
 	const float4 hit = traverse_tlas( tlasNodes, instances, blasDesc,
 		BLAS_POOL_ARGS, O4.xyz, D4.xyz, rD, as_uint( O4.w ),
-		rayData[threadId].hit.x BLAS_STACK_ARG );
+		rayData[threadId].hit.x BLAS_STACK_ARG TLAS_FILTER_ARG );
 	rayData[threadId].hit = hit;
 }
 
@@ -347,7 +376,7 @@ __attribute__(( reqd_work_group_size( HW_BVH_WORKGROUP_SIZE, 1, 1 ) ))
 void kernel batch_any_tlas(
 	const global struct BVHNode* tlasNodes,
 	const global struct Instance* instances, const global struct BLASDesc* blasDesc,
-	BLAS_POOL_PARAMS, global struct Ray* rayData, const uint rayCount )
+	BLAS_POOL_PARAMS, global struct Ray* rayData, const uint rayCount TLAS_FILTER_PARAM )
 {
 	const uint threadId = get_global_id( 0 );
 	if (threadId >= rayCount) return;
@@ -361,7 +390,7 @@ void kernel batch_any_tlas(
 	float4 hit = (float4)(0, 0, 0, 0);
 	if (isoccluded_tlas( tlasNodes, instances, blasDesc,
 		BLAS_POOL_ARGS, O4.xyz, D4.xyz, rD, as_uint( O4.w ),
-		rayData[threadId].hit.x BLAS_STACK_ARG )) hit.w = as_float( 1u );
+		rayData[threadId].hit.x BLAS_STACK_ARG TLAS_FILTER_ARG )) hit.w = as_float( 1u );
 	rayData[threadId].hit = hit;
 }
 
@@ -373,7 +402,7 @@ __attribute__(( reqd_work_group_size( HW_BVH_WORKGROUP_SIZE, 1, 1 ) ))
 void kernel batch_nearest_tlas_packed(
 	const global struct BVHNode* tlasNodes,
 	const global struct Instance* instances, const global struct BLASDesc* blasDesc,
-	BLAS_POOL_PARAMS, const global float4* rays, global float4* hits, const uint rayCount )
+	BLAS_POOL_PARAMS, const global float4* rays, global float4* hits, const uint rayCount TLAS_FILTER_PARAM )
 {
 	const uint threadId = get_global_id( 0 );
 	if (threadId >= rayCount) return;
@@ -385,7 +414,7 @@ void kernel batch_nearest_tlas_packed(
 	const float4 O4 = rays[threadId * 2], D4 = rays[threadId * 2 + 1];
 	const float3 rD = native_recip( D4.xyz );
 	hits[threadId] = traverse_tlas( tlasNodes, instances, blasDesc,
-		BLAS_POOL_ARGS, O4.xyz, D4.xyz, rD, as_uint( D4.w ), O4.w BLAS_STACK_ARG );
+		BLAS_POOL_ARGS, O4.xyz, D4.xyz, rD, as_uint( D4.w ), O4.w BLAS_STACK_ARG TLAS_FILTER_ARG );
 }
 
 #if BLAS_HW_STACK
@@ -394,7 +423,7 @@ __attribute__(( reqd_work_group_size( HW_BVH_WORKGROUP_SIZE, 1, 1 ) ))
 void kernel batch_any_tlas_packed(
 	const global struct BVHNode* tlasNodes,
 	const global struct Instance* instances, const global struct BLASDesc* blasDesc,
-	BLAS_POOL_PARAMS, const global float4* rays, global uint* occluded, const uint rayCount )
+	BLAS_POOL_PARAMS, const global float4* rays, global uint* occluded, const uint rayCount TLAS_FILTER_PARAM )
 {
 	const uint threadId = get_global_id( 0 );
 	if (threadId >= rayCount) return;
@@ -406,7 +435,7 @@ void kernel batch_any_tlas_packed(
 	const float4 O4 = rays[threadId * 2], D4 = rays[threadId * 2 + 1];
 	const float3 rD = native_recip( D4.xyz );
 	occluded[threadId] = isoccluded_tlas( tlasNodes, instances, blasDesc,
-		BLAS_POOL_ARGS, O4.xyz, D4.xyz, rD, as_uint( D4.w ), O4.w BLAS_STACK_ARG ) ? 1 : 0;
+		BLAS_POOL_ARGS, O4.xyz, D4.xyz, rD, as_uint( D4.w ), O4.w BLAS_STACK_ARG TLAS_FILTER_ARG ) ? 1 : 0;
 }
 
 #endif // batch kernels

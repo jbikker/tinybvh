@@ -1,5 +1,5 @@
 // traverse_filter.cl: the filter hook and the ray flags of the triangle traversals in traverse_bvh2.cl and
-// traverse_cwbvh.cl, shared with the CPU (tiny_bvh_base.h) by value and meaning.
+// traverse_cwbvh.cl (the hook also in traverse_amd_hw_bvh4.cl and traverse_amd_hw_bvh8.cl), shared with the CPU (tiny_bvh_base.h) by value and meaning.
 //
 // Ray flags are compile-time defaults for every ray of a program, as in Embree: define TINYBVH_RAY_FLAGS as an
 // OR of the RAY_FLAG_* values below. Without it, the kernels are today's code.
@@ -12,7 +12,7 @@
 // the ray; the first accepted hit ends an any-hit query. With TINYBVH_FILTER the batch kernels take two more
 // arguments: the userData buffer and the index of their first ray (ray = firstRay + global id).
 // The single-ray functions (traverse, isoccluded, traverse_cwbvh, isoccluded_cwbvh) take the ray index and
-// userData as their last two arguments.
+// userData as their last two arguments. In a TLAS the arguments differ: see tlas.cl.
 
 #ifndef TINYBVH_TRAVERSE_FILTER_CL
 #define TINYBVH_TRAVERSE_FILTER_CL

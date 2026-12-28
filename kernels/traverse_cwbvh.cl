@@ -893,7 +893,7 @@ void CWBVH_KERNEL_ATTR kernel batch_cwbvh_any_rotated_packed( CWBVH_NODES_T cwbv
 #if TINYBVH_TLAS
 
 // The CWBVH BLAS of a TLAS: pools cwNodes and cwTris. Macros: with functions, AMD's compiler schedules the walk differently.
-#define CWBVH_BLAS_ARGS( desc, O, D, rD, tmax ) cwNodes + desc->nodeOffset, cwTris + desc->primOffset, CW_VEC( O, 1 ), CW_VEC( D, 0 ), CW_VEC( rD, 1 ), tmax
+#define CWBVH_BLAS_ARGS( desc, O, D, rD, tmax ) cwNodes + desc->nodeOffset, cwTris + desc->primOffset, CW_VEC( O, 1 ), CW_VEC( D, 0 ), CW_VEC( rD, 1 ), tmax TINYBVH_FILTER_ARGS
 #define CWBVH_BLAS( desc, O, D, rD, tmax ) traverse_cwbvh( CWBVH_BLAS_ARGS( desc, O, D, rD, tmax ) )
 #define CWBVH_BLAS_ANY( desc, O, D, rD, tmax ) isoccluded_cwbvh( CWBVH_BLAS_ARGS( desc, O, D, rD, tmax ) )
 

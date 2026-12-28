@@ -8,6 +8,7 @@
 #define TRAVERSE_AMD_HW_BVH4_CL
 
 #include "common.cl"
+#include "traverse_filter.cl"
 
 // Node pointer encoding follows Mesa RADV (src/amd/vulkan/nir/radv_nir_rt_common.c).
 
@@ -62,7 +63,7 @@ inline uint parent_id( const global uint* words, const uint nodeID, const uint b
 	( (uint4)( 0u, ( 1u << 31 ), 0xffffffffu, \
 			   ( 1u << 31 ) | ( 1u << 24 ) | ( 1u << 23 ) | 0x3ffu ) )
 
-float4 traverse_gpu4wayHW( const global float4* alt4Node, const float4 O, const float4 D, const float4 rD, const float tmax, __local uint* hwStack )
+float4 traverse_gpu4wayHW( const global float4* alt4Node, const float4 O, const float4 D, const float4 rD, const float tmax, __local uint* hwStack TINYBVH_FILTER_PARAMS )
 {
 	const ulong encoded_base = ( (ulong)alt4Node >> 3 ) & ( ( ( 1UL << 42 ) - 1UL ) << 3 );
 	uint prevNode = INVALID_NODE;
@@ -103,6 +104,9 @@ float4 traverse_gpu4wayHW( const global float4* alt4Node, const float4 O, const 
 			#ifdef ISRDNA4
 				// GFX12 uses the barycentric signs for metadata.
 				u = fabs( u ), v = fabs( v );
+			#endif
+			#ifdef TINYBVH_HOOK
+				if (TINYBVH_ACCEPT( O, D, id, t, u, v ))
 			#endif
 				hit = (float4)( t, u, v, as_float( id ) );
 			}
@@ -153,7 +157,7 @@ float4 traverse_gpu4wayHW( const global float4* alt4Node, const float4 O, const 
 	return hit;
 }
 
-bool isoccluded_gpu4wayHW( const global float4* alt4Node, const float4 O, const float4 D, const float4 rD, const float tmax, __local uint* hwStack )
+bool isoccluded_gpu4wayHW( const global float4* alt4Node, const float4 O, const float4 D, const float4 rD, const float tmax, __local uint* hwStack TINYBVH_FILTER_PARAMS )
 {
 	const ulong encoded_base = ( (ulong)alt4Node >> 3 ) & ( ( ( 1UL << 42 ) - 1UL ) << 3 );
 	uint prevNode = INVALID_NODE;
@@ -179,7 +183,16 @@ bool isoccluded_gpu4wayHW( const global float4* alt4Node, const float4 O, const 
 			const float4 triData = as_float4( dst4 );
 			// Check the ray interval explicitly, using the closest-hit result format.
 			const float t = triData.x * native_recip( triData.y );
+		#ifdef TINYBVH_HOOK
+			if (isfinite( t ) && t >= 0.0f && t < tmax)
+			{
+				const global uint* triWords = (const global uint*)((const global uchar*)alt4Node + id_to_offset( currentNodeID ));
+				const float2 uv = fabs( triData.zw * native_recip( triData.y ) );
+				if (TINYBVH_ACCEPT( O, D, triWords[12 + type], t, uv.x, uv.y )) return true;
+			}
+		#else
 			if (isfinite( t ) && t >= 0.0f && t < tmax) return true;
+		#endif
 			if (type == PAIR)
 			{
 				pairID = currentNodeID, currentNodeID &= ~7u; // tri0 of the same node next
@@ -228,7 +241,7 @@ bool isoccluded_gpu4wayHW( const global float4* alt4Node, const float4 O, const 
 #if !defined TINYBVH_FUNCTIONS_ONLY && !TINYBVH_TLAS
 
 __attribute__(( reqd_work_group_size( HW_BVH_WORKGROUP_SIZE, 1, 1 ) ))
-void kernel batch_gpu4wayHW( const global float4* alt4Node, global struct Ray* rayData )
+void kernel batch_gpu4wayHW( const global float4* alt4Node, global struct Ray* rayData TINYBVH_FILTER_KERNEL_PARAMS )
 {
 	// fetch ray
 	const unsigned threadId = get_global_id( 0 );
@@ -237,7 +250,7 @@ void kernel batch_gpu4wayHW( const global float4* alt4Node, global struct Ray* r
 	const float4 rD = rayData[threadId].rD;
 
 	__local uint hwStack[HW_BVH_WORKGROUP_SIZE * HW_BVH_STACK_ENTRIES];
-	float4 hit = traverse_gpu4wayHW( alt4Node, O, D, rD, 1e30f, hwStack );
+	float4 hit = traverse_gpu4wayHW( alt4Node, O, D, rD, 1e30f, hwStack TINYBVH_FILTER_KERNEL_ARGS );
 
 	rayData[threadId].hit = hit;
 }
@@ -246,18 +259,18 @@ void kernel batch_gpu4wayHW( const global float4* alt4Node, global struct Ray* r
 // occlusion word (1: occluded) for _any, in a separate array. Much faster than batch_gpu4wayHW on RDNA3.5: a
 // 16-byte write into each 64-byte Ray costs more than a coherent trace.
 __attribute__(( reqd_work_group_size( HW_BVH_WORKGROUP_SIZE, 1, 1 ) ))
-void kernel batch_gpu4wayHW_packed( const global float4* alt4Node, const global float4* rays, global float4* hits )
+void kernel batch_gpu4wayHW_packed( const global float4* alt4Node, const global float4* rays, global float4* hits TINYBVH_FILTER_KERNEL_PARAMS )
 {
 	const unsigned threadId = get_global_id( 0 );
 	const float4 O = rays[threadId * 2], D = rays[threadId * 2 + 1];
 	const float4 rD = (float4)( safe_rcp( D.x ), safe_rcp( D.y ), safe_rcp( D.z ), 0 );
 
 	__local uint hwStack[HW_BVH_WORKGROUP_SIZE * HW_BVH_STACK_ENTRIES];
-	hits[threadId] = traverse_gpu4wayHW( alt4Node, O, D, rD, O.w, hwStack );
+	hits[threadId] = traverse_gpu4wayHW( alt4Node, O, D, rD, O.w, hwStack TINYBVH_FILTER_KERNEL_ARGS );
 }
 
 __attribute__(( reqd_work_group_size( HW_BVH_WORKGROUP_SIZE, 1, 1 ) ))
-void kernel batch_gpu4wayHW_any( const global float4* alt4Node, global struct Ray* rayData )
+void kernel batch_gpu4wayHW_any( const global float4* alt4Node, global struct Ray* rayData TINYBVH_FILTER_KERNEL_PARAMS )
 {
 	// fetch ray
 	const unsigned threadId = get_global_id( 0 );
@@ -268,19 +281,19 @@ void kernel batch_gpu4wayHW_any( const global float4* alt4Node, global struct Ra
 
 	__local uint hwStack[HW_BVH_WORKGROUP_SIZE * HW_BVH_STACK_ENTRIES];
 	float4 hit = 0;
-	if (isoccluded_gpu4wayHW( alt4Node, O, D, rD, tmax, hwStack )) hit.w = 1;
+	if (isoccluded_gpu4wayHW( alt4Node, O, D, rD, tmax, hwStack TINYBVH_FILTER_KERNEL_ARGS )) hit.w = 1;
 	rayData[threadId].hit = hit;
 }
 
 __attribute__(( reqd_work_group_size( HW_BVH_WORKGROUP_SIZE, 1, 1 ) ))
-void kernel batch_gpu4wayHW_any_packed( const global float4* alt4Node, const global float4* rays, global OCCLUDED_T* occluded )
+void kernel batch_gpu4wayHW_any_packed( const global float4* alt4Node, const global float4* rays, global OCCLUDED_T* occluded TINYBVH_FILTER_KERNEL_PARAMS )
 {
 	const unsigned threadId = get_global_id( 0 );
 	const float4 O = rays[threadId * 2], D = rays[threadId * 2 + 1];
 	const float4 rD = (float4)( safe_rcp3( D.xyz ), 0 );
 
 	__local uint hwStack[HW_BVH_WORKGROUP_SIZE * HW_BVH_STACK_ENTRIES];
-	occluded[threadId] = isoccluded_gpu4wayHW( alt4Node, O, D, rD, O.w, hwStack ) ? 1 : 0;
+	occluded[threadId] = isoccluded_gpu4wayHW( alt4Node, O, D, rD, O.w, hwStack TINYBVH_FILTER_KERNEL_ARGS ) ? 1 : 0;
 }
 
 #endif // batch kernels
@@ -288,7 +301,7 @@ void kernel batch_gpu4wayHW_any_packed( const global float4* alt4Node, const glo
 #if TINYBVH_TLAS
 
 // The BVH4_AMD_HW BLAS of a TLAS: pool amd4Nodes.
-#define AMD4_BLAS_ARGS( desc, O, D, rD, tmax ) amd4Nodes + desc->nodeOffset, (float4)( O, 1 ), (float4)( D, 0 ), (float4)( rD, 1 ), tmax, hwStack
+#define AMD4_BLAS_ARGS( desc, O, D, rD, tmax ) amd4Nodes + desc->nodeOffset, (float4)( O, 1 ), (float4)( D, 0 ), (float4)( rD, 1 ), tmax, hwStack TINYBVH_FILTER_ARGS
 #define AMD4_BLAS( desc, O, D, rD, tmax ) traverse_gpu4wayHW( AMD4_BLAS_ARGS( desc, O, D, rD, tmax ) )
 #define AMD4_BLAS_ANY( desc, O, D, rD, tmax ) isoccluded_gpu4wayHW( AMD4_BLAS_ARGS( desc, O, D, rD, tmax ) )
 

@@ -86,7 +86,8 @@ struct Instance
 	// leaf order (record k is instance tlas.bvh.primIdx[k]), from
 	// tinybvh::BLASInstance: rows 0-2 of its invTransform divided by element 15
 	// (the fourth row must be 0, 0, 0, w), the BLAS index, the mask and the
-	// instance index reported in hit.w.
+	// instance index reported in hit.w. The last word is free for the host; with
+	// TINYBVH_FILTER it is the hook's 'ray' argument.
 	float4 inv0, inv1, inv2; // rows 0-2 of BLASInstance::invTransform
 	uint blasIdx, mask, instIdx, dummy;
 };

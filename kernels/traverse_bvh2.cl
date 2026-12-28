@@ -263,7 +263,7 @@ void kernel reset_rays( global struct Ray* rayData, float d )
 
 // Any hit for a TLAS: a loop over whole leaves, as the loop of traverse_bvh2 is slower there.
 bool isoccluded_bvh2_leaves( const global struct BVHNode* bvhNode, const global float4* orderedVerts,
-	const float3 O, const float3 D, const float3 rD, const float tmax )
+	const float3 O, const float3 D, const float3 rD, const float tmax TINYBVH_FILTER_PARAMS )
 {
 	const float3 rO = O * -rD;
 	uint nodeIdx = 0, stack[STACK_SIZE], stackPtr = 0;
@@ -288,6 +288,7 @@ bool isoccluded_bvh2_leaves( const global struct BVHNode* bvhNode, const global 
 				if (!(true TINYBVH_AND_FACING( f ))) continue;
 				const float d = f * dot( edge2.xyz, q );
 				if (d <= 0.0f || d >= tmax) continue;
+				if (!(true TINYBVH_AND_ACCEPT( O, D, as_uint( vert0.w ), d, u, v ))) continue;
 				return true;
 			}
 			if (stackPtr == 0) break;
@@ -326,8 +327,8 @@ bool isoccluded_bvh2_leaves( const global struct BVHNode* bvhNode, const global 
 #define BVH2_BLAS_STACK 0, false
 #endif
 #define BVH2_BLAS_DATA( desc ) (const global struct BVHNode*)(alNodes + desc->nodeOffset), alTris + desc->primOffset
-#define BVH2_BLAS( desc, O, D, rD, tmax ) traverse_bvh2( BVH2_BLAS_DATA( desc ), 0, O, D, rD, tmax, false, BVH2_BLAS_STACK, 0 )
-#define BVH2_BLAS_ANY( desc, O, D, rD, tmax ) isoccluded_bvh2_leaves( BVH2_BLAS_DATA( desc ), O, D, rD, tmax )
+#define BVH2_BLAS( desc, O, D, rD, tmax ) traverse_bvh2( BVH2_BLAS_DATA( desc ), 0, O, D, rD, tmax, false, BVH2_BLAS_STACK, 0 TINYBVH_FILTER_ARGS )
+#define BVH2_BLAS_ANY( desc, O, D, rD, tmax ) isoccluded_bvh2_leaves( BVH2_BLAS_DATA( desc ), O, D, rD, tmax TINYBVH_FILTER_ARGS )
 
 #endif // TINYBVH_TLAS
 
