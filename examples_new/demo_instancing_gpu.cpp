@@ -1,15 +1,16 @@
 // Instancing demo on the GPU, with OpenCL: two flocks of spaceships near the Moon; the small one hunts the large one. The
-// same scene as demo_instancing_cpu.cpp. All ships share one BLAS. Each frame, the CPU moves the ships and builds a new TLAS
-// over them, and copies that to the GPU: 64 bytes per ship and the nodes of the TLAS; see BuildTLAS. The BLASes stay as they
-// are. The GPU traces and shades. The Moon is a coarse sphere with a height map (BVH_Displaced). Four cameras take turns: an
-// overview, on a hunter, on the Moon, and near a passing ship.
+// same scene as demo_instancing_cpu.cpp. Each flock has its own BLAS, which all its ships share. Each frame, the CPU moves
+// the ships and builds a new TLAS over them, and copies that to the GPU: 64 bytes per ship and the nodes of the TLAS; see
+// BuildTLAS. The BLASes stay as they are. The GPU traces and shades. The Moon is a coarse sphere with a height map
+// (BVH_Displaced). Four cameras take turns: an overview, on a hunter, on the Moon, and near a passing ship.
 // Kernel code: demo_instancing_gpu.cl, which includes kernels/tlasblas.cl. Build using:
 // Windows: cl /O2 /EHsc /std:c++17 /arch:AVX2 /I. /I.. /I../external/OpenCL/inc demo_instancing_gpu.cpp user32.lib gdi32.lib ../external/OpenCL/lib/OpenCL.lib
 // Linux:   g++ -O2 -std=c++17 -mavx2 -mfma -pthread -I. -I.. demo_instancing_gpu.cpp -o demo_instancing_gpu -lX11 -lOpenCL
 //          (needs your distribution's OpenCL headers and library)
 // Apple:   clang++ -O2 -std=c++17 -I. -I.. demo_instancing_gpu.cpp -o demo_instancing_gpu -framework Cocoa -framework OpenCL
-// Ship: "Northstar fighter ship" by Mark Bai, sketchfab.com/bcfbox (CC BY 4.0, converted). Earth: Solar System Scope,
-// solarsystemscope.com/textures (CC BY 4.0, clouds added). Moon and stars: NASA's Scientific Visualization Studio.
+// Hunters: "Gatchaman / Phoenix" by timblewee, sketchfab.com/timblewee (CC BY 4.0, converted). The others: "Verta Flat Wing"
+// by VertaScan, sketchfab.com/VertaScan (CC BY 4.0, converted). Earth: Solar System Scope, solarsystemscope.com/textures
+// (CC BY 4.0, clouds added). Moon and stars: NASA's Scientific Visualization Studio.
 
 #define FENSTER_APP_IMPLEMENTATION // fenster opens the window and calls Init, Tick and Shutdown.
 #define SCRWIDTH 960
@@ -25,16 +26,16 @@
 #include <cstdio> // printf
 #include <cstdlib> // exit
 #include <cstring> // memcpy
-#include <fstream> // ifstream, to load the ship
+#include <fstream> // ifstream, to load the ships
 #include <string> // string
 #include <vector> // vector
 
 using namespace tinybvh; // Or prepend tinybvh:: to every TinyBVH object.
 
-static const int SHIPS = 512, HUNTERS = 128, SHOTS = 8; // ships 0..127 hunt the others
-static const float PI = 3.14159265f, SHIP_SIZE = 0.005f; // the Moon has radius 1; a ship is 5 of its own units long
+static const int SHIPS = 512, HUNTERS = 128, SHOTS = 11; // ships 0..127 hunt the others
+static const float PI = 3.14159265f, SHIP_SIZE = 0.003f; // the Moon has radius 1; a hunter is 5 of its own units long
 static const float RELIEF = 2; // the mountains are this many times too high
-static const float SECONDS = 5; // per camera
+static const float PACE = 0.3f, SECONDS = 5; // all movement is slowed down to PACE; a camera gets SECONDS / PACE seconds
 
 static std::string Find( const std::string& file ) // in ./, ../ or ../../
 {
@@ -78,13 +79,14 @@ static void Load( const std::string& file, const bool linear = false ) // linear
 }
 
 // The scene.
-struct Vertex { bvhvec3 P, N; float u, v; };
-struct Triangle { uint32_t corner[3], material; };
-static std::vector<Vertex> shipVertices;
-static std::vector<Triangle> shipTriangles;
+struct Vertex { bvhvec3 P, N; float u, v; uint32_t material; }; // this and the next: the same structs are in the kernel file
+struct Material { bvhvec3 color; float rough, metal, glow, panels, unused; }; // panels: 1 if the texture with the panels is on it
+static std::vector<Vertex> vertices; // of both ships: first the hunter, then the other one
+static std::vector<Material> materials;
+static std::vector<uint32_t> indices, firstIndex; // firstIndex: of each ship
 static BVH_Displaced moonBVH;
-static BVH_GPU shipBVH;
-static BVHBase* blasses[] = { &moonBVH, &shipBVH };
+static BVH_GPU shipBVH[2];
+static BVHBase* blasses[] = { &moonBVH, &shipBVH[0], &shipBVH[1] };
 static std::vector<BLASInstance> instances; // 0: the Moon; 1 and up: the ships
 static BVH_GPU tlas;
 struct Instance { bvhvec4 rows[3]; uint32_t blas, mask, index, record; }; // struct Instance in kernels/common.cl
@@ -94,7 +96,7 @@ struct Ship { bvhvec3 P, V, up, force; int neighbours; };
 static std::vector<Ship> ships( SHIPS );
 struct Shot { bvhvec3 P, V; float life; }; // life: seconds until it reaches its target
 static Shot shots[SHOTS];
-static float now = 0; // seconds since the start
+static float now = 0; // PACE times the seconds since the start
 
 static void MakeMoon()
 {
@@ -132,22 +134,24 @@ static void MakeMoon()
 	printf( "Moon: %zu triangles, displaced to %.1f million, %.0f MB\n", index.size() / 3, index.size() / 3 * 1024 / 1e6f, moonBVH.Bytes() / 1e6f );
 }
 
-static void LoadShip()
+static void LoadShip( const char* file, BVH_GPU& bvh )
 {
-	std::ifstream f( Find( "testdata/instancing/ship.bin" ), std::ios::binary );
-	uint32_t size[2]; // vertices, triangles
-	f.read( (char*)size, 8 );
-	std::vector<uint32_t> indices( size[1] * 3 );
-	std::vector<uint8_t> material( size[1] ); // per triangle
-	shipVertices.resize( size[0] );
-	f.read( (char*)shipVertices.data(), size[0] * sizeof( Vertex ) );
-	f.read( (char*)indices.data(), size[1] * 12 ), f.read( (char*)material.data(), size[1] );
+	struct Packed { int16_t P[3], u, v; int8_t N[3]; uint8_t material; }; // a vertex in the file
+	std::ifstream f( Find( std::string( "testdata/instancing/" ) + file ), std::ios::binary );
+	uint32_t size[3]; // vertices, triangles, materials
+	f.read( (char*)size, 12 );
+	std::vector<Packed> packed( size[0] );
+	const uint32_t firstVertex = (uint32_t)vertices.size(), firstMaterial = (uint32_t)materials.size(), first = (uint32_t)indices.size();
+	materials.resize( firstMaterial + size[2] ), indices.resize( first + size[1] * 3 ), firstIndex.push_back( first );
+	f.read( (char*)&materials[firstMaterial], size[2] * sizeof( Material ) );
+	f.read( (char*)packed.data(), size[0] * sizeof( Packed ) ), f.read( (char*)&indices[first], size[1] * 12 );
+	for (const Packed& p : packed)
+		vertices.push_back( { 0.0001f * bvhvec3( p.P[0], p.P[1], p.P[2] ), bvhvec3( p.N[0], p.N[1], p.N[2] ) * (1 / 127.0f),
+			0.001f * p.u, 0.001f * p.v, firstMaterial + p.material } );
 	std::vector<bvhvec4> corners; // three per triangle, for the BVH
-	for (uint32_t i : indices) corners.push_back( bvhvec4( shipVertices[i].P, 0 ) );
-	for (uint32_t i = 0; i < size[1]; i++)
-		shipTriangles.push_back( { { indices[i * 3], indices[i * 3 + 1], indices[i * 3 + 2] }, material[i] } );
-	shipBVH.Build( corners.data(), size[1] );
-	printf( "Ship: %u triangles, %d times\n", size[1], SHIPS );
+	for (uint32_t i = first; i < indices.size(); i++) indices[i] += firstVertex, corners.push_back( bvhvec4( vertices[indices[i]].P, 0 ) );
+	bvh.Build( corners.data(), size[1] );
+	printf( "%s: %u triangles\n", file, size[1] );
 }
 
 // The route of the large flock: loops over the sunny side, with a climb to 3.6 times the Moon's radius every 40 s.
@@ -155,10 +159,10 @@ static bvhvec3 Route( const float time )
 {
 	static const bvhvec3 C = tinybvh_normalize( bvhvec3( 0.6f, 0.3f, 0.8f ) );
 	static const bvhvec3 X = tinybvh_normalize( tinybvh_cross( bvhvec3( 0, 1, 0 ), C ) ), Y = tinybvh_cross( C, X );
-	const float a = (time - 4) * 2 * PI / (8 * SECONDS), climb = powf( 0.5f + 0.5f * cosf( a ), 14 ), wide = 1 - 0.7f * climb;
-	return (1.2f + 2.4f * climb) * tinybvh_normalize( C + wide * (1.1f * sinf( 2 * a ) * X + 0.5f * sinf( 3 * a ) * Y) );
+	const float a = (time - 4) * 2 * PI / (8 * SECONDS), climb = powf( 0.5f + 0.5f * cosf( a ), 9 ), wide = 1 - 0.7f * climb;
+	return (1.2f + 2.4f * climb) * tinybvh_normalize( C + wide * (1.1f * sinf( 1.62f * a ) * X + 0.5f * sinf( 2.43f * a ) * Y) );
 }
-static bvhvec3 Goal( const int ship, const float time ) { return Route( ship < HUNTERS ? time - 1.3f : time ); } // hunters follow
+static bvhvec3 RouteV( const float time ) { return 10 * (Route( time + 0.1f ) - Route( time )); } // the speed there
 
 static float Random() // -1..1
 {
@@ -167,19 +171,26 @@ static float Random() // -1..1
 	return seed * 4.6566129e-10f - 1;
 }
 
-// Boids: each ship looks at the ships near it, at the route of its flock, and at the Moon.
+// Boids: each ship looks at the ships near it and at the Moon. The large flock follows its route. The hunters are 1.4 times as
+// fast. They always turn towards the middle of the large flock, but not fast enough to stay there: they fly through it, turn
+// around, and come back.
 static void MoveShips( const float dt )
 {
+	static const float FAST = 1.95f, TURN = 1; // of the hunters: speed, compared to that of the route, and force
 	now += dt;
+	const bvhvec3 goal = Route( now ), goalV = RouteV( now );
+	bvhvec3 prey( 0 ); // the middle of the large flock
+	for (int i = HUNTERS; i < SHIPS; i++) prey += ships[i].P * (1.0f / (SHIPS - HUNTERS));
 	tinybvh_parallel_for( tlas.context, SHIPS, [&]( uint32_t i )
 	{
 		Ship& s = ships[i];
+		const bool hunter = i < HUNTERS;
 		bvhvec3 sumP( 0 ), sumV( 0 ), apart( 0 );
 		int n = 0;
 		for (int j = 0; j < SHIPS; j++) if (j != (int)i)
 		{
 			const Ship& o = ships[j];
-			const bool friends = (j < HUNTERS) == (i < HUNTERS);
+			const bool friends = (j < HUNTERS) == hunter;
 			const bvhvec3 d = o.P - s.P;
 			const float d2 = tinybvh_dot( d, d ), space = friends ? 0.07f : 0.15f;
 			if (d2 < space * space) apart += d * (-1 / (d2 + 1e-5f));
@@ -188,13 +199,20 @@ static void MoveShips( const float dt )
 		s.force = apart * 0.02f; // separation: don't get too close, and stay away from the other flock
 		if (n > 0) s.force += (sumP * (1.0f / n) - s.P) * 0.6f; // cohesion: stay together
 		if (n > 0) s.force += (sumV * (1.0f / n) - s.V) * 1.2f; // alignment: fly the same way
-		const bvhvec3 goal = Goal( i, now ), goalV = 10 * (Goal( i, now + 0.1f ) - goal), out = tinybvh_normalize( s.P );
+		const bvhvec3 out = tinybvh_normalize( s.P );
 		const float r = tinybvh_length( s.P ), wanted = tinybvh_length( goal ) * (0.95f + 0.1f * (i % 32) / 32); // in layers
-		const bvhvec3 to = goal - s.P, ahead = to - tinybvh_dot( to, out ) * out;
-		s.force += ahead * (1.0f / tinybvh_max( 1.0f, 3 * tinybvh_length( ahead ) )) + 0.5f * (goalV - s.V); // follow the route
+		const bvhvec3 to = (hunter ? prey : goal) - s.P, ahead = to - tinybvh_dot( to, out ) * out;
+		if (hunter)
+		{
+			const bvhvec3 D = tinybvh_normalize( s.V ), d = tinybvh_normalize( ahead );
+			const bvhvec3 side = d - tinybvh_dot( d, D ) * D; // turn, without slowing down
+			s.force += TURN * tinybvh_min( 1.0f, 2 - 2 * tinybvh_dot( d, D ) ) * tinybvh_normalize( side + 0.01f * tinybvh_cross( D, out ) );
+			s.force += 8 * (FAST * tinybvh_length( goalV ) - tinybvh_length( s.V )) * D;
+		}
+		else s.force += ahead * (1.0f / tinybvh_max( 1.0f, 3 * tinybvh_length( ahead ) )) + 0.5f * (goalV - s.V); // follow the route
 		s.force += 0.2f * bvhvec3( sinf( 9 * s.P.y + now ), sinf( 9 * s.P.z + now ), sinf( 9 * s.P.x + now ) ); // swirl a bit
 		s.force += out * (3 * (wanted - r) - tinybvh_dot( s.V, s.V ) / r); // at the wanted height
-		if (r < 1.08f) s.force += out * (20 * (1.08f - r)); // but do not fly into the Moon
+		if (r < 1.1f) s.force += out * (150 * (1.1f - r)); // but do not fly into the Moon
 		s.neighbours = n;
 	} );
 	for (Ship& s : ships)
@@ -220,7 +238,7 @@ static void MoveShots( const float dt )
 		const float l = tinybvh_length( d ), t = l / SPEED;
 		if (l > 1.4f || tinybvh_dot( d, a.V ) < 0.7f * l * tinybvh_length( a.V )) continue;
 		s.V = a.V + SPEED * tinybvh_normalize( d + t * (b.V - a.V) ); // aim at where it will be
-		s.P = a.P + 4 * SHIP_SIZE * tinybvh_normalize( s.V ), s.life = t, wait = 0.08f;
+		s.P = a.P + 4 * SHIP_SIZE * tinybvh_normalize( s.V ), s.life = t, wait = 0.05f;
 	}
 }
 
@@ -235,7 +253,7 @@ static void BuildTLAS()
 		for (int r = 0; r < 3; r++)
 			M[r * 4] = x[r] * SHIP_SIZE, M[r * 4 + 1] = y[r] * SHIP_SIZE, M[r * 4 + 2] = z[r] * SHIP_SIZE, M[r * 4 + 3] = s.P[r];
 	}
-	tlas.Build( instances.data(), (uint32_t)instances.size(), blasses, 2 );
+	tlas.Build( instances.data(), (uint32_t)instances.size(), blasses, 3 );
 	// The GPU wants the instances in the order of the TLAS leaves, with the matrix from the world to the ship, made by Build.
 	for (uint32_t i = 0; i <= SHIPS; i++)
 	{
@@ -253,7 +271,7 @@ static std::vector<bvhvec4> gpuShots( SHOTS * 2 );
 static std::vector<uint32_t> image( SCRWIDTH * SCRHEIGHT );
 static tinyocl::Kernel* render = 0;
 static tinyocl::Buffer* tlasBuffer = 0, * recordBuffer = 0, * shotBuffer = 0, * imageBuffer = 0; // these change every frame
-static tinyocl::Buffer* sceneData[8]; // these don't
+static tinyocl::Buffer* sceneData[9]; // these don't
 
 static uint32_t Append( std::vector<bvhvec4>& pool, const void* data, const uint64_t bytes ) // returns the first block
 {
@@ -271,13 +289,20 @@ static void InitGPU()
 	std::vector<float> heights( (size_t)b.GPUHeightFloats() );
 	b.GetGPUHeights( heights.data() );
 	std::vector<bvhvec4> moon;
-	std::vector<BLASDesc> descs( 2 ); // the Moon and the ship; the ship is alone in its buffers, so its offsets are 0
+	std::vector<BLASDesc> descs( 3 ); // the Moon and the two ships
 	descs[0].type = 6, descs[0].nodes = Append( moon, b.GetGPUItemNodes(), b.GPUItemNodeBytes() ); // 6: a BVH_Displaced
 	descs[0].prims = Append( moon, b.GetGPUFaces(), b.GPUFaceBytes() );
 	descs[0].more[0] = Append( moon, b.GetGPUItems(), b.GPUItemBytes() );
 	descs[0].more[1] = Append( moon, b.GetGPUBoxes(), b.GPUBoxBytes() );
 	descs[0].more[2] = Append( moon, &info, 16 ), Append( moon, heights.data(), b.GPUHeightBytes() );
 	descs[0].more[3] = Append( moon, b.GetGPUCorners(), b.GPUCornerBytes() );
+	std::vector<bvhvec4> nodes, triangles; // of both ships
+	for (int i = 0; i < 2; i++)
+	{
+		descs[i + 1].nodes = Append( nodes, shipBVH[i].bvhNode, shipBVH[i].usedNodes * sizeof( BVH_GPU::BVHNode ) );
+		descs[i + 1].prims = Append( triangles, shipBVH[i].orderedVerts.data, shipBVH[i].orderedVerts.count * sizeof( bvhvec4 ) );
+		descs[i + 1].more[0] = firstIndex[i]; // for the shading
+	}
 	if (!tinyocl::Kernel::InitCL()) printf( "no OpenCL GPU found\n" ), exit( 1 );
 	int count = 0;
 	float total = 0;
@@ -288,11 +313,10 @@ static void InitGPU()
 		total += bytes * 1e-6f;
 	};
 	upload( descs.data(), descs.size() * sizeof( BLASDesc ) );
-	upload( shipBVH.bvhNode, shipBVH.usedNodes * sizeof( BVH_GPU::BVHNode ) );
-	upload( shipBVH.orderedVerts.data, shipBVH.orderedVerts.count * sizeof( bvhvec4 ) );
+	upload( nodes.data(), nodes.size() * sizeof( bvhvec4 ) ), upload( triangles.data(), triangles.size() * sizeof( bvhvec4 ) );
 	upload( moon.data(), moon.size() * sizeof( bvhvec4 ) );
-	upload( shipVertices.data(), shipVertices.size() * sizeof( Vertex ) );
-	upload( shipTriangles.data(), shipTriangles.size() * sizeof( Triangle ) );
+	upload( vertices.data(), vertices.size() * sizeof( Vertex ) ), upload( indices.data(), indices.size() * 4 );
+	upload( materials.data(), materials.size() * sizeof( Material ) );
 	upload( textures.data(), textures.size() * sizeof( Texture ) ), upload( texels.data(), texels.size() * 4 );
 	printf( "On the GPU: %.0f MB, of which %.0f MB for the Moon\n", total, moon.size() * 16e-6f );
 	tlasBuffer = new tinyocl::Buffer( tlas.allocatedNodes * sizeof( BVH_GPU::BVHNode ), tlas.bvhNode, tinyocl::Buffer::READONLY );
@@ -309,26 +333,24 @@ static void InitGPU()
 
 void Init()
 {
-	MakeMoon(), LoadShip();
-	for (const char* file : { "ship0_color.jpg", "ship1_color.jpg", "ship2_color.png", "ship3_color.jpg" }) Load( file ); // 0..3
-	for (const char* file : { "ship0_metal.jpg", "ship1_metal.jpg", "ship2_metal.png", "ship3_metal.jpg" }) Load( file, true ); // 4..7
-	for (const char* file : { "moon_color.jpg", "earth.jpg", "sky.jpg" }) Load( file ); // 8..10
+	MakeMoon(), LoadShip( "hunter.bin", shipBVH[0] ), LoadShip( "army.bin", shipBVH[1] );
+	for (const char* file : { "army.jpg", "moon_color.jpg", "earth.jpg", "sky.jpg" }) Load( file ); // 0..3 in the kernel file
 	for (int i = 0; i < SHIPS; i++)
 	{
 		Ship& s = ships[i];
-		s.P = Goal( i, 0 ) + 0.2f * bvhvec3( Random(), Random(), Random() ), s.V = 10 * (Goal( i, 0.1f ) - Goal( i, 0 ));
+		s.P = Route( i < HUNTERS ? -1.3f : 0 ) + 0.2f * bvhvec3( Random(), Random(), Random() ), s.V = RouteV( 0 );
 		s.up = tinybvh_normalize( s.P ), s.neighbours = 0;
 	}
 	instances.push_back( BLASInstance( 0 ) );
-	for (int i = 0; i < SHIPS; i++) instances.push_back( BLASInstance( 1 ) );
+	for (int i = 0; i < SHIPS; i++) instances.push_back( BLASInstance( i < HUNTERS ? 1 : 2 ) );
 	BuildTLAS(), InitGPU();
 }
 
 // The four cameras. At each switch we pick a ship with many others around it.
 struct Camera { bvhvec3 eye, ahead, up; float zoom; }; // a small zoom would stretch the Earth near the corners
-static bvhvec3 Later( const int ship, const float t ) // about where it is after t seconds
+static bvhvec3 Later( const int ship, const float t ) // about where a ship of the large flock is after t seconds
 {
-	return ships[ship].P + Goal( ship, now + t ) - Goal( ship, now );
+	return ships[ship].P + Route( now + t ) - Route( now );
 }
 static Camera MoveCamera()
 {
@@ -340,7 +362,7 @@ static Camera MoveCamera()
 	{
 		current = turn;
 		float best = -1e30f;
-		for (int i = 0; i < (type == 1 ? HUNTERS : SHIPS); i++)
+		for (int i = type == 1 ? 0 : HUNTERS; i < (type == 1 ? HUNTERS : SHIPS); i++)
 		{
 			const Ship& s = ships[i];
 			float value = (float)s.neighbours - (type == 1 ? 0 : 300 * fabsf( tinybvh_length( Later( i, SECONDS / 2 ) ) - 1.12f )); // near the Moon
@@ -391,7 +413,7 @@ static Camera MoveCamera()
 
 void Tick( float deltaTime, fenster&, uint32_t* buf ) // deltaTime: seconds since the previous frame
 {
-	for (float t = tinybvh_min( deltaTime, 0.5f ); t > 0; t -= 0.04f) MoveShips( tinybvh_min( t, 0.04f ) ), MoveShots( tinybvh_min( t, 0.04f ) );
+	for (float t = PACE * tinybvh_min( deltaTime, 0.5f ); t > 0; t -= 0.04f) MoveShips( tinybvh_min( t, 0.04f ) ), MoveShots( tinybvh_min( t, 0.04f ) );
 	BuildTLAS();
 	const Camera c = MoveCamera();
 	const bvhvec3 right = tinybvh_normalize( tinybvh_cross( c.ahead, c.up ) ), up = tinybvh_cross( right, c.ahead );
@@ -401,7 +423,7 @@ void Tick( float deltaTime, fenster&, uint32_t* buf ) // deltaTime: seconds sinc
 	tlasBuffer->CopyToDevice( 0, tlas.usedNodes * sizeof( BVH_GPU::BVHNode ) );
 	recordBuffer->CopyToDevice(), shotBuffer->CopyToDevice();
 	tinyocl::Buffer** d = sceneData;
-	render->SetArguments( tlasBuffer, recordBuffer, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], shotBuffer, imageBuffer,
+	render->SetArguments( tlasBuffer, recordBuffer, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], shotBuffer, imageBuffer,
 		bvhvec4( c.eye, c.zoom ), bvhvec4( c.ahead, 0 ), bvhvec4( right, 0 ), bvhvec4( up, 0 ), SCRWIDTH, SCRHEIGHT );
 	render->Run( SCRWIDTH * SCRHEIGHT, 64 ); // in tiles of 8 x 8 pixels, which must fit the window
 	imageBuffer->CopyFromDevice(); // waits for the kernel, then copies the image back

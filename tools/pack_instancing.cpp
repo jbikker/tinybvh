@@ -3,18 +3,16 @@
 // Build: cl /O2 /MD /EHsc /std:c++17 /I../external /I../external/zlib pack_instancing.cpp ../external/zlib/libz-static.lib
 //        g++ -O2 -std=c++17 -I../external pack_instancing.cpp -o pack_instancing -lz
 // Usage: pack_instancing <folder with the large files> <output folder> [small]
-// With 'small' the jpegs are of a lower quality, and those of the ships have half the width and height.
+// With 'small' the jpegs are of a lower quality. The ships have their own tool: glb2ship.py.
 //
 // Input                                      Output
 // sky.hdr           4096 x 2048, HDR         sky.jpg           as dark as the demos show it, divided by 2, gamma 2.2
 // moon_height.png   4096 x 2048, 16 bits     moon_relief.png   8 bits: steps of 80 m, from 9 km below the mean radius
 //                   half metres, from 10 km below the mean radius
-// ship?_metal.png   1024 x 1024              ship?_metal.jpg   green is roughness, blue is metal; red is not used
-// ship1_color.png   1024 x 1024              ship1_color.jpg
-// *_color.jpg, earth.jpg                     the same names, with 'small' only
+// moon_color.jpg, earth.jpg                  the same names, with 'small' only
 //
 // The jpegs keep colour as exact as brightness, and at full resolution. Most programs store colour with less precision, and that
-// makes small stars grey, and spoils the metal maps, where the colours are numbers.
+// makes small stars grey.
 
 #ifdef _MSC_VER
 #define _CRT_SECURE_NO_WARNINGS
@@ -172,21 +170,6 @@ static Bytes Jpeg( const Bytes& rgb, const int w, const int h, const int quality
 	return out;
 }
 
-// Each pixel becomes the average of 2 x 2; gamma 2.2 for a colour, 1 for numbers.
-static Bytes Half( const Bytes& rgb, int& w, int& h, const float gamma )
-{
-	Bytes out;
-	for (int y = 0; y + 1 < h; y += 2) for (int x = 0; x + 1 < w; x += 2) for (int k = 0; k < 3; k++)
-	{
-		const uint8_t* p = &rgb[((size_t)y * w + x) * 3 + k];
-		float sum = 0;
-		for (int i : { 0, 3, w * 3, w * 3 + 3 }) sum += powf( p[i], gamma );
-		out.push_back( (uint8_t)(powf( sum / 4, 1 / gamma ) + 0.5f) );
-	}
-	w /= 2, h /= 2;
-	return out;
-}
-
 static Bytes Png( const Bytes& grey, const int w, const int h )
 {
 	Bytes raw; // each line as the difference with the average of the pixels to the left and above
@@ -228,19 +211,10 @@ int main( int argc, char** argv )
 		if (!d) Fail( in + file + ": cannot read" );
 		return Bytes( d, d + (size_t)w * h * 3 );
 	};
-	for (const char* name : { "ship0_metal", "ship1_metal", "ship3_metal", "ship1_color" })
+	if (small) for (const char* name : { "moon_color.jpg", "earth.jpg" })
 	{
-		Bytes d = read( name + std::string( ".png" ) );
-		const bool metal = std::string( name ).find( "metal" ) != std::string::npos;
-		if (metal) for (size_t i = 0; i < d.size(); i += 3) d[i] = d[i + 1];
-		if (small) d = Half( d, w, h, metal ? 1 : 2.2f );
-		Save( out + name + ".jpg", Jpeg( d, w, h, small ? 90 : 93 ) );
-	}
-	if (small) for (const char* name : { "ship0_color.jpg", "ship3_color.jpg", "moon_color.jpg", "earth.jpg" })
-	{
-		Bytes d = read( name );
-		if (name[0] == 's') d = Half( d, w, h, 2.2f );
-		Save( out + name, Jpeg( d, w, h, name[0] == 's' ? 90 : 80 ) );
+		const Bytes d = read( name );
+		Save( out + name, Jpeg( d, w, h, 80 ) );
 	}
 	const uint16_t* map = stbi_load_16( (in + "moon_height.png").c_str(), &w, &h, &n, 1 );
 	if (!map) Fail( in + "moon_height.png: cannot read" );

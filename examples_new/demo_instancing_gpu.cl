@@ -4,16 +4,18 @@
 
 #define PI 3.14159265f
 #define FAR 1e30f
-#define SHIP_SIZE 0.005f
+#define SHIP_SIZE 0.003f
 #define RED (float3)( 1, 0.06f, 0.04f ) // the light of a shot
 #define SUN (float3)( 3.6f, 3.5f, 3.3f )
 #define TO_SUN (float3)( 0.8537f, 0.2988f, 0.4268f )
-#define MOON_COLOR 8 // the textures 0..3 and 4..7 are for the ships: the colours, and roughness and metal
-#define EARTH 9
-#define SKY 10
+#define PANELS 0 // the textures
+#define MOON_COLOR 1
+#define EARTH 2
+#define SKY 3
 
 struct Texture { uint first, width, height, levels; }; // the host's struct Texture
-struct Vertex { float P[3], N[3], u, v; }; // the host's struct Vertex
+struct Vertex { float P[3], N[3], u, v; uint material; }; // the host's struct Vertex
+struct Material { float color[3], rough, metal, glow, panels, unused; }; // the host's struct Material
 
 float3 Texel( const uint t ) // the host's Pack, the other way around
 {
@@ -113,8 +115,9 @@ uint Tone( const float q ) { return (uint)(255 * min( 1.0f, pow( q / (1 + 0.25f 
 #define SCENE tlas, instances, blasDesc, shipNodes, shipTris, 0, 0, 0, 0, moonData
 kernel void render( const global struct BVHNode* tlas, const global struct Instance* instances,
 	const global struct BLASDesc* blasDesc, const global float4* shipNodes, const global float4* shipTris,
-	const global float4* moonData, const global struct Vertex* vertices, const global uint4* triangles,
-	const global struct Texture* textures, const global uint* texels, const global float4* shots, global uint* pixels,
+	const global float4* moonData, const global struct Vertex* vertices, const global uint* indices,
+	const global struct Material* materials, const global struct Texture* textures, const global uint* texels,
+	const global float4* shots, global uint* pixels,
 	const float4 eye, const float4 ahead, const float4 right, const float4 up, const int width, const int height )
 {
 #ifdef BVH2_LOCAL_STACK
@@ -159,26 +162,24 @@ kernel void render( const global struct BVHNode* tlas, const global struct Insta
 		}
 		else // a ship: interpolate the corners of the triangle, then turn the normals with the ship
 		{
-			const uint4 t = triangles[prim];
-			const global struct Vertex* a = vertices + t.x, * b = vertices + t.y, * c = vertices + t.z;
-			const float w = 1 - hit.y - hit.z;
-			const float uvu = w * a->u + hit.y * b->u + hit.z * c->u, uvv = w * a->v + hit.y * b->v + hit.z * c->v;
-			const float3 A = vload3( 0, a->P ), B = vload3( 0, b->P ), C = vload3( 0, c->P );
 			const global struct Instance* ship = instances + instances[object].dummy;
+			const global uint* i = indices + blasDesc[ship->blasIdx].dummy[0] + prim * 3;
+			const global struct Vertex* a = vertices + i[0], * b = vertices + i[1], * c = vertices + i[2];
+			const float w = 1 - hit.y - hit.z;
+			const float3 A = vload3( 0, a->P ), B = vload3( 0, b->P ), C = vload3( 0, c->P );
 			const float4 X = ship->inv0, Y = ship->inv1, Z = ship->inv2; // normals go back with the transpose of these
 			const float3 n = w * vload3( 0, a->N ) + hit.y * vload3( 0, b->N ) + hit.z * vload3( 0, c->N ), g = cross( B - A, C - A );
 			N = normalize( n.x * X.xyz + n.y * Y.xyz + n.z * Z.xyz ), G = normalize( g.x * X.xyz + g.y * Y.xyz + g.z * Z.xyz );
 			if (dot( G, D ) > 0) G = -G;
 			if (dot( N, G ) < 0) N = -N;
-			const float3 color = Sample( textures, texels, t.w, uvu, uvv, size / (SHIP_SIZE * 5) );
-			const float3 metal = Sample( textures, texels, t.w + 4, uvu, uvv, size / (SHIP_SIZE * 5) );
-			diffuse = color * (1 - metal.z), F0 = 0.04f * (1 - metal.z) + metal.z * color, rough = max( 0.25f, metal.y );
-			const float3 Q = w * A + hit.y * B + hit.z * C; // in the ship's own space
-			const bool glows = Q.x < -1.7f && (Q.y - 0.25f) * (Q.y - 0.25f) + Q.z * Q.z < 0.15f * 0.15f; // the engine
+			const global struct Material* m = materials + a->material;
+			const float3 own = vload3( 0, m->color );
+			const float tu = w * a->u + hit.y * b->u + hit.z * c->u, tv = w * a->v + hit.y * b->v + hit.z * c->v;
+			const float3 color = m->panels > 0 ? own * Sample( textures, texels, PANELS, tu, tv, size / (SHIP_SIZE * 3) ) : own;
+			diffuse = color * (1 - m->metal), F0 = 0.04f * (1 - m->metal) + m->metal * color, rough = m->rough;
 			// Sunlight that comes back from the Moon, and a little from all sides.
 			const float moonlight = 0.5f * max( 0.0f, dot( out, TO_SUN ) ) * (0.5f - 0.5f * dot( N, out ));
-			light = (diffuse + F0) * (ShotLight( shots, P, N ) + moonlight + 0.03f);
-			if (glows) light += (float3)( 0.6f, 1.4f, 3 );
+			light = (diffuse + F0) * (ShotLight( shots, P, N ) + moonlight + 0.03f) + m->glow * own; // the engines glow
 		}
 		const float d = dot( N, TO_SUN );
 		if (d > 0 && !isoccluded_tlas( SCENE, P + (object ? 0.0001f : 0.0003f) * G, TO_SUN, 1 / TO_SUN, ~0u, FAR BLAS_STACK_ARG ))
