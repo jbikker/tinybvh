@@ -834,10 +834,10 @@ TEMPLATED void BVH4_GPU<Float, Index>::ConvertFrom( const MBVH<4, Float, Index>&
 	if (allocatedBlocks < blocksNeeded)
 	{
 		AlignedFree( bvh4Data );
-		bvh4Data = (bvhvec4*)AlignedAlloc( blocksNeeded * 16 );
+		bvh4Data = (bvhvec4*)AlignedAlloc( (size_t)blocksNeeded * 16 );
 		allocatedBlocks = blocksNeeded;
 	}
-	memset( bvh4Data, 0, 16 * blocksNeeded );
+	memset( bvh4Data, 0, (size_t)blocksNeeded * 16 );
 	CopyBasePropertiesFrom( bvh4 );
 	// start conversion
 	uint32_t nodeIdx = 0, newAlt4Ptr = 0, stack[TINYBVH_STACK_SIZE], stackPtr = 0, retValPos = 0;
@@ -2482,7 +2482,7 @@ TEMPLATED void BVH8_CWBVH<Float, Index>::ConvertFrom( const MBVH<8, Float, Index
 	if (bvh8Data == 0 || nodeCap > allocatedBlocks)
 	{
 		AlignedFree( bvh8Data );
-		bvh8Data = (bvhvec4*)AlignedAlloc( nodeCap * 16 );
+		bvh8Data = (bvhvec4*)AlignedAlloc( (size_t)nodeCap * 16 );
 		allocatedBlocks = nodeCap;
 	}
 #ifdef CWBVH_COMPRESSED_TRIS
@@ -2493,7 +2493,7 @@ TEMPLATED void BVH8_CWBVH<Float, Index>::ConvertFrom( const MBVH<8, Float, Index
 	if (bvh8Tris == 0 || triCap > allocatedTris)
 	{
 		AlignedFree( bvh8Tris );
-		bvh8Tris = (bvhvec4*)AlignedAlloc( triCap * 16 );
+		bvh8Tris = (bvhvec4*)AlignedAlloc( (size_t)triCap * 16 );
 		allocatedTris = triCap;
 	}
 	uint32_t stackCap = TINYBVH_STACK_SIZE, stackPtr = 1;
@@ -2512,8 +2512,8 @@ TEMPLATED void BVH8_CWBVH<Float, Index>::ConvertFrom( const MBVH<8, Float, Index
 		if (nodeDataPtr + 45 > allocatedBlocks)
 		{
 			const uint32_t newCap = tinybvh_max( allocatedBlocks + (allocatedBlocks >> 1), nodeDataPtr + 45 );
-			bvhvec4* newData = (bvhvec4*)AlignedAlloc( newCap * 16 );
-			memcpy( newData, bvh8Data, nodeDataPtr * 16 );
+			bvhvec4* newData = (bvhvec4*)AlignedAlloc( (size_t)newCap * 16 );
+			memcpy( newData, bvh8Data, (size_t)nodeDataPtr * 16 );
 			AlignedFree( bvh8Data );
 			bvh8Data = newData, allocatedBlocks = newCap;
 		}
