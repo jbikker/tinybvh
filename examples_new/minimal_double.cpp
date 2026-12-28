@@ -1,30 +1,26 @@
 // A BVH over custom primitives in double precision: the scene of minimal_custom, moved 10 million units away from
-// the origin. There, a float only holds whole numbers: minimal_custom moved this far, in float, renders as flat
-// blocks, with no spheres at all. A double still resolves a few billionths of a unit. The usual, cheaper fix is to
-// subtract the eye from everything and stay in float; double is for scenes that cannot be rebased like that, for
-// example one BVH that serves viewers far apart. BVH_Double, RayEx and bvhdbl3 are the double counterparts of BVH,
-// Ray and bvhvec3. Path traced on all CPU cores; the image converges while the window is open. Build using:
+// the origin so everything breaks when using floats. BVH_Double, RayEx and bvhdbl3 are the counterparts of BVH,
+// Ray and bvhvec3. Build using:
 // Windows: cl /O2 /EHsc /std:c++17 /I. /I.. minimal_double.cpp user32.lib gdi32.lib
 // Linux:   g++ -O2 -std=c++17 -pthread -I. -I.. minimal_double.cpp -o minimal_double -lX11
 // Apple:   clang++ -O2 -std=c++17 -I. -I.. minimal_double.cpp -o minimal_double -framework Cocoa
 
-#define FENSTER_APP_IMPLEMENTATION // fenster opens the window and calls Init, Tick and Shutdown.
+#define FENSTER_APP_IMPLEMENTATION
 #define SCRWIDTH 800
 #define SCRHEIGHT 450
 #include "external/fenster.h" // Header-only, cross-platform graphics.
-#define TINYBVH_IMPLEMENTATION // Add this line to one source file in your project.
-#define NORMALIZE_RAY_DIR // The Ray constructor normalizes the direction: the sphere test needs unit directions.
+#define TINYBVH_IMPLEMENTATION
+#define NORMALIZE_RAY_DIR
 #include "tiny_bvh.h"
 #include <cmath> // sqrt, sqrtf, tan, pow
 #include <thread> // thread, to use all CPU cores
 #include <vector> // vector, for the spheres and the threads
 
-using namespace tinybvh; // Or prepend tinybvh:: to every TinyBVH object.
+using namespace tinybvh;
 
-// The scene of "Ray Tracing in One Weekend" v4.0.2, "A Final Render" (raytracing.github.io), with a floor plane,
-// centered on a point far from the origin. Positions and distances are doubles; colours can stay floats.
+// The scene of "Ray Tracing in One Weekend". Positions and distances are doubles; colours can stay floats.
 static const bvhdbl3 world( 1e7, 1e7, 1e7 ); // the scene's origin: in float, 1e7 + 0.2 rounds to 1e7
-enum Material { DIFFUSE, METAL, GLASS }; // glass has refraction index 1.5
+enum Material { DIFFUSE, METAL, GLASS };
 struct Sphere { bvhdbl3 center; double radius; Material material; bvhvec3 albedo; float fuzz; };
 static std::vector<Sphere> spheres;
 static BVH_Double bvh; // Custom primitives in double precision; BVH_Double also takes triangles.
@@ -55,8 +51,7 @@ static bool SphereIntersect( RayEx& ray, const uint64_t i, void* )
 	const double h = b * b - c; // computed once: a fused multiply-add must not make a near miss a hit
 	if (h < 0) return false;
 	const double d = sqrt( h ), t = -b - d > 1e-3 ? -b - d : -b + d; // the far root if the ray starts inside
-	if (t < 1e-3 || t >= ray.hit.t) return false;
-	ray.hit.t = t, ray.hit.prim = i;
+	if (t < 1e-3 || t >= ray.hit.t) return false; else ray.hit.t = t, ray.hit.prim = i;
 	return true;
 }
 static void SphereBounds( const uint64_t i, bvhdbl3& boundsMin, bvhdbl3& boundsMax, void* )
@@ -69,8 +64,7 @@ static uint32_t Pack( const bvhvec3& c ) { return (Gamma( c.x ) << 16) + (Gamma(
 
 void Init()
 {
-	// The book's layout: a 22 x 22 grid of small spheres with random offsets, kept clear of the metal sphere.
-	// 80% diffuse (albedo random * random), 15% metal (albedo 0.5..1, fuzz 0..0.5), 5% glass. Then the three big ones.
+	// Setup the book's scene.
 	uint32_t seed = 12345;
 	for (int a = -11; a < 11; a++) for (int b = -11; b < 11; b++)
 	{
@@ -100,13 +94,11 @@ void Init()
 	lensRadius = focus * tan( 0.3 * pi / 180 );
 }
 
-// One path: follow the ray from surface to surface until it reaches the sky, multiplying the colours of what it
-// hits. Each surface sends the path on as in the book: diffuse in a random direction around the normal, metal in the
-// mirror direction blurred by fuzz, glass reflected or refracted, chosen with Schlick's approximation.
+// Trace one path, up to 49 bounces.
 static bvhvec3 Trace( RayEx ray, uint32_t& seed )
 {
 	bvhvec3 colour( 1 );
-	for (int depth = 0; depth < 50; depth++) // the book's maximum depth
+	for (int depth = 0; depth < 50; depth++)
 	{
 		bvh.Intersect( ray ); // the nearest sphere, if any
 		const double tFloor = ray.D.y < 0 ? (world.y - ray.O.y) / ray.D.y : BVH_DBL_FAR; // the floor: y = world.y
@@ -142,13 +134,12 @@ static bvhvec3 Trace( RayEx ray, uint32_t& seed )
 			else D = perpendicular - sqrt( parallel2 ) * N;
 		}
 		colour = colour * (floor ? bvhvec3( 0.5f ) : s->albedo); // the floor is grey
-		ray = RayEx( I, D ); // spheres closer than 0.001 are ignored, so the ray does not hit its own surface
+		ray = RayEx( I, D );
 	}
 	return bvhvec3( 0 );
 }
 
-// Render every step-th line of the screen, starting at line first: one path per pixel, through a random point in
-// the pixel and from a random point on the lens.
+// Render every 'step'-th line of the screen, starting at line 'first'.
 static void RenderLines( uint32_t* buf, int first, int step )
 {
 	for (int y = first; y < SCRHEIGHT; y += step) for (int x = 0; x < SCRWIDTH; x++)
@@ -167,8 +158,6 @@ static void RenderLines( uint32_t* buf, int first, int step )
 
 void Tick( float, fenster&, uint32_t* buf )
 {
-	// One more sample per pixel. One thread per CPU core; each renders every n-th line.
-	// Starting new threads every frame is simple, but not the fastest: a real renderer keeps them running.
 	frames++;
 	static const int threadCount = tinybvh_max( 1, (int)std::thread::hardware_concurrency() );
 	std::vector<std::thread> threads;

@@ -1,33 +1,31 @@
 // A BVH over custom primitives: the final scene of Peter Shirley's "Ray Tracing in One Weekend", path traced on all
-// CPU cores. TinyBVH builds the BVH from the spheres' boxes and calls back for each ray / sphere test; the floor is a
-// plane, intersected separately. The image converges while the window is open. Build using:
+// CPU cores. TinyBVH builds the BVH from the spheres' boxes and calls back for each ray / sphere test. Build using:
 // Windows: cl /O2 /EHsc /std:c++17 /I. /I.. minimal_custom.cpp user32.lib gdi32.lib
 // Linux:   g++ -O2 -std=c++17 -pthread -I. -I.. minimal_custom.cpp -o minimal_custom -lX11
 // Apple:   clang++ -O2 -std=c++17 -I. -I.. minimal_custom.cpp -o minimal_custom -framework Cocoa
 
-#define FENSTER_APP_IMPLEMENTATION // fenster opens the window and calls Init, Tick and Shutdown.
+#define FENSTER_APP_IMPLEMENTATION
 #define SCRWIDTH 800
 #define SCRHEIGHT 450
 #include "external/fenster.h" // Header-only, cross-platform graphics.
-#define TINYBVH_IMPLEMENTATION // Add this line to one source file in your project.
+#define TINYBVH_IMPLEMENTATION
 #define NORMALIZE_RAY_DIR // The Ray constructor normalizes the direction: the sphere test needs unit directions.
 #include "tiny_bvh.h"
-#include <cmath> // sqrtf, tanf, powf
-#include <thread> // thread, to use all CPU cores
+#include <cmath> // for: sqrtf, tanf, powf
+#include <thread> // for: thread, to use all CPU cores
 #include <vector> // vector, for the spheres and the threads
 
 using namespace tinybvh; // Or prepend tinybvh:: to every TinyBVH object.
 
 // The scene of "Ray Tracing in One Weekend" v4.0.2, "A Final Render" (raytracing.github.io), with a floor plane.
-enum Material { DIFFUSE, METAL, GLASS }; // glass has refraction index 1.5
+enum Material { DIFFUSE, METAL, GLASS /* IOR=1.5 */ };
 struct Sphere { bvhvec3 center; float radius; Material material; bvhvec3 albedo; float fuzz; };
 static std::vector<Sphere> spheres;
 static BVH bvh; // Custom primitives need BVH: the faster layouts, like BVH4_CPU, take triangles only.
-// The book's camera: at (13, 2, 3), looking at the origin, vfov 20, in focus at 10, defocus angle 0.6 degrees.
-static const bvhvec3 eye( 13, 2, 3 );
+static const bvhvec3 eye( 13, 2, 3 ); // the book's camera.
 static bvhvec3 right, up, topLeft, pixelRight, pixelDown;
 static float lensRadius;
-static bvhvec3 accumulator[SCRWIDTH * SCRHEIGHT]; // the sum of all samples per pixel
+static bvhvec3 accumulator[SCRWIDTH * SCRHEIGHT]; // the accumulator sums samples per pixel.
 static int frames = 0;
 
 // Helpers: random numbers (xorshift, seeded by a Wang hash); a mirror reflection; the sphere callbacks; packing.
@@ -46,11 +44,10 @@ static bool SphereIntersect( Ray& ray, const uint32_t i, void* )
 {
 	const bvhvec3 oc = ray.O - spheres[i].center;
 	const float b = tinybvh_dot( oc, ray.D ), c = tinybvh_dot( oc, oc ) - spheres[i].radius * spheres[i].radius;
-	const float h = b * b - c; // computed once: a fused multiply-add must not make a near miss a hit
+	const float h = b * b - c;
 	if (h < 0) return false;
 	const float d = sqrtf( h ), t = -b - d > 1e-3f ? -b - d : -b + d; // the far root if the ray starts inside
-	if (t < 1e-3f || t >= ray.hit.t) return false;
-	ray.hit.t = t, ray.hit.prim = i;
+	if (t < 1e-3f || t >= ray.hit.t) return false; else ray.hit.t = t, ray.hit.prim = i;
 	return true;
 }
 static void SphereBounds( const uint32_t i, bvhvec3& boundsMin, bvhvec3& boundsMax, void* )
@@ -93,9 +90,7 @@ void Init()
 	lensRadius = focus * tanf( 0.3f * 3.14159265f / 180 );
 }
 
-// One path: follow the ray from surface to surface until it reaches the sky, multiplying the colours of what it
-// hits. Each surface sends the path on as in the book: diffuse in a random direction around the normal, metal in the
-// mirror direction blurred by fuzz, glass reflected or refracted, chosen with Schlick's approximation.
+// Iterative path tracing function.
 static bvhvec3 Trace( Ray ray, uint32_t& seed )
 {
 	bvhvec3 colour( 1 );
@@ -125,7 +120,7 @@ static bvhvec3 Trace( Ray ray, uint32_t& seed )
 			D = Reflect( ray.D, N ) + s->fuzz * RandomUnitVector( seed );
 			if (tinybvh_dot( D, N ) <= 0) return bvhvec3( 0 ); // fuzz sent it into the sphere: absorbed
 		}
-		else // glass: Schlick's approximation of the reflectance; refraction split in perpendicular and parallel parts
+		else // glass: Schlick's approximation of reflectance; refraction split in perpendicular and parallel
 		{
 			const float eta = outside ? 1 / 1.5f : 1.5f, cosine = tinybvh_min( tinybvh_dot( -ray.D, N ), 1.0f );
 			const float r0 = (1 - eta) / (1 + eta), reflectance = r0 * r0 + (1 - r0 * r0) * powf( 1 - cosine, 5 );
@@ -135,13 +130,12 @@ static bvhvec3 Trace( Ray ray, uint32_t& seed )
 			else D = perpendicular - sqrtf( parallel2 ) * N;
 		}
 		colour = colour * (floor ? bvhvec3( 0.5f ) : s->albedo); // the floor is grey
-		ray = Ray( I, D ); // spheres closer than 0.001 are ignored, so the ray does not hit its own surface
+		ray = Ray( I, D ); // no nudge needed; SphereIntersect ignores hits closer than 0.001.
 	}
 	return bvhvec3( 0 );
 }
 
-// Render every step-th line of the screen, starting at line first: one path per pixel, through a random point in
-// the pixel and from a random point on the lens.
+// Render every 'step'-th line of the screen, starting at line 'first'.
 static void RenderLines( uint32_t* buf, int first, int step )
 {
 	for (int y = first; y < SCRHEIGHT; y += step) for (int x = 0; x < SCRWIDTH; x++)
@@ -159,8 +153,6 @@ static void RenderLines( uint32_t* buf, int first, int step )
 
 void Tick( float, fenster&, uint32_t* buf )
 {
-	// One more sample per pixel. One thread per CPU core; each renders every n-th line.
-	// Starting new threads every frame is simple, but not the fastest: a real renderer keeps them running.
 	frames++;
 	static const int threadCount = tinybvh_max( 1, (int)std::thread::hardware_concurrency() );
 	std::vector<std::thread> threads;
