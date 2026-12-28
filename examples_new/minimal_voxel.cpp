@@ -1,4 +1,4 @@
-// Voxels with TinyBVH: a VoxelSet is a 256x256x256 grid of colours in three levels, traversed by rays without a BVH. 
+// Voxels with TinyBVH: a VoxelSet is a 256x256x256 grid of colours in three levels, traversed by rays without a BVH.
 // A Lego car, loaded from a zlib-compressed file, spins under a fixed light while snow falls on it: the voxels change
 // every frame, and the VoxelSet only needs a cheap update of its top grid. Build using:
 // Windows: cl /O2 /MD /EHsc /std:c++17 /I. /I.. /I../external/zlib minimal_voxel.cpp user32.lib gdi32.lib ../external/zlib/libz-static.lib
@@ -13,7 +13,6 @@
 #include "tiny_bvh.h"
 #include <algorithm> // shuffle, for the snow
 #include <cmath> // cosf, sinf
-#include <cstdio> // printf
 #include <random> // mt19937, for the snow
 #include <string> // string
 #include <thread> // thread
@@ -124,7 +123,7 @@ static void RenderLines( uint32_t* buf, int first, int step )
 
 void Tick( float deltaTime, fenster&, uint32_t* buf ) // deltaTime: seconds since the previous frame
 {
-	const float turn = -6.2831853f * deltaTime / 10; // radians, this frame. Car tuns once every 10 seconds.
+	const float turn = -6.2831853f * deltaTime / 10; // radians, this frame. Car turns once every 10 seconds.
 	eye = carCenter + Turn( eye - carCenter, turn );
 	topLeft = carCenter + Turn( topLeft - carCenter, turn );
 	topRight = carCenter + Turn( topRight - carCenter, turn );
