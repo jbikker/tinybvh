@@ -66,7 +66,7 @@ set(cpu_targets minimal_tinybvh)
 add_executable(minimal_tinybvh examples_new/minimal_tinybvh.cpp)
 if (WIN32 OR APPLE OR (UNIX AND X11_FOUND AND NOT EMSCRIPTEN)) # these examples open a window (fenster)
 	find_package(Threads REQUIRED)
-	foreach (t minimal_render minimal_subdiv demo_crown)
+	foreach (t minimal_render minimal_subdiv demo_crown demo_instancing_cpu)
 		add_executable(${t} examples_new/${t}.cpp)
 		list(APPEND cpu_targets ${t})
 		target_link_libraries(${t} PRIVATE Threads::Threads)
@@ -133,46 +133,6 @@ else()
 
 	endif()
 
-	# No openmp support in default compiler
-	# set(tiny_bvh_speedtest_cxx_flags ${common_cxx_flags})
-	# set(tiny_bvh_speedtest_link_flags ${common_link_flags})
-
-	if (NOT APPLE AND NOT EMSCRIPTEN)
-	 	# set(tiny_bvh_speedtest_cxx_flags ${tiny_bvh_speedtest_cxx_flags})
-	  	# set(tiny_bvh_speedtest_link_flags ${tiny_bvh_speedtest_link_flags})
-	 	# target_link_libraries(tiny_bvh_speedtest ${CMAKE_CURRENT_LIST_DIR}/external/OpenCL/lib/OpenCL.lib)
-	elseif (EMSCRIPTEN)
-	 	# Embed Sponza into the wasm to load it (in theory there are other methods, but this is the simplest)
-		# See https://emscripten.org/docs/porting/files/packaging_files.html#modifying-file-locations-in-the-virtual-file-system
-		# set(tiny_bvh_speedtest_link_flags ${tiny_bvh_speedtest_link_flags} --preload-file "${CMAKE_CURRENT_LIST_DIR}/testdata@/testdata")
-
-		if (emcc_threads)
-			# set(tiny_bvh_speedtest_cxx_flags ${tiny_bvh_speedtest_cxx_flags} -pthread)
-			# set(tiny_bvh_speedtest_link_flags ${tiny_bvh_speedtest_link_flags} -pthread -sUSE_PTHREADS=1 -sPTHREAD_POOL_SIZE=navigator.hardwareConcurrency)
-
-			if (FALSE)
-				# From:
-				#	- https://github.com/llvm/llvm-project/pull/95169 
-				#	- https://github.com/llvm/llvm-project/pull/71297 
-				#	- https://reviews.llvm.org/D142593?id=492403
-				# llvm's and clang's OpenMP has been ported to WASM around August 2024
-				# Sadly emcc's clang doesn't include a copy of the lib
-				# So you would need to do compile it yourself https://github.com/abrown/wasm-openmp-examples/blob/main/emscripten.sh
-				# Then link it here
-				# set(tiny_bvh_speedtest_cxx_flags ${tiny_bvh_speedtest_cxx_flags} -fopenmp)
-				# set(tiny_bvh_speedtest_link_flags ${tiny_bvh_speedtest_link_flags} -fopenmp)
-			endif()
-
-			if (emcc_proxy_main)
-			#	set(tiny_bvh_speedtest_link_flags ${tiny_bvh_speedtest_link_flags} -sPROXY_TO_PTHREAD=1)
-			endif()
-		endif()
-	elseif (APPLE)
-		# target_link_libraries(tiny_bvh_speedtest ${COCOA_LIBRARY} ${OPENCL_FRAMEWORK})
-	endif()
-	# target_compile_options(tiny_bvh_speedtest PRIVATE ${tiny_bvh_speedtest_cxx_flags})
-	# target_link_options(tiny_bvh_speedtest PRIVATE ${tiny_bvh_speedtest_link_flags})
-
 endif()
 
 foreach (t ${cpu_targets})
@@ -229,22 +189,6 @@ if (TINYBVH_LAB_EXTRAS AND UNIX AND NOT APPLE AND NOT EMSCRIPTEN AND EXISTS ${em
 		endif()
 		target_compile_options(tiny_bvh_benchmark PRIVATE ${common_cxx_flags})
 		target_link_options(tiny_bvh_benchmark PRIVATE ${common_link_flags})
-	endif()
-endif()
-
-# VoxelSet BLASses in kernels/tlasblas.cl, headless; Linux only, where it reads the voxel files through gzip.
-# Windows builds it from vcproj/tiny_bvh_voxel_gpu.vcxproj, which links the vendored zlib.
-if (TINYBVH_LAB_EXTRAS AND UNIX AND NOT APPLE AND NOT EMSCRIPTEN AND EXISTS ${CMAKE_CURRENT_LIST_DIR}/examples_old/tiny_bvh_voxel_gpu.cpp)
-	find_library(voxel_gpu_opencl NAMES OpenCL libOpenCL.so.1)
-	find_package(Threads)
-	if (voxel_gpu_opencl AND Threads_FOUND)
-		add_executable(tiny_bvh_voxel_gpu examples_old/tiny_bvh_voxel_gpu.cpp)
-		file(COPY ${CMAKE_CURRENT_LIST_DIR}/external/OpenCL/inc/ DESTINATION ${CMAKE_CURRENT_BINARY_DIR}/opencl_inc/CL)
-		target_include_directories(tiny_bvh_voxel_gpu PRIVATE ${CMAKE_CURRENT_LIST_DIR} ${CMAKE_CURRENT_BINARY_DIR}/opencl_inc
-			${CMAKE_CURRENT_LIST_DIR}/external/OpenCL/inc)
-		target_link_libraries(tiny_bvh_voxel_gpu PRIVATE ${voxel_gpu_opencl} Threads::Threads)
-		target_compile_options(tiny_bvh_voxel_gpu PRIVATE ${common_cxx_flags})
-		target_link_options(tiny_bvh_voxel_gpu PRIVATE ${common_link_flags})
 	endif()
 endif()
 
@@ -356,7 +300,7 @@ if (MSVC)
 else()
 	set(warn_flags -Wall -Wextra $<$<BOOL:${TINYBVH_WERROR}>:-Werror>)
 endif()
-foreach (t ${own_targets} tiny_bvh_c_test cpu_baseline tiny_bvh_benchmark tiny_bvh_voxel_gpu tiny_bvh_minimal_amd_hwrt tiny_bvh_amd_hwrt tiny_bvh_vk_minimal tiny_bvh_vk_test)
+foreach (t ${own_targets} tiny_bvh_c_test cpu_baseline tiny_bvh_benchmark tiny_bvh_minimal_amd_hwrt tiny_bvh_amd_hwrt tiny_bvh_vk_minimal tiny_bvh_vk_test)
 	if (TARGET ${t})
 		target_compile_options(${t} PRIVATE ${warn_flags})
 	endif()
