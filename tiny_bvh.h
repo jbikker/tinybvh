@@ -80,6 +80,7 @@ THE SOFTWARE.
 //                            which stores the bits in a separate field in tinybvh::Intersection.
 // #define C_INT 1          - the estimated cost of a primitive intersection test. Default is 0.9f.
 // #define C_TRAV 1         - the estimated cost of a traversal step. Default is 1.0f.
+// #define C_INST 4         - the estimated cost of an instance in a TLAS. Default is 4.
 
 // A manual for TinyBVH can be found here:
 // https://jacco.ompf2.com/2025/01/24/tinybvh-manual-basic-use
@@ -182,13 +183,17 @@ THE SOFTWARE.
 
 // SAH BVH building: Heuristic parameters
 // CPU traversal: C_INT = 1, C_TRAV = 1 is (near-)optimal for BVH2.
-// These are defaults, which initialize the public members c_int and c_trav in
+// A TLAS uses C_INST for an instance instead of C_INT: higher values give fewer instances per leaf.
+// These are defaults, which initialize the public members c_int, c_trav and c_inst in
 // BVHBase (and thus each BVH instance).
 #ifndef C_INT
 #define C_INT	1 // triangle intersection cost
 #endif
 #ifndef C_TRAV
 #define C_TRAV	1 // traversal step cost
+#endif
+#ifndef C_INST
+#define C_INST	4 // cost of an instance in a TLAS
 #endif
 #ifndef W_EPO
 #define W_EPO	0.71f // weight of 'end point overlap' in EPO calculation.
