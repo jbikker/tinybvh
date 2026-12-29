@@ -248,7 +248,7 @@ The scene of `demo_landscape_gpu.cpp` is not in the repository: unpack [gltf_res
 
 On macOS, use `c++ --std=c++17 -framework Cocoa` for the windowed examples and `-framework OpenCL` for the OpenCL examples. The benchmark tool, which times and validates all builders and traversal kernels, builds with [build.bat](https://github.com/jbikker/tinybvh/tree/main/build.bat) / [build.sh](https://github.com/jbikker/tinybvh/tree/main/build.sh).
 
-The [examples folder](https://github.com/jbikker/tinybvh/tree/main/examples) has many more small demos, among them OpenCL TLAS/BLAS traversal (`tiny_bvh_gpu2.cpp`), a path tracer that shades on all CPU cores while the GPU traces the rays, with load bars and a build switch for CPU-only and GPU-only rendering (`tiny_bvh_cpugpu.cpp`), AMD hardware ray tracing with BVH4 and BVH8 (`tiny_bvh_amd_hwrt.cpp`, `tiny_bvh_amd_hwrt_bvh8.cpp`), a DOBB-BVH viewer (`tiny_bvh_dobb_test.cpp`), and OpenGL compute (`tiny_bvh_gl_compute`) and interop demos. The 'external' folder holds DXR and Vulkan benchmarks against TinyBVH; the Vulkan one also has OpenCL backends for the AMD hardware layouts.
+The [examples_old folder](https://github.com/jbikker/tinybvh/tree/main/examples_old) has older demos, among them OpenCL path tracers (`tiny_bvh_gpu.cpp`, and `tiny_bvh_gpu2.cpp` with TLAS/BLAS traversal) and a DOBB-BVH viewer (`tiny_bvh_dobb_test.cpp`). There are also OpenGL compute (`tiny_bvh_gl_compute`) and interop demos. The 'external' folder holds DXR and Vulkan benchmarks against TinyBVH; the Vulkan one also has OpenCL backends for the AMD hardware layouts.
 
 # GPU and platforms
 
