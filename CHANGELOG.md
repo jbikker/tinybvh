@@ -77,7 +77,7 @@ Overview of changes to TinyBVH on the `main` branch.
   `BLASInstance`: rows 0-2 of the (affine) inverse transform, BLAS index, mask
   and instance index, one per TLAS leaf slot in leaf order. The kernels no
   longer take the TLAS index array. `BLASInstance` is unchanged; hosts pack the
-  records on upload (see `GPUTLAS` in `examples/tiny_bvh_tlas_gpu.cpp`). With
+  records on upload (see `Instance` in `examples_new/demo_instancing_gpu.cpp`). With
   many instances this keeps the TLAS walk in cache.
 - `BVH_Displaced`: the GPU's base tree can hold one whole base triangle per leaf
   with a height band, two parallel planes around its surface
@@ -109,9 +109,11 @@ Overview of changes to TinyBVH on the `main` branch.
   about 89 and 44 million triangles, so the conversion wrote past its buffer.
 
 ### Removed
-- Ten old demos in `examples_old`, with their Visual Studio projects: custom, custom_double,
-  gpu_hair, minimal, minimal_gpu, motion, pt, speedtest, voxel and voxel_gpu. `examples_new`
-  covers most of these features.
+- 20 old demos in `examples_old`, with their Visual Studio projects: amd_hwrt, amd_hwrt_bvh8,
+  collide, cpugpu, custom, custom_double, gltf, gpu_hair, instancing, instancing_double,
+  minimal, minimal_amd_hwrt, minimal_gpu, motion, pt, renderer, speedtest, tlas_gpu, voxel and
+  voxel_gpu, and the helper gltf_lib. `examples_new` covers most of these features.
+- The CMake option `build_amd_hw_examples`, which built two of these demos.
 - `BVH4_GPU_COMPRESSED_TRIS`: `BVH4_GPU` always stores plain triangles.
 - `CWBVH_REPORT_FULLNESS`, a statistics print in the CWBVH builder.
 - `BVH4_GPU::BVHNode`, which only showed the layout of `bvh4Data` (now a comment),

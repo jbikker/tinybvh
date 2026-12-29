@@ -141,30 +141,6 @@ foreach (t ${cpu_targets})
 	target_link_options(${t} PRIVATE ${common_link_flags})
 endforeach()
 
-if (NOT APPLE AND NOT EMSCRIPTEN)
-	option(build_amd_hw_examples "Build the AMD hardware ray tracing examples" OFF)
-	if (build_amd_hw_examples)
-		foreach (t tiny_bvh_minimal_amd_hwrt tiny_bvh_amd_hwrt)
-			add_executable(${t} examples_old/${t}.cpp)
-			target_include_directories(${t} PRIVATE ${CMAKE_CURRENT_LIST_DIR})
-			target_compile_options(${t} PRIVATE ${common_cxx_flags})
-			target_link_options(${t} PRIVATE ${common_link_flags})
-			if (UNIX)
-				find_package(OpenCL REQUIRED)
-				target_link_libraries(${t} OpenCL::OpenCL)
-			elseif (WIN32)
-				target_include_directories(${t} PRIVATE ${CMAKE_CURRENT_LIST_DIR}/external/OpenCL/inc)
-				target_link_libraries(${t} ${CMAKE_CURRENT_LIST_DIR}/external/OpenCL/lib/OpenCL.lib)
-				target_link_directories(${t} PRIVATE ${CMAKE_CURRENT_LIST_DIR}/external) # resolves the relative pragma lib in tiny_ocl.h
-			endif()
-		endforeach()
-		if (UNIX)
-			target_link_libraries(tiny_bvh_amd_hwrt X11::X11)
-		endif()
-		set_target_properties(tiny_bvh_amd_hwrt PROPERTIES WIN32_EXECUTABLE ON) # fenster app uses WinMain
-	endif()
-endif()
-
 # tiny_bvh_benchmark on Linux; Windows builds it from vcproj/tiny_bvh_benchmark.vcxproj, unchanged.
 # Built only where Embree 4 and an OpenCL ICD loader are present (Embree as in cpu_baseline). OpenCL uses
 # the vendored headers (copied to a CL/ folder) and the system loader (rusticl on fastcpu). VULKAN_RT loads libvulkan.so.1 at run time; without
@@ -261,7 +237,7 @@ if (gpu_test_opencl AND (WIN32 OR (UNIX AND X11_FOUND AND NOT APPLE AND NOT EMSC
 		target_link_options(${t} PRIVATE ${common_link_flags})
 		if (WIN32)
 			set_target_properties(${t} PROPERTIES WIN32_EXECUTABLE ON) # fenster app uses WinMain
-			target_link_libraries(${t} PRIVATE ${gpu_test_opencl})
+			target_link_libraries(${t} PRIVATE ${gpu_test_opencl} opengl32)
 			target_link_directories(${t} PRIVATE ${CMAKE_CURRENT_LIST_DIR}/external) # the relative pragma lib in tiny_ocl.h
 		else()
 			file(COPY ${CMAKE_CURRENT_LIST_DIR}/external/OpenCL/inc/ DESTINATION ${CMAKE_CURRENT_BINARY_DIR}/opencl_inc/CL)
@@ -300,7 +276,7 @@ if (MSVC)
 else()
 	set(warn_flags -Wall -Wextra $<$<BOOL:${TINYBVH_WERROR}>:-Werror>)
 endif()
-foreach (t ${own_targets} tiny_bvh_c_test cpu_baseline tiny_bvh_benchmark tiny_bvh_minimal_amd_hwrt tiny_bvh_amd_hwrt tiny_bvh_vk_minimal tiny_bvh_vk_test)
+foreach (t ${own_targets} tiny_bvh_c_test cpu_baseline tiny_bvh_benchmark tiny_bvh_vk_minimal tiny_bvh_vk_test)
 	if (TARGET ${t})
 		target_compile_options(${t} PRIVATE ${warn_flags})
 	endif()
