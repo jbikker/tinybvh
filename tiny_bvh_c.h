@@ -382,6 +382,7 @@ typedef struct tbvh_build_settings
 	float c_int, c_trav;			/* SAH costs of a primitive test and of a traversal step */
 	uint32_t hq_bins;				/* SBVH bin count, at most tbvh_config.hq_bins_max */
 	uint32_t hq_leaf_prims;			/* SBVH: nodes this small become leaves; 0 = SAH decides */
+	float c_inst;					/* SAH cost of an instance, for tbvh_build_tlas; replaces c_int there */
 } tbvh_build_settings;
 
 TBVH_API void tbvh_build_settings_default( tbvh_build_settings* settings );

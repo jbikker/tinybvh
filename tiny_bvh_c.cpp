@@ -528,7 +528,7 @@ void tbvh_build_settings_default( tbvh_build_settings* s )
 	s->min_spatial_overlap = d.minSpatialOverlap, s->presplit_factor = d.presplitFactor;
 	s->bonsai_grid_prims = d.bonsaiGridPrims, s->bonsai_prune_factor = d.bonsaiPruneFactor;
 	s->bonsai_top_tree = d.bonsaiTopTree, s->optimize_iterations = (uint32_t)d.optimizeIterations;
-	s->c_int = C_INT, s->c_trav = C_TRAV, s->hq_bins = HQBVHBINS, s->hq_leaf_prims = 0;
+	s->c_int = C_INT, s->c_trav = C_TRAV, s->hq_bins = HQBVHBINS, s->hq_leaf_prims = 0, s->c_inst = C_INST;
 }
 
 // ============================================================================
@@ -621,7 +621,7 @@ tbvh_result tbvh_set_build_settings( tbvh_bvh* h, const tbvh_build_settings* s )
 		d.minSpatialOverlap = s->min_spatial_overlap, d.presplitFactor = s->presplit_factor;
 		d.bonsaiGridPrims = s->bonsai_grid_prims, d.bonsaiPruneFactor = s->bonsai_prune_factor;
 		d.bonsaiTopTree = s->bonsai_top_tree, d.optimizeIterations = (int)s->optimize_iterations;
-		b.c_int = s->c_int, b.c_trav = s->c_trav;
+		b.c_int = s->c_int, b.c_trav = s->c_trav, b.c_inst = s->c_inst;
 		// SBVH parameters are not passed down by PassSettingsTo: set them on the inner BVH too.
 		auto apply = [&]( auto& t ) { t.hqbvhbins = s->hq_bins, t.hqbvhoddeven = (f & TBVH_BUILD_HQ_ODD_EVEN) != 0, t.hqLeafPrims = s->hq_leaf_prims; };
 		apply( b );
@@ -650,7 +650,7 @@ tbvh_result tbvh_get_build_settings( const tbvh_bvh* h, tbvh_build_settings* s )
 		s->min_spatial_overlap = d.minSpatialOverlap, s->presplit_factor = d.presplitFactor;
 		s->bonsai_grid_prims = d.bonsaiGridPrims, s->bonsai_prune_factor = d.bonsaiPruneFactor;
 		s->bonsai_top_tree = d.bonsaiTopTree, s->optimize_iterations = (uint32_t)d.optimizeIterations;
-		s->c_int = b.c_int, s->c_trav = b.c_trav, s->hq_bins = b.hqbvhbins, s->hq_leaf_prims = b.hqLeafPrims;
+		s->c_int = b.c_int, s->c_trav = b.c_trav, s->hq_bins = b.hqbvhbins, s->hq_leaf_prims = b.hqLeafPrims, s->c_inst = b.c_inst;
 	} );
 	return TBVH_SUCCESS;
 }
