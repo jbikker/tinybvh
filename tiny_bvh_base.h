@@ -707,7 +707,7 @@ enum BonsaiTopTree : uint32_t
 
 struct BVHBuildSettings
 {
-	bool usePresplitting = false;	// pre-split triangles before building the BVH.
+	bool usePresplitting = false;	// pre-split triangles before building the BVH. Rarely helps with spatial splits; Bonsai HQ ignores it.
 	bool useSpatialSplits = false;	// split triangles during construction: Bonsai HQ, or SBVH with binnedBVH.
 	float minSpatialOverlap = 1e-3f; // for SBVH: minimal overlap; if less, a spatial split is avoided.
 	bool spatialSkipSmallestAxis = true; // for SBVH: skip smallest axis for spatial splits.
