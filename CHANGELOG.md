@@ -40,6 +40,14 @@ Overview of changes to TinyBVH on the `main` branch.
   takes the mesh as its first argument.
 
 ### Changed
+- A TLAS build has its own SAH price for an instance: `c_inst` (default 4, `C_INST`; also
+  in the C API) replaces `c_int`, which was 1. Fewer instances share a leaf: rays are 2 to
+  3% faster on an RTX 5080 laptop and an R9700, and 4 to 6% on the CPU (mean over five
+  scenes; up to 11% and 25%). The nodes take up to 2.7 times the memory, 1 MB more for
+  30,000 instances, and a build with conversion to `BVH_GPU` up to 13% more time.
+  `c_inst = 1` gives the old trees; `c_int` no longer affects a TLAS. `SAHCost`,
+  `Optimize` and `MergeLeafs` use the same price, so a TLAS reports a higher `SAHCost`.
+  C programs: `tbvh_build_settings` has a new last field, so recompile.
 - `kernels/tlas.cl`: rays walk on to their next instance before they enter it, so
   that the rays of a group enter their BLASses together. Same hits, 4 to 39% less
   time on an RTX 5080 laptop and an R9700, for `BVH_GPU`, and on the R9700 also for
