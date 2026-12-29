@@ -279,7 +279,7 @@ float4 Haze( const global float4* sky, const float3 O, const float3 D, const flo
 	return (float4)( inSun * SUN + (1 - through) * (float3)( 0.35f, 0.65f, 0.9f ) * SkyLight( sky, (float3)( 0, 1, 0 ) ), through );
 }
 
-// A camera is the host's struct Camera: s0..2 position, s3 zoom; s4..6 to the right, s7 exposure; s8..a up; sc..e backward.
+// A camera is the host's struct Camera: s0..2 position, s3 zoom; s4..6 to the right, s7 exposure; s8..a up, sb focus; sc..e backward, sf the time on its path.
 float3 Direction( const float16 camera, const float x, const float y ) // of the ray through a point on the screen
 {
 	return normalize( camera.s3 * ((2 * x - WIDTH) * camera.s456 + (HEIGHT - 2 * y) * camera.s89a) / HEIGHT - camera.scde );
@@ -532,4 +532,95 @@ void kernel show( const global float4* picture, const global float* largest, glo
 	const uint3 rgb = convert_uint3( 255 * screen );
 	image[pixel] = (rgb.x << 16) + (rgb.y << 8) + rgb.z;
 #endif
+}
+
+// What moves: birds, butterflies, falling leaves and a koi. Between 'resolve' and 'discs', these two kernels draw it over the finished picture.
+// This one runs only for the busy tiles. tlas and instances: of what moves. The points in a pixel are the same in each frame.
+#define POINTS 8
+#define POND -80.7f // the height of the water
+#define MURKY (float3)( 0.03f, 0.029f, 0.043f ) // the part of the light that the water takes per cm
+float3 Ripple( const float3 P, const float time ) // the normal of the water: three small waves, that go around a whole number of times in 64 seconds
+{
+	const float t = 2 * PI / 64 * time, a = 0.11f * P.x + 0.06f * P.z + 71 * t, b = 0.17f * P.z - 0.07f * P.x + 97 * t, c = 0.31f * P.x - 0.2f * P.z + 139 * t;
+	return normalize( (float3)( 0.02f * cos( a ) + 0.012f * cos( c ), 1, 0.022f * cos( b ) - 0.01f * cos( c ) ) );
+}
+void kernel GROUP life( SCENE_PARAMS, const global uint* texels, const global float4* sky, const global uchar* grid, const global float* sunMap,
+	const global float4* bounce, const global uint* busy, const global float4* picture, global float4* shown, const float16 camera )
+{
+	STACK
+	const int id = get_global_id( 0 ), tile = busy[id / 64], tiles = (WIDTH + 7) / 8, x = tile % tiles * 8 + id % 8, y = tile / tiles * 8 + id / 8 % 8;
+	if (x >= WIDTH || y >= HEIGHT) return;
+	const float4 behind = picture[x + y * WIDTH];
+	float3 sum = 0;
+	float nearest = FAR, seen = 0; // seen: the part of the points where something moves in front of the rest
+	bool sharp = false;
+	for (int i = 0; i < POINTS; i++)
+	{
+		const float3 O = camera.s012, D = Direction( camera, x + (i + 0.5f) / POINTS, y + (i * 5 % POINTS + 0.5f) / POINTS );
+		uint record = 0;
+		float4 hit = traverse_tlas( SCENE, O, D, native_recip( D ), 1, FAR BLAS_STACK_ARG, &record, data );
+		// Under water swims a koi. A ray that gets to the surface first bends there, and small waves bend it a little more.
+		const float surface = D.y < 0 ? (POND - O.y) / D.y : FAR, distance = min( hit.x, surface );
+		const bool under = surface < hit.x;
+		const float3 W = O + distance * D;
+		float3 R = D;
+		float through = 1;
+		if (under)
+		{
+			const float3 N = Ripple( W, camera.sf );
+			const float c = -dot( D, N ), k = 1 / 1.33f;
+			R = k * D + (k * c - sqrt( 1 - k * k * (1 - c * c) )) * N, through = 0.983f - 0.983f * pow( 1 - clamp( c, 0.0f, 1.0f ), 5.0f );
+			hit = traverse_tlas( SCENE, W, R, native_recip( R ), 2, FAR BLAS_STACK_ARG, &record, data );
+		}
+		if (hit.x >= FAR) continue;
+		// Thin grass is in one frame's distances and not in the next: the pixels around this one tell how much of it is in front.
+		float open = 0;
+		for (int j = 0; j < 9; j++) open += picture[clamp( x + j % 3 - 1, 0, WIDTH - 1 ) + clamp( y + j / 3 - 1, 0, HEIGHT - 1 ) * WIDTH].w > distance ? 1 / 9.0f : 0;
+		if (open == 0) continue;
+		const struct Surface s = GetSurface( data, texels, instances + record, hit, R );
+		const float3 P = under ? W + (float3)( 0, 2, 0 ) : W; // for the fish: the light that arrives at the water
+		float3 light = s.color * (FromSky( sky, grid, P, s.N, s.leaf ) + FromBelowAndAbove( bounce, P, s.leaf ? 0 : s.N.y ));
+		const float r = under ? 7 * sqrt( (i + 0.5f) / POINTS ) : 0; // the water makes the sunlight softer, and takes a part
+		if (Blocker( sunMap, P + r * (float3)( cos( 2.4f * i ), 0, sin( 2.4f * i ) ), (float2)( 0, 0 ) ) == 0) light += (under ? 0.4f : 1) * FromSun( s, R );
+		const float4 haze = Haze( sky, O, D, distance, Shafts( sunMap, O, D, distance, (i + 0.5f) / POINTS ) );
+		// The water keeps its mirror image and its haze; the fish takes the place of the dark below, as far as the water lets its light through.
+		light = under ? behind.xyz + haze.w * through * exp( -MURKY * (hit.x + 20) ) * (light - DEEP) : haze.xyz + haze.w * light;
+		sharp |= !under && (instances[record].mask & 4);
+		sum += open * light, nearest = min( nearest, distance + (under ? hit.x : 0) ), seen += open;
+	}
+	if (sharp) nearest = 1 / mix( 1 / camera.sb, 1 / nearest, 0.25f ); // the lens would hide the pattern on a butterfly's wings: a quarter of the blur
+	if (seen > 0) shown[x + y * WIDTH] = (float4)( (sum + (POINTS - seen) * behind.xyz) / POINTS, seen * 2 > POINTS ? nearest : behind.w );
+}
+
+// Dust and tiny insects in the light of the sun. They fill a box that repeats in all directions; each one shows near the camera.
+#define BOX 700.0f // cm
+#define ROUND 64 // seconds; a speck then has moved a whole number of boxes, or is back
+void kernel specks( const global float* sunMap, const global float4* picture, global float4* shown, const float16 camera )
+{
+	uint seed = (get_global_id( 0 ) + 1) * 0x9e3779b1u;
+	for (int i = 0; i < 4; i++) Random( &seed );
+	const float time = camera.sf / ROUND, a = Random( &seed ), b = Random( &seed ), c = Random( &seed ), d = Random( &seed ), e = Random( &seed ), f = Random( &seed ), size = Random( &seed );
+	const bool insect = size > 0.8f; // these fly around; dust only drifts
+	const float3 whole = round( (float3)( -1.4f + 1.5f * d, 1.2f * e - 0.7f, 1.6f * f - 0.8f ) ); // boxes per round
+	const float3 often = round( insect ? 14 + 26 * (float3)( e, f, d ) : 3 + 5 * (float3)( e, f, d ) );
+	const float3 P = BOX * ((float3)( a, b, c ) + time * whole) + (insect ? 22 : 12) * sin( 2 * PI * (time * often + (float3)( f, d, e )) );
+	float3 v = P - camera.s012;
+	v -= BOX * round( v / BOX );
+	const float3 at = Project( camera, v );
+	const float distance = length( v ), fade = smoothstep( 0.5f * BOX, 0.35f * BOX, distance ) * smoothstep( 20, 50, distance ) * smoothstep( 500, 300, camera.s1 + v.y );
+	if (at.z < 10 || fade <= 0 || Blocker( sunMap, camera.s012 + v, (float2)( 0, 0 ) ) != 0) return;
+	// A soft disc, as large as the lens makes it (half of that: large ones look like snow), and as bright as its size and its blur say.
+	const float own = (insect ? 0.16f : 0.05f + 0.06f * size) * HEIGHT / (2 * camera.s3 * at.z), radius = max( 1.0f, own + 0.5f * Disc( camera, at.z ) );
+	const float3 D = v / distance;
+	const float towards = max( dot( D, TO_SUN ), 0.0f );
+	const float cover = min( own * own / (radius * radius), 1.0f ) * fade;
+	const float3 light = (0.4f + 1.6f * towards * towards * towards) * (insect ? 0.5f : 1) * SUN;
+	const int r = (int)radius + 1;
+	for (int j = -r; j <= r; j++) for (int i = -r; i <= r; i++)
+	{
+		const int x = (int)at.x + i, y = (int)at.y + j;
+		if (x < 0 || y < 0 || x >= WIDTH || y >= HEIGHT || picture[x + y * WIDTH].w < distance) continue;
+		const float part = cover * smoothstep( radius + 0.5f, 0, length( (float2)( x + 0.5f, y + 0.5f ) - at.xy ) );
+		shown[x + y * WIDTH].xyz = mix( shown[x + y * WIDTH].xyz, light, part );
+	}
 }

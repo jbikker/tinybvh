@@ -13,7 +13,9 @@
 //          (needs your distribution's OpenCL headers and library)
 // Scene: "Landscape" by Jan-Walter Schliep, Burak Kahraman and Timm Dapper of Laubwerk, www.laubwerk.com (CC BY 4.0), from
 // the PBRT scenes, converted to glTF by gltf-research-scenes. Sky: "Qwantani (Pure Sky)" by Greg Zaal and Jarod Guest,
-// polyhaven.com (CC0).
+// polyhaven.com (CC0). The animals go in testdata/landscape_life; without their files, the demo runs without them. All three are
+// CC BY 4.0, from sketchfab.com/3d-models: "Koi Fish" by 7PLUS (koi-fish-236859b809984f52b70c94fd040b9c59), "BUTTERFLY" by Rukh3D
+// (butterfly-d642db74a3fa491a8143bd088b408094), "Blue Monarch Butterfly" by Kianga (blue-monarch-butterfly-1684014e89534311b149b165828c23dc).
 
 #define FENSTER_APP_IMPLEMENTATION // fenster opens the window and calls Init, Tick and Shutdown.
 #define SCRWIDTH 1600
@@ -72,7 +74,7 @@ struct Material { uint32_t firstTexel, size, firstAlpha; float coat; }; // coat:
 struct Triangle { uint32_t uv[3], normal[3], material, unused; };
 struct Instance { bvhvec4 rows[3]; uint32_t blas, mask, index, firstTriangle; }; // struct Instance in kernels/common.cl
 struct BLASDesc { uint32_t type, nodes, tris, more[5]; }; // struct BLASDesc there; offsets in blocks of 16 bytes
-static const uint32_t MATERIALS = 256, ALPHA = 1u << 31, LEAF = 1u << 30, WATER = 1u << 29, CARD = 1u << 28;
+static const uint32_t SPECKS = 1600, MATERIALS = 256, ALPHA = 1u << 31, LEAF = 1u << 30, WATER = 1u << 29, CARD = 1u << 28;
 static std::vector<uint32_t> data; // the materials, the triangles, and one bit per texel for the alpha tests
 static std::vector<uint32_t> texels;
 static std::vector<uint32_t> flags; // per material
@@ -333,6 +335,226 @@ static void Shrink( Corner* c, const uint32_t material )
 	}
 }
 
+// What moves has its own small meshes: birds and falling leaves, made here, and a koi and two butterflies, from files. An animal has
+// one mesh per pose; each frame picks one.
+struct Pose { std::vector<Corner> corners; std::vector<uint32_t> materials; size_t wings; }; // materials: per triangle; the first 'wings' corners turn
+static std::vector<Pose> poses; // then these are the last ones in 'meshes'
+static const int WINGBEAT = 16, LEAVES = 3, SWIM = 32, FLAP = 16; // poses of a bird, colours of leaves, poses of the koi and of a butterfly
+static uint32_t firstBird, firstLeaf, firstKoi, firstButterfly[2]; // in 'meshes'; 0: its file is not there
+
+template <class F> static uint32_t AddPicture( const int w, const int h, const uint32_t flag, const F& f ) // f( u, v ): the colour, and in the top byte: is it solid?
+{
+	const Material m = { (uint32_t)texels.size(), (uint32_t)(w + (h << 16)), (uint32_t)data.size(), 0 };
+	data.resize( data.size() + (w * h + 31) / 32 );
+	for (int i = 0; i < w * h; i++)
+	{
+		const uint32_t c = f( (i % w + 0.5f) / w, (i / w + 0.5f) / h );
+		texels.push_back( c & 0xffffff ), data[m.firstAlpha + i / 32] |= (c >> 24) << (i & 31);
+	}
+	memcpy( &data[flags.size() * 4], &m, sizeof( Material ) );
+	flags.push_back( (uint32_t)flags.size() + flag );
+	return flags.back();
+}
+static void AddPose( const uint32_t material, const std::vector<Corner>& corners ) { poses.push_back( { corners, std::vector<uint32_t>( corners.size() / 3, material ), 0 } ); }
+static void Quad( std::vector<Corner>& mesh, const Corner& a, const Corner& b, const Corner& c, const Corner& d ) { for (const Corner& k : { a, b, c, a, c, d }) mesh.push_back( k ); }
+
+static std::vector<Corner> Bird( const float beat ) // 90 cm wide; flies to +z. beat: 0..1, where the wings are
+{
+	std::vector<Corner> mesh;
+	auto At = []( const float x, const float y, const float z ) { return Corner{ bvhvec3( x, y, z ), bvhvec3( 0, 1, 0 ), 0, 0 }; };
+	const float phase = 6.2831853f * beat + 0.3f, heave = -2 * sinf( phase ); // the body goes down when the wings go up
+	const float body[6][3] = { { -18, 1, 0 }, { -8, 4, 0 }, { 4, 5, 0 }, { 13, 3, 1 }, { 17, 2.6f, 1.5f }, { 23, 0.1f, 1 } }; // z, radius, height
+	for (int i = 0; i < 5; i++) for (int j = 0; j < 6; j++)
+	{
+		auto Ring = [&]( const int i, const int j ) { const float a = j * 1.0471976f; return At( body[i][1] * cosf( a ), body[i][2] + body[i][1] * sinf( a ) + heave, body[i][0] ); };
+		Quad( mesh, Ring( i, j ), Ring( i, j + 1 ), Ring( i + 1, j + 1 ), Ring( i + 1, j ) );
+	}
+	Quad( mesh, At( -2, heave, -14 ), At( 2, heave, -14 ), At( 6, heave, -30 ), At( -6, heave, -30 ) ); // the tail
+	// Each wing has three parts; the ones further out follow later.
+	const float length[3] = { 17, 14, 12 }, front[4] = { 7, 10, 6, -5 }, back[4] = { -9, -8, -8, -9 };
+	for (float side : { -1.0f, 1.0f })
+	{
+		float x = 3, y = 1 + heave, angle = 0.09f + 0.6f * sinf( phase );
+		for (int i = 0; i < 3; i++)
+		{
+			const float x1 = x + length[i] * cosf( angle ), y1 = y + length[i] * sinf( angle );
+			Quad( mesh, At( side * x, y, back[i] ), At( side * x, y, front[i] ), At( side * x1, y1, front[i + 1] ), At( side * x1, y1, back[i + 1] ) );
+			x = x1, y = y1, angle += 0.35f * sinf( phase - 1.2f );
+		}
+	}
+	return mesh;
+}
+
+static std::vector<Corner> Leaf() // a bent square of size 1, with a picture of a leaf
+{
+	auto At = []( const int i, const int j )
+	{
+		const float u = i * 0.25f, v = j * 0.25f, x = u - 0.5f, z = v - 0.5f;
+		return Corner{ bvhvec3( x, 0.7f * x * x - 0.5f * z * z + 0.5f * x * z, z ), tinybvh_normalize( bvhvec3( -1.4f * x - 0.5f * z, 1, z - 0.5f * x ) ), u, v };
+	};
+	std::vector<Corner> mesh;
+	for (int i = 0; i < 16; i++) Quad( mesh, At( i % 4, i / 4 ), At( i % 4, i / 4 + 1 ), At( i % 4 + 1, i / 4 + 1 ), At( i % 4 + 1, i / 4 ) );
+	return mesh;
+}
+static uint32_t Maple( const float u, const float v, const int color ) // the picture
+{
+	static const float colors[LEAVES][3] = { { 180, 126, 46 }, { 152, 78, 36 }, { 118, 50, 36 } }; // yellow, orange, red
+	const float x = u - 0.5f, y = v - 0.42f, r = sqrtf( x * x + y * y ), a = atan2f( x, y );
+	bool solid = fabsf( x ) < 0.012f && y < 0; // the stalk
+	float vein = 1;
+	for (int i = -2; i < 3; i++) // five lobes, with teeth
+	{
+		const float length = i == 0 ? 0.56f : abs( i ) == 1 ? 0.5f : 0.33f, along = r * cosf( a - i * 0.95f ), aside = r * fabsf( sinf( a - i * 0.95f ) ), tooth = along * 9 - floorf( along * 9 );
+		if (along < 0 || along > length) continue;
+		solid |= aside < 0.05f + 0.30f * (length - along) * (0.7f + 0.3f * tooth) - 0.05f * along / length;
+		vein = tinybvh_min( vein, aside * 60 );
+	}
+	const float shade = (0.6f + 0.4f * vein) * (1 - 0.9f * r * r) * (0.86f + 0.14f * sinf( 17 * u + 3 * sinf( 13 * v ) ) * sinf( 19 * v + 2 * sinf( 11 * u ) ));
+	uint32_t c = solid ? 1u << 24 : 0;
+	for (int i = 0; i < 3; i++) c += (uint32_t)(colors[color][i] * shade) << (8 * i);
+	return c;
+}
+
+static bool LoadModel( const std::string& name ) // into 'gltf' and 'binary'
+{
+	std::ifstream file;
+	for (const char* p : { "", "../", "../../" }) if (!file.is_open()) file.clear(), file.open( p + ("testdata/landscape_life/" + name), std::ios::binary );
+	uint32_t header[5]; // of the file, and of the part with the JSON text; after that comes the data, with a header of 8 bytes
+	if (!file.read( (char*)header, 20 )) { printf( "testdata/landscape_life/%s: not found, so this animal is not in the scene\n", name.c_str() ); return false; }
+	std::string text( header[3], 0 );
+	file.read( &text[0], header[3] ), file.ignore( 8 );
+	gltf = json::parse( text ), binary.assign( std::istreambuf_iterator<char>( file ), std::istreambuf_iterator<char>() );
+	return true;
+}
+// An image of the model. ALPHA: the green around it is not solid. grey, bright: how much to soften and to darken its colours.
+static uint32_t AddImage( const int i, const uint32_t flag, const float grey = 0, const float bright = 1 )
+{
+	const json& view = gltf["bufferViews"][gltf["images"][i]["bufferView"].get<int>()];
+	int w, h, n;
+	stbi_uc* pixels = stbi_load_from_memory( (stbi_uc*)binary.data() + view.value( "byteOffset", (size_t)0 ), view["byteLength"], &w, &h, &n, 4 );
+	const uint32_t material = AddPicture( w, h, flag, [&]( const float u, const float v )
+	{
+		const stbi_uc* c = pixels + ((int)(u * w) + (int)(v * h) * w) * 4;
+		const float mean = 0.3f * c[0] + 0.6f * c[1] + 0.1f * c[2];
+		uint32_t color = c[1] > c[0] + 20 && c[1] > c[2] + 20 ? 0 : 1u << 24;
+		for (int j = 0; j < 3; j++) color += (uint32_t)(bright * (c[j] + grey * (mean - c[j]))) << (8 * j);
+		return color;
+	} );
+	stbi_image_free( pixels );
+	return material;
+}
+template <class F> static void AddPart( Pose& pose, const int mesh, const int first, const int last, const uint32_t material, const F& place ) // place( c ): puts corner c where it belongs
+{
+	const json& p = gltf["meshes"][mesh]["primitives"][0], & a = p["attributes"];
+	const float* P = Data<float>( a["POSITION"] ), * N = Data<float>( a["NORMAL"] ), * uv = Data<float>( a["TEXCOORD_0"] );
+	const uint32_t* index = Data<uint32_t>( p["indices"] );
+	const int count = gltf["accessors"][p["indices"].get<int>()]["count"].get<int>() / 3;
+	for (int i = first * 3; i < tinybvh_min( last, count ) * 3; i++)
+	{
+		const uint32_t v = index[i];
+		Corner c = { bvhvec3( P[v * 3], P[v * 3 + 1], P[v * 3 + 2] ), bvhvec3( N[v * 3], N[v * 3 + 1], N[v * 3 + 2] ), uv[v * 2], uv[v * 2 + 1] };
+		place( c ), pose.corners.push_back( c );
+		if (i % 3 == 0) pose.materials.push_back( material );
+	}
+}
+
+static Pose Swim( Pose fish, const float phase ) // bent: a wave runs from its head to its tail
+{
+	for (Corner& c : fish.corners)
+	{
+		const float s = 0.5f - c.P.z, wave = 0.02f + 0.1f * s * s, a = phase - 5 * s;
+		const float aside = wave * sinf( a ) + 0.14f * c.P.z * c.P.z, slope = 5 * wave * cosf( a ) - 0.2f * s * sinf( a ) + 0.28f * c.P.z; // 0.14: it swims in a circle
+		const float cosine = 1 / sqrtf( 1 + slope * slope ), sine = slope * cosine, x = c.P.x, n = c.N.x;
+		c.P.x = aside + cosine * x, c.P.z -= sine * x, c.N.x = cosine * n + sine * c.N.z, c.N.z = cosine * c.N.z - sine * n;
+	}
+	return fish;
+}
+static void TurnWing( Corner& c, const float angle ) // around the body; up on both sides
+{
+	const float s = c.P.x > 0 ? sinf( angle ) : -sinf( angle ), k = cosf( angle ), x = c.P.x, n = c.N.x;
+	c.P.x = k * x - s * c.P.y, c.P.y = s * x + k * c.P.y, c.N.x = k * n - s * c.N.y, c.N.y = s * n + k * c.N.y;
+}
+static Pose Flap( Pose butterfly, const float angle )
+{
+	for (size_t i = 0; i < butterfly.wings; i++) TurnWing( butterfly.corners[i], angle );
+	return butterfly;
+}
+static void MakeLife()
+{
+	const uint32_t before = (uint32_t)gltf["meshes"].size(), black = AddPicture( 1, 1, 0, []( float, float ) { return 0x26282au; } );
+	firstBird = before;
+	for (int i = 0; i < WINGBEAT; i++) AddPose( black, Bird( (float)i / WINGBEAT ) );
+	firstLeaf = before + (uint32_t)poses.size();
+	for (int i = 0; i < LEAVES; i++) AddPose( AddPicture( 256, 256, ALPHA + LEAF, [i]( float u, float v ) { return Maple( u, v, i ); } ), Leaf() );
+	// The models. Each one gets length or width 1 and flies or swims to +z. The scene's own file waits in the meantime.
+	json scene;
+	std::vector<char> sceneBinary;
+	std::swap( gltf, scene ), std::swap( binary, sceneBinary );
+	const int all = 1 << 30;
+	if (LoadModel( "koi_fish.glb" ))
+	{
+		Pose fish = {};
+		AddPart( fish, 0, 0, all, AddImage( 0, 0 ), []( Corner& c ) { c.P = bvhvec3( -c.P.z, c.P.y - 0.5f, c.P.x + 0.32f ) * (1 / 6.4f), c.N = bvhvec3( -c.N.z, c.N.y, c.N.x ); } );
+		firstKoi = before + (uint32_t)poses.size();
+		for (int i = 0; i < SWIM; i++) poses.push_back( Swim( fish, 6.2831853f * i / SWIM ) );
+	}
+	Pose butterfly[2] = {};
+	if (LoadModel( "butterfly.glb" ))
+	{
+		Pose& b = butterfly[0];
+		auto Place = []( Corner& c ) { c.P = (c.P - bvhvec3( 0, 17, -5 )) * (1 / 160.0f); };
+		AddPart( b, 2, 0, all, AddImage( 3, ALPHA + LEAF ), [&]( Corner& c ) { Place( c ), TurnWing( c, -0.69f ); } ); // the wings are half up; here they get flat
+		AddPart( b, 1, 0, all, AddImage( 1, ALPHA + LEAF ), [&]( Corner& c ) { Place( c ), TurnWing( c, -0.55f ); } );
+		b.wings = b.corners.size();
+		AddPart( b, 0, 0, all, AddImage( 0, 0 ), Place ), AddPart( b, 3, 0, all, AddImage( 5, 0 ), Place ), AddPart( b, 4, 0, all, AddImage( 6, 0 ), Place ), AddPart( b, 5, 0, all, black, Place );
+	}
+	if (LoadModel( "blue_monarch_butterfly.glb" )) // it looks to -z
+	{
+		Pose& b = butterfly[1];
+		auto Place = []( Corner& c ) { c.P = bvhvec3( -c.P.x, c.P.y - 0.0113f, -c.P.z ) * (1 / 0.094f), c.N = bvhvec3( -c.N.x, c.N.y, -c.N.z ); };
+		AddPart( b, 0, 24, 2264, AddImage( 0, LEAF, 0.45f, 0.65f ), Place ); // these triangles are the wings; softer, to fit the meadow
+		b.wings = b.corners.size();
+		const uint32_t body = AddImage( 0, 0 );
+		AddPart( b, 0, 0, 24, body, Place ), AddPart( b, 0, 2264, all, body, Place );
+	}
+	for (int j = 0; j < 2; j++) if (butterfly[j].wings)
+	{
+		firstButterfly[j] = before + (uint32_t)poses.size();
+		for (int i = 0; i < FLAP; i++) poses.push_back( Flap( butterfly[j], -0.4f + 1.7f * i / (FLAP - 1) ) );
+	}
+	std::swap( gltf, scene ), std::swap( binary, sceneBinary );
+}
+
+// A tree is one mesh per material in the file, so a ray near a tree enters them all. That costs time. So meshes that always stand
+// together become one, and so do all the meshes that occur once, with the ground: those move to their place in the world.
+static void JoinMeshes()
+{
+	json& all = gltf["meshes"], kept = json::array();
+	std::vector<std::string> places( all.size() );
+	std::vector<int> count( all.size() );
+	for (const json& node : gltf["nodes"]) if (node.contains( "mesh" ))
+	{
+		const int m = node["mesh"];
+		places[m] += node.value( "matrix", json() ).dump() + node.value( "extensions", json() ).dump(), count[m] += node.contains( "extensions" ) ? 2 : 1;
+	}
+	std::map<std::string, int> first; // the mesh that gets the parts of the others
+	for (json& node : gltf["nodes"])
+	{
+		if (!node.contains( "mesh" )) { kept.push_back( node ); continue; }
+		const int m = node["mesh"];
+		json& prims = all[m]["primitives"];
+		if (node.value( "name", "" ) == "299_diffuse_119") { prims.clear(); continue; } // the birds: they would hang still in the sky
+		if (count[m] == 1 && node.contains( "matrix" )) for (json& p : prims) p["matrix"] = node["matrix"];
+		if (count[m] == 1) places[m] = "once", node.erase( "matrix" );
+		if (node.value( "name", "" ) == "314_coateddiffuse_00") prims[0]["matrix"] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, -0.1, 0, 1 }; // some of its triangles are in the ground too: 1 mm lower, so the ground wins
+		const int to = first.insert( { places[m], m } ).first->second;
+		if (to == m) { kept.push_back( node ); continue; }
+		for (const json& p : prims) all[to]["primitives"].push_back( p );
+		prims.clear();
+	}
+	gltf["nodes"] = kept;
+}
+
 static void LoadMeshes()
 {
 	// The size first, so that the alpha bits can move to their place behind the triangles.
@@ -340,6 +562,8 @@ static void LoadMeshes()
 	for (const json& mesh : gltf["meshes"]) for (const json& p : mesh["primitives"]) count += gltf["accessors"][p["indices"].get<int>()]["count"].get<size_t>() / 3;
 	const size_t cards = count; // their triangles come last, six per mesh
 	count += gltf["meshes"].size() * 6;
+	size_t life = count; // and after those, what moves
+	for (const Pose& p : poses) count += p.corners.size() / 3;
 	data.reserve( data.size() + count * 8 + gltf["meshes"].size() * 6144 );
 	data.insert( data.begin() + MATERIALS * 4, count * 8, 0 );
 	for (size_t i = 0; i < flags.size(); i++) if (flags[i] & ALPHA) data[i * 4 + 2] += (uint32_t)count * 8;
@@ -347,6 +571,7 @@ static void LoadMeshes()
 	std::map<std::string, uint32_t> known; // some meshes only have other colours: those share a BLAS
 	for (const json& mesh : gltf["meshes"])
 	{
+		if (mesh["primitives"].empty()) { meshes.push_back( {} ); continue; } // now a part of another mesh
 		std::string key;
 		for (const json& p : mesh["primitives"]) key += p["attributes"].dump() + p["indices"].dump() + (flags[p["material"].get<int>()] & ALPHA ? p["material"].dump() : " ");
 		const bool isNew = !known.count( key );
@@ -359,6 +584,8 @@ static void LoadMeshes()
 			const float* P = Data<float>( attributes["POSITION"] ), * N = Data<float>( attributes["NORMAL"] ), * uv = Data<float>( attributes["TEXCOORD_0"] );
 			const uint32_t* wide = Data<uint32_t>( p["indices"] ), material = flags[p["material"].get<int>()];
 			const uint16_t* narrow = indices["componentType"] == 5123 ? (const uint16_t*)wide : 0;
+			const std::vector<float> M = p.value( "matrix", std::vector<float>{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 } ); // see JoinMeshes
+			const bvhvec3 X( M[0], M[1], M[2] ), Y( M[4], M[5], M[6] ), Z( M[8], M[9], M[10] ), T( M[12], M[13], M[14] );
 			for (size_t n = indices["count"].get<size_t>() / 3, i = 0; i < n; i++, tri++)
 			{
 				Corner c[3];
@@ -368,6 +595,11 @@ static void LoadMeshes()
 					c[k] = { bvhvec3( P[v * 3], P[v * 3 + 1], P[v * 3 + 2] ), bvhvec3( N[v * 3], N[v * 3 + 1], N[v * 3 + 2] ), uv[v * 2], uv[v * 2 + 1] };
 				}
 				if (material & ALPHA) Shrink( c, material );
+				for (Corner& k : c)
+				{
+					k.P = k.P.x * X + k.P.y * Y + k.P.z * Z + T;
+					k.N = k.N.x * tinybvh_cross( Y, Z ) + k.N.y * tinybvh_cross( Z, X ) + k.N.z * tinybvh_cross( X, Y ); // right for a stretched mesh too
+				}
 				for (int k = 0; k < 3; k++)
 				{
 					tri->uv[k] = PackHalf( c[k].u ) + (PackHalf( c[k].v ) << 16), tri->normal[k] = PackNormal( &c[k].N.x );
@@ -382,11 +614,24 @@ static void LoadMeshes()
 		meshes.push_back( m );
 	}
 	printf( "%zu meshes, %.1f million triangles\n", meshes.size(), count * 1e-6f );
+	for (const Pose& pose : poses)
+	{
+		std::vector<bvhvec4> corners;
+		for (const Corner& c : pose.corners)
+		{
+			Triangle& t = all[life + corners.size() / 3];
+			const size_t k = corners.size() % 3;
+			t.uv[k] = PackHalf( c.u ) + (PackHalf( c.v ) << 16), t.normal[k] = PackNormal( &c.N.x ), t.material = pose.materials[corners.size() / 3];
+			corners.push_back( bvhvec4( c.P, 0 ) );
+		}
+		meshes.push_back( { AddBLAS( corners ), (uint32_t)life, 0, 0, bvhvec3( 0 ), 0 } );
+		life += corners.size() / 3;
+	}
 }
 
 // The instances: one per node of the file, or many for a node with EXT_mesh_gpu_instancing. No node moves, so one TLAS will do.
 static std::vector<BLASInstance> instances; // blasIdx: the mesh
-static void AddInstance( const int mesh, const float* M ) // M: a matrix as in glTF, by column
+static void AddInstance( const int mesh, const float* M, std::vector<BLASInstance>& list = instances ) // M: a matrix as in glTF, by column
 {
 	BLASInstance instance( mesh );
 	for (int i = 0; i < 16; i++) instance.transform[i] = M[(i & 3) * 4 + i / 4];
@@ -399,14 +644,13 @@ static void AddInstance( const int mesh, const float* M ) // M: a matrix as in g
 		lo = tinybvh_min( lo, p ), hi = tinybvh_max( hi, p );
 	}
 	instance.aabbMin = lo, instance.aabbMax = hi;
-	instances.push_back( instance );
+	list.push_back( instance );
 }
 
 static void LoadInstances()
 {
 	for (const json& node : gltf["nodes"]) if (node.contains( "mesh" ))
 	{
-		if (node.value( "name", "" ) == "299_diffuse_119") continue; // the birds: they would hang still in the sky
 		const std::vector<float> M = node.value( "matrix", std::vector<float>{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 } );
 		if (!node.contains( "extensions" )) { AddInstance( node["mesh"], M.data() ); continue; }
 		const json& a = node["extensions"]["EXT_mesh_gpu_instancing"]["attributes"];
@@ -468,7 +712,7 @@ static void LoadSky()
 	sky.insert( sky.end(), light, light + 6 );
 }
 
-struct Camera { bvhvec3 eye; float zoom; bvhvec3 right; float exposure; bvhvec3 up; float focus; bvhvec3 back; float unused; }; // as in the kernels
+struct Camera { bvhvec3 eye; float zoom; bvhvec3 right; float exposure; bvhvec3 up; float focus; bvhvec3 back; float time; }; // as in the kernels. time: on the path
 
 // The camera's path: a loop through these points, four seconds apart. Position and focus distance in cm; the angles are in degrees, 0 is +z.
 struct Key { float x, y, z, yaw, pitch, zoom, exposure, focus; };
@@ -479,31 +723,182 @@ static const Key keys[] = {
 	{ 250, 150, 3000, 15, -11, 0.45f, 2.5f, 900 }, { 300, 900, 3700, 110, -49, 0.38f, 1.7f, 2000 }, { 495, 2200, 5439, 180, -33, 0.28f, 1.45f, 4000 }, // over the pond, and up
 	{ -2600, 2500, 2300, 125, -42, 0.31f, 1.45f, 3700 }, { -4200, 2800, -2000, 70, -42, 0.31f, 1.45f, 4000 }, { -2300, 2600, -4400, 30, -38, 0.32f, 1.45f, 4000 },
 	{ 1300, 1700, -4900, 0, -33, 0.34f, 1.35f, 3000 }, { 3038, 900, -4300, -18, -16, 0.38f, 1.2f, 2000 } }; // down between the birches
-static Camera CameraAt( const float seconds )
+static const float ROUND = 64; // seconds
+static void Along( const float* curve, const int count, const int values, const float seconds, float* k ) // a Catmull-Rom curve, once in a round
 {
-	const int count = sizeof( keys ) / sizeof( Key ), i = (int)(seconds / 4);
-	const float t = seconds / 4 - i;
-	float k[8];
-	for (int j = 0; j < 8; j++) // a Catmull-Rom curve
+	const float at = seconds / ROUND * count, t = at - floorf( at );
+	const int i = (int)floorf( at ) + count;
+	for (int j = 0; j < values; j++)
 	{
-		const float a = (&keys[(i + count - 1) % count].x)[j], b = (&keys[i % count].x)[j], c = (&keys[(i + 1) % count].x)[j], d = (&keys[(i + 2) % count].x)[j];
+		const float a = curve[(i - 1) % count * values + j], b = curve[i % count * values + j], c = curve[(i + 1) % count * values + j], d = curve[(i + 2) % count * values + j];
 		k[j] = b + 0.5f * t * (c - a + t * (2 * a - 5 * b + 4 * c - d + t * (3 * (b - c) + d - a)));
 	}
+}
+static Camera CameraAt( const float seconds )
+{
+	float k[8];
+	Along( &keys[0].x, sizeof( keys ) / sizeof( Key ), 8, seconds, k );
 	const float yaw = k[3] * 0.0174533f, pitch = k[4] * 0.0174533f;
 	const bvhvec3 back( -sinf( yaw ) * cosf( pitch ), -sinf( pitch ), -cosf( yaw ) * cosf( pitch ) );
 	const bvhvec3 right = tinybvh_normalize( tinybvh_cross( bvhvec3( 0, 1, 0 ), back ) );
-	return { bvhvec3( k[0], k[1], k[2] ), k[5], right, k[6], tinybvh_cross( back, right ), k[7], back, 0 };
+	return { bvhvec3( k[0], k[1], k[2] ), k[5], right, k[6], tinybvh_cross( back, right ), k[7], back, seconds - ROUND * floorf( seconds / ROUND ) };
+}
+
+// What moves is not in the scene's TLAS: it gets a small one, new for each frame, and rays only in the 8 x 8 tiles that show it.
+// Where everything is depends on the time on the camera's path and nothing else, so it stands still when the camera does.
+static const int tiles = (SCRWIDTH + 7) / 8 * ((SCRHEIGHT + 7) / 8), MOVERS = 64; // MOVERS: at most
+static std::vector<BLASInstance> movers;
+static std::vector<uint32_t> busy( tiles ); // the tiles that show them
+static Instance moverRecords[MOVERS];
+static bvhvec4 moverNodes[MOVERS * 4];
+
+static float Chance( const uint32_t i ) // 0..1
+{
+	uint32_t h = (i + 1) * 0x9e3779b1u;
+	for (int k = 0; k < 2; k++) h ^= h >> 15, h *= 0x85ebca6bu;
+	return (h >> 8) * 5.9604645e-8f;
+}
+static void Turn( bvhvec3& a, bvhvec3& b, const float angle ) // two axes, in the plane through both
+{
+	const bvhvec3 old = a;
+	a = cosf( angle ) * a + sinf( angle ) * b, b = cosf( angle ) * b - sinf( angle ) * old;
+}
+static void AddMover( const uint32_t mesh, const bvhvec3& P, const bvhvec3& x, const bvhvec3& y, const bvhvec3& z, const float size )
+{
+	const float M[16] = { x.x * size, x.y * size, x.z * size, 0, y.x * size, y.y * size, y.z * size, 0, z.x * size, z.y * size, z.z * size, 0, P.x, P.y, P.z, 1 };
+	AddInstance( mesh, M, movers );
+}
+
+static const float flock[][3] = { { -1900, 1500, 2300 }, { -1900, 1500, 2000 }, { -1700, 1550, 2000 }, { -1500, 1600, 1800 }, { -1500, 1500, 1000 },
+	{ -3000, 1150, 0 }, { -4500, 800, -1000 }, { 3300, 600, -4300 } }; // the birds circle around a point that follows this path
+static bvhvec3 BirdAt( const int i, const float time )
+{
+	const float w = 6.2831853f / ROUND, a = 4.71f + 3 * w * time;
+	float k[3];
+	Along( flock[0], 8, 3, time, k );
+	auto Drift = [&]( const int j, const float size ) { return size * (2 * Chance( i * 8 + j ) - 1 + 0.35f * sinf( (3 + (i + j) % 4) * w * time + 6 * Chance( i * 8 + j + 3 ) )); };
+	return bvhvec3( k[0] + 2500 * cosf( a ) + Drift( 0, 420 ), k[1] + 150 * sinf( a + 1 ) + Drift( 1, 130 ), k[2] + 2500 * sinf( a ) + Drift( 2, 420 ) );
+}
+static void AddBirds( const float time )
+{
+	for (int i = 0; i < 9; i++)
+	{
+		const bvhvec3 P = BirdAt( i, time ), before = BirdAt( i, time - 0.2f ), after = BirdAt( i, time + 0.2f );
+		const bvhvec3 z = tinybvh_normalize( after - before ), force = 25.0f * (after + before - 2 * P); // cm/s2
+		const bvhvec3 x = tinybvh_normalize( tinybvh_cross( bvhvec3( 0, 981, 0 ) + 1.5f * force, z ) ); // they lean into a turn
+		const float beat = fmodf( 2.5f * time + 8 * Chance( i + 99 ), 8 ); // five beats, and then they glide for as long as three
+		AddMover( firstBird + (beat < 5 ? (int)(beat * WINGBEAT) % WINGBEAT : 0), P, x, tinybvh_cross( z, x ), z, 0.95f + 0.15f * Chance( i + 50 ) );
+	}
+}
+
+static const float POND = -80; // the height of the water
+static void AddLeaves( const float time ) // each one passes in front of the camera at its own moment, near the pond
+{
+	const int count = 26;
+	for (int i = 0; i < count; i++)
+	{
+		const float moment = 20.5f + 15 * (i + Chance( i + 200 )) / count, fall = 60 + 30 * Chance( i + 300 );
+		if (time < moment - 8) continue;
+		const Camera c = CameraAt( moment );
+		const float depth = 90 + 260 * Chance( i + 400 ), side = (Chance( i + 500 ) - 0.5f) * 1.3f * depth, up = (Chance( i + 600 ) - 0.4f) * 0.6f * depth;
+		bvhvec3 P = c.eye - depth * c.back + side * c.right + up * c.up;
+		const float landing = (P.y - POND) / fall, s = tinybvh_min( time - moment, landing ), high = tinybvh_min( 1.0f, (landing - s) * fall / 30 ); // on the water it lies flat
+		const float swing = 3.2f + 1.5f * Chance( i + 700 ), phase = swing * s + 6 * Chance( i + 800 );
+		bvhvec3 x( 1, 0, 0 ), y( 0, 1, 0 ), z( 0, 0, 1 );
+		Turn( x, z, (Chance( i + 900 ) - 0.5f) * 3 * s + 6 * Chance( i + 1000 ) );
+		P += s * bvhvec3( -70, -fall, 25 ) + (18 * sinf( phase )) * x + bvhvec3( 0, 5 * high * cosf( 2 * phase ), 0 ); // the wind, and from side to side
+		Turn( x, y, high * 0.9f * cosf( phase ) );
+		Turn( y, z, i % 3 ? high * 0.6f * sinf( 0.7f * phase ) : high * (landing - s) * 4 ); // a few turn over and over
+		AddMover( firstLeaf + i % LEAVES, P, x, y, z, (9 + 4 * Chance( i + 1100 )) * tinybvh_min( 1.0f, time - moment + 8.01f ) ); // it grows in its first second: some start in view, far away
+	}
+}
+
+static void AddKoi( const float time ) // it swims in a circle and passes the camera when that is near. The jump back after a round is out of sight
+{
+	const float w = 6.2831853f / ROUND, a = 1.7f - 1.4f * w * (time - 33), beat = 52 * time / ROUND + 0.3f * sinf( 5 * w * time ); // the tail goes faster and slower
+	const bvhvec3 inward( -cosf( a ), 0, -sinf( a ) ), P = bvhvec3( 700, POND - 22 + 5 * sinf( 7 * w * time ), 3250 ) - 250.0f * inward;
+	if (!firstKoi) return;
+	AddMover( firstKoi + (int)((beat - floorf( beat )) * SWIM) % SWIM, P, inward, bvhvec3( 0, 1, 0 ), bvhvec3( -inward.z, 0, inward.x ), 85 );
+	movers.back().mask = 2, movers.back().aabbMax.y = POND + 2; // light bends at the surface, so it shows higher than it is
+}
+
+static bvhvec3 ButterflyAt( const int i, const float time ) // they rise from the grass, dance around each other on the right of the picture, and leave past the camera
+{
+	auto Smooth = []( const float t ) { const float c = tinybvh_max( 0.0f, tinybvh_min( 1.0f, t ) ); return c * c * (3 - 2 * c); };
+	const float s = (time - 8) / 10, lead = 2.9f - 2.25f * Smooth( 3.5f * s ) - 1.3f * Smooth( 4 * s - 3 ); // seconds ahead of the camera, on its path
+	const Camera c = CameraAt( time + lead );
+	const float a = 4.3f * time + 0.9f * sinf( 1.7f * time ) + 3.1415927f * i, r = 26 + 12 * sinf( 1.3f * time );
+	const float rise = tinybvh_min( 1.0f, 4 * s ), aside = Smooth( 3 * s - 2 ), bob = 3 * sinf( 23 * time + 2 * i );
+	return c.eye + (r * cosf( a ) + 120 + 110 * aside + 15 * sinf( 0.9f * time )) * c.right + (r * sinf( a )) * tinybvh_normalize( bvhvec3( c.back.x, 0, c.back.z ) )
+		+ bvhvec3( 0, 14 * sinf( 0.7f * a + i ) + bob - 25 - 130 * (1 - rise) * (1 - rise), 0 );
+}
+static void AddButterflies( const float time )
+{
+	if (time > 8 && time < 19) for (int i = 0; i < 2; i++) if (firstButterfly[i])
+	{
+		const bvhvec3 P = ButterflyAt( i, time ), v = ButterflyAt( i, time + 0.05f ) - ButterflyAt( i, time - 0.05f );
+		const bvhvec3 z = tinybvh_normalize( v + bvhvec3( 0, 0.35f * tinybvh_length( v ), 0 ) ), x = tinybvh_normalize( tinybvh_cross( bvhvec3( 0, 1, 0 ), z ) );
+		const float beat = 0.5f + 0.5f * sinf( 46 * time + 9 * sinf( 2.1f * time + 3 * i ) + i ); // 7 times per second, but not evenly
+		AddMover( firstButterfly[i] + (int)(beat * (FLAP - 0.01f)), P, x, tinybvh_cross( z, x ), z, 13 );
+		movers.back().mask = 5; // 4: stays sharper
+	}
+}
+
+static uint32_t MoveLife( const Camera& camera ) // returns the number of busy tiles
+{
+	const int across = (SCRWIDTH + 7) / 8, down = (SCRHEIGHT + 7) / 8;
+	static std::vector<char> mark;
+	mark.assign( tiles, 0 ), movers.clear();
+	AddBirds( camera.time ), AddLeaves( camera.time ), AddKoi( camera.time ), AddButterflies( camera.time );
+	uint32_t count = 0, visible = 0;
+	for (const BLASInstance& m : movers)
+	{
+		// The part of the screen that shows its box. Nothing comes closer than 5 cm; a box may stick through that plane.
+		float x[8], y[8], z[8], nearest = BVH_FAR, farthest = 0, x0 = BVH_FAR, y0 = BVH_FAR, x1 = -BVH_FAR, y1 = -BVH_FAR;
+		for (int i = 0; i < 8; i++)
+		{
+			const bvhvec3 v = bvhvec3( i & 1 ? m.aabbMax.x : m.aabbMin.x, i & 2 ? m.aabbMax.y : m.aabbMin.y, i & 4 ? m.aabbMax.z : m.aabbMin.z ) - camera.eye;
+			x[i] = tinybvh_dot( v, camera.right ), y[i] = -tinybvh_dot( v, camera.up ), z[i] = -tinybvh_dot( v, camera.back );
+			nearest = tinybvh_min( nearest, z[i] ), farthest = tinybvh_max( farthest, z[i] );
+		}
+		if (farthest < 5) continue;
+		for (int i = 0; i < 16; i++)
+		{
+			const float scale = 0.5f * SCRHEIGHT / camera.zoom / (nearest < 5 && i < 8 ? 5 : tinybvh_max( z[i & 7], 5.0f ));
+			x0 = tinybvh_min( x0, x[i & 7] * scale ), x1 = tinybvh_max( x1, x[i & 7] * scale ), y0 = tinybvh_min( y0, y[i & 7] * scale ), y1 = tinybvh_max( y1, y[i & 7] * scale );
+		}
+		auto Tile = []( const float at, const int size, const int last ) { return (int)floorf( tinybvh_max( -1.0f, tinybvh_min( (float)last, (at + size / 2) / 8 ) ) ); };
+		const int tx0 = tinybvh_max( 0, Tile( x0, SCRWIDTH, across ) ), tx1 = tinybvh_min( across - 1, Tile( x1, SCRWIDTH, across ) );
+		const int ty0 = tinybvh_max( 0, Tile( y0, SCRHEIGHT, down ) ), ty1 = tinybvh_min( down - 1, Tile( y1, SCRHEIGHT, down ) );
+		if (tx0 > tx1 || ty0 > ty1 || visible == MOVERS) continue;
+		for (int j = ty0; j <= ty1; j++) for (int i = tx0; i <= tx1; i++) if (!mark[i + j * across]) mark[i + j * across] = 1, busy[count++] = i + j * across;
+		movers[visible++] = BLASInstance( m );
+	}
+	if (!visible) return 0;
+	static BVH bvh;
+	static BVH_GPU top;
+	bvh.settings.keepSplitting = true; // one per leaf
+	bvh.Build( []( const uint32_t i, bvhvec3& lo, bvhvec3& hi, void* ) { lo = movers[i].aabbMin, hi = movers[i].aabbMax; }, visible );
+	top.ConvertFrom( bvh );
+	memcpy( (void*)moverNodes, top.bvhNode, tinybvh_min( top.usedNodes, (uint32_t)MOVERS ) * 64 );
+	for (uint32_t i = 0; i < visible; i++)
+	{
+		const BLASInstance& m = movers[bvh.primIdx[i]];
+		moverRecords[i] = { {}, meshes[m.blasIdx].blas, m.mask, i, meshes[m.blasIdx].firstTriangle };
+		memcpy( (void*)moverRecords[i].rows, &m.invTransform[0], sizeof( moverRecords[i].rows ) );
+	}
+	return count;
 }
 
 // The GPU side.
-static tinyocl::Kernel* pick = 0, * trace = 0, * resolve = 0, * show = 0, * discs = 0;
+static tinyocl::Kernel* pick = 0, * trace = 0, * resolve = 0, * life = 0, * specks = 0, * show = 0, * discs = 0;
 static std::vector<tinyocl::Buffer*> scene;
 static tinyocl::Buffer* skyGrid = 0, * sunMap = 0, * bounce = 0, * samples = 0, * picture[2], * counts[2], * total = 0, * imageBuffer = 0, * largest = 0, * plantBuffer = 0; // this picture and the previous one
+static tinyocl::Buffer* moverNodeBuffer = 0, * moverBuffer = 0, * busyBuffer = 0, * shown = 0; // shown: the picture with all that moves in it
 static float cardTexel = 0.5f; // a plant is drawn with cards if their texels are smaller than this many pixels
 static std::string options; // for the kernels
 static tinyocl::Buffer* texture = 0; // where 'show' puts the picture if it stays on the GPU; else that is imageBuffer
 static int frame = 0;
-static const int tiles = (SCRWIDTH + 7) / 8 * ((SCRHEIGHT + 7) / 8); // of 8 x 8 pixels
 static Camera lastCamera;
 static std::vector<uint32_t> image( SCRWIDTH * SCRHEIGHT );
 
@@ -577,7 +972,7 @@ static void LoadScene()
 	binary.resize( (size_t)file.tellg() );
 	file.seekg( 0 ), file.read( binary.data(), binary.size() );
 	data.resize( MATERIALS * 4 );
-	LoadMaterials(), LoadMeshes(), LoadInstances(), LoadSky();
+	JoinMeshes(), LoadMaterials(), MakeLife(), LoadMeshes(), LoadInstances(), LoadSky();
 	std::vector<char>().swap( binary );
 	std::vector<bvhvec4> top( (bvhvec4*)tlas.bvhNode, (bvhvec4*)(tlas.bvhNode + tlas.usedNodes) );
 	size_t bytes = 0;
@@ -589,6 +984,8 @@ static void LoadScene()
 	const uint32_t pixels = SCRWIDTH * SCRHEIGHT;
 	for (int i = 0; i < 2; i++) picture[i] = new tinyocl::Buffer( pixels * 16 ), counts[i] = new tinyocl::Buffer( pixels * 4 );
 	samples = new tinyocl::Buffer( pixels * 16 ), total = new tinyocl::Buffer( pixels * 16 ), imageBuffer = new tinyocl::Buffer( SCRWIDTH * SCRHEIGHT * 4, image.data() ), largest = new tinyocl::Buffer( tiles * 4 );
+	moverNodeBuffer = new tinyocl::Buffer( sizeof( moverNodes ), moverNodes ), moverBuffer = new tinyocl::Buffer( sizeof( moverRecords ), moverRecords );
+	busyBuffer = new tinyocl::Buffer( tiles * 4, busy.data() ), shown = new tinyocl::Buffer( pixels * 16 );
 }
 
 static void PrepareLight() // the light that does not change, and the kernels
@@ -614,6 +1011,7 @@ static void PrepareLight() // the light that does not change, and the kernels
 	delete before;
 	pick = new tinyocl::Kernel( code.c_str(), "pick", options.c_str() );
 	trace = new tinyocl::Kernel( code.c_str(), "trace", options.c_str() ), resolve = new tinyocl::Kernel( code.c_str(), "resolve", options.c_str() );
+	life = new tinyocl::Kernel( code.c_str(), "life", options.c_str() ), specks = new tinyocl::Kernel( code.c_str(), "specks", options.c_str() );
 	discs = new tinyocl::Kernel( code.c_str(), "discs", options.c_str() ), show = new tinyocl::Kernel( code.c_str(), "show", options.c_str() );
 }
 
@@ -627,8 +1025,17 @@ static void Render( const Camera& camera, const int still = 0 ) // still: 0, or 
 	trace->Run( tiles * 64, 64 );
 	resolve->SetArguments( samples, picture[before], counts[before], picture[now], counts[now], total, camera, lastCamera, still );
 	resolve->Run( SCRWIDTH * SCRHEIGHT );
-	discs->SetArguments( picture[now], largest, camera ), discs->Run( tiles );
-	show->SetArguments( picture[now], largest, texture ? texture : imageBuffer, camera ), show->Run( SCRWIDTH * SCRHEIGHT );
+	// What moves goes into a copy: the next frame starts from the picture without it, so nothing that moves leaves a trail.
+	clEnqueueCopyBuffer( tinyocl::Kernel::GetQueue(), *picture[now]->GetDevicePtr(), *shown->GetDevicePtr(), 0, 0, SCRWIDTH * SCRHEIGHT * 16, 0, 0, 0 );
+	if (const uint32_t count = MoveLife( camera ))
+	{
+		moverNodeBuffer->CopyToDevice(), moverBuffer->CopyToDevice(), busyBuffer->CopyToDevice();
+		life->SetArguments( moverNodeBuffer, moverBuffer, s[2], s[3], s[4], s[5], s[6], s[7], skyGrid, sunMap, bounce, busyBuffer, picture[now], shown, camera );
+		life->Run( count * 64, 64 );
+	}
+	specks->SetArguments( sunMap, picture[now], shown, camera ), specks->Run( SPECKS );
+	discs->SetArguments( shown, largest, camera ), discs->Run( tiles );
+	show->SetArguments( shown, largest, texture ? texture : imageBuffer, camera ), show->Run( SCRWIDTH * SCRHEIGHT );
 	if (texture) clFinish( tinyocl::Kernel::GetQueue() ); else imageBuffer->CopyFromDevice(); // also waits for the kernels
 	lastCamera = camera, frame++;
 }
