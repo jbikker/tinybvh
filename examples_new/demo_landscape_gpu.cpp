@@ -1,8 +1,8 @@
 // Landscape demo, on the GPU with OpenCL: a camera moves through a meadow with trees and a pond. 100 meshes with 17 million
 // triangles make 30,000 plants, which is 4 billion triangles. Leaves and grass have holes in their textures, so each hit gets
 // an alpha test: the filter hook of kernels/tlas.cl. On AMD GPUs of the RDNA4 family, the GPU's own hardware finds the hits.
-// What makes it fast: each picture is blended with the previous ones, so that one sample per pixel is enough, small plants in the
-// distance are three flat cards, and the light of the sky and the sun's shadows far away are computed once, at the start.
+// What makes it fast: small plants in the distance are three flat cards, and the light of the sky and a map of the sun's shadows
+// are computed once, at the start. Two samples per pixel, and a short blend with the previous pictures against the noise.
 // Kernel code: demo_landscape_gpu.cl. Needs 3 GB of memory on the GPU, and 5 GB of normal memory while it starts.
 // The scene is not in the repository. Download gltf_research_scenes_landscape.zip (447 MB) from
 //   https://github.com/ErfanMo77/gltf-research-scenes/releases/tag/v1.4.0
@@ -20,11 +20,21 @@
 #include "external/fenster.h" // Header-only, cross-platform graphics.
 #define TINYBVH_IMPLEMENTATION // Add this line to one source file in your project.
 #include "tiny_bvh.h"
+#ifdef _WIN32 // On Windows the picture stays on the GPU: OpenCL writes it to a texture of OpenGL, which shows it.
+#include <GL/gl.h>
+#pragma comment( lib, "opengl32.lib" )
+#define TINY_OCL_GLINTEROP
+struct GLFWwindow; // tinyocl gets its OpenGL context from the GLFW library; this demo makes its own
+GLFWwindow* GetGLFWWindow() { return 0; }
+static HGLRC glfwGetWGLContext( GLFWwindow* ) { return wglGetCurrentContext(); }
+extern "C" { __declspec(dllexport) DWORD NvOptimusEnablement = 1, AmdPowerXpressRequestHighPerformance = 1; } // of two GPUs, use the fast one
+#endif
 #define TINY_OCL_IMPLEMENTATION // The same for tinyocl, the small OpenCL wrapper that comes with TinyBVH.
 #include "tiny_ocl.h"
 #define STB_IMAGE_IMPLEMENTATION // stb_image loads the images.
 #include "external/stb_image.h"
 #include "external/json.hpp" // reads the glTF file
+#include <array> // array
 #include <cmath> // powf, tanf
 #include <cstdio> // printf
 #include <cstdlib> // exit
@@ -188,6 +198,7 @@ static uint32_t AddBLAS( const std::vector<bvhvec4>& corners )
 	else
 	{
 		BVH_GPU b;
+		bvh.Optimize( 25 ); // 4 seconds in all; the rays are 7% faster
 		b.ConvertFrom( bvh );
 		d.type = 0, d.nodes = Append( nodes, b.bvhNode, b.usedNodes * 4 ); // 0: a BVH_GPU
 		d.tris = Append( tris, b.orderedVerts.data, b.orderedVerts.count );
@@ -268,6 +279,59 @@ static void AddCards( Mesh& mesh, const std::vector<Corner>& c, const Triangle* 
 	mesh.cardBlas = AddBLAS( corners );
 }
 
+// A leaf is often smaller than its triangle; the rest is hole. This moves the edges of the triangle inwards, until they touch the
+// leaf. A ray that hits a hole has to look for the next hit, so the fewer holes it meets, the better.
+static void Shrink( Corner* c, const uint32_t material )
+{
+	static std::map<std::array<float, 7>, bvhvec3> known; // millions of triangles show the same few thousand parts of a texture
+	const std::array<float, 7> part = { c[0].u, c[0].v, c[1].u, c[1].v, c[2].u, c[2].v, (float)(material & 255) };
+	if (!known.count( part ))
+	{
+		const Material& m = ((Material*)data.data())[material & 255];
+		const int w = m.size & 0xffff, h = m.size >> 16;
+		float x[3], y[3];
+		for (int k = 0; k < 3; k++) x[k] = c[k].u * w, y[k] = c[k].v * h;
+		const float area = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]);
+		bvhvec3 lo( 1 ); // for each corner, its smallest weight in the leaf
+		if (area != 0) for (int j = (int)floorf( tinybvh_min( y[0], tinybvh_min( y[1], y[2] ) ) ); j <= tinybvh_max( y[0], tinybvh_max( y[1], y[2] ) ); j++)
+		{
+			float from = BVH_FAR, to = -BVH_FAR; // the triangle in this row of texels
+			for (int k = 0; k < 3; k++)
+			{
+				const int n = (k + 1) % 3;
+				if (y[k] >= j && y[k] <= j + 1) from = tinybvh_min( from, x[k] ), to = tinybvh_max( to, x[k] );
+				for (int edge = j; edge < j + 2; edge++) if ((y[k] < edge) != (y[n] < edge))
+				{
+					const float at = x[k] + (x[n] - x[k]) * (edge - y[k]) / (y[n] - y[k]);
+					from = tinybvh_min( from, at ), to = tinybvh_max( to, at );
+				}
+			}
+			if (from > to) continue;
+			auto hole = [&]( const int i ) { const int texel = ((i % w) + w) % w + (((j % h) + h) % h) * w; return !(data[m.firstAlpha + texel / 32] >> (texel & 31) & 1); };
+			int first = (int)floorf( from ), last = (int)floorf( to );
+			while (first <= last && hole( first )) first++;
+			while (first < last && hole( last )) last--;
+			if (first <= last) for (int k = 0; k < 4; k++) // the corners of the row's first and last texel
+			{
+				const float px = (float)(k & 1 ? last + 1 : first) - x[0], py = (float)(j + k / 2) - y[0];
+				const float b1 = (px * (y[2] - y[0]) - (x[2] - x[0]) * py) / area, b2 = ((x[1] - x[0]) * py - px * (y[1] - y[0])) / area;
+				lo = tinybvh_min( lo, bvhvec3( 1 - b1 - b2, b1, b2 ) );
+			}
+		}
+		known[part] = lo.x == 1 ? bvhvec3( 0 ) : tinybvh_max( lo, bvhvec3( 0 ) ); // all hole: leave it as it is
+	}
+	const bvhvec3 lo = known[part];
+	const float size = 1 - lo.x - lo.y - lo.z;
+	const Corner o[3] = { c[0], c[1], c[2] };
+	for (int k = 0; k < 3; k++)
+	{
+		c[k].P = lo.x * o[0].P + lo.y * o[1].P + lo.z * o[2].P + size * o[k].P;
+		c[k].N = lo.x * o[0].N + lo.y * o[1].N + lo.z * o[2].N + size * o[k].N;
+		c[k].u = lo.x * o[0].u + lo.y * o[1].u + lo.z * o[2].u + size * o[k].u;
+		c[k].v = lo.x * o[0].v + lo.y * o[1].v + lo.z * o[2].v + size * o[k].v;
+	}
+}
+
 static void LoadMeshes()
 {
 	// The size first, so that the alpha bits can move to their place behind the triangles.
@@ -279,11 +343,11 @@ static void LoadMeshes()
 	data.insert( data.begin() + MATERIALS * 4, count * 8, 0 );
 	for (size_t i = 0; i < flags.size(); i++) if (flags[i] & ALPHA) data[i * 4 + 2] += (uint32_t)count * 8;
 	Triangle* tri = (Triangle*)(data.data() + MATERIALS * 4), * const all = tri;
-	std::map<std::string, uint32_t> known; // some meshes only have other materials: those share a BLAS
+	std::map<std::string, uint32_t> known; // some meshes only have other colours: those share a BLAS
 	for (const json& mesh : gltf["meshes"])
 	{
 		std::string key;
-		for (const json& p : mesh["primitives"]) key += p["attributes"]["POSITION"].dump() + " " + p["indices"].dump() + " ";
+		for (const json& p : mesh["primitives"]) key += p["attributes"].dump() + p["indices"].dump() + (flags[p["material"].get<int>()] & ALPHA ? p["material"].dump() : " ");
 		const bool isNew = !known.count( key );
 		Mesh m = { 0, (uint32_t)(tri - all), 0, (uint32_t)(cards + meshes.size() * 6), bvhvec3( 0 ), 0 };
 		std::vector<bvhvec4> corners; // three per triangle, for the BVH
@@ -296,12 +360,17 @@ static void LoadMeshes()
 			const uint16_t* narrow = indices["componentType"] == 5123 ? (const uint16_t*)wide : 0;
 			for (size_t n = indices["count"].get<size_t>() / 3, i = 0; i < n; i++, tri++)
 			{
+				Corner c[3];
 				for (int k = 0; k < 3; k++)
 				{
 					const uint32_t v = narrow ? narrow[i * 3 + k] : wide[i * 3 + k];
-					tri->uv[k] = PackHalf( uv[v * 2] ) + (PackHalf( uv[v * 2 + 1] ) << 16), tri->normal[k] = PackNormal( N + v * 3 );
-					corners.push_back( bvhvec4( P[v * 3], P[v * 3 + 1], P[v * 3 + 2], 0 ) );
-					full.push_back( { bvhvec3( corners.back() ), bvhvec3( N[v * 3], N[v * 3 + 1], N[v * 3 + 2] ), uv[v * 2], uv[v * 2 + 1] } );
+					c[k] = { bvhvec3( P[v * 3], P[v * 3 + 1], P[v * 3 + 2] ), bvhvec3( N[v * 3], N[v * 3 + 1], N[v * 3 + 2] ), uv[v * 2], uv[v * 2 + 1] };
+				}
+				if (material & ALPHA) Shrink( c, material );
+				for (int k = 0; k < 3; k++)
+				{
+					tri->uv[k] = PackHalf( c[k].u ) + (PackHalf( c[k].v ) << 16), tri->normal[k] = PackNormal( &c[k].N.x );
+					corners.push_back( bvhvec4( c[k].P, 0 ) ), full.push_back( c[k] );
 				}
 				tri->material = material;
 			}
@@ -424,12 +493,14 @@ static Camera CameraAt( const float seconds )
 }
 
 // The GPU side.
-static tinyocl::Kernel* pick = 0, * trace = 0, * resolve = 0, * show = 0;
+static tinyocl::Kernel* pick = 0, * trace = 0, * resolve = 0, * show = 0, * discs = 0;
 static std::vector<tinyocl::Buffer*> scene;
-static tinyocl::Buffer* skyGrid = 0, * sunMap = 0, * bounce = 0, * samples = 0, * picture[2], * counts[2], * imageBuffer = 0, * plantBuffer = 0; // this picture and the previous one
+static tinyocl::Buffer* skyGrid = 0, * sunMap = 0, * bounce = 0, * samples = 0, * picture[2], * counts[2], * imageBuffer = 0, * largest = 0, * plantBuffer = 0; // this picture and the previous one
 static float cardTexel = 0.5f; // a plant is drawn with cards if their texels are smaller than this many pixels
 static std::string options; // for the kernels
+static tinyocl::Buffer* texture = 0; // where 'show' puts the picture if it stays on the GPU; else that is imageBuffer
 static int frame = 0;
+static const int tiles = (SCRWIDTH + 7) / 8 * ((SCRHEIGHT + 7) / 8); // of 8 x 8 pixels
 static Camera lastCamera;
 static std::vector<uint32_t> image( SCRWIDTH * SCRHEIGHT );
 
@@ -441,9 +512,57 @@ template <class T> static void Upload( std::vector<T>& v, const uint32_t type = 
 	std::vector<T>().swap( v );
 }
 
+#ifdef _WIN32
+static HWND window = 0;
+static HDC windowDC = 0;
+static bool InitCL() // together with OpenGL, if there is a window and one GPU does both
+{
+	EnumThreadWindows( GetCurrentThreadId(), []( HWND w, LPARAM ) { if (IsWindowVisible( w )) window = w; return (BOOL)!window; }, 0 );
+	PIXELFORMATDESCRIPTOR format = { sizeof( format ), 1, PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER, PFD_TYPE_RGBA, 32 };
+	RECT r = { 0, 0, SCRWIDTH, SCRHEIGHT }; // one pixel of the screen for each of the picture: enlarging it, for a screen set to 125% for example, would blur it
+	if (window) AdjustWindowRectEx( &r, GetWindowLong( window, GWL_STYLE ), FALSE, GetWindowLong( window, GWL_EXSTYLE ) ), SetWindowPos( window, 0, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER );
+	if (window) windowDC = GetDC( window ), SetPixelFormat( windowDC, ChoosePixelFormat( windowDC, &format ), &format ), wglMakeCurrent( windowDC, wglCreateContext( windowDC ) );
+	cl_platform_id platforms[16];
+	cl_uint count = 0;
+	if (wglGetCurrentContext()) clGetPlatformIDs( 16, platforms, &count );
+	for (cl_uint i = 0; i < count; i++)
+	{
+		const cl_context_properties properties[] = { CL_GL_CONTEXT_KHR, (cl_context_properties)wglGetCurrentContext(), CL_WGL_HDC_KHR, (cl_context_properties)windowDC,
+			CL_CONTEXT_PLATFORM, (cl_context_properties)platforms[i], 0 };
+		const clGetGLContextInfoKHR_fn getInfo = (clGetGLContextInfoKHR_fn)clGetExtensionFunctionAddressForPlatform( platforms[i], "clGetGLContextInfoKHR" );
+		cl_device_id device = 0;
+		char name[256] = {};
+		if (!getInfo || getInfo( properties, CL_CURRENT_DEVICE_FOR_GL_CONTEXT_KHR, sizeof( device ), &device, 0 ) != CL_SUCCESS || !device) continue;
+		clGetPlatformInfo( platforms[i], CL_PLATFORM_NAME, 255, name, 0 );
+		if (!tinyocl::Kernel::InitCL( name )) return false;
+		GLuint id;
+		glGenTextures( 1, &id ), glBindTexture( GL_TEXTURE_2D, id ), glEnable( GL_TEXTURE_2D );
+		glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR );
+		glTexImage2D( GL_TEXTURE_2D, 0, GL_RGBA8, SCRWIDTH, SCRHEIGHT, 0, GL_RGBA, GL_UNSIGNED_BYTE, 0 );
+		texture = new tinyocl::Buffer( id, 0, tinyocl::Buffer::TARGET );
+		typedef BOOL( WINAPI* SwapInterval )(int);
+		if (SwapInterval f = (SwapInterval)wglGetProcAddress( "wglSwapIntervalEXT" )) f( 0 ); // don't wait for the screen
+		return true;
+	}
+	wglMakeCurrent( 0, 0 );
+	return tinyocl::Kernel::InitCL();
+}
+static void Show() // the texture, in the whole window
+{
+	RECT r;
+	GetClientRect( window, &r ), glViewport( 0, 0, r.right, r.bottom ), glBegin( GL_TRIANGLE_STRIP );
+	for (int i = 0; i < 4; i++) glTexCoord2i( i & 1, i >> 1 ), glVertex2i( (i & 1) * 2 - 1, 1 - (i >> 1) * 2 );
+	glEnd(), SwapBuffers( windowDC );
+	ValidateRect( window, 0 ); // so fenster doesn't paint over it
+}
+#else
+static bool InitCL() { return tinyocl::Kernel::InitCL(); }
+static void Show() {}
+#endif
+
 void Init()
 {
-	if (!tinyocl::Kernel::InitCL()) printf( "no OpenCL GPU found\n" ), exit( 1 );
+	if (!InitCL()) printf( "no OpenCL GPU found\n" ), exit( 1 );
 	hardware = tinyocl::Kernel::isRDNA4;
 	std::ifstream( Find( folder + "landscape_extended.gltf" ) ) >> gltf;
 	std::ifstream file( Find( folder + "landscape.bin" ), std::ios::binary | std::ios::ate );
@@ -462,10 +581,10 @@ void Init()
 	Upload( top ), Upload( records, tinyocl::Buffer::DEVICEONLY ), Upload( blasses ), Upload( nodes ), Upload( tris ), Upload( data ), Upload( texels ), Upload( sky );
 	const uint32_t pixels = SCRWIDTH * SCRHEIGHT;
 	for (int i = 0; i < 2; i++) picture[i] = new tinyocl::Buffer( pixels * 16 ), counts[i] = new tinyocl::Buffer( pixels * 4 );
-	samples = new tinyocl::Buffer( pixels * 16 ), imageBuffer = new tinyocl::Buffer( SCRWIDTH * SCRHEIGHT * 4, image.data() );
+	samples = new tinyocl::Buffer( pixels * 16 ), imageBuffer = new tinyocl::Buffer( SCRWIDTH * SCRHEIGHT * 4, image.data() ), largest = new tinyocl::Buffer( tiles * 4 );
 	options = std::string( "#define STACK_SIZE 64\n#define " ) + (hardware ? "BLAS_AMD_HW_CWBVH8" : "BLAS_AILALAINE") + " 1\n#define SKY_WIDTH " +
 		std::to_string( skyWidth ) + "\n#define SKY_HEIGHT " + std::to_string( skyHeight ) + "\n#define WIDTH " + std::to_string( SCRWIDTH ) +
-		"\n#define HEIGHT " + std::to_string( SCRHEIGHT ) + "\n#define INSTANCES " + count + "\n";
+		"\n#define HEIGHT " + std::to_string( SCRHEIGHT ) + "\n#define INSTANCES " + count + (texture ? "\n#define TO_TEXTURE 1\n" : "\n");
 	// The light that does not change. In parts: Windows stops a kernel that runs for seconds.
 	const std::string code = Find( "examples_new/demo_landscape_gpu.cl" );
 	tinyocl::Kernel fillSky( code.c_str(), "fill_sky", options.c_str() ), fillSun( code.c_str(), "fill_sun", options.c_str() ), fillBounce( code.c_str(), "fill_bounce", options.c_str() );
@@ -484,7 +603,7 @@ void Init()
 	delete before;
 	pick = new tinyocl::Kernel( code.c_str(), "pick", options.c_str() );
 	trace = new tinyocl::Kernel( code.c_str(), "trace", options.c_str() ), resolve = new tinyocl::Kernel( code.c_str(), "resolve", options.c_str() );
-	show = new tinyocl::Kernel( code.c_str(), "show", options.c_str() );
+	discs = new tinyocl::Kernel( code.c_str(), "discs", options.c_str() ), show = new tinyocl::Kernel( code.c_str(), "show", options.c_str() );
 }
 
 static void Render( const Camera& camera )
@@ -494,11 +613,12 @@ static void Render( const Camera& camera )
 	const int now = frame & 1, before = 1 - now;
 	pick->SetArguments( plantBuffer, s[1], camera, cardTexel ), pick->Run( plants.size() * 4 );
 	trace->SetArguments( s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], skyGrid, sunMap, bounce, samples, camera, frame );
-	trace->Run( (SCRWIDTH + 7) / 8 * ((SCRHEIGHT + 7) / 8) * 64, 64 ); // in tiles of 8 x 8 pixels
+	trace->Run( tiles * 64, 64 );
 	resolve->SetArguments( samples, picture[before], counts[before], picture[now], counts[now], camera, lastCamera );
 	resolve->Run( SCRWIDTH * SCRHEIGHT );
-	show->SetArguments( picture[now], imageBuffer, camera ), show->Run( SCRWIDTH * SCRHEIGHT );
-	imageBuffer->CopyFromDevice(); // waits for the kernels, then copies the image back
+	discs->SetArguments( picture[now], largest, camera ), discs->Run( tiles );
+	show->SetArguments( picture[now], largest, texture ? texture : imageBuffer, camera ), show->Run( SCRWIDTH * SCRHEIGHT );
+	if (texture) clFinish( tinyocl::Kernel::GetQueue() ); else imageBuffer->CopyFromDevice(); // also waits for the kernels
 	lastCamera = camera, frame++;
 }
 
@@ -507,7 +627,7 @@ void Tick( float deltaTime, fenster&, uint32_t* buf ) // deltaTime: seconds sinc
 	static float time = 0;
 	time += deltaTime;
 	Render( CameraAt( time ) );
-	memcpy( buf, image.data(), SCRWIDTH * SCRHEIGHT * 4 );
+	if (texture) Show(); else memcpy( buf, image.data(), SCRWIDTH * SCRHEIGHT * 4 );
 }
 
 void Shutdown() {}

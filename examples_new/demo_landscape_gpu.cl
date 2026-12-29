@@ -1,5 +1,5 @@
-// The OpenCL side of demo_landscape_gpu.cpp: traces and shades one sample per pixel, and blends it with the previous picture.
-// Per pixel: a camera ray and, near the camera, a ray to the sun; on water, the camera ray first bounces off.
+// The OpenCL side of demo_landscape_gpu.cpp: traces and shades two samples per pixel, and blends them with the previous picture.
+// Per sample: a camera ray and, near the camera where a map is not sure, a ray to the sun; on water, the camera ray first bounces off.
 
 #define TINYBVH_TLAS 1
 #define TINYBVH_FUNCTIONS_ONLY
@@ -196,6 +196,28 @@ bool InSun( const global float* sunMap, const float3 P, uint* seed )
 	return Blocker( sunMap, P, s * (distance > 0 ? distance : 1000) / SUN_CM + smooth ) == 0;
 }
 
+// Near the camera the map is too coarse for the edges of the shadows, but it knows most points: 1: in the sun, 0: not, -1: unknown.
+#define LIT_BELOW 5.0f // cm: what is this little above the point may be its own surface
+#define SHADE_ABOVE 6.0f
+int GuessSun( const global float* sunMap, const float3 P )
+{
+	const float2 at = (float2)( dot( P, SUN_RIGHT ), dot( P, SUN_UP ) ) / SUN_CM + SUN_SIZE / 2;
+	const float height = 20000 - dot( P, TO_SUN );
+	const int2 c = convert_int2_rtn( at );
+	if (c.x < 16 || c.y < 16 || c.x >= SUN_SIZE - 16 || c.y >= SUN_SIZE - 16) return -1;
+	const float middle = height - sunMap[c.x + c.y * SUN_SIZE]; // how far above P the first thing in the sun's light is
+	const bool shade = middle > SHADE_ABOVE;
+	if (!shade && middle > LIT_BELOW) return -1;
+	// high things make wide soft edges
+	const int step = shade ? clamp( (int)(SUN_RADIUS * middle / SUN_CM + 0.5f), 1, 15 ) : 1;
+	for (int i = 0; i < 9; i++) if (i != 4)
+	{
+		const float d = height - sunMap[c.x + (i % 3 - 1) * step + (c.y + (i / 3 - 1) * step) * SUN_SIZE];
+		if (shade ? d < SHADE_ABOVE : d > LIT_BELOW) return -1;
+	}
+	return !shade;
+}
+
 // And last, the light from everything around: for each cell of another grid, from below and from above. w: the number of rays.
 #define CELLS (int3)( 110, 46, 110 ) // of twice the size
 float3 FromBelowAndAbove( const global float4* bounce, const float3 P, const float up ) // up: -1..1
@@ -264,23 +286,12 @@ void kernel pick( const global struct Plant* plants, global struct Instance* ins
 	instances[id].blasIdx = p->blas[card], instances[id].dummy = p->first[card];
 }
 
-void kernel GROUP trace( SCENE_PARAMS, const global uint* texels, const global float4* sky, const global uchar* grid, const global float* sunMap,
-	const global float4* bounce, global float4* samples, const float16 camera, const int frame )
+#define RAYS 2 // per pixel
+// The light that arrives at O from direction D, and in w the distance that it travels. exact: a ray may look for the sun.
+float4 Sample( SCENE_PARAMS, const global uint* texels, const global float4* sky, const global uchar* grid, const global float* sunMap,
+	const global float4* bounce, float3 O, float3 D, uint* seed, const bool exact BLAS_STACK_PARAM )
 {
-	STACK
-	// in tiles of 8 x 8 pixels; those at the edge can stick out
-	const int id = get_global_id( 0 ), tile = id / 64, tiles = (WIDTH + 7) / 8, x = tile % tiles * 8 + id % 8, y = tile / tiles * 8 + id / 8 % 8;
-	if (x >= WIDTH || y >= HEIGHT) return;
-	const int pixel = x + y * WIDTH;
-	uint seed = (pixel + 1) * 0x9e3779b1u ^ (frame + 1) * 0x85ebca6bu;
-	for (int i = 0; i < 4; i++) Random( &seed );
-	// Where in the pixel, and which set of instances: a sequence that covers all combinations evenly, from a random start per pixel.
-	uint start = (pixel + 1) * 0x9e3779b1u;
-	uint3 r = (uint)frame * (uint3)( 3518319155u, 2882110345u, 2360945575u );
-	for (int i = 0; i < 4; i++) Random( &start );
-	r.x += start, Random( &start ), r.y += start, Random( &start ), r.z += start;
-	instances += (r.z >> 30) * INSTANCES;
-	float3 O = camera.s012, D = Direction( camera, x + r.x * 2.3283064e-10f, y + r.y * 2.3283064e-10f ), light = 0, weight = 1;
+	float3 light = 0, weight = 1;
 	float distance = 0;
 	for (int i = 0; i < 2; i++)
 	{
@@ -300,11 +311,21 @@ void kernel GROUP trace( SCENE_PARAMS, const global uint* texels, const global f
 			continue;
 		}
 		const float c = dot( N, TO_SUN );
-		const float2 sun = OnSun( &seed );
-		const float3 L = normalize( TO_SUN + sun.x * SUN_RIGHT + sun.y * SUN_UP );
-		const float3 S = s.leaf ? O + hit.x * D + 0.05f * TO_SUN : P; // for a leaf: on its sunny side
-		const bool far = distance > SUN_NEAR * (1 + 0.4f * Random( &seed )); // the two mix over some metres
-		if ((c > 0 || s.leaf) && (far ? InSun( sunMap, P, &seed ) : !isoccluded_tlas( SCENE, S, L, native_recip( L ), ~0u, FAR BLAS_STACK_ARG, data )))
+		int lit = 0;
+		if (c > 0 || s.leaf)
+		{
+			// In a reflection, far away, and for the other samples of a pixel the map is good enough.
+			const bool near = distance < SUN_NEAR * (1 + 0.4f * Random( seed )); // near and far mix over some metres
+			lit = exact && near && !i ? GuessSun( sunMap, P ) : InSun( sunMap, P, seed );
+			if (lit < 0)
+			{
+				const float2 sun = OnSun( seed );
+				const float3 L = normalize( TO_SUN + sun.x * SUN_RIGHT + sun.y * SUN_UP );
+				const float3 S = s.leaf ? O + hit.x * D + 0.05f * TO_SUN : P; // for a leaf: on its sunny side
+				lit = !isoccluded_tlas( SCENE, S, L, native_recip( L ), ~0u, FAR BLAS_STACK_ARG, data );
+			}
+		}
+		if (lit)
 		{
 			light += weight * FromSun( s, D );
 			if (s.coat > 0 && c > 0) light += weight * Glint( N, D, s.coat );
@@ -314,13 +335,37 @@ void kernel GROUP trace( SCENE_PARAMS, const global uint* texels, const global f
 		light += weight * s.color * (FromSky( sky, grid, P, N, s.leaf ) + FromBelowAndAbove( bounce, P, s.leaf ? 0 : N.y ));
 		break;
 	}
-	samples[pixel] = (float4)( light, distance );
+	return (float4)( light, distance );
+}
+
+void kernel GROUP trace( SCENE_PARAMS, const global uint* texels, const global float4* sky, const global uchar* grid, const global float* sunMap,
+	const global float4* bounce, global float4* samples, const float16 camera, const int frame )
+{
+	STACK
+	// in tiles of 8 x 8 pixels; those at the edge can stick out
+	const int id = get_global_id( 0 ), tile = id / 64, tiles = (WIDTH + 7) / 8, x = tile % tiles * 8 + id % 8, y = tile / tiles * 8 + id / 8 % 8;
+	if (x >= WIDTH || y >= HEIGHT) return;
+	const int pixel = x + y * WIDTH;
+	uint seed = (pixel + 1) * 0x9e3779b1u ^ (frame + 1) * 0x85ebca6bu, start = (pixel + 1) * 0x9e3779b1u;
+	for (int i = 0; i < 4; i++) Random( &seed ), Random( &start );
+	const uint sx = start, sy = (Random( &start ), start), sz = (Random( &start ), start);
+	float3 sum = 0;
+	float nearest = FAR;
+	for (int n = 0; n < RAYS; n++)
+	{
+		// Where in the pixel, and which set of instances: a sequence that covers all combinations evenly, from a random start per pixel.
+		const uint3 r = (uint)(frame * RAYS + n) * (uint3)( 3518319155u, 2882110345u, 2360945575u ) + (uint3)( sx, sy, sz );
+		const global struct Instance* set = instances + (r.z >> 30) * INSTANCES;
+		const float3 D = Direction( camera, x + r.x * 2.3283064e-10f, y + r.y * 2.3283064e-10f );
+		const float4 s = Sample( tlas, set, blasses, nodes, tris, data, texels, sky, grid, sunMap, bounce, camera.s012, D, &seed, n == 0 BLAS_STACK_ARG );
+		sum += s.xyz, nearest = min( nearest, s.w );
+	}
+	samples[pixel] = (float4)( sum / RAYS, nearest );
 }
 
 #define SIMILAR 0.02f // how much the distances may differ
 #define PARALLAX 0.5f // or how many pixels the motion of the camera moves two points apart
-#define LONGEST 32 // samples in the average
-#define EARLY 4 // with so few samples or less, the samples around the pixel help
+#define LONGEST 4 // frames in the average: more is smoother, but blurs
 // Does the previous picture still show the same thing at this pixel? In grass, each sample hits another blade: old and new
 // distances differ a lot, but if the camera hardly moves sideways, all of it is still in its place. parallax: how far a point
 // at 1 cm moves on the screen.
@@ -398,7 +443,7 @@ void kernel resolve( const global float4* samples, const global float4* old, con
 	const float4 history = inside ? Sharp( old, at.xy, length( v ), parallax ) : (float4)( 0 );
 	const float count = history.w > 0 ? min( oldCount[(int)at.x + (int)at.y * WIDTH] + 1, (float)LONGEST ) : 1;
 	const float3 before = history.w > 0 && parallax > 100 ? Clamp( samples, history.xyz, x, y, camera.s7 ) : history.xyz; // turning makes no ghosts
-	const float3 now = count > EARLY ? samples[pixel].xyz : Around( samples, x, y );
+	const float3 now = count > 1 ? samples[pixel].xyz : Around( samples, x, y ); // without a history, the samples around the pixel help
 	new[pixel] = (float4)( mix( before, now, 1 / count ), samples[pixel].w ), newCount[pixel] = count;
 }
 
@@ -412,25 +457,51 @@ float Disc( const float16 camera, const float distance ) // the size of a point'
 {
 	return min( LENS * HEIGHT / (2 * camera.s3) * fabs( 1 / camera.sb - 1 / distance ), (float)LARGEST );
 }
-void kernel show( const global float4* picture, global uint* image, const float16 camera )
+#define TILE 8 // more than LARGEST
+#define TILES ((WIDTH + TILE - 1) / TILE)
+void kernel discs( const global float4* picture, global float* largest, const float16 camera ) // the largest disc in each tile
+{
+	const int id = get_global_id( 0 ), x = id % TILES * TILE, y = id / TILES * TILE;
+	float disc = 0;
+	for (int i = 0; i < TILE * TILE; i++)
+		disc = max( disc, Disc( camera, picture[min( x + i % TILE, WIDTH - 1 ) + min( y + i / TILE, HEIGHT - 1 ) * WIDTH].w ) );
+	largest[id] = disc;
+}
+#if TO_TEXTURE
+void kernel show( const global float4* picture, const global float* largest, write_only image2d_t image, const float16 camera )
+#else
+void kernel show( const global float4* picture, const global float* largest, global uint* image, const float16 camera )
+#endif
 {
 	const int pixel = get_global_id( 0 ), x = pixel % WIDTH, y = pixel / WIDTH;
 	const float4 center = picture[pixel];
 	const float own = Disc( camera, center.w );
 	float3 color = center.xyz;
+	// How far to look: as far as the discs around this pixel reach.
+	float reach = 0;
+	for (int i = 0; i < 9; i++)
+		reach = max( reach, largest[clamp( x / TILE + i % 3 - 1, 0, TILES - 1 ) + clamp( y / TILE + i / 3 - 1, 0, (HEIGHT - 1) / TILE ) * TILES] );
+	const int count = min( (int)(DENSE * (reach + 0.5f) * (reach + 0.5f)) + 1, DENSE * LARGEST * LARGEST );
 	// Samples on a spiral, one per pixel. A sample counts if its own disc reaches this pixel; if not, the average so far does.
-	for (int i = 1; i < DENSE * LARGEST * LARGEST; i++)
+	float2 a = (float2)( 1, 0 );
+	for (int i = 1; i < count; i++)
 	{
-		const float r = sqrt( (float)i / DENSE ), a = i * 2.3999632f; // the golden angle
-		const int sx = clamp( x + (int)round( r * cos( a ) ), 0, WIDTH - 1 ), sy = clamp( y + (int)round( r * sin( a ) ), 0, HEIGHT - 1 );
+		a = (float2)( -0.73736888f * a.x - 0.67549029f * a.y, 0.67549029f * a.x - 0.73736888f * a.y ); // turns by the golden angle
+		const float r = native_sqrt( (float)i / DENSE );
+		const int sx = clamp( x + (int)round( r * a.x ), 0, WIDTH - 1 ), sy = clamp( y + (int)round( r * a.y ), 0, HEIGHT - 1 );
 		const float4 s = picture[sx + sy * WIDTH];
 		float disc = Disc( camera, s.w );
 		if (s.w > center.w) disc = min( disc, 2 * own ); // what is behind a sharp edge stays behind it
 		color += mix( color / i, s.xyz, smoothstep( r - 0.5f, r + 0.5f, disc ) );
 	}
-	color /= DENSE * LARGEST * LARGEST;
+	color /= count;
 	const float3 e = color * 1.5f * camera.s7 * (float3)( 1.16f, 1, 0.7f ); // the exposure and the white balance
 	const float3 d = e * e / (e + 0.015f), c = select( d, 1 - 0.3f * exp( (0.7f - d) / 0.3f ), d > 0.7f ); // deeper shade, and bright colors fade to white
-	const uint3 rgb = convert_uint3( 255 * pow( c, 1 / 2.2f ) );
+	const float3 screen = pow( c, 1 / 2.2f );
+#if TO_TEXTURE
+	write_imagef( image, (int2)( x, y ), (float4)( screen, 1 ) );
+#else
+	const uint3 rgb = convert_uint3( 255 * screen );
 	image[pixel] = (rgb.x << 16) + (rgb.y << 8) + rgb.z;
+#endif
 }
