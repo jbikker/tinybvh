@@ -1182,11 +1182,16 @@ bool Kernel::InitCL( const char* vendor )
 					CL_CONTEXT_PLATFORM, (cl_context_properties)platform, 0
 				};
 				// attempt to create a context with the requested features
+			#ifdef TINY_OCL_GLINTEROP
+				const bool withGL = props[1] != 0; // without a current OpenGL context: plain OpenCL
+				context = clCreateContext( withGL ? props : props + 4, 1, &devices[i], NULL, NULL, &error );
+			#else
 				context = clCreateContext( props, 1, &devices[i], NULL, NULL, &error );
+			#endif
 				if (error == CL_SUCCESS)
 				{
 				#ifdef TINY_OCL_GLINTEROP
-					candoInterop = true;
+					candoInterop = withGL;
 				#endif
 					deviceUsed = i;
 					break;
