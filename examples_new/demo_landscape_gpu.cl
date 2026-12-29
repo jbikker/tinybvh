@@ -261,12 +261,22 @@ void kernel GROUP fill_bounce( SCENE_PARAMS, const global uint* texels, const gl
 // A thin haze, densest near the ground. w: the part of the light that gets through; xyz: the light that the haze adds, warmer towards the sun.
 #define HAZE 0.000005f // the part that it takes per cm, at height 0
 #define HAZE_HEIGHT 1500.0f // where it is e times thinner
-float4 Haze( const global float4* sky, const float3 O, const float3 D, const float distance )
+#define SHAFTS 0.35f // how bright the sun makes the haze
+#define SHAFT_POINTS 16 // per ray
+float Shafts( const global float* sunMap, const float3 O, const float3 D, const float distance, const float first ) // the sun in the haze along a ray, from the sun map
+{
+	int lit = 0;
+	for (int i = 0; i < SHAFT_POINTS; i++) lit += Blocker( sunMap, O + (i + first) * (distance / SHAFT_POINTS) * D, (float2)( 0, 0 ) ) == 0;
+	const float part = (float)lit / SHAFT_POINTS, square = part * part;
+	return SHAFTS * square * square * part; // not physics: the fifth power makes the shafts stand out
+}
+float4 Haze( const global float4* sky, const float3 O, const float3 D, const float distance, const float sun )
 {
 	const float k = D.y * distance / HAZE_HEIGHT, thickness = fabs( k ) < 0.001f ? 1 : (1 - exp( -k )) / k;
-	const float through = exp( -HAZE * distance * exp( -O.y / HAZE_HEIGHT ) * thickness ), c = 1.36f - 1.2f * dot( D, TO_SUN );
-	const float phase = 0.02f / (c * sqrt( c )); // Henyey and Greenstein, 0.6; much of the haze is in the shade
-	return (float4)( (1 - through) * (phase * SUN + (float3)( 0.35f, 0.65f, 0.9f ) * SkyLight( sky, (float3)( 0, 1, 0 ) )), through );
+	const float haze = HAZE * distance * exp( -O.y / HAZE_HEIGHT ) * thickness, through = exp( -haze ), c = 1.36f - 1.2f * dot( D, TO_SUN );
+	const float phase = 0.02f / (c * sqrt( c )); // Henyey and Greenstein, 0.6
+	const float inSun = (1 - exp( -60 * haze )) * phase * sun; // far denser for the sun, or its shafts would not show close by
+	return (float4)( inSun * SUN + (1 - through) * (float3)( 0.35f, 0.65f, 0.9f ) * SkyLight( sky, (float3)( 0, 1, 0 ) ), through );
 }
 
 // A camera is the host's struct Camera: s0..2 position, s3 zoom; s4..6 to the right, s7 exposure; s8..a up; sc..e backward.
@@ -291,7 +301,7 @@ void kernel pick( const global struct Plant* plants, global struct Instance* ins
 // The light that arrives at O from direction D, and in w the distance that it travels. exact: a ray may look for the sun.
 // water: did the ray hit water? If it was true already, the pixel's first sample did too, and its light 'same' is good enough for this one.
 float4 Sample( SCENE_PARAMS, const global uint* texels, const global float4* sky, const global uchar* grid, const global float* sunMap,
-	const global float4* bounce, float3 O, float3 D, uint* seed, const bool exact, const bool still, const float4 same, bool* water BLAS_STACK_PARAM )
+	const global float4* bounce, float3 O, float3 D, uint* seed, const float offset, const bool exact, const bool still, const float4 same, bool* water BLAS_STACK_PARAM )
 {
 	float3 light = 0, weight = 1;
 	float distance = 0;
@@ -300,7 +310,7 @@ float4 Sample( SCENE_PARAMS, const global uint* texels, const global float4* sky
 		uint record = 0;
 		const float4 hit = traverse_tlas( SCENE, O, D, native_recip( D ), ~0u, FAR BLAS_STACK_ARG, &record, data );
 		if (hit.x >= FAR) { light += weight * Sky( sky, D ), distance = SKY_DISTANCE; break; }
-		const float4 haze = Haze( sky, O, D, hit.x );
+		const float4 haze = Haze( sky, O, D, hit.x, i ? 0 : Shafts( sunMap, O, D, hit.x, offset ) ); // no sun in the haze of a reflection
 		light += weight * haze.xyz, weight *= haze.w;
 		distance += hit.x; // in a reflection: to the mirror image, which moves with the camera like the real thing
 		const struct Surface s = GetSurface( data, texels, instances + record, hit, D );
@@ -364,7 +374,10 @@ void kernel GROUP trace( SCENE_PARAMS, const global uint* texels, const global f
 		const uint3 r = (uint)frame * (uint3)( 2541332149u, 3611208502u, 2360945575u ) + (uint3)( sx, sy, sz ) + n * 0x80000000u;
 		const global struct Instance* set = instances + (r.z >> 30) * INSTANCES;
 		const float3 D = Direction( camera, x + r.x * 2.3283064e-10f, y + r.y * 2.3283064e-10f );
-		const float4 s = Sample( tlas, set, blasses, nodes, tris, data, texels, sky, grid, sunMap, bounce, camera.s012, D, &seed, n == 0, still > 0, (float4)( sum, nearest ), &water BLAS_STACK_ARG );
+		// Where the points for the shafts start: spread evenly over neighbouring pixels, and over the samples of a pixel.
+		float whole;
+		const float offset = fract( 52.9829189f * fract( 0.06711056f * x + 0.00583715f * y, &whole ) + (uint)(frame * RAYS + n) * 2654435769u * 2.3283064e-10f, &whole );
+		const float4 s = Sample( tlas, set, blasses, nodes, tris, data, texels, sky, grid, sunMap, bounce, camera.s012, D, &seed, offset, n == 0, still > 0, (float4)( sum, nearest ), &water BLAS_STACK_ARG );
 		if (still) water = false; // then each sample has its own ray from the water
 		sum += s.xyz, nearest = min( nearest, s.w );
 	}
