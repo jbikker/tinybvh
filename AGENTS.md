@@ -105,7 +105,7 @@ Ray ray( bvhvec3( 0, 1, -5 ), bvhvec3( 0, 0, 1 ) );
 tlas.Intersect( ray );                          // ray.hit.inst: instance; ray.hit.prim: triangle in its BLAS
 ```
 
-After you change a transform or rebuild or refit a BLAS, build the TLAS again; a TLAS can't be refitted. The arrays of instances and BLASses must stay alive, like the triangles. Normals from a BLAS are in object space: transform them.
+After you change a transform or rebuild or refit a BLAS, build the TLAS again; a TLAS can't be refitted. The arrays of instances and BLASses must stay alive, like the triangles. Normals from a BLAS are in object space: transform them. `tlas.c_inst` (default 4) is the price of an instance in the TLAS build; `c_int` only counts for triangles.
 
 ## Tracing rays well
 
