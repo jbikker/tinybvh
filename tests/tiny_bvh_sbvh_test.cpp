@@ -63,8 +63,38 @@ static void Test( const char* name, const std::vector<bvhvec4>& v, const bool ke
 	Check( nodes[0] == nodes[1] && leaves[0] == leaves[1], what );
 }
 
+// settings.usePresplitting must reach the SBVH builder: slanted slivers get split before the build.
+static void TestPresplit()
+{
+	std::vector<bvhvec4> v;
+	for (uint32_t i = 0; i < 2000; i++)
+	{
+		const float x = (float)(i % 40), y = (float)(i / 40);
+		v.push_back( bvhvec4( x, y, 0, 0 ) );
+		const float s = i % 10 ? 0.1f : 9.0f; // one in ten is large: the budget goes to those
+		v.push_back( bvhvec4( x + s, y + s, s, 0 ) ), v.push_back( bvhvec4( x + s, y + s + 0.1f, s, 0 ) );
+	}
+	const uint32_t N = (uint32_t)(v.size() / 3);
+	std::vector<uint32_t> leaves[2];
+	uint32_t nodes[2] = {}, maxLeaf = 0;
+	for (int p = 0; p < 2; p++)
+	{
+		BVH b;
+		b.settings.binnedBVH = true, b.settings.usePresplitting = p == 1;
+		b.BuildHQ( v.data(), N );
+		nodes[p] = b.usedNodes, leaves[p] = Leaves( b, maxLeaf );
+	}
+	std::vector<uint8_t> seen( N, 0 );
+	bool all = true;
+	for (uint32_t prim : leaves[1]) if (prim < N) seen[prim] = 1; else all = false;
+	for (uint8_t s : seen) all = all && s;
+	Check( all, "presplit: every primitive in a leaf" );
+	Check( nodes[0] != nodes[1] || leaves[0] != leaves[1], "presplit: the setting changes the tree" );
+}
+
 int main()
 {
+	TestPresplit();
 	const uint32_t N = 60000; // above MT_BUILD_THRESHOLD, so the threaded build uses the pool
 	std::vector<bvhvec4> line, longLast, same;
 	for (uint32_t i = 0; i < N; i++)

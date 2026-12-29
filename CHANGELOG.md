@@ -107,6 +107,7 @@ Overview of changes to TinyBVH on the `main` branch.
 ### Fixed
 - `BVH8_CWBVH` and `BVH4_GPU`: buffer sizes were computed in 32 bits and wrapped above
   about 89 and 44 million triangles, so the conversion wrote past its buffer.
+- `BuildHQ` with `binnedBVH` ignored `settings.usePresplitting`.
 
 ### Removed
 - 20 old demos in `examples_old`, with their Visual Studio projects: amd_hwrt, amd_hwrt_bvh8,
