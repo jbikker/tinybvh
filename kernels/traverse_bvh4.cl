@@ -4,26 +4,15 @@
 // 
 // ============================================================================
 
-#ifdef BVH4_GPU_COMPRESSED_TRIS
-#define STRIDE 4
-#else
-#define STRIDE 3
-#endif
+#ifndef TRAVERSE_BVH4_CL
+#define TRAVERSE_BVH4_CL
+
+#include "common.cl"
+
+#define STRIDE 3 // 16-byte blocks per triangle
 
 void IntersectTri( const unsigned vertIdx, const float3* O, const float3* D, float4* hit, const global float4* alt4Node ) 
 {
-#ifdef BVH4_GPU_COMPRESSED_TRIS
-	const float4 T2 = alt4Node[vertIdx + 2];
-	const float transS = T2.x * O->x + T2.y * O->y + T2.z * O->z + T2.w;
-	const float transD = T2.x * D->x + T2.y * D->y + T2.z * D->z, d = -transS / transD;
-	if (d <= 0 || d >= hit->x) return;
-	const float4 T0 = alt4Node[vertIdx + 0], T1 = alt4Node[vertIdx + 1];
-	const float3 I = *O + d * *D;
-	const float u = T0.x * I.x + T0.y * I.y + T0.z * I.z + T0.w;
-	const float v = T1.x * I.x + T1.y * I.y + T1.z * I.z + T1.w;
-	const bool trihit = u >= 0 && v >= 0 && u + v < 1;
-	if (trihit) *hit = (float4)(d, u, v, as_uint( alt4Node[vertIdx + 3].w ) );
-#else
 	const float4 edge2 = alt4Node[vertIdx + 2];
 	const float4 edge1 = alt4Node[vertIdx + 1];
 	const float4 v0 = alt4Node[vertIdx];
@@ -38,22 +27,10 @@ void IntersectTri( const unsigned vertIdx, const float3* O, const float3* D, flo
 	if (u < 0 || v < 0 || u + v > 1) return;
 	const float d = f * dot( edge2.xyz, q );
 	if (d > 0.0f && d < hit->x) *hit = (float4)(d, u, v, v0.w);
-#endif
 }
 
 bool TriOccluded( const unsigned vertIdx, const float3* O, const float3* D, float tmax, const global float4* alt4Node ) 
 {
-#ifdef BVH4_GPU_COMPRESSED_TRIS
-	const float4 T2 = alt4Node[vertIdx + 2];
-	const float transS = T2.x * O->x + T2.y * O->y + T2.z * O->z + T2.w;
-	const float transD = T2.x * D->x + T2.y * D->y + T2.z * D->z, d = -transS / transD;
-	if (d <= 0 || d >= tmax) return false;
-	const float4 T0 = alt4Node[vertIdx + 0], T1 = alt4Node[vertIdx + 1];
-	const float3 I = *O + d * *D;
-	const float u = T0.x * I.x + T0.y * I.y + T0.z * I.z + T0.w;
-	const float v = T1.x * I.x + T1.y * I.y + T1.z * I.z + T1.w;
-	return u >= 0 && v >= 0 && u + v < 1;
-#else
 	const float4 edge2 = alt4Node[vertIdx + 2];
 	const float4 edge1 = alt4Node[vertIdx + 1];
 	const float4 v0 = alt4Node[vertIdx];
@@ -68,7 +45,6 @@ bool TriOccluded( const unsigned vertIdx, const float3* O, const float3* D, floa
 	if (u < 0 || v < 0 || u + v > 1) return false;
 	const float d = f * dot( edge2.xyz, q );
 	return d > 0.0f && d < tmax;
-#endif
 }
 
 float4 traverse_gpu4way( const global float4* alt4Node, const float3 O, const float3 D, const float3 rD, const float tmax )
@@ -274,6 +250,8 @@ bool isoccluded_gpu4way( const global float4* alt4Node, const float3 O, const fl
 	return false;
 }
 
+#if !defined TINYBVH_FUNCTIONS_ONLY && !TINYBVH_TLAS
+
 void kernel batch_gpu4way( const global float4* alt4Node, global struct Ray* rayData )
 {
 	// fetch ray
@@ -281,7 +259,8 @@ void kernel batch_gpu4way( const global float4* alt4Node, global struct Ray* ray
 	const float3 O = rayData[threadId].O.xyz;
 	const float3 D = rayData[threadId].D.xyz;
 	const float3 rD = rayData[threadId].rD.xyz;
-	float4 hit = traverse_gpu4way( alt4Node, O, D, rD, 1e30f );
+	const float tmax = rayData[threadId].hit.x;
+	float4 hit = traverse_gpu4way( alt4Node, O, D, rD, tmax );
 	rayData[threadId].hit = hit;
 }
 
@@ -292,8 +271,45 @@ void kernel batch_gpu4way_any( const global float4* alt4Node, global struct Ray*
 	const float3 O = rayData[threadId].O.xyz;
 	const float3 D = rayData[threadId].D.xyz;
 	const float3 rD = rayData[threadId].rD.xyz;
-	const float tmax = 1e30f; // TODO: get this from the ray.
+	const float tmax = rayData[threadId].hit.x;
 	float4 hit = 0;
 	if (isoccluded_gpu4way( alt4Node, O, D, rD, tmax )) hit.w = as_float( 1 );
 	rayData[threadId].hit = hit;
 }
+
+void kernel batch_gpu4way_packed( const global float4* alt4Node, const global float4* rays, global float4* hits )
+{
+	const unsigned threadId = get_global_id( 0 );
+	const float4 O = rays[threadId * 2], D = rays[threadId * 2 + 1];
+	hits[threadId] = traverse_gpu4way( alt4Node, O.xyz, D.xyz, safe_rcp3( D.xyz ), O.w );
+}
+
+void kernel batch_gpu4way_any_packed( const global float4* alt4Node, const global float4* rays, global OCCLUDED_T* occluded )
+{
+	const unsigned threadId = get_global_id( 0 );
+	const float4 O = rays[threadId * 2], D = rays[threadId * 2 + 1];
+	occluded[threadId] = isoccluded_gpu4way( alt4Node, O.xyz, D.xyz, safe_rcp3( D.xyz ), O.w ) ? 1 : 0;
+}
+
+// BVH4_GPU built with settings.autoOrient: r0..r2 are the top three rows of BVH4_GPU::orientation.
+void kernel batch_gpu4way_rotated_packed( const global float4* alt4Node, const global float4* rays, global float4* hits, const float4 r0, const float4 r1, const float4 r2 )
+{
+	const unsigned threadId = get_global_id( 0 );
+	const float4 O4 = rays[threadId * 2], D4 = rays[threadId * 2 + 1];
+	const float3 O = (float3)( dot( r0.xyz, O4.xyz ), dot( r1.xyz, O4.xyz ), dot( r2.xyz, O4.xyz ) );
+	const float3 D = (float3)( dot( r0.xyz, D4.xyz ), dot( r1.xyz, D4.xyz ), dot( r2.xyz, D4.xyz ) );
+	hits[threadId] = traverse_gpu4way( alt4Node, O, D, safe_rcp3( D ), O4.w );
+}
+
+void kernel batch_gpu4way_any_rotated_packed( const global float4* alt4Node, const global float4* rays, global OCCLUDED_T* occluded, const float4 r0, const float4 r1, const float4 r2 )
+{
+	const unsigned threadId = get_global_id( 0 );
+	const float4 O4 = rays[threadId * 2], D4 = rays[threadId * 2 + 1];
+	const float3 O = (float3)( dot( r0.xyz, O4.xyz ), dot( r1.xyz, O4.xyz ), dot( r2.xyz, O4.xyz ) );
+	const float3 D = (float3)( dot( r0.xyz, D4.xyz ), dot( r1.xyz, D4.xyz ), dot( r2.xyz, D4.xyz ) );
+	occluded[threadId] = isoccluded_gpu4way( alt4Node, O, D, safe_rcp3( D ), O4.w ) ? 1 : 0;
+}
+
+#endif // batch kernels
+
+#endif // TRAVERSE_BVH4_CL

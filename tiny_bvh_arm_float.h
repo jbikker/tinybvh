@@ -214,10 +214,11 @@ template <> void impl::BVH<float, uint32_t>::PrepareSIMDBuild( const bvhvec4slic
 	const uint32_t fragCap = primCount + splitBudget + extraFrags;
 	ReserveNodes( fragCap * 2 );
 	triCount = primCount;
-	SetInput( vertices, indices ); // note: we're not copying this data; don't delete.
+	SetInput( vertices, indices, primCount ); // note: we're not copying this data; don't delete.
 	const int8_t* vertData = verts.data;
 	// prepare threading; as in the x86 builder, the shared node counter is created here.
 	newNodePtr = 2, threadedBuild = UseThreads( triCount ), StartNodeCounter();
+	TouchNodePool( threadedBuild );
 	// initialize fragments
 	const uint32_t stride4 = verts.stride / 16, slices = TaskCount( threadedBuild, triCount, MT_PREP_TASK_PRIMS, MT_PREP_MAX_TASKS );
 	BVHSliceBounds<bvhvec4> slice[MT_PREP_MAX_TASKS];
@@ -229,7 +230,7 @@ template <> void impl::BVH<float, uint32_t>::PrepareSIMDBuild( const bvhvec4slic
 	for (uint32_t i = 1; i < slices; i++)
 		rootMin = vminq_f32( rootMin, vld1q_f32( &slice[i].bmin.x ) ), rootMax = vmaxq_f32( rootMax, vld1q_f32( &slice[i].bmax.x ) );
 	BVHNode& root = bvhNode[0];
-	root.aabbMin = tinybvh_bitcast<bvhvec4>( rootMin ), root.aabbMax = tinybvh_bitcast<bvhvec4>( rootMax );
+	root.aabbMin = tinybvh_xyz( tinybvh_bitcast<bvhvec4>( rootMin ) ), root.aabbMax = tinybvh_xyz( tinybvh_bitcast<bvhvec4>( rootMax ) );
 	// presplitting
 	uint32_t fragCount = primCount;
 	if (SIMDPresplit()) fragCount = Presplit();
@@ -329,9 +330,12 @@ template <> void impl::BVH<float, uint32_t>::BuildSIMDSubtree( uint32_t nodeIdx,
 		{
 			BVHNode& node = bvhNode[nodeIdx];
 			if (node.triCount < 2) break; // a single primitive is always a leaf.
-			const uint32_t slices = maxSlices > 2 * depth ? maxSlices - 2 * depth : 1;
+			// keepSplitting forces splits down to hqLeafPrims, if set; below it, SAH decides, except for
+			// nodes of at least bonsaiSplitArea, which Bonsai's pruning would open.
 			const float SAV = node.SurfaceArea();
-			if (SAV == 0 && !settings.keepSplitting) break; // can't split an infinitely small node.
+			const bool force = settings.keepSplitting && (hqLeafPrims == 0 || node.triCount > hqLeafPrims || SAV >= bonsaiSplitArea);
+			const uint32_t slices = maxSlices > 2 * depth ? maxSlices - 2 * depth : 1;
+			if (SAV == 0 && !force) break; // can't split an infinitely small node.
 			if (node.triCount == 2)
 			{
 				// two primitives: the only split puts one in each child, so score it directly, without
@@ -340,7 +344,7 @@ template <> void impl::BVH<float, uint32_t>::BuildSIMDSubtree( uint32_t nodeIdx,
 				const float32x4x2_t b0 = veorq_f32x2( tinybvh_load8( fragment + primIdx[first] ), neon_signFlip8 );
 				const float32x4x2_t b1 = veorq_f32x2( tinybvh_load8( fragment + primIdx[first + 1] ), neon_signFlip8 );
 				const float rSAV = 1.0f / SAV, splitCost = c_trav + c_int * rSAV * (halfArea( b0 ) + halfArea( b1 ));
-				if (splitCost >= 2.0f * c_int && !settings.keepSplitting) break; // not splitting is better.
+				if (splitCost >= 2.0f * c_int && !force) break; // not splitting is better.
 				const uint32_t n = AllocNodePair();
 				tinybvh_store8( &bvhNode[n], veorq_f32x2( b0, neon_signFlip8 ) );
 				bvhNode[n].leftFirst = first, bvhNode[n].triCount = 1;
@@ -357,7 +361,7 @@ template <> void impl::BVH<float, uint32_t>::BuildSIMDSubtree( uint32_t nodeIdx,
 				uint32_t frag[4], mask = 0;
 				for (uint32_t k = 0; k < cnt; k++) box[k] = veorq_f32x2( tinybvh_load8( fragment + (frag[k] = primIdx[first + k]) ), neon_signFlip8 );
 				const float cost = tinybvh_split_tiny( box, cnt, mask, lbox, rbox );
-				if ((c_trav + c_int * cost / SAV >= (float)cnt * c_int && !settings.keepSplitting) || taskCount == BVH_NUM_ELEMS( task )) break; // not splitting is better.
+				if ((c_trav + c_int * cost / SAV >= (float)cnt * c_int && !force) || taskCount == BVH_NUM_ELEMS( task )) break; // not splitting is better.
 				uint32_t left = 0, right = cnt;
 				for (uint32_t k = 0; k < cnt; k++) if (mask & (1u << k)) primIdx[first + left++] = frag[k]; else primIdx[first + --right] = frag[k];
 				const uint32_t n = AllocNodePair();
@@ -429,7 +433,7 @@ template <> void impl::BVH<float, uint32_t>::BuildSIMDSubtree( uint32_t nodeIdx,
 			}
 			splitCost = c_trav + c_int * rSAV * splitCost;
 			const float noSplitCost = (float)node.triCount * c_int;
-			if (splitCost >= noSplitCost && !settings.keepSplitting) break; // not splitting is better.
+			if (splitCost >= noSplitCost && !force) break; // not splitting is better.
 			// in-place partition. Child boxes come from the fragments as partitioned, not from
 			// the bins: the two may disagree near the split plane when float math is reassociated.
 			const float rpd = tinybvh_getlane_f( &rpd4, bestAxis ), nmin = tinybvh_getlane_f( &nmin4, bestAxis );
@@ -451,7 +455,7 @@ template <> void impl::BVH<float, uint32_t>::BuildSIMDSubtree( uint32_t nodeIdx,
 			bestLBox = lbox8, bestRBox = rbox8;
 			// create child nodes and recurse
 			uint32_t leftCount = i - node.leftFirst, rightCount = node.triCount - leftCount;
-			if ((leftCount == 0 || rightCount == 0) && settings.keepSplitting && node.triCount > 1)
+			if ((leftCount == 0 || rightCount == 0) && force)
 			{
 				// nothing to split on: halve the primitive range, and take the boxes from the halves.
 				i = node.leftFirst + (node.triCount >> 1);
@@ -515,6 +519,97 @@ TINYBVH_FORCEINLINE uint32_t neon_movemask_popc( const uint32x4_t mask )
 	return vaddvq_u32( vandq_u32( mask, neon_laneBits ) );
 }
 
+// ----------------------------------------------------------------------------
+//        L E A F   T E S T S
+// ----------------------------------------------------------------------------
+// A leaf holds BVHTriLeaf::PRIMS triangles as columns. NEON is four lanes wide, so the leaf is
+// tested in batches of four; the closest-hit batch tightens ray.hit.t, so a later batch starts
+// from a nearer horizon. A leaf with fewer triangles repeats its last, which costs a lane but
+// no branch.
+
+// Ray terms every leaf test needs, broadcast once per ray.
+struct tinybvh_leafray
+{
+	float32x4_t ox, oy, oz, dx, dy, dz;
+	tinybvh_leafray( const Ray& ray ) :
+		ox( vdupq_n_f32( ray.O.x ) ), oy( vdupq_n_f32( ray.O.y ) ), oz( vdupq_n_f32( ray.O.z ) ),
+		dx( vdupq_n_f32( ray.D.x ) ), dy( vdupq_n_f32( ray.D.y ) ), dz( vdupq_n_f32( ray.D.z ) ) {}
+};
+
+// The four edge tests of one batch; 'first' is its first triangle. Yields u4, v4, ta4 and the
+// hit mask 'combined'.
+#define TINYBVH_LEAF_MT4( LEAF, FIRST, R, TFAR ) \
+	const float32x4_t e1x4 = vld1q_f32( (LEAF)->e1x + (FIRST) ), e1y4 = vld1q_f32( (LEAF)->e1y + (FIRST) ), e1z4 = vld1q_f32( (LEAF)->e1z + (FIRST) ); \
+	const float32x4_t e2x4 = vld1q_f32( (LEAF)->e2x + (FIRST) ), e2y4 = vld1q_f32( (LEAF)->e2y + (FIRST) ), e2z4 = vld1q_f32( (LEAF)->e2z + (FIRST) ); \
+	const float32x4_t hx4 = vfmsq_f32( vmulq_f32( (R).dy, e2z4 ), (R).dz, e2y4 ); \
+	const float32x4_t hy4 = vfmsq_f32( vmulq_f32( (R).dz, e2x4 ), (R).dx, e2z4 ); \
+	const float32x4_t hz4 = vfmsq_f32( vmulq_f32( (R).dx, e2y4 ), (R).dy, e2x4 ); \
+	const float32x4_t sx4 = vsubq_f32( (R).ox, vld1q_f32( (LEAF)->v0x + (FIRST) ) ); \
+	const float32x4_t sy4 = vsubq_f32( (R).oy, vld1q_f32( (LEAF)->v0y + (FIRST) ) ); \
+	const float32x4_t sz4 = vsubq_f32( (R).oz, vld1q_f32( (LEAF)->v0z + (FIRST) ) ); \
+	const float32x4_t det4 = vfmaq_f32( vfmaq_f32( vmulq_f32( e1y4, hy4 ), e1x4, hx4 ), e1z4, hz4 ); \
+	const float32x4_t qz4 = vfmsq_f32( vmulq_f32( sx4, e1y4 ), sy4, e1x4 ); \
+	const float32x4_t qx4 = vfmsq_f32( vmulq_f32( sy4, e1z4 ), sz4, e1y4 ); \
+	const float32x4_t qy4 = vfmsq_f32( vmulq_f32( sz4, e1x4 ), sx4, e1z4 ); \
+	const float32x4_t zero4 = vdupq_n_f32( 0.0f ), one4 = vdupq_n_f32( 1.0f ); \
+	const float32x4_t invDet4 = vdivq_f32( one4, det4 ); \
+	const float32x4_t u4 = vmulq_f32( vfmaq_f32( vfmaq_f32( vmulq_f32( sy4, hy4 ), sx4, hx4 ), sz4, hz4 ), invDet4 ); \
+	const float32x4_t v4 = vmulq_f32( vfmaq_f32( vfmaq_f32( vmulq_f32( (R).dy, qy4 ), (R).dx, qx4 ), (R).dz, qz4 ), invDet4 ); \
+	const float32x4_t ta4 = vmulq_f32( vfmaq_f32( vfmaq_f32( vmulq_f32( e2y4, qy4 ), e2x4, qx4 ), e2z4, qz4 ), invDet4 ); \
+	const uint32x4_t mask1 = vandq_u32( vcgeq_f32( u4, zero4 ), vcgeq_f32( v4, zero4 ) ); \
+	const uint32x4_t mask2 = vcleq_f32( vaddq_f32( u4, v4 ), one4 ); \
+	const uint32x4_t mask3 = vandq_u32( vcltq_f32( ta4, vdupq_n_f32( TFAR ) ), vcgtq_f32( ta4, zero4 ) ); \
+	uint32x4_t combined = vandq_u32( vandq_u32( mask1, mask2 ), mask3 );
+
+// Closest hit in one leaf. Updates the ray and returns true if it did.
+static TINYBVH_FORCEINLINE bool tinybvh_leaf_closest( const BVHTriLeaf* leaf, const tinybvh_leafray& r,
+	Ray& ray, const uint32_t* opmap, const uint32_t opmapN )
+{
+	bool hit = false;
+	for (uint32_t first = 0; first < BVHTriLeaf::PRIMS; first += 4)
+	{
+		TINYBVH_LEAF_MT4( leaf, first, r, ray.hit.t )
+			uint32_t imask = neon_movemask_popc( combined ) & 15;
+		// evaluate opacity map, if present (NEON version).
+		if (opmap) if (imask)
+		{
+			uint32_t idx[4], omask[4] = { 0, 0, 0, 0 };
+			tinybvh_opmap_idx4( u4, v4, opmapN, idx );
+			// gather the opacity bits with scalar loads
+			for (uint32_t i = 0; i < 4; i++) if ((imask & (1u << i)) && impl::tinybvh_opmap_opaque( opmap, opmapN, leaf->primIdx[first + i], idx[i] )) omask[i] = 0xffffffff;
+			combined = vandq_u32( combined, vld1q_u32( omask ) );
+			imask = neon_movemask_popc( combined ) & 15;
+		}
+		if (!imask) continue;
+		const float32x4_t dist4 = vbslq_f32( combined, ta4, vdupq_n_f32( 1e34f ) );
+		const float t = vminvq_f32( dist4 );
+		const uint32_t lane = tinybvh_bfind( neon_movemask_popc( vceqq_f32( dist4, vdupq_n_f32( t ) ) ) & 15 );
+		ray.hit.t = t, ray.hit.u = tinybvh_getlane_f( &u4, lane ), ray.hit.v = tinybvh_getlane_f( &v4, lane );
+		ray.SetHitPrim( leaf->primIdx[first + lane] );
+		hit = true;
+	}
+	return hit;
+}
+
+// Any hit in one leaf.
+static TINYBVH_FORCEINLINE bool tinybvh_leaf_occluded( const BVHTriLeaf* leaf, const tinybvh_leafray& r,
+	const Ray& ray, const uint32_t* opmap, const uint32_t opmapN )
+{
+	for (uint32_t first = 0; first < BVHTriLeaf::PRIMS; first += 4)
+	{
+		TINYBVH_LEAF_MT4( leaf, first, r, ray.hit.t )
+			const uint32_t imask = neon_movemask_popc( combined ) & 15;
+		if (!imask) continue;
+		if (!opmap) return true;
+		// evaluate opacity map, NEON version.
+		uint32_t idx[4];
+		tinybvh_opmap_idx4( u4, v4, opmapN, idx );
+		// gather the opacity bits with scalar loads
+		for (uint32_t i = 0; i < 4; i++) if ((imask & (1u << i)) && impl::tinybvh_opmap_opaque( opmap, opmapN, leaf->primIdx[first + i], idx[i] )) return true;
+	}
+	return false;
+}
+
 #define NEON_HIT( s ) ((m64 >> (16 * s)) & 1)
 #define NEON_PUSH( c, s ) { nodeStack[stackPtr] = c; vst1q_lane_f32( distStack + stackPtr, tminSorted, s ); stackPtr++; }
 
@@ -522,7 +617,7 @@ template <> PER_OCTANT int32_t impl::BVH4_CPU<float, uint32_t>::IntersectOctant(
 {
 	ALIGNED( 64 ) uint32_t nodeStack[TINYBVH_STACK_SIZE * 2 /* wide trees push more nodes per step */];
 	ALIGNED( 64 ) float distStack[TINYBVH_STACK_SIZE * 2];
-	const float32x4_t zero4 = vdupq_n_f32( 0 ), one4 = vdupq_n_f32( 1 ), inf4 = vdupq_n_f32( 1e34f );
+	const float32x4_t zero4 = vdupq_n_f32( 0 );
 	float32x4_t t4 = vdupq_n_f32( ray.hit.t );
 	int32_t stackPtr = 0;
 	uint32_t nodeIdx = 0;
@@ -532,8 +627,7 @@ template <> PER_OCTANT int32_t impl::BVH4_CPU<float, uint32_t>::IntersectOctant(
 	const float32x4_t rx4 = vdupq_n_f32( -ray.O.x * ray.rD.x ), rdx4 = vdupq_n_f32( ray.rD.x );
 	const float32x4_t ry4 = vdupq_n_f32( -ray.O.y * ray.rD.y ), rdy4 = vdupq_n_f32( ray.rD.y );
 	const float32x4_t rz4 = vdupq_n_f32( -ray.O.z * ray.rD.z ), rdz4 = vdupq_n_f32( ray.rD.z );
-	const float32x4_t ox4 = vdupq_n_f32( ray.O.x ), oy4 = vdupq_n_f32( ray.O.y ), oz4 = vdupq_n_f32( ray.O.z );
-	const float32x4_t dx4 = vdupq_n_f32( ray.D.x ), dy4 = vdupq_n_f32( ray.D.y ), dz4 = vdupq_n_f32( ray.D.z );
+	const tinybvh_leafray leafRay( ray );
 	// constants that turn the 2-bit lane indices in perm4 into a byte shuffle
 	const uint32x4_t mul4 = vdupq_n_u32( 0x04040404 ), add4 = vdupq_n_u32( 0x03020100 );
 #ifdef _DEBUG
@@ -594,50 +688,9 @@ template <> PER_OCTANT int32_t impl::BVH4_CPU<float, uint32_t>::IntersectOctant(
 				do { if (!stackPtr) goto the_end; nodeIdx = nodeStack[--stackPtr]; } while (distStack[stackPtr] > tcur);
 			}
 		}
-		// Moeller-Trumbore ray/triangle intersection algorithm for four triangles
-		const BVHTri4Leaf* leaf = (BVHTri4Leaf*)(bvh4Data + (nodeIdx & 0x1fffffff));
-		const float32x4_t hx4 = vfmsq_f32( vmulq_f32( dy4, vld1q_f32( leaf->e2z ) ), dz4, vld1q_f32( leaf->e2y ) );
-		const float32x4_t hy4 = vfmsq_f32( vmulq_f32( dz4, vld1q_f32( leaf->e2x ) ), dx4, vld1q_f32( leaf->e2z ) );
-		const float32x4_t hz4 = vfmsq_f32( vmulq_f32( dx4, vld1q_f32( leaf->e2y ) ), dy4, vld1q_f32( leaf->e2x ) );
-		const float32x4_t sx4 = vsubq_f32( ox4, vld1q_f32( leaf->v0x ) ), sy4 = vsubq_f32( oy4, vld1q_f32( leaf->v0y ) ), sz4 = vsubq_f32( oz4, vld1q_f32( leaf->v0z ) );
-		const float32x4_t det4 = vfmaq_f32( vfmaq_f32( vmulq_f32( vld1q_f32( leaf->e1y ), hy4 ), vld1q_f32( leaf->e1x ), hx4 ), vld1q_f32( leaf->e1z ), hz4 );
-		const float32x4_t qz4 = vfmsq_f32( vmulq_f32( sx4, vld1q_f32( leaf->e1y ) ), sy4, vld1q_f32( leaf->e1x ) );
-		const float32x4_t qx4 = vfmsq_f32( vmulq_f32( sy4, vld1q_f32( leaf->e1z ) ), sz4, vld1q_f32( leaf->e1y ) );
-		const float32x4_t qy4 = vfmsq_f32( vmulq_f32( sz4, vld1q_f32( leaf->e1x ) ), sx4, vld1q_f32( leaf->e1z ) );
-		const float32x4_t invDet4 = vdivq_f32( one4, det4 );
-		const float32x4_t u4 = vmulq_f32( vfmaq_f32( vfmaq_f32( vmulq_f32( sy4, hy4 ), sx4, hx4 ), sz4, hz4 ), invDet4 );
-		const float32x4_t v4 = vmulq_f32( vfmaq_f32( vfmaq_f32( vmulq_f32( dy4, qy4 ), dx4, qx4 ), dz4, qz4 ), invDet4 );
-		const float32x4_t ta4 = vmulq_f32( vfmaq_f32( vfmaq_f32( vmulq_f32( vld1q_f32( leaf->e2y ), qy4 ), vld1q_f32( leaf->e2x ), qx4 ), vld1q_f32( leaf->e2z ), qz4 ), invDet4 );
-		const uint32x4_t mask1 = vandq_u32( vcgeq_f32( u4, zero4 ), vcgeq_f32( v4, zero4 ) );
-		const uint32x4_t mask2 = vcleq_f32( vaddq_f32( u4, v4 ), one4 );
-		const uint32x4_t mask3 = vandq_u32( vcltq_f32( ta4, t4 ), vcgtq_f32( ta4, zero4 ) );
-		uint32x4_t combined = vandq_u32( vandq_u32( mask1, mask2 ), mask3 );
-		uint32_t imask = neon_movemask_popc( combined ) & 15;
-		// evaluate opacity map, if present (NEON version).
-		if (opmap) if (imask)
-		{
-			uint32_t idx[4], omask[4] = { 0, 0, 0, 0 };
-			tinybvh_opmap_idx4( u4, v4, opmapN, idx );
-			// gather the opacity bits with scalar loads
-			for (int i = 0; i < 4; i++) if ((imask & (1 << i)) && tinybvh_opmap_opaque( opmap, opmapN, leaf->primIdx[i], idx[i] )) omask[i] = 0xffffffff;
-			// combine
-			combined = vandq_u32( combined, vld1q_u32( omask ) );
-			imask = neon_movemask_popc( combined ) & 15;
-		}
-		if (imask)
-		{
-			const float32x4_t dist4 = vbslq_f32( combined, ta4, inf4 );
-			const float t = vminvq_f32( dist4 );
-			const uint32_t lane = tinybvh_bfind( neon_movemask_popc( vceqq_f32( dist4, vdupq_n_f32( t ) ) ) & 15 );
-			// update hit record
-			ray.hit.t = t, ray.hit.u = tinybvh_getlane_f( &u4, lane ), ray.hit.v = tinybvh_getlane_f( &v4, lane );
-		#if INST_IDX_BITS == 32
-			ray.hit.prim = leaf->primIdx[lane], ray.hit.inst = ray.instIdx;
-		#else
-			ray.hit.prim = leaf->primIdx[lane] + ray.instIdx;
-		#endif
-			t4 = vdupq_n_f32( t ), tcur = t;
-		}
+		// Moeller-Trumbore ray/triangle intersection for the triangles of the leaf
+		const BVHTriLeaf* leaf = (BVHTriLeaf*)(bvh4Data + (nodeIdx & 0x1fffffff));
+		if (tinybvh_leaf_closest( leaf, leafRay, ray, opmap, opmapN )) t4 = vdupq_n_f32( ray.hit.t ), tcur = ray.hit.t;
 		// skip entries behind the current hit
 		do { if (!stackPtr) goto the_end; nodeIdx = nodeStack[--stackPtr]; } while (distStack[stackPtr] > tcur);
 	}
@@ -658,12 +711,11 @@ template <> PER_OCTANT bool impl::BVH4_CPU<float, uint32_t>::IsOccludedOctant( c
 	ALIGNED( 64 ) uint32_t nodeStack[TINYBVH_STACK_SIZE * 2 /* wide trees push more nodes per step */];
 	int32_t stackPtr = 0;
 	uint32_t nodeIdx = 0;
-	const float32x4_t zero4 = vdupq_n_f32( 0 ), one4 = vdupq_n_f32( 1 ), t4 = vdupq_n_f32( ray.hit.t );
+	const float32x4_t zero4 = vdupq_n_f32( 0 ), t4 = vdupq_n_f32( ray.hit.t );
 	const float32x4_t rx4 = vdupq_n_f32( -ray.O.x * ray.rD.x ), rdx4 = vdupq_n_f32( ray.rD.x );
 	const float32x4_t ry4 = vdupq_n_f32( -ray.O.y * ray.rD.y ), rdy4 = vdupq_n_f32( ray.rD.y );
 	const float32x4_t rz4 = vdupq_n_f32( -ray.O.z * ray.rD.z ), rdz4 = vdupq_n_f32( ray.rD.z );
-	const float32x4_t ox4 = vdupq_n_f32( ray.O.x ), oy4 = vdupq_n_f32( ray.O.y ), oz4 = vdupq_n_f32( ray.O.z );
-	const float32x4_t dx4 = vdupq_n_f32( ray.D.x ), dy4 = vdupq_n_f32( ray.D.y ), dz4 = vdupq_n_f32( ray.D.z );
+	const tinybvh_leafray leafRay( ray );
 	while (1)
 	{
 		while (!(nodeIdx & LEAF_BIT))
@@ -707,34 +759,9 @@ template <> PER_OCTANT bool impl::BVH4_CPU<float, uint32_t>::IsOccludedOctant( c
 				nodeIdx = nodeStack[--stackPtr];
 			}
 		}
-		// Moeller-Trumbore ray/triangle intersection algorithm for four triangles
-		const BVHTri4Leaf* leaf = (BVHTri4Leaf*)(bvh4Data + (nodeIdx & 0x1fffffff));
-		const float32x4_t hx4 = vfmsq_f32( vmulq_f32( dy4, vld1q_f32( leaf->e2z ) ), dz4, vld1q_f32( leaf->e2y ) );
-		const float32x4_t hy4 = vfmsq_f32( vmulq_f32( dz4, vld1q_f32( leaf->e2x ) ), dx4, vld1q_f32( leaf->e2z ) );
-		const float32x4_t hz4 = vfmsq_f32( vmulq_f32( dx4, vld1q_f32( leaf->e2y ) ), dy4, vld1q_f32( leaf->e2x ) );
-		const float32x4_t sx4 = vsubq_f32( ox4, vld1q_f32( leaf->v0x ) ), sy4 = vsubq_f32( oy4, vld1q_f32( leaf->v0y ) ), sz4 = vsubq_f32( oz4, vld1q_f32( leaf->v0z ) );
-		const float32x4_t det4 = vfmaq_f32( vfmaq_f32( vmulq_f32( vld1q_f32( leaf->e1y ), hy4 ), vld1q_f32( leaf->e1x ), hx4 ), vld1q_f32( leaf->e1z ), hz4 );
-		const float32x4_t qz4 = vfmsq_f32( vmulq_f32( sx4, vld1q_f32( leaf->e1y ) ), sy4, vld1q_f32( leaf->e1x ) );
-		const float32x4_t qx4 = vfmsq_f32( vmulq_f32( sy4, vld1q_f32( leaf->e1z ) ), sz4, vld1q_f32( leaf->e1y ) );
-		const float32x4_t qy4 = vfmsq_f32( vmulq_f32( sz4, vld1q_f32( leaf->e1x ) ), sx4, vld1q_f32( leaf->e1z ) );
-		const float32x4_t invDet4 = vdivq_f32( one4, det4 );
-		const float32x4_t u4 = vmulq_f32( vfmaq_f32( vfmaq_f32( vmulq_f32( sy4, hy4 ), sx4, hx4 ), sz4, hz4 ), invDet4 );
-		const float32x4_t v4 = vmulq_f32( vfmaq_f32( vfmaq_f32( vmulq_f32( dy4, qy4 ), dx4, qx4 ), dz4, qz4 ), invDet4 );
-		const float32x4_t ta4 = vmulq_f32( vfmaq_f32( vfmaq_f32( vmulq_f32( vld1q_f32( leaf->e2y ), qy4 ), vld1q_f32( leaf->e2x ), qx4 ), vld1q_f32( leaf->e2z ), qz4 ), invDet4 );
-		const uint32x4_t mask1 = vandq_u32( vcgeq_f32( u4, zero4 ), vcgeq_f32( v4, zero4 ) );
-		const uint32x4_t mask2 = vcleq_f32( vaddq_f32( u4, v4 ), one4 );
-		const uint32x4_t mask3 = vandq_u32( vcltq_f32( ta4, t4 ), vcgtq_f32( ta4, zero4 ) );
-		const uint32x4_t combined = vandq_u32( vandq_u32( mask1, mask2 ), mask3 );
-		const uint32_t imask = neon_movemask_popc( combined ) & 15;
-		if (imask)
-		{
-			if (!opmap) return true;
-			// evaluate opacity map, NEON version.
-			uint32_t idx[4];
-			tinybvh_opmap_idx4( u4, v4, opmapN, idx );
-			// gather the opacity bits with scalar loads
-			for (int i = 0; i < 4; i++) if ((imask & (1 << i)) && tinybvh_opmap_opaque( opmap, opmapN, leaf->primIdx[i], idx[i] )) return true;
-		}
+		// Moeller-Trumbore ray/triangle intersection for the triangles of the leaf
+		const BVHTriLeaf* leaf = (BVHTriLeaf*)(bvh4Data + (nodeIdx & 0x1fffffff));
+		if (tinybvh_leaf_occluded( leaf, leafRay, ray, opmap, opmapN )) return true;
 		// we continue.
 		if (!stackPtr) return false;
 		nodeIdx = nodeStack[--stackPtr];

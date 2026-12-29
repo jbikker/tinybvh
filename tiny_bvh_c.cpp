@@ -75,6 +75,9 @@ using namespace tinybvh;
 #pragma GCC diagnostic ignored "-Winvalid-offsetof" // Intersection is not standard-layout
 #endif
 
+#if defined( __GNUC__ ) || defined( __clang__ )
+#pragma GCC diagnostic ignored "-Winvalid-offsetof" // the C++ types are not standard-layout; the checks hold on all supported compilers
+#endif
 #define TBVH_SAME_OFFSET( C, CPP, cm, cppm ) \
 	static_assert( offsetof( C, cm ) == offsetof( CPP, cppm ), #C "::" #cm " does not match " #CPP "::" #cppm )
 #define TBVH_SAME_SIZE( C, CPP ) \
@@ -95,6 +98,7 @@ TBVH_SAME_OFFSET( tbvh_ray, Ray, D, D );
 TBVH_SAME_OFFSET( tbvh_ray, Ray, instIdx, instIdx );
 TBVH_SAME_OFFSET( tbvh_ray, Ray, rD, rD );
 TBVH_SAME_OFFSET( tbvh_ray, Ray, hit, hit );
+TBVH_SAME_OFFSET( tbvh_ray, Ray, time, time );
 TBVH_SAME_SIZE( tbvh_instance, BLASInstance );
 TBVH_SAME_OFFSET( tbvh_instance, BLASInstance, transform, transform );
 TBVH_SAME_OFFSET( tbvh_instance, BLASInstance, invTransform, invTransform );
@@ -102,6 +106,9 @@ TBVH_SAME_OFFSET( tbvh_instance, BLASInstance, aabbMin, aabbMin );
 TBVH_SAME_OFFSET( tbvh_instance, BLASInstance, blasIdx, blasIdx );
 TBVH_SAME_OFFSET( tbvh_instance, BLASInstance, aabbMax, aabbMax );
 TBVH_SAME_OFFSET( tbvh_instance, BLASInstance, mask, mask );
+TBVH_SAME_OFFSET( tbvh_instance, BLASInstance, transform1, transform1 );
+TBVH_SAME_OFFSET( tbvh_instance, BLASInstance, srt, srt );
+static_assert( sizeof( BLASInstance::SRT ) == 16 * sizeof( float ), "an SRT key is 16 values" );
 #ifdef DOUBLE_PRECISION_SUPPORT
 TBVH_SAME_SIZE( tbvh_hitd, IntersectionEx );
 TBVH_SAME_OFFSET( tbvh_hitd, IntersectionEx, inst, inst );
@@ -116,12 +123,16 @@ TBVH_SAME_OFFSET( tbvh_rayd, RayEx, D, D );
 TBVH_SAME_OFFSET( tbvh_rayd, RayEx, instIdx, instIdx );
 TBVH_SAME_OFFSET( tbvh_rayd, RayEx, rD, rD );
 TBVH_SAME_OFFSET( tbvh_rayd, RayEx, hit, hit );
+TBVH_SAME_OFFSET( tbvh_rayd, RayEx, time, time );
 TBVH_SAME_SIZE( tbvh_instanced, BLASInstanceEx );
 TBVH_SAME_OFFSET( tbvh_instanced, BLASInstanceEx, invTransform, invTransform );
 TBVH_SAME_OFFSET( tbvh_instanced, BLASInstanceEx, aabbMin, aabbMin );
 TBVH_SAME_OFFSET( tbvh_instanced, BLASInstanceEx, blasIdx, blasIdx );
 TBVH_SAME_OFFSET( tbvh_instanced, BLASInstanceEx, aabbMax, aabbMax );
 TBVH_SAME_OFFSET( tbvh_instanced, BLASInstanceEx, mask, mask );
+TBVH_SAME_OFFSET( tbvh_instanced, BLASInstanceEx, transform1, transform1 );
+TBVH_SAME_OFFSET( tbvh_instanced, BLASInstanceEx, srt, srt );
+static_assert( sizeof( BLASInstanceEx::SRT ) == 16 * sizeof( double ), "an SRT key is 16 values" );
 #endif
 TBVH_SAME_SIZE( tbvh_context, BVHContext );
 TBVH_SAME_OFFSET( tbvh_context, BVHContext, alloc, malloc );
@@ -252,6 +263,7 @@ template <class T> constexpr bool IsBVH = std::is_same_v<T, impl::BVH<RealOf<T>,
 TBVH_DETECT( HasIntersect, std::declval<const T&>().Intersect( std::declval<RayOf<T>&>() ) )
 TBVH_DETECT( HasOccluded, std::declval<const T&>().IsOccluded( std::declval<const RayOf<T>&>() ) )
 TBVH_DETECT( HasBundle, std::declval<const T&>().IntersectBundle( std::declval<RayOf<T>*>() ) )
+TBVH_DETECT( HasBatch, std::declval<const T&>().IntersectBatch( std::declval<RayOf<T>*>(), 0u, 0u ) )
 TBVH_DETECT( HasBuildHQ, std::declval<T&>().BuildHQ( std::declval<const SliceOf<T>&>(), std::declval<const IndexOf<T>*>(), IndexOf<T>() ) )
 TBVH_DETECT( HasRefit, std::declval<T&>().Refit() )
 TBVH_DETECT( HasOptimize, std::declval<T&>().Optimize( 1u, 8u ) )
@@ -297,13 +309,15 @@ template <class Fn> decltype(auto) Visit( const tbvh_bvh* h, Fn&& fn )
 {
 	switch (h->layout)
 	{
-	case TBVH_LAYOUT_BVH_GPU: return fn( *(BVH_GPU*)h->obj );
 	case TBVH_LAYOUT_BVH4_CPU: return fn( *(BVH4_CPU*)h->obj );
-	case TBVH_LAYOUT_BVH4_GPU: return fn( *(BVH4_GPU*)h->obj );
 	case TBVH_LAYOUT_BVH8_CPU: return fn( *(BVH8_CPU*)h->obj );
+#ifndef TINYBVH_NO_GPU
+	case TBVH_LAYOUT_BVH_GPU: return fn( *(BVH_GPU*)h->obj );
+	case TBVH_LAYOUT_BVH4_GPU: return fn( *(BVH4_GPU*)h->obj );
 	case TBVH_LAYOUT_BVH8_CWBVH: return fn( *(BVH8_CWBVH*)h->obj );
 	case TBVH_LAYOUT_BVH4_AMD_HW: return fn( *(BVH4_AMD_HW*)h->obj );
 	case TBVH_LAYOUT_CWBVH8_AMD_HW: return fn( *(CWBVH8_AMD_HW*)h->obj );
+#endif
 	case TBVH_LAYOUT_BVH_DOBB: return fn( *(BVH_DOBB*)h->obj );
 	TBVH_DOUBLE_CASES
 	default: return fn( *(BVH*)h->obj ); // TBVH_LAYOUT_BVH
@@ -325,7 +339,7 @@ template <class T> tbvh_result BuildTriangles( T& o, const GeometryOf<T>& g, con
 	using Index = IndexOf<T>;
 	using Slice = SliceOf<T>;
 	using Vertex = typename bvh_traits<RealOf<T>>::vertex;
-	const auto stride = g.vertex_stride ? g.vertex_stride : sizeof( Vertex );
+	const auto stride = g.vertex_stride ? g.vertex_stride : (decltype( g.vertex_stride ))sizeof( Vertex );
 	const Index prims = g.indices ? (Index)g.prim_count : (Index)(g.prim_count ? g.prim_count : g.vertex_count / 3);
 	const Slice slice( (const Vertex*)g.vertices, g.indices ? g.vertex_count : prims * 3, stride );
 	const Index* idx = (const Index*)g.indices;
@@ -429,9 +443,11 @@ int tbvh_layout_supported( const tbvh_layout layout )
 {
 	switch (layout)
 	{
-	case TBVH_LAYOUT_BVH: case TBVH_LAYOUT_BVH_GPU: case TBVH_LAYOUT_BVH4_CPU: case TBVH_LAYOUT_BVH4_GPU:
-	case TBVH_LAYOUT_BVH8_CPU: case TBVH_LAYOUT_BVH8_CWBVH: case TBVH_LAYOUT_BVH4_AMD_HW:
-	case TBVH_LAYOUT_CWBVH8_AMD_HW: case TBVH_LAYOUT_BVH_DOBB: return 1;
+	case TBVH_LAYOUT_BVH: case TBVH_LAYOUT_BVH4_CPU: case TBVH_LAYOUT_BVH8_CPU: case TBVH_LAYOUT_BVH_DOBB: return 1;
+#ifndef TINYBVH_NO_GPU // tiny_bvh_gpu.h
+	case TBVH_LAYOUT_BVH_GPU: case TBVH_LAYOUT_BVH4_GPU: case TBVH_LAYOUT_BVH8_CWBVH: case TBVH_LAYOUT_BVH4_AMD_HW:
+	case TBVH_LAYOUT_CWBVH8_AMD_HW: return 1;
+#endif
 #ifdef DOUBLE_PRECISION_SUPPORT
 	case TBVH_LAYOUT_BVH_DOUBLE: case TBVH_LAYOUT_BVH4_CPU_DOUBLE: return 1;
 #endif
@@ -538,13 +554,15 @@ tbvh_result tbvh_create( const tbvh_layout layout, const tbvh_context* context, 
 	switch (layout)
 	{
 	case TBVH_LAYOUT_BVH: h->obj = NewLayout<BVH>( ctx ); break;
-	case TBVH_LAYOUT_BVH_GPU: h->obj = NewLayout<BVH_GPU>( ctx ); break;
 	case TBVH_LAYOUT_BVH4_CPU: h->obj = NewLayout<BVH4_CPU>( ctx ); break;
-	case TBVH_LAYOUT_BVH4_GPU: h->obj = NewLayout<BVH4_GPU>( ctx ); break;
 	case TBVH_LAYOUT_BVH8_CPU: h->obj = NewLayout<BVH8_CPU>( ctx ); break;
+#ifndef TINYBVH_NO_GPU
+	case TBVH_LAYOUT_BVH_GPU: h->obj = NewLayout<BVH_GPU>( ctx ); break;
+	case TBVH_LAYOUT_BVH4_GPU: h->obj = NewLayout<BVH4_GPU>( ctx ); break;
 	case TBVH_LAYOUT_BVH8_CWBVH: h->obj = NewLayout<BVH8_CWBVH>( ctx ); break;
 	case TBVH_LAYOUT_BVH4_AMD_HW: h->obj = NewLayout<BVH4_AMD_HW>( ctx ); break;
 	case TBVH_LAYOUT_CWBVH8_AMD_HW: h->obj = NewLayout<CWBVH8_AMD_HW>( ctx ); break;
+#endif
 	case TBVH_LAYOUT_BVH_DOBB: h->obj = NewLayout<BVH_DOBB>( ctx ); break;
 #ifdef DOUBLE_PRECISION_SUPPORT
 	case TBVH_LAYOUT_BVH_DOUBLE: h->obj = NewLayout<BVH_Double>( ctx ); break;
@@ -641,34 +659,33 @@ tbvh_result tbvh_get_build_settings( const tbvh_bvh* h, tbvh_build_settings* s )
 // API: building
 // ============================================================================
 
-tbvh_result tbvh_build( tbvh_bvh* h, const tbvh_geometry* g, const tbvh_quality q )
+namespace {
+template <class G, class Real> tbvh_result BuildPrecision( tbvh_bvh* h, const G* g, const tbvh_quality q, const char* fn )
 {
-	if (!Valid( h )) return BadHandle( h, "tbvh_build" );
-	if (IsDouble( h->layout )) return Fail( TBVH_ERROR_WRONG_PRECISION, "tbvh_build: double precision layout; use tbvh_buildd" );
-	if (const tbvh_result r = CheckGeometry<tbvh_geometry, float>( g, "tbvh_build" )) return r;
+	if (const tbvh_result r = CheckGeometry<G, Real>( g, fn )) return r;
 	TBVH_TRY
 	return Visit( h, [&]( auto& o ) -> tbvh_result
 	{
 		using T = std::decay_t<decltype(o)>;
-		if constexpr (std::is_same_v<RealOf<T>, float>) return BuildTriangles( o, *g, q );
+		if constexpr (std::is_same_v<RealOf<T>, Real>) return BuildTriangles( o, *g, q );
 		else return TBVH_ERROR_WRONG_PRECISION;
 	} );
 	TBVH_CATCH_MUTATING( h )
+}
+} // namespace
+
+tbvh_result tbvh_build( tbvh_bvh* h, const tbvh_geometry* g, const tbvh_quality q )
+{
+	if (!Valid( h )) return BadHandle( h, "tbvh_build" );
+	if (IsDouble( h->layout )) return Fail( TBVH_ERROR_WRONG_PRECISION, "tbvh_build: double precision layout; use tbvh_buildd" );
+	return BuildPrecision<tbvh_geometry, float>( h, g, q, "tbvh_build" );
 }
 
 tbvh_result tbvh_buildd( tbvh_bvh* h, const tbvh_geometryd* g, const tbvh_quality q )
 {
 	if (!Valid( h )) return BadHandle( h, "tbvh_buildd" );
 	if (!IsDouble( h->layout )) return Fail( TBVH_ERROR_WRONG_PRECISION, "tbvh_buildd: single precision layout; use tbvh_build" );
-	if (const tbvh_result r = CheckGeometry<tbvh_geometryd, double>( g, "tbvh_buildd" )) return r;
-	TBVH_TRY
-	return Visit( h, [&]( auto& o ) -> tbvh_result
-	{
-		using T = std::decay_t<decltype(o)>;
-		if constexpr (std::is_same_v<RealOf<T>, double>) return BuildTriangles( o, *g, q );
-		else return TBVH_ERROR_WRONG_PRECISION;
-	} );
-	TBVH_CATCH_MUTATING( h )
+	return BuildPrecision<tbvh_geometryd, double>( h, g, q, "tbvh_buildd" );
 }
 
 tbvh_result tbvh_set_custom_geometry( tbvh_bvh* h, tbvh_intersect_fn intersect, tbvh_occluded_fn occluded, void* userdata )
@@ -886,6 +903,51 @@ int32_t tbvh_is_occluded_bundle( const tbvh_bvh* h, tbvh_ray* rays, uint8_t* occ
 	return Bundle( h, rays, occluded, "tbvh_is_occluded_bundle" );
 }
 
+namespace {
+// IntersectBatch, or IsOccludedBatch for OCCLUSION, on the CPU layouts of precision Real.
+template <class Real, class CRay, bool OCCLUSION> int32_t Batch( const tbvh_bvh* h, CRay* rays, const uint32_t count, uint8_t* occluded, const uint32_t maxThreads, const char* fn )
+{
+	if (!Valid( h )) return AS_INT( BadHandle( h, fn ) );
+	if (count == 0) return TBVH_SUCCESS;
+	if (!rays || ((uintptr_t)rays & 63)) return AS_INT( Fail( TBVH_ERROR_INVALID_ARGUMENT, "%s: rays missing or not 64-byte aligned", fn ) );
+	TBVH_TRY
+	return Visit( h, [&]( auto& o ) -> int32_t
+	{
+		using T = std::decay_t<decltype(o)>;
+		if constexpr (!std::is_same_v<RealOf<T>, Real>) return AS_INT( Fail( TBVH_ERROR_WRONG_PRECISION, "%s: wrong precision", fn ) );
+		else if constexpr (!HasBatch<T>::value) return AS_INT( Fail( TBVH_ERROR_UNSUPPORTED, "%s: not a CPU layout", fn ) );
+		else
+		{
+			if (const tbvh_result r = CheckTraversable( o )) return AS_INT( r );
+			using R = RayOf<T>;
+			if constexpr (OCCLUSION) o.IsOccludedBatch( reinterpret_cast<const R*>(rays), count, reinterpret_cast<bool*>(occluded), maxThreads );
+			else o.IntersectBatch( reinterpret_cast<R*>(rays), count, maxThreads );
+			return TBVH_SUCCESS;
+		}
+	} );
+	TBVH_CATCH( AS_INT )
+}
+} // namespace
+
+int32_t tbvh_intersect_batch( const tbvh_bvh* h, tbvh_ray* rays, uint32_t count, uint32_t max_threads )
+{
+	return Batch<float, tbvh_ray, false>( h, rays, count, nullptr, max_threads, "tbvh_intersect_batch" );
+}
+int32_t tbvh_intersect_batchd( const tbvh_bvh* h, tbvh_rayd* rays, uint32_t count, uint32_t max_threads )
+{
+	return Batch<double, tbvh_rayd, false>( h, rays, count, nullptr, max_threads, "tbvh_intersect_batchd" );
+}
+int32_t tbvh_is_occluded_batch( const tbvh_bvh* h, const tbvh_ray* rays, uint32_t count, uint8_t* occluded, uint32_t max_threads )
+{
+	if (count > 0 && !occluded) return AS_INT( Fail( TBVH_ERROR_INVALID_ARGUMENT, "tbvh_is_occluded_batch: occluded is null" ) );
+	return Batch<float, const tbvh_ray, true>( h, rays, count, occluded, max_threads, "tbvh_is_occluded_batch" );
+}
+int32_t tbvh_is_occluded_batchd( const tbvh_bvh* h, const tbvh_rayd* rays, uint32_t count, uint8_t* occluded, uint32_t max_threads )
+{
+	if (count > 0 && !occluded) return AS_INT( Fail( TBVH_ERROR_INVALID_ARGUMENT, "tbvh_is_occluded_batchd: occluded is null" ) );
+	return Batch<double, const tbvh_rayd, true>( h, rays, count, occluded, max_threads, "tbvh_is_occluded_batchd" );
+}
+
 // ============================================================================
 // API: queries
 // ============================================================================
@@ -943,14 +1005,11 @@ tbvh_result tbvh_get_buffer( const tbvh_bvh* h, const tbvh_buffer which, const v
 	case TBVH_LAYOUT_BVH: { const BVH& o = *(const BVH*)h->obj;
 		pick( TBVH_BUFFER_NODES, o.bvhNode, (size_t)o.usedNodes * sizeof( BVH::BVHNode ) );
 		pick( TBVH_BUFFER_PRIM_INDICES, o.primIdx, (size_t)o.idxCount * sizeof( uint32_t ) ); break; }
+#ifndef TINYBVH_NO_GPU
 	case TBVH_LAYOUT_BVH_GPU: { const BVH_GPU& o = *(const BVH_GPU*)h->obj;
 		pick( TBVH_BUFFER_NODES, o.bvhNode, (size_t)o.usedNodes * sizeof( BVH_GPU::BVHNode ) );
 		pick( TBVH_BUFFER_TRIANGLES, o.orderedVerts.data, (size_t)o.orderedVerts.count * o.orderedVerts.stride );
 		pick( TBVH_BUFFER_PRIM_INDICES, o.bvh.primIdx, o.bvh.primIdx ? (size_t)o.bvh.idxCount * sizeof( uint32_t ) : 0 ); break; }
-	case TBVH_LAYOUT_BVH4_CPU: { const BVH4_CPU& o = *(const BVH4_CPU*)h->obj;
-		pick( TBVH_BUFFER_NODES, o.bvh4Data, (size_t)o.usedBlocks * 64 ); break; }
-	case TBVH_LAYOUT_BVH8_CPU: { const BVH8_CPU& o = *(const BVH8_CPU*)h->obj;
-		pick( TBVH_BUFFER_NODES, o.bvh8Data, (size_t)o.usedBlocks * 64 ); break; }
 	case TBVH_LAYOUT_BVH4_GPU: { const BVH4_GPU& o = *(const BVH4_GPU*)h->obj;
 		pick( TBVH_BUFFER_NODES, o.bvh4Data, (size_t)o.usedBlocks * 16 ); break; }
 	case TBVH_LAYOUT_BVH8_CWBVH: { const BVH8_CWBVH& o = *(const BVH8_CWBVH*)h->obj;
@@ -960,9 +1019,14 @@ tbvh_result tbvh_get_buffer( const tbvh_bvh* h, const tbvh_buffer which, const v
 		pick( TBVH_BUFFER_NODES, o.bvh4Data, (size_t)o.usedBlocks * 16 ); break; }
 	case TBVH_LAYOUT_CWBVH8_AMD_HW: { const CWBVH8_AMD_HW& o = *(const CWBVH8_AMD_HW*)h->obj;
 		pick( TBVH_BUFFER_NODES, o.bvh8Data, (size_t)o.usedBlocks * 16 ); break; }
+#endif
+	case TBVH_LAYOUT_BVH4_CPU: { const BVH4_CPU& o = *(const BVH4_CPU*)h->obj;
+		pick( TBVH_BUFFER_NODES, o.bvh4Data, (size_t)o.usedBlocks * 64 ); break; }
+	case TBVH_LAYOUT_BVH8_CPU: { const BVH8_CPU& o = *(const BVH8_CPU*)h->obj;
+		pick( TBVH_BUFFER_NODES, o.bvh8Data, (size_t)o.usedBlocks * 64 ); break; }
 	case TBVH_LAYOUT_BVH_DOBB: { const BVH_DOBB& o = *(const BVH_DOBB*)h->obj;
 		pick( TBVH_BUFFER_NODES, o.dobbNode, (size_t)o.usedNodes * sizeof( BVH_DOBB::BVHNode ) );
-		pick( TBVH_BUFFER_PRIM_INDICES, o.dobbPrimIdx, (size_t)o.idxCount * sizeof( uint32_t ) ); break; }
+		pick( TBVH_BUFFER_TRIANGLES, o.dobbTris, (size_t)o.usedTriBlocks * 16 ); break; }
 #ifdef DOUBLE_PRECISION_SUPPORT
 	case TBVH_LAYOUT_BVH_DOUBLE: { const BVH_Double& o = *(const BVH_Double*)h->obj;
 		pick( TBVH_BUFFER_NODES, o.bvhNode, (size_t)o.usedNodes * sizeof( BVH_Double::BVHNode ) );
@@ -1019,7 +1083,7 @@ template <class G> tbvh_result Load( tbvh_bvh* h, const char* fileName, const G*
 			else
 			{
 				if (const tbvh_result r = CheckGeometry<G, RealOf<T>>( g, fn )) return r;
-				const auto stride = g->vertex_stride ? g->vertex_stride : sizeof( Vertex );
+				const auto stride = g->vertex_stride ? g->vertex_stride : (decltype( g->vertex_stride ))sizeof( Vertex );
 				const Index prims = g->indices ? (Index)g->prim_count : (Index)(g->prim_count ? g->prim_count : g->vertex_count / 3);
 				const SliceOf<T> slice( (const Vertex*)g->vertices, g->indices ? g->vertex_count : prims * 3, stride );
 				ok = o.Load( fileName, slice, (const Index*)g->indices, g->indices ? prims : 0 );

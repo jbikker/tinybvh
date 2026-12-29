@@ -44,7 +44,7 @@ void kernel bench_bvh4( const global float4* alt4Node, const global struct Ray* 
 	pixels[threadId] = depth_to_pixel( hit.x );
 }
 
-void kernel bench_cwbvh( global const float4* cwbvhNodes, global const float4* cwbvhTris,
+void kernel bench_cwbvh( CWBVH_NODES_T cwbvhNodes, global const float4* cwbvhTris,
 	const global struct Ray* rayData, global uint* pixels )
 {
 	const uint threadId = get_global_id( 0 );

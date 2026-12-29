@@ -34,6 +34,8 @@ template <> uint32_t impl::BVH<float, uint32_t>::SplitFrag( const Fragment& orig
 template <> void impl::BVH<float, uint32_t>::ClipFragToBins( const Fragment& orig, const int32_t bin1, const int32_t bin2, const uint32_t axis, const float nodeMin, const float planeDist, BVHBinBox<float>* sbinBox ) const;
 template <> PER_OCTANT int32_t impl::BVH4_CPU<float, uint32_t>::IntersectOctant( Ray& ray ) const;
 template <> PER_OCTANT bool impl::BVH4_CPU<float, uint32_t>::IsOccludedOctant( const Ray& ray ) const;
+template <> PER_OCTANT int32_t impl::BVH4_CPU<float, uint32_t>::IntersectOctantFiltered( Ray& ray ) const;
+template <> PER_OCTANT bool impl::BVH4_CPU<float, uint32_t>::IsOccludedOctantFiltered( const Ray& ray ) const;
 #endif
 #ifdef BVH_USEAVX
 template <> void impl::BVH<float, uint32_t>::BinBoxClear( BVHBinBox<float>& b );
@@ -53,10 +55,10 @@ template <> void impl::BVH<float, uint32_t>::BonsaiHQClassify( uint8_t* mask, co
 template <> void impl::BVH<float, uint32_t>::BonsaiHQDistribute( BonsaiHQState& st, const uint8_t* mask, uint8_t* maskOut, const uint32_t lo, const uint32_t hi, const uint32_t axis,
 	const float pos2, const bool doSplit, BonsaiHQPart& p, const BonsaiHQNext* plan, BonsaiHQPart* next );
 template <> void impl::BVH4_CPU<float, uint32_t>::EmitNode( impl::MBVH<4, float, uint32_t>& src, const uint32_t* base, uint32_t n );
-template <> uint32_t impl::BVH8_CWBVH<float, uint32_t>::SlotPermutation( const impl::MBVH<8, float, uint32_t>& bvh8, const uint32_t nodeIdx,
-	const bvhvec3& nodeLo, const float rsx, const float rsy, const float rsz, uint8_t* const qbase ) const;
 template <> PER_OCTANT int32_t impl::BVH8_CPU<float, uint32_t>::IntersectOctant( Ray& ray ) const;
 template <> PER_OCTANT bool impl::BVH8_CPU<float, uint32_t>::IsOccludedOctant( const Ray& ray ) const;
+template <> PER_OCTANT int32_t impl::BVH8_CPU<float, uint32_t>::IntersectOctantFiltered( Ray& ray ) const;
+template <> PER_OCTANT bool impl::BVH8_CPU<float, uint32_t>::IsOccludedOctantFiltered( const Ray& ray ) const;
 template <> int32_t impl::BVH4_CPU<float, uint32_t>::IntersectBundle( Ray* rays ) const;
 template <> int32_t impl::BVH<float, uint32_t>::IntersectBundle( Ray* rays ) const;
 template <> int32_t impl::BVH4_CPU<float, uint32_t>::IsOccludedBundle( Ray* rays, bool* occluded ) const;
@@ -76,6 +78,12 @@ template <> int32_t impl::BVH<float, uint32_t>::IsOccludedBundle( Ray* rays, boo
 #ifdef TINYBVH_IMPLEMENTATION
 #ifndef TINY_BVH_X86_FLOAT_H_IMPL
 #define TINY_BVH_X86_FLOAT_H_IMPL
+
+#ifdef _MSC_VER
+#pragma warning ( push )
+#pragma warning ( disable: 4701 /* using possibly uninitialized variable */ )
+#pragma warning ( disable: 4459 /* a name here hides a global of the including file */ )
+#endif
 
 namespace tinybvh {
 
@@ -344,7 +352,7 @@ template <> void impl::BVH4_CPU<float, uint32_t>::EmitNode( impl::MBVH<4, float,
 		newNode->perm[i] = (uint32_t)_mm_cvtsi128_si32( s );
 	}
 	// fill remaining fields. Leaf blocks sit directly behind the node, in child order.
-	constexpr uint32_t NODE_BLOCKS = sizeof( BVHNode ) / 64, LEAF_BLOCKS = sizeof( BVHTri4Leaf ) / 64;
+	constexpr uint32_t NODE_BLOCKS = sizeof( BVHNode ) / 64, LEAF_BLOCKS = sizeof( BVHTriLeaf ) / 64;
 	uint32_t leafBlock = base[n] + NODE_BLOCKS;
 	int32_t cidx = 0;
 	for (int32_t i = 0; i < 4; i++) if (orig.child[i])
@@ -355,29 +363,32 @@ template <> void impl::BVH4_CPU<float, uint32_t>::EmitNode( impl::MBVH<4, float,
 		newNode->zmin[cidx] = child.aabbMin.z, newNode->zmax[cidx] = child.aabbMax.z;
 		if (child.isLeaf())
 		{
-			BVH_FATAL_ERROR_IF( child.triCount > 4, "MBVH::ConvertForCPULayout( .. ), leaf holds more than 4 prims; build with settings.keepSplitting, or convert with leavesMerged = false." );
+			BVH_FATAL_ERROR_IF( child.triCount > BVHTriLeaf::PRIMS, "MBVH::ConvertForCPULayout( .. ), leaf holds more prims than the layout's leaf; build with settings.keepSplitting, or convert with leavesMerged = false." );
 			newNode->child[cidx] = leafBlock + LEAF_BIT;
-			BVHTri4Leaf* leaf = (BVHTri4Leaf*)(bvh4Data + leafBlock);
+			BVHTriLeaf* leaf = (BVHTriLeaf*)(bvh4Data + leafBlock);
 			leafBlock += LEAF_BLOCKS;
-			// four triangles as rows (the last repeats if there are fewer), then one
-			// transpose per vertex quantity turns them into the leaf's columns.
-			__m128 v0[4], e1[4], e2[4];
-			for (uint32_t l = 0; l < 4; l++)
+			// the triangles as rows (the last repeats if there are fewer), then one transpose
+			// per vertex quantity and group of four turns them into the leaf's columns.
+			for (uint32_t b = 0; b < BVHTriLeaf::PRIMS; b += 4)
 			{
-				const uint32_t prim = src.bvh.primIdx[child.firstTri + tinybvh_min( l, child.triCount - 1 )];
-				uint32_t i0, i1, i2;
-				GET_PRIM_INDICES_I0_I1_I2( src.bvh, prim );
-				v0[l] = tinybvh_load4( &src.bvh.verts[i0] );
-				e1[l] = _mm_sub_ps( tinybvh_load4( &src.bvh.verts[i1] ), v0[l] );
-				e2[l] = _mm_sub_ps( tinybvh_load4( &src.bvh.verts[i2] ), v0[l] );
-				leaf->primIdx[l] = prim;
+				__m128 v0[4], e1[4], e2[4];
+				for (uint32_t l = 0; l < 4; l++)
+				{
+					const uint32_t prim = src.bvh.primIdx[child.firstTri + tinybvh_min( b + l, child.triCount - 1 )];
+					uint32_t i0, i1, i2;
+					GET_PRIM_INDICES_I0_I1_I2( src.bvh, prim );
+					v0[l] = tinybvh_load4( &src.bvh.verts[i0] );
+					e1[l] = _mm_sub_ps( tinybvh_load4( &src.bvh.verts[i1] ), v0[l] );
+					e2[l] = _mm_sub_ps( tinybvh_load4( &src.bvh.verts[i2] ), v0[l] );
+					leaf->primIdx[b + l] = prim;
+				}
+				_MM_TRANSPOSE4_PS( v0[0], v0[1], v0[2], v0[3] );
+				_MM_TRANSPOSE4_PS( e1[0], e1[1], e1[2], e1[3] );
+				_MM_TRANSPOSE4_PS( e2[0], e2[1], e2[2], e2[3] );
+				tinybvh_store4( leaf->v0x + b, v0[0] ), tinybvh_store4( leaf->v0y + b, v0[1] ), tinybvh_store4( leaf->v0z + b, v0[2] );
+				tinybvh_store4( leaf->e1x + b, e1[0] ), tinybvh_store4( leaf->e1y + b, e1[1] ), tinybvh_store4( leaf->e1z + b, e1[2] );
+				tinybvh_store4( leaf->e2x + b, e2[0] ), tinybvh_store4( leaf->e2y + b, e2[1] ), tinybvh_store4( leaf->e2z + b, e2[2] );
 			}
-			_MM_TRANSPOSE4_PS( v0[0], v0[1], v0[2], v0[3] );
-			_MM_TRANSPOSE4_PS( e1[0], e1[1], e1[2], e1[3] );
-			_MM_TRANSPOSE4_PS( e2[0], e2[1], e2[2], e2[3] );
-			tinybvh_store4( leaf->v0x, v0[0] ), tinybvh_store4( leaf->v0y, v0[1] ), tinybvh_store4( leaf->v0z, v0[2] );
-			tinybvh_store4( leaf->e1x, e1[0] ), tinybvh_store4( leaf->e1y, e1[1] ), tinybvh_store4( leaf->e1z, e1[2] );
-			tinybvh_store4( leaf->e2x, e2[0] ), tinybvh_store4( leaf->e2y, e2[1] ), tinybvh_store4( leaf->e2z, e2[2] );
 		}
 		else newNode->child[cidx] = base[orig.child[i]]; // address is already known
 		cidx++;
@@ -387,103 +398,6 @@ template <> void impl::BVH4_CPU<float, uint32_t>::EmitNode( impl::MBVH<4, float,
 		newNode->ymin[cidx] = bvh_far<float>, newNode->ymax[cidx] = -bvh_far<float>,
 		newNode->zmin[cidx] = bvh_far<float>, newNode->zmax[cidx] = -bvh_far<float>,
 		newNode->child[cidx] |= EMPTY_BIT;
-}
-
-// SlotPermutation, AVX2.
-template <> uint32_t impl::BVH8_CWBVH<float, uint32_t>::SlotPermutation( const impl::MBVH<8, float, uint32_t>& mbvh8, const uint32_t nodeIdx,
-	const bvhvec3& nodeLo, const float rsx, const float rsy, const float rsz, uint8_t* const qbase ) const
-{
-	const MBVH<8, float, uint32_t>::MBVHNode* const orig = &mbvh8.mbvhNode[nodeIdx];
-	// An absent child reads node 0; its lane is masked out of the assignment and
-	// its slot is filled with an inverted box at the end.
-	const __m256i childIdx = tinybvh_load8i( orig->child );
-	__m128 lo[8], hi[8];
-	for (uint32_t i = 0; i < 8; i++)
-	{
-		const __m256 v = tinybvh_load8( &mbvh8.mbvhNode[orig->child[i]] );	// min.xyz, firstTri, max.xyz, triCount
-		lo[i] = _mm256_castps256_ps128( v ), hi[i] = _mm256_extractf128_ps( v, 1 );
-	}
-	_MM_TRANSPOSE4_PS( lo[0], lo[1], lo[2], lo[3] );
-	_MM_TRANSPOSE4_PS( lo[4], lo[5], lo[6], lo[7] );
-	_MM_TRANSPOSE4_PS( hi[0], hi[1], hi[2], hi[3] );
-	_MM_TRANSPOSE4_PS( hi[4], hi[5], hi[6], hi[7] );
-	const __m256 minx = _mm256_set_m128( lo[4], lo[0] ), miny = _mm256_set_m128( lo[5], lo[1] ), minz = _mm256_set_m128( lo[6], lo[2] );
-	const __m256 maxx = _mm256_set_m128( hi[4], hi[0] ), maxy = _mm256_set_m128( hi[5], hi[1] ), maxz = _mm256_set_m128( hi[6], hi[2] );
-	// centroid offsets, unhalved: a common factor of two does not change the order.
-	const __m256 nodeSum = _mm256_add_ps( _mm256_broadcast_ps( (const __m128*) & orig->aabbMin ),
-		_mm256_broadcast_ps( (const __m128*) & orig->aabbMax ) );
-	const __m256 dx = _mm256_sub_ps( _mm256_add_ps( minx, maxx ), _mm256_permute_ps( nodeSum, 0x00 ) );
-	const __m256 dy = _mm256_sub_ps( _mm256_add_ps( miny, maxy ), _mm256_permute_ps( nodeSum, 0x55 ) );
-	const __m256 dz = _mm256_sub_ps( _mm256_add_ps( minz, maxz ), _mm256_permute_ps( nodeSum, 0xAA ) );
-	// slot s negates x for bit 2, y for bit 1, z for bit 0; row[s ^ 7] is -row[s].
-	const __m256 t0 = _mm256_add_ps( dx, dy ), t1 = _mm256_sub_ps( dx, dy ), SIGN = _mm256_set1_ps( -0.0f );
-	__m256 row[8];
-	row[0] = _mm256_add_ps( t0, dz ), row[1] = _mm256_sub_ps( t0, dz );
-	row[2] = _mm256_add_ps( t1, dz ), row[3] = _mm256_sub_ps( t1, dz );
-	row[4] = _mm256_xor_ps( row[3], SIGN ), row[5] = _mm256_xor_ps( row[2], SIGN );
-	row[6] = _mm256_xor_ps( row[1], SIGN ), row[7] = _mm256_xor_ps( row[0], SIGN );
-	const __m256i LOW3 = _mm256_set1_epi32( 7 ), FULL = _mm256_set1_epi32( -1 );
-	__m256i key[8];
-	for (uint32_t s = 0; s < 8; s++)
-	{
-		// float order -> uint32 order: flip the sign bit, or all bits if negative.
-		const __m256i c = _mm256_castps_si256( row[s] );
-		const __m256i m = _mm256_or_si256( _mm256_srai_epi32( c, 31 ), _mm256_set1_epi32( (int)0x80000000 ) );
-		key[s] = _mm256_or_si256( _mm256_andnot_si256( LOW3, _mm256_xor_si256( c, m ) ), _mm256_set1_epi32( (int)s ) );
-	}
-	const __m256i lane = _mm256_setr_epi32( 0, 1, 2, 3, 4, 5, 6, 7 );
-	__m256i busy = _mm256_cmpeq_epi32( childIdx, _mm256_setzero_si256() );	// -1 where there is no child
-	const uint32_t children = tinybvh_popc( 255u & ~(uint32_t)_mm256_movemask_ps( _mm256_castsi256_ps( busy ) ) );
-	uint32_t perm = 0xFFFFFFFF;
-	for (uint32_t r = 0; r < children; r++)
-	{
-		const __m256i k0 = _mm256_min_epu32( _mm256_max_epu32( key[0], busy ), _mm256_max_epu32( key[1], busy ) );
-		const __m256i k1 = _mm256_min_epu32( _mm256_max_epu32( key[2], busy ), _mm256_max_epu32( key[3], busy ) );
-		const __m256i k2 = _mm256_min_epu32( _mm256_max_epu32( key[4], busy ), _mm256_max_epu32( key[5], busy ) );
-		const __m256i k3 = _mm256_min_epu32( _mm256_max_epu32( key[6], busy ), _mm256_max_epu32( key[7], busy ) );
-		const __m256i k = _mm256_min_epu32( _mm256_min_epu32( k0, k1 ), _mm256_min_epu32( k2, k3 ) );
-		__m256i h = _mm256_min_epu32( k, _mm256_permute2x128_si256( k, k, 1 ) );
-		h = _mm256_min_epu32( h, _mm256_shuffle_epi32( h, _MM_SHUFFLE( 1, 0, 3, 2 ) ) );
-		h = _mm256_min_epu32( h, _mm256_shuffle_epi32( h, _MM_SHUFFLE( 2, 3, 0, 1 ) ) );
-		const uint32_t hits = (uint32_t)_mm256_movemask_ps( _mm256_castsi256_ps( _mm256_cmpeq_epi32( k, h ) ) );
-		const uint32_t child = tinybvh_ctz( hits );								// ties go to the lowest child,
-		const uint32_t slot = TINYBVH_LANE0( _mm256_castsi256_si128( h ) ) & 7;	// and before that the lowest slot
-		perm ^= (0xF ^ child) << (slot * 4);
-		key[slot] = FULL;
-		busy = _mm256_or_si256( busy, _mm256_cmpeq_epi32( lane, _mm256_set1_epi32( (int)child ) ) );
-	}
-	// quantization: gather the eight nibbles of 'perm' into lane indices, move the
-	// bounds into slot order with one permute each, then scale and pack.
-	const __m256i nib = _mm256_and_si256( _mm256_srlv_epi32( _mm256_set1_epi32( (int)perm ),
-		_mm256_setr_epi32( 0, 4, 8, 12, 16, 20, 24, 28 ) ), _mm256_set1_epi32( 15 ) );
-	const __m256i empty = _mm256_cmpeq_epi32( nib, _mm256_set1_epi32( 15 ) );
-	const __m256i pick = _mm256_and_si256( nib, LOW3 );
-	const __m256 vlo[3] = { _mm256_permutevar8x32_ps( minx, pick ), _mm256_permutevar8x32_ps( miny, pick ), _mm256_permutevar8x32_ps( minz, pick ) };
-	const __m256 vhi[3] = { _mm256_permutevar8x32_ps( maxx, pick ), _mm256_permutevar8x32_ps( maxy, pick ), _mm256_permutevar8x32_ps( maxz, pick ) };
-	const float base[3] = { nodeLo.x, nodeLo.y, nodeLo.z }, scale[3] = { rsx, rsy, rsz };
-	const __m256i Z = _mm256_setzero_si256(), M255 = _mm256_set1_epi32( 255 );
-	const __m256i PACK = _mm256_setr_epi8( 0, 4, 8, 12, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
-		0, 4, 8, 12, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 );
-	for (uint32_t a = 0; a < 3; a++)
-	{
-		const __m256 b = _mm256_set1_ps( base[a] ), sc = _mm256_set1_ps( scale[a] );
-		__m256 qa = _mm256_mul_ps( _mm256_sub_ps( vlo[a], b ), sc );
-		__m256 qb = _mm256_mul_ps( _mm256_sub_ps( vhi[a], b ), sc );
-		qa = _mm256_round_ps( qa, _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC );
-		qb = _mm256_round_ps( qb, _MM_FROUND_TO_POS_INF | _MM_FROUND_NO_EXC );
-		__m256i ia = _mm256_max_epi32( _mm256_min_epi32( _mm256_cvttps_epi32( qa ), M255 ), Z );
-		__m256i ib = _mm256_max_epi32( _mm256_min_epi32( _mm256_cvttps_epi32( qb ), M255 ), Z );
-		// an empty slot gets lo 255, hi 0: a box no ray can enter.
-		ia = _mm256_blendv_epi8( ia, M255, empty ), ib = _mm256_blendv_epi8( ib, Z, empty );
-		ia = _mm256_shuffle_epi8( ia, PACK ), ib = _mm256_shuffle_epi8( ib, PACK );
-		const uint32_t al = (uint32_t)TINYBVH_LANE0( _mm256_castsi256_si128( ia ) );
-		const uint32_t ah = (uint32_t)TINYBVH_LANE0( _mm256_extracti128_si256( ia, 1 ) );
-		const uint32_t bl = (uint32_t)TINYBVH_LANE0( _mm256_castsi256_si128( ib ) );
-		const uint32_t bh = (uint32_t)TINYBVH_LANE0( _mm256_extracti128_si256( ib, 1 ) );
-		*(uint64_t*)(qbase + a * 8) = (uint64_t)al | ((uint64_t)ah << 32);
-		*(uint64_t*)(qbase + 24 + a * 8) = (uint64_t)bl | ((uint64_t)bh << 32);
-	}
-	return perm;
 }
 
 #endif // BVH_USEAVX2
@@ -621,7 +535,7 @@ template <> uint32_t impl::BVH<float, uint32_t>::SplitFrag( const Fragment& orig
 	return SplitFragMask( left, right );
 }
 
-// SSE box tests for BVH::EPOArea.
+// SSE box tests for BVH::EPOCost and BVH::OverlapPairs.
 namespace impl {
 inline bool tinybvh_aabbs_overlap( const BVH<float, uint32_t>::BVHNode& node1, const BVH<float, uint32_t>::BVHNode& node2 )
 {
@@ -639,11 +553,402 @@ inline bool tinybvh_tri_inside_box( const bvhvec4& v0, const bvhvec4& v1, const 
 	return (_mm_movemask_ps( _mm_and_ps( _mm_cmpge_ps( vmin4, bmin4 ), _mm_cmple_ps( vmax4, bmax4 ) ) ) & 7) == 7;
 }
 
+// ----------------------------------------------------------------------------
+//        L E A F   T E S T S
+// ----------------------------------------------------------------------------
+// A leaf of BVH4_CPU and BVH8_CPU stores BVHTriLeaf::PRIMS triangles as columns, so one lane
+// holds one triangle and the whole leaf is tested in one go: a single 8-wide pass where AVX is
+// available, two 4-wide passes where it is not. A leaf with fewer triangles repeats its last, so
+// the work never depends on how full the leaf is, and no leaf needs a loop or a count.
+//
+// Moeller-Trumbore appears here in two spellings. The BVH4_CPU kernels divide by the determinant
+// up front; the packet kernels further down mirror that order so the two agree bit for bit. The
+// BVH8_CPU kernels instead carry the determinant's sign through the edge tests and divide only
+// once the leaf has a hit, which is the cheaper order and the reason the two differ at all.
+
+// Ray terms every leaf test needs, broadcast once per ray.
+struct tinybvh_leafray
+{
+#ifdef BVH_USEAVX
+	__m256 ox, oy, oz, dx, dy, dz;
+	tinybvh_leafray( const Ray& ray ) :
+		ox( _mm256_set1_ps( ray.O.x ) ), oy( _mm256_set1_ps( ray.O.y ) ), oz( _mm256_set1_ps( ray.O.z ) ),
+		dx( _mm256_set1_ps( ray.D.x ) ), dy( _mm256_set1_ps( ray.D.y ) ), dz( _mm256_set1_ps( ray.D.z ) ) {}
+#else
+	__m128 ox, oy, oz, dx, dy, dz;
+	tinybvh_leafray( const Ray& ray ) :
+		ox( _mm_set1_ps( ray.O.x ) ), oy( _mm_set1_ps( ray.O.y ) ), oz( _mm_set1_ps( ray.O.z ) ),
+		dx( _mm_set1_ps( ray.D.x ) ), dy( _mm_set1_ps( ray.D.y ) ), dz( _mm_set1_ps( ray.D.z ) ) {}
+#endif
+};
+
+// Filter path of the leaf tests (filter hook and ray flags): tinybvh_leaf_hits* store t, u, v and the
+// determinant of every lane and return the hit mask; culling, the opacity map and the hook then pick
+// the lane (impl::tinybvh_leaf_accept). The closest-hit version updates the ray.
+static TINYBVH_FORCEINLINE bool tinybvh_leaf_pick_closest( const impl::BVHBase<float, uint32_t>& bvh, const BVHTriLeaf* leaf, Ray& ray,
+	const uint32_t imask, const float* t, const float* u, const float* v, const float* det )
+{
+	const int32_t lane = imask ? impl::tinybvh_leaf_accept<false>( bvh, ray, imask, t, u, v, det, leaf->primIdx ) : -1;
+	if (lane < 0) return false;
+	ray.hit.t = t[lane], ray.hit.u = u[lane], ray.hit.v = v[lane];
+	ray.SetHitPrim( leaf->primIdx[lane] );
+	return true;
+}
+static TINYBVH_FORCEINLINE bool tinybvh_leaf_pick_any( const impl::BVHBase<float, uint32_t>& bvh, const BVHTriLeaf* leaf, const Ray& ray,
+	const uint32_t imask, const float* t, const float* u, const float* v, const float* det )
+{
+	return imask && impl::tinybvh_leaf_accept<true>( bvh, ray, imask, t, u, v, det, leaf->primIdx ) >= 0;
+}
+
+#ifdef BVH_USEAVX
+
+// Opacity micro maps for eight barycentric pairs; the four-lane version does the halves.
+static TINYBVH_FORCEINLINE void tinybvh_opmap_idx8( const __m256 u8, const __m256 v8, const uint32_t N, uint32_t* idx )
+{
+	tinybvh_opmap_idx4( _mm256_castps256_ps128( u8 ), _mm256_castps256_ps128( v8 ), N, idx );
+	tinybvh_opmap_idx4( _mm256_extractf128_ps( u8, 1 ), _mm256_extractf128_ps( v8, 1 ), N, idx + 4 );
+}
+
+// Lane holding the smallest of eight. A tie goes to the highest lane, since tinybvh_bfind scans
+// down; the four-lane kernels resolve ties the same way.
+static TINYBVH_FORCEINLINE uint32_t tinybvh_minlane8( const __m256 d8 )
+{
+	__m256 m8 = _mm256_min_ps( d8, _mm256_permute_ps( d8, _MM_SHUFFLE( 2, 3, 0, 1 ) ) );
+	m8 = _mm256_min_ps( m8, _mm256_permute_ps( m8, _MM_SHUFFLE( 1, 0, 3, 2 ) ) );
+	m8 = _mm256_min_ps( m8, _mm256_permute2f128_ps( m8, m8, 1 ) );
+	return tinybvh_bfind( (uint32_t)_mm256_movemask_ps( _mm256_cmp_ps( m8, d8, _CMP_EQ_OQ ) ) );
+}
+
+// The eight edge tests, in the order the BVH4_CPU kernels spell them. Yields u8, v8, ta8 and the
+// hit mask 'combined'; the caller adds the opacity map and whatever it does with a hit.
+#ifdef BVH_USEAVX2
+#define TINYBVH_LEAF_MT8( LEAF, R, TFAR ) \
+	const __m256 e1x8 = _mm256_load_ps( (LEAF)->e1x ), e1y8 = _mm256_load_ps( (LEAF)->e1y ), e1z8 = _mm256_load_ps( (LEAF)->e1z ); \
+	const __m256 e2x8 = _mm256_load_ps( (LEAF)->e2x ), e2y8 = _mm256_load_ps( (LEAF)->e2y ), e2z8 = _mm256_load_ps( (LEAF)->e2z ); \
+	const __m256 hx8 = _mm256_fmsub_ps( (R).dy, e2z8, _mm256_mul_ps( (R).dz, e2y8 ) ); \
+	const __m256 hy8 = _mm256_fmsub_ps( (R).dz, e2x8, _mm256_mul_ps( (R).dx, e2z8 ) ); \
+	const __m256 hz8 = _mm256_fmsub_ps( (R).dx, e2y8, _mm256_mul_ps( (R).dy, e2x8 ) ); \
+	const __m256 sx8 = _mm256_sub_ps( (R).ox, _mm256_load_ps( (LEAF)->v0x ) ); \
+	const __m256 sy8 = _mm256_sub_ps( (R).oy, _mm256_load_ps( (LEAF)->v0y ) ); \
+	const __m256 sz8 = _mm256_sub_ps( (R).oz, _mm256_load_ps( (LEAF)->v0z ) ); \
+	const __m256 det8 = _mm256_fmadd_ps( e1z8, hz8, _mm256_fmadd_ps( e1x8, hx8, _mm256_mul_ps( e1y8, hy8 ) ) ); \
+	const __m256 qz8 = _mm256_fmsub_ps( sx8, e1y8, _mm256_mul_ps( sy8, e1x8 ) ); \
+	const __m256 qx8 = _mm256_fmsub_ps( sy8, e1z8, _mm256_mul_ps( sz8, e1y8 ) ); \
+	const __m256 qy8 = _mm256_fmsub_ps( sz8, e1x8, _mm256_mul_ps( sx8, e1z8 ) ); \
+	const __m256 invDet8 = _mm256_div_ps( _mm256_set1_ps( 1.0f ), det8 ); \
+	const __m256 u8 = _mm256_mul_ps( _mm256_fmadd_ps( sz8, hz8, _mm256_fmadd_ps( sx8, hx8, _mm256_mul_ps( sy8, hy8 ) ) ), invDet8 ); \
+	const __m256 v8 = _mm256_mul_ps( _mm256_fmadd_ps( (R).dz, qz8, _mm256_fmadd_ps( (R).dx, qx8, _mm256_mul_ps( (R).dy, qy8 ) ) ), invDet8 ); \
+	const __m256 ta8 = _mm256_mul_ps( _mm256_fmadd_ps( e2z8, qz8, _mm256_fmadd_ps( e2x8, qx8, _mm256_mul_ps( e2y8, qy8 ) ) ), invDet8 ); \
+	TINYBVH_LEAF_MT8_MASK( TFAR )
+#else
+#define TINYBVH_LEAF_MT8( LEAF, R, TFAR ) \
+	const __m256 e1x8 = _mm256_load_ps( (LEAF)->e1x ), e1y8 = _mm256_load_ps( (LEAF)->e1y ), e1z8 = _mm256_load_ps( (LEAF)->e1z ); \
+	const __m256 e2x8 = _mm256_load_ps( (LEAF)->e2x ), e2y8 = _mm256_load_ps( (LEAF)->e2y ), e2z8 = _mm256_load_ps( (LEAF)->e2z ); \
+	const __m256 hx8 = _mm256_sub_ps( _mm256_mul_ps( (R).dy, e2z8 ), _mm256_mul_ps( (R).dz, e2y8 ) ); \
+	const __m256 hy8 = _mm256_sub_ps( _mm256_mul_ps( (R).dz, e2x8 ), _mm256_mul_ps( (R).dx, e2z8 ) ); \
+	const __m256 hz8 = _mm256_sub_ps( _mm256_mul_ps( (R).dx, e2y8 ), _mm256_mul_ps( (R).dy, e2x8 ) ); \
+	const __m256 sx8 = _mm256_sub_ps( (R).ox, _mm256_load_ps( (LEAF)->v0x ) ); \
+	const __m256 sy8 = _mm256_sub_ps( (R).oy, _mm256_load_ps( (LEAF)->v0y ) ); \
+	const __m256 sz8 = _mm256_sub_ps( (R).oz, _mm256_load_ps( (LEAF)->v0z ) ); \
+	const __m256 det8 = _mm256_add_ps( _mm256_mul_ps( e1z8, hz8 ), _mm256_add_ps( _mm256_mul_ps( e1x8, hx8 ), _mm256_mul_ps( e1y8, hy8 ) ) ); \
+	const __m256 qz8 = _mm256_sub_ps( _mm256_mul_ps( sx8, e1y8 ), _mm256_mul_ps( sy8, e1x8 ) ); \
+	const __m256 qx8 = _mm256_sub_ps( _mm256_mul_ps( sy8, e1z8 ), _mm256_mul_ps( sz8, e1y8 ) ); \
+	const __m256 qy8 = _mm256_sub_ps( _mm256_mul_ps( sz8, e1x8 ), _mm256_mul_ps( sx8, e1z8 ) ); \
+	const __m256 invDet8 = _mm256_div_ps( _mm256_set1_ps( 1.0f ), det8 ); \
+	const __m256 u8 = _mm256_mul_ps( _mm256_add_ps( _mm256_mul_ps( sz8, hz8 ), _mm256_add_ps( _mm256_mul_ps( sx8, hx8 ), _mm256_mul_ps( sy8, hy8 ) ) ), invDet8 ); \
+	const __m256 v8 = _mm256_mul_ps( _mm256_add_ps( _mm256_mul_ps( (R).dz, qz8 ), _mm256_add_ps( _mm256_mul_ps( (R).dx, qx8 ), _mm256_mul_ps( (R).dy, qy8 ) ) ), invDet8 ); \
+	const __m256 ta8 = _mm256_mul_ps( _mm256_add_ps( _mm256_mul_ps( e2z8, qz8 ), _mm256_add_ps( _mm256_mul_ps( e2x8, qx8 ), _mm256_mul_ps( e2y8, qy8 ) ) ), invDet8 ); \
+	TINYBVH_LEAF_MT8_MASK( TFAR )
+#endif
+#define TINYBVH_LEAF_MT8_MASK( TFAR ) \
+	const __m256 zero8 = _mm256_setzero_ps(); \
+	const __m256 mask1 = _mm256_and_ps( _mm256_cmp_ps( u8, zero8, _CMP_GE_OQ ), _mm256_cmp_ps( v8, zero8, _CMP_GE_OQ ) ); \
+	const __m256 mask2 = _mm256_cmp_ps( _mm256_add_ps( u8, v8 ), _mm256_set1_ps( 1.0f ), _CMP_LE_OQ ); \
+	const __m256 mask3 = _mm256_and_ps( _mm256_cmp_ps( ta8, _mm256_set1_ps( TFAR ), _CMP_LT_OQ ), _mm256_cmp_ps( ta8, zero8, _CMP_GT_OQ ) ); \
+	__m256 combined = _mm256_and_ps( _mm256_and_ps( mask1, mask2 ), mask3 );
+
+// Closest hit in one leaf, for the BVH4_CPU kernels. Updates the ray and returns true if it did.
+static TINYBVH_FORCEINLINE bool tinybvh_leaf_closest( const BVHTriLeaf* leaf, const tinybvh_leafray& r,
+	Ray& ray, const uint32_t* opmap, const uint32_t opmapN )
+{
+	static_assert( BVHTriLeaf::PRIMS == 8, "this leaf test is eight lanes wide" );
+	TINYBVH_LEAF_MT8( leaf, r, ray.hit.t )
+		uint32_t imask = (uint32_t)_mm256_movemask_ps( combined );
+	if (opmap) if (imask)
+	{
+		ALIGNED( 32 ) uint32_t idx[8], omask[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+		tinybvh_opmap_idx8( u8, v8, opmapN, idx );
+		// proceed with scalar code for gather operation - TODO: better approach?
+		for (uint32_t i = 0; i < 8; i++) if ((imask & (1u << i)) && impl::tinybvh_opmap_opaque( opmap, opmapN, leaf->primIdx[i], idx[i] )) omask[i] = 0xffffffff;
+		combined = _mm256_and_ps( combined, _mm256_load_ps( (const float*)omask ) );
+		imask = (uint32_t)_mm256_movemask_ps( combined );
+	}
+	if (!imask) return false;
+	const __m256 dist8 = _mm256_blendv_ps( _mm256_set1_ps( 1e34f ), ta8, combined );
+	const uint32_t lane = tinybvh_minlane8( dist8 );
+	ray.hit.t = tinybvh_getlane_f( &dist8, lane );
+	ray.hit.u = tinybvh_getlane_f( &u8, lane ), ray.hit.v = tinybvh_getlane_f( &v8, lane );
+	ray.SetHitPrim( leaf->primIdx[lane] );
+	return true;
+}
+
+// Any hit in one leaf, for the BVH4_CPU occlusion kernel.
+static TINYBVH_FORCEINLINE bool tinybvh_leaf_occluded( const BVHTriLeaf* leaf, const tinybvh_leafray& r,
+	const Ray& ray, const uint32_t* opmap, const uint32_t opmapN )
+{
+	TINYBVH_LEAF_MT8( leaf, r, ray.hit.t )
+		const uint32_t imask = (uint32_t)_mm256_movemask_ps( combined );
+	if (!imask) return false;
+	if (!opmap) return true;
+	ALIGNED( 32 ) uint32_t idx[8];
+	tinybvh_opmap_idx8( u8, v8, opmapN, idx );
+	// proceed with scalar code for gather operation - TODO: better approach?
+	for (uint32_t i = 0; i < 8; i++) if ((imask & (1u << i)) && impl::tinybvh_opmap_opaque( opmap, opmapN, leaf->primIdx[i], idx[i] )) return true;
+	return false;
+}
+
+// Filter path: the eight edge tests, every lane stored.
+static TINYBVH_FORCEINLINE uint32_t tinybvh_leaf_hits( const BVHTriLeaf* leaf, const tinybvh_leafray& r, const float tfar,
+	float* t, float* u, float* v, float* det )
+{
+	TINYBVH_LEAF_MT8( leaf, r, tfar )
+		const uint32_t imask = (uint32_t)_mm256_movemask_ps( combined );
+	if (!imask) return 0;
+	_mm256_store_ps( t, ta8 ), _mm256_store_ps( u, u8 ), _mm256_store_ps( v, v8 ), _mm256_store_ps( det, det8 );
+	return imask;
+}
+
+#ifdef BVH_USEAVX2
+
+// The same eight edge tests for the BVH8_CPU kernels, which carry the determinant's sign rather
+// than its reciprocal: U8, V8 and T8 are scaled by |det|, so nothing is divided until there is a
+// hit to report. Yields those three, absDet8 and the hit mask 'combined'.
+#define TINYBVH_LEAF_MT8_NODIV( LEAF, R, TFAR ) \
+	const __m256 e1x8 = _mm256_load_ps( (LEAF)->e1x ), e1y8 = _mm256_load_ps( (LEAF)->e1y ), e1z8 = _mm256_load_ps( (LEAF)->e1z ); \
+	const __m256 e2x8 = _mm256_load_ps( (LEAF)->e2x ), e2y8 = _mm256_load_ps( (LEAF)->e2y ), e2z8 = _mm256_load_ps( (LEAF)->e2z ); \
+	const __m256 hx8 = _mm256_fmsub_ps( (R).dy, e2z8, _mm256_mul_ps( (R).dz, e2y8 ) ); \
+	const __m256 hy8 = _mm256_fmsub_ps( (R).dz, e2x8, _mm256_mul_ps( (R).dx, e2z8 ) ); \
+	const __m256 hz8 = _mm256_fmsub_ps( (R).dx, e2y8, _mm256_mul_ps( (R).dy, e2x8 ) ); \
+	const __m256 sx8 = _mm256_sub_ps( (R).ox, _mm256_load_ps( (LEAF)->v0x ) ); \
+	const __m256 sy8 = _mm256_sub_ps( (R).oy, _mm256_load_ps( (LEAF)->v0y ) ); \
+	const __m256 sz8 = _mm256_sub_ps( (R).oz, _mm256_load_ps( (LEAF)->v0z ) ); \
+	const __m256 det8 = _mm256_fmadd_ps( e1z8, hz8, _mm256_fmadd_ps( e1x8, hx8, _mm256_mul_ps( e1y8, hy8 ) ) ); \
+	const __m256 qz8 = _mm256_fmsub_ps( sx8, e1y8, _mm256_mul_ps( sy8, e1x8 ) ); \
+	const __m256 qx8 = _mm256_fmsub_ps( sy8, e1z8, _mm256_mul_ps( sz8, e1y8 ) ); \
+	const __m256 qy8 = _mm256_fmsub_ps( sz8, e1x8, _mm256_mul_ps( sx8, e1z8 ) ); \
+	const __m256 signMask8 = _mm256_set1_ps( -0.0f ), zero8 = _mm256_setzero_ps(); \
+	const __m256 detSign8 = _mm256_and_ps( det8, signMask8 ), absDet8 = _mm256_andnot_ps( signMask8, det8 ); \
+	const __m256 U8 = _mm256_xor_ps( _mm256_fmadd_ps( sz8, hz8, _mm256_fmadd_ps( sx8, hx8, _mm256_mul_ps( sy8, hy8 ) ) ), detSign8 ); \
+	const __m256 V8 = _mm256_xor_ps( _mm256_fmadd_ps( (R).dz, qz8, _mm256_fmadd_ps( (R).dx, qx8, _mm256_mul_ps( (R).dy, qy8 ) ) ), detSign8 ); \
+	const __m256 T8 = _mm256_xor_ps( _mm256_fmadd_ps( e2z8, qz8, _mm256_fmadd_ps( e2x8, qx8, _mm256_mul_ps( e2y8, qy8 ) ) ), detSign8 ); \
+	const __m256 mask1 = _mm256_cmp_ps( U8, zero8, _CMP_GE_OQ ), mask2 = _mm256_cmp_ps( V8, zero8, _CMP_GE_OQ ); \
+	const __m256 mask3 = _mm256_cmp_ps( _mm256_add_ps( U8, V8 ), absDet8, _CMP_LE_OQ ); \
+	const __m256 mask4 = _mm256_cmp_ps( T8, zero8, _CMP_GT_OQ ); \
+	const __m256 mask5 = _mm256_cmp_ps( T8, _mm256_mul_ps( _mm256_set1_ps( TFAR ), absDet8 ), _CMP_LT_OQ ); \
+	__m256 combined = _mm256_and_ps( _mm256_and_ps( _mm256_and_ps( mask1, mask2 ), _mm256_and_ps( mask3, mask4 ) ), mask5 );
+
+// Closest hit in one leaf, for the BVH8_CPU kernel. Updates the ray and returns true if it did.
+static TINYBVH_FORCEINLINE bool tinybvh_leaf_closest_nodiv( const BVHTriLeaf* leaf, const tinybvh_leafray& r,
+	Ray& ray, const uint32_t* opmap, const uint32_t opmapN )
+{
+	TINYBVH_LEAF_MT8_NODIV( leaf, r, ray.hit.t )
+		uint32_t imask = (uint32_t)_mm256_movemask_ps( combined );
+	if (!imask) return false;
+	const __m256 invDet8 = _mm256_div_ps( _mm256_set1_ps( 1.0f ), absDet8 );
+	const __m256 u8 = _mm256_mul_ps( U8, invDet8 ), v8 = _mm256_mul_ps( V8, invDet8 );
+	const __m256 ta8 = _mm256_mul_ps( T8, invDet8 );
+	if (opmap) ISUNLIKELY
+	{
+		ALIGNED( 32 ) uint32_t idx[8], omask[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+		tinybvh_opmap_idx8( u8, v8, opmapN, idx );
+		// proceed with scalar code for gather operation - TODO: better approach?
+		for (uint32_t i = 0; i < 8; i++) if ((imask & (1u << i)) && impl::tinybvh_opmap_opaque( opmap, opmapN, leaf->primIdx[i], idx[i] )) omask[i] = 0xffffffff;
+		combined = _mm256_and_ps( combined, _mm256_load_ps( (const float*)omask ) );
+		imask = (uint32_t)_mm256_movemask_ps( combined );
+		if (!imask) return false;
+	}
+	const __m256 dist8 = _mm256_blendv_ps( _mm256_set1_ps( 1e34f ), ta8, combined );
+	const uint32_t lane = tinybvh_minlane8( dist8 );
+	ray.hit.t = tinybvh_getlane_f( &dist8, lane );
+	ray.hit.u = tinybvh_getlane_f( &u8, lane ), ray.hit.v = tinybvh_getlane_f( &v8, lane );
+	ray.SetHitPrim( leaf->primIdx[lane] );
+	return true;
+}
+
+// Any hit in one leaf, for the BVH8_CPU occlusion kernel.
+static TINYBVH_FORCEINLINE bool tinybvh_leaf_occluded_nodiv( const BVHTriLeaf* leaf, const tinybvh_leafray& r,
+	const Ray& ray, const uint32_t* opmap, const uint32_t opmapN )
+{
+	TINYBVH_LEAF_MT8_NODIV( leaf, r, ray.hit.t )
+		const uint32_t imask = (uint32_t)_mm256_movemask_ps( combined );
+	if (!imask) return false;
+	if (!opmap) return true;
+	// an opaque micro map is only consulted for the lanes that hit, so u and v are needed now.
+	const __m256 invDet8 = _mm256_div_ps( _mm256_set1_ps( 1.0f ), absDet8 );
+	ALIGNED( 32 ) uint32_t idx[8];
+	tinybvh_opmap_idx8( _mm256_mul_ps( U8, invDet8 ), _mm256_mul_ps( V8, invDet8 ), opmapN, idx );
+	// proceed with scalar code for gather operation - TODO: better approach?
+	for (uint32_t i = 0; i < 8; i++) if ((imask & (1u << i)) && impl::tinybvh_opmap_opaque( opmap, opmapN, leaf->primIdx[i], idx[i] )) return true;
+	return false;
+}
+
+// Filter path for the BVH8_CPU kernels: the eight edge tests, every lane stored.
+static TINYBVH_FORCEINLINE uint32_t tinybvh_leaf_hits_nodiv( const BVHTriLeaf* leaf, const tinybvh_leafray& r, const float tfar,
+	float* t, float* u, float* v, float* det )
+{
+	TINYBVH_LEAF_MT8_NODIV( leaf, r, tfar )
+		const uint32_t imask = (uint32_t)_mm256_movemask_ps( combined );
+	if (!imask) return 0;
+	const __m256 invDet8 = _mm256_div_ps( _mm256_set1_ps( 1.0f ), absDet8 ), t8 = _mm256_mul_ps( T8, invDet8 );
+	_mm256_store_ps( t, t8 ), _mm256_store_ps( u, _mm256_mul_ps( U8, invDet8 ) );
+	_mm256_store_ps( v, _mm256_mul_ps( V8, invDet8 ) ), _mm256_store_ps( det, det8 );
+	// the division can round t up to tfar; the hook only sees t below the closest accepted hit
+	const __m256 inRange8 = _mm256_and_ps( _mm256_cmp_ps( t8, _mm256_set1_ps( tfar ), _CMP_LT_OQ ), _mm256_cmp_ps( t8, zero8, _CMP_GT_OQ ) );
+	return imask & (uint32_t)_mm256_movemask_ps( inRange8 );
+}
+
+#endif // BVH_USEAVX2
+
+#endif // BVH_USEAVX
+
+#ifndef BVH_USEAVX
+
+// Without AVX the leaf is tested in 4-lane batches; 'first' is the batch's first triangle. The
+// closest-hit batch tightens ray.hit.t, so the batches after it start from a nearer horizon.
+static TINYBVH_FORCEINLINE bool tinybvh_leaf_closest4( const BVHTriLeaf* leaf, const uint32_t first,
+	const tinybvh_leafray& r, Ray& ray, const uint32_t* opmap, const uint32_t opmapN )
+{
+	const __m128 zero4 = _mm_setzero_ps(), one4 = _mm_set1_ps( 1.0f ), t4 = _mm_set1_ps( ray.hit.t );
+	const __m128 e1x4 = _mm_load_ps( leaf->e1x + first ), e1y4 = _mm_load_ps( leaf->e1y + first ), e1z4 = _mm_load_ps( leaf->e1z + first );
+	const __m128 e2x4 = _mm_load_ps( leaf->e2x + first ), e2y4 = _mm_load_ps( leaf->e2y + first ), e2z4 = _mm_load_ps( leaf->e2z + first );
+	const __m128 hx4 = _mm_sub_ps( _mm_mul_ps( r.dy, e2z4 ), _mm_mul_ps( r.dz, e2y4 ) );
+	const __m128 hy4 = _mm_sub_ps( _mm_mul_ps( r.dz, e2x4 ), _mm_mul_ps( r.dx, e2z4 ) );
+	const __m128 hz4 = _mm_sub_ps( _mm_mul_ps( r.dx, e2y4 ), _mm_mul_ps( r.dy, e2x4 ) );
+	const __m128 sx4 = _mm_sub_ps( r.ox, _mm_load_ps( leaf->v0x + first ) );
+	const __m128 sy4 = _mm_sub_ps( r.oy, _mm_load_ps( leaf->v0y + first ) );
+	const __m128 sz4 = _mm_sub_ps( r.oz, _mm_load_ps( leaf->v0z + first ) );
+	const __m128 det4 = _mm_add_ps( _mm_mul_ps( e1z4, hz4 ), _mm_add_ps( _mm_mul_ps( e1x4, hx4 ), _mm_mul_ps( e1y4, hy4 ) ) );
+	const __m128 qz4 = _mm_sub_ps( _mm_mul_ps( sx4, e1y4 ), _mm_mul_ps( sy4, e1x4 ) );
+	const __m128 qx4 = _mm_sub_ps( _mm_mul_ps( sy4, e1z4 ), _mm_mul_ps( sz4, e1y4 ) );
+	const __m128 qy4 = _mm_sub_ps( _mm_mul_ps( sz4, e1x4 ), _mm_mul_ps( sx4, e1z4 ) );
+	const __m128 invDet4 = _mm_div_ps( one4, det4 );
+	const __m128 u4 = _mm_mul_ps( _mm_add_ps( _mm_mul_ps( sz4, hz4 ), _mm_add_ps( _mm_mul_ps( sx4, hx4 ), _mm_mul_ps( sy4, hy4 ) ) ), invDet4 );
+	const __m128 v4 = _mm_mul_ps( _mm_add_ps( _mm_mul_ps( r.dz, qz4 ), _mm_add_ps( _mm_mul_ps( r.dx, qx4 ), _mm_mul_ps( r.dy, qy4 ) ) ), invDet4 );
+	const __m128 ta4 = _mm_mul_ps( _mm_add_ps( _mm_mul_ps( e2z4, qz4 ), _mm_add_ps( _mm_mul_ps( e2x4, qx4 ), _mm_mul_ps( e2y4, qy4 ) ) ), invDet4 );
+	const __m128 mask1 = _mm_and_ps( _mm_cmpge_ps( u4, zero4 ), _mm_cmpge_ps( v4, zero4 ) );
+	const __m128 mask2 = _mm_cmple_ps( _mm_add_ps( u4, v4 ), one4 );
+	const __m128 mask3 = _mm_and_ps( _mm_cmplt_ps( ta4, t4 ), _mm_cmpgt_ps( ta4, zero4 ) );
+	__m128 combined = _mm_and_ps( _mm_and_ps( mask1, mask2 ), mask3 );
+	uint32_t imask = (uint32_t)_mm_movemask_ps( combined );
+	if (opmap) if (imask)
+	{
+		uint32_t idx[4], omask[4] = { 0, 0, 0, 0 };
+		tinybvh_opmap_idx4( u4, v4, opmapN, idx );
+		for (uint32_t i = 0; i < 4; i++) if ((imask & (1u << i)) && impl::tinybvh_opmap_opaque( opmap, opmapN, leaf->primIdx[first + i], idx[i] )) omask[i] = 0xffffffff;
+		combined = _mm_and_ps( combined, tinybvh_load4( omask ) );
+		imask = (uint32_t)_mm_movemask_ps( combined );
+	}
+	if (!imask) return false;
+	const __m128 dist4 = _mm_blendv_ps( _mm_set1_ps( 1e34f ), ta4, combined );
+	const __m128 a = _mm_min_ps( dist4, _mm_shuffle_ps( dist4, dist4, _MM_SHUFFLE( 2, 1, 0, 3 ) ) );
+	const __m128 c = _mm_min_ps( a, _mm_shuffle_ps( a, a, _MM_SHUFFLE( 1, 0, 3, 2 ) ) );
+	const uint32_t lane = tinybvh_bfind( (uint32_t)_mm_movemask_ps( _mm_cmpeq_ps( c, dist4 ) ) );
+	ray.hit.t = tinybvh_getlane_f( &dist4, lane );
+	ray.hit.u = tinybvh_getlane_f( &u4, lane ), ray.hit.v = tinybvh_getlane_f( &v4, lane );
+	ray.SetHitPrim( leaf->primIdx[first + lane] );
+	return true;
+}
+
+static TINYBVH_FORCEINLINE bool tinybvh_leaf_closest( const BVHTriLeaf* leaf, const tinybvh_leafray& r,
+	Ray& ray, const uint32_t* opmap, const uint32_t opmapN )
+{
+	bool hit = false;
+	for (uint32_t first = 0; first < BVHTriLeaf::PRIMS; first += 4) hit |= tinybvh_leaf_closest4( leaf, first, r, ray, opmap, opmapN );
+	return hit;
+}
+
+static TINYBVH_FORCEINLINE bool tinybvh_leaf_occluded( const BVHTriLeaf* leaf, const tinybvh_leafray& r,
+	const Ray& ray, const uint32_t* opmap, const uint32_t opmapN )
+{
+	// an occlusion query keeps nothing, so the closest-hit batch would only do needless work;
+	// this repeats the batch with the cheaper ending instead.
+	const __m128 zero4 = _mm_setzero_ps(), one4 = _mm_set1_ps( 1.0f ), t4 = _mm_set1_ps( ray.hit.t );
+	for (uint32_t first = 0; first < BVHTriLeaf::PRIMS; first += 4)
+	{
+		const __m128 e1x4 = _mm_load_ps( leaf->e1x + first ), e1y4 = _mm_load_ps( leaf->e1y + first ), e1z4 = _mm_load_ps( leaf->e1z + first );
+		const __m128 e2x4 = _mm_load_ps( leaf->e2x + first ), e2y4 = _mm_load_ps( leaf->e2y + first ), e2z4 = _mm_load_ps( leaf->e2z + first );
+		const __m128 hx4 = _mm_sub_ps( _mm_mul_ps( r.dy, e2z4 ), _mm_mul_ps( r.dz, e2y4 ) );
+		const __m128 hy4 = _mm_sub_ps( _mm_mul_ps( r.dz, e2x4 ), _mm_mul_ps( r.dx, e2z4 ) );
+		const __m128 hz4 = _mm_sub_ps( _mm_mul_ps( r.dx, e2y4 ), _mm_mul_ps( r.dy, e2x4 ) );
+		const __m128 sx4 = _mm_sub_ps( r.ox, _mm_load_ps( leaf->v0x + first ) );
+		const __m128 sy4 = _mm_sub_ps( r.oy, _mm_load_ps( leaf->v0y + first ) );
+		const __m128 sz4 = _mm_sub_ps( r.oz, _mm_load_ps( leaf->v0z + first ) );
+		const __m128 det4 = _mm_add_ps( _mm_mul_ps( e1z4, hz4 ), _mm_add_ps( _mm_mul_ps( e1x4, hx4 ), _mm_mul_ps( e1y4, hy4 ) ) );
+		const __m128 qz4 = _mm_sub_ps( _mm_mul_ps( sx4, e1y4 ), _mm_mul_ps( sy4, e1x4 ) );
+		const __m128 qx4 = _mm_sub_ps( _mm_mul_ps( sy4, e1z4 ), _mm_mul_ps( sz4, e1y4 ) );
+		const __m128 qy4 = _mm_sub_ps( _mm_mul_ps( sz4, e1x4 ), _mm_mul_ps( sx4, e1z4 ) );
+		const __m128 invDet4 = _mm_div_ps( one4, det4 );
+		const __m128 u4 = _mm_mul_ps( _mm_add_ps( _mm_mul_ps( sz4, hz4 ), _mm_add_ps( _mm_mul_ps( sx4, hx4 ), _mm_mul_ps( sy4, hy4 ) ) ), invDet4 );
+		const __m128 v4 = _mm_mul_ps( _mm_add_ps( _mm_mul_ps( r.dz, qz4 ), _mm_add_ps( _mm_mul_ps( r.dx, qx4 ), _mm_mul_ps( r.dy, qy4 ) ) ), invDet4 );
+		const __m128 ta4 = _mm_mul_ps( _mm_add_ps( _mm_mul_ps( e2z4, qz4 ), _mm_add_ps( _mm_mul_ps( e2x4, qx4 ), _mm_mul_ps( e2y4, qy4 ) ) ), invDet4 );
+		const __m128 mask1 = _mm_and_ps( _mm_cmpge_ps( u4, zero4 ), _mm_cmpge_ps( v4, zero4 ) );
+		const __m128 mask2 = _mm_cmple_ps( _mm_add_ps( u4, v4 ), one4 );
+		const __m128 mask3 = _mm_and_ps( _mm_cmplt_ps( ta4, t4 ), _mm_cmpgt_ps( ta4, zero4 ) );
+		const __m128 combined = _mm_and_ps( _mm_and_ps( mask1, mask2 ), mask3 );
+		const uint32_t imask = (uint32_t)_mm_movemask_ps( combined );
+		if (!imask) continue;
+		if (!opmap) return true;
+		uint32_t idx[4];
+		tinybvh_opmap_idx4( u4, v4, opmapN, idx );
+		for (uint32_t i = 0; i < 4; i++) if ((imask & (1u << i)) && impl::tinybvh_opmap_opaque( opmap, opmapN, leaf->primIdx[first + i], idx[i] )) return true;
+	}
+	return false;
+}
+
+// Filter path: both 4-lane batches against the same horizon, every lane stored.
+static TINYBVH_FORCEINLINE uint32_t tinybvh_leaf_hits( const BVHTriLeaf* leaf, const tinybvh_leafray& r, const float tfar,
+	float* t, float* u, float* v, float* det )
+{
+	const __m128 zero4 = _mm_setzero_ps(), one4 = _mm_set1_ps( 1.0f ), t4 = _mm_set1_ps( tfar );
+	uint32_t imask = 0;
+	for (uint32_t first = 0; first < BVHTriLeaf::PRIMS; first += 4)
+	{
+		const __m128 e1x4 = _mm_load_ps( leaf->e1x + first ), e1y4 = _mm_load_ps( leaf->e1y + first ), e1z4 = _mm_load_ps( leaf->e1z + first );
+		const __m128 e2x4 = _mm_load_ps( leaf->e2x + first ), e2y4 = _mm_load_ps( leaf->e2y + first ), e2z4 = _mm_load_ps( leaf->e2z + first );
+		const __m128 hx4 = _mm_sub_ps( _mm_mul_ps( r.dy, e2z4 ), _mm_mul_ps( r.dz, e2y4 ) );
+		const __m128 hy4 = _mm_sub_ps( _mm_mul_ps( r.dz, e2x4 ), _mm_mul_ps( r.dx, e2z4 ) );
+		const __m128 hz4 = _mm_sub_ps( _mm_mul_ps( r.dx, e2y4 ), _mm_mul_ps( r.dy, e2x4 ) );
+		const __m128 sx4 = _mm_sub_ps( r.ox, _mm_load_ps( leaf->v0x + first ) );
+		const __m128 sy4 = _mm_sub_ps( r.oy, _mm_load_ps( leaf->v0y + first ) );
+		const __m128 sz4 = _mm_sub_ps( r.oz, _mm_load_ps( leaf->v0z + first ) );
+		const __m128 det4 = _mm_add_ps( _mm_mul_ps( e1z4, hz4 ), _mm_add_ps( _mm_mul_ps( e1x4, hx4 ), _mm_mul_ps( e1y4, hy4 ) ) );
+		const __m128 qz4 = _mm_sub_ps( _mm_mul_ps( sx4, e1y4 ), _mm_mul_ps( sy4, e1x4 ) );
+		const __m128 qx4 = _mm_sub_ps( _mm_mul_ps( sy4, e1z4 ), _mm_mul_ps( sz4, e1y4 ) );
+		const __m128 qy4 = _mm_sub_ps( _mm_mul_ps( sz4, e1x4 ), _mm_mul_ps( sx4, e1z4 ) );
+		const __m128 invDet4 = _mm_div_ps( one4, det4 );
+		const __m128 u4 = _mm_mul_ps( _mm_add_ps( _mm_mul_ps( sz4, hz4 ), _mm_add_ps( _mm_mul_ps( sx4, hx4 ), _mm_mul_ps( sy4, hy4 ) ) ), invDet4 );
+		const __m128 v4 = _mm_mul_ps( _mm_add_ps( _mm_mul_ps( r.dz, qz4 ), _mm_add_ps( _mm_mul_ps( r.dx, qx4 ), _mm_mul_ps( r.dy, qy4 ) ) ), invDet4 );
+		const __m128 ta4 = _mm_mul_ps( _mm_add_ps( _mm_mul_ps( e2z4, qz4 ), _mm_add_ps( _mm_mul_ps( e2x4, qx4 ), _mm_mul_ps( e2y4, qy4 ) ) ), invDet4 );
+		const __m128 mask1 = _mm_and_ps( _mm_cmpge_ps( u4, zero4 ), _mm_cmpge_ps( v4, zero4 ) );
+		const __m128 mask2 = _mm_cmple_ps( _mm_add_ps( u4, v4 ), one4 );
+		const __m128 mask3 = _mm_and_ps( _mm_cmplt_ps( ta4, t4 ), _mm_cmpgt_ps( ta4, zero4 ) );
+		imask |= (uint32_t)_mm_movemask_ps( _mm_and_ps( _mm_and_ps( mask1, mask2 ), mask3 ) ) << first;
+		_mm_store_ps( t + first, ta4 ), _mm_store_ps( u + first, u4 ), _mm_store_ps( v + first, v4 ), _mm_store_ps( det + first, det4 );
+	}
+	return imask;
+}
+
+#endif // !BVH_USEAVX
+
 #define SSE_HIT( s ) ((m >> s) & 1)
 #define SSE_PUSH( c, s ) { nodeStack[stackPtr] = c; distStack[stackPtr] = tminSorted[s]; stackPtr++; }
 
-template <> PER_OCTANT int32_t impl::BVH4_CPU<float, uint32_t>::IntersectOctant( Ray& ray ) const
+// BVH4_CPU closest hit for one octant; FILTER: with the filter hook and ray flags.
+template <bool posX, bool posY, bool posZ, bool FILTER> static TINYBVH_FORCEINLINE int32_t tinybvh_bvh4_intersect( const BVH4_CPU& bvh, Ray& ray )
 {
+	using BVHNode = BVH4_CPU::BVHNode;
+	constexpr uint32_t LEAF_BIT = BVH4_CPU::LEAF_BIT;
+	BVH4_CPU::CacheLine* const bvh4Data = bvh.bvh4Data;
 	ALIGNED( 64 ) uint32_t nodeStack[TINYBVH_STACK_SIZE * 2 /* wide trees push more nodes per step */];
 	ALIGNED( 64 ) float distStack[TINYBVH_STACK_SIZE * 2];
 	ALIGNED( 16 ) float tminSorted[4];
@@ -656,9 +961,7 @@ template <> PER_OCTANT int32_t impl::BVH4_CPU<float, uint32_t>::IntersectOctant(
 	const __m128 rx4 = _mm_set1_ps( ray.O.x * ray.rD.x ), rdx4 = _mm_set1_ps( ray.rD.x );
 	const __m128 ry4 = _mm_set1_ps( ray.O.y * ray.rD.y ), rdy4 = _mm_set1_ps( ray.rD.y );
 	const __m128 rz4 = _mm_set1_ps( ray.O.z * ray.rD.z ), rdz4 = _mm_set1_ps( ray.rD.z );
-	const __m128 ox4 = _mm_set1_ps( ray.O.x ), oy4 = _mm_set1_ps( ray.O.y ), oz4 = _mm_set1_ps( ray.O.z );
-	const __m128 dx4 = _mm_set1_ps( ray.D.x ), dy4 = _mm_set1_ps( ray.D.y ), dz4 = _mm_set1_ps( ray.D.z );
-	const __m128 one4 = _mm_set1_ps( 1 ), inf4 = _mm_set1_ps( 1e34f );
+	const tinybvh_leafray leafRay( ray );
 #ifndef BVH_USEAVX
 	const __m128i shftmsk4 = _mm_set1_epi32( 3 ), mul4 = _mm_set1_epi32( 0x04040404 ), add4 = _mm_set1_epi32( 0x03020100 );
 #endif
@@ -733,69 +1036,19 @@ template <> PER_OCTANT int32_t impl::BVH4_CPU<float, uint32_t>::IntersectOctant(
 				do { if (!stackPtr) goto the_end; nodeIdx = nodeStack[--stackPtr]; } while (distStack[stackPtr] > tcur);
 			}
 		}
-		// Moeller-Trumbore ray/triangle intersection algorithm for four triangles
-		const BVHTri4Leaf* leaf = (BVHTri4Leaf*)(bvh4Data + (nodeIdx & 0x1fffffff));
-	#ifdef BVH_USEAVX2
-		const __m128 hx4 = _mm_fmsub_ps( dy4, _mm_load_ps( leaf->e2z ), _mm_mul_ps( dz4, _mm_load_ps( leaf->e2y ) ) );
-		const __m128 hy4 = _mm_fmsub_ps( dz4, _mm_load_ps( leaf->e2x ), _mm_mul_ps( dx4, _mm_load_ps( leaf->e2z ) ) );
-		const __m128 hz4 = _mm_fmsub_ps( dx4, _mm_load_ps( leaf->e2y ), _mm_mul_ps( dy4, _mm_load_ps( leaf->e2x ) ) );
-		const __m128 sx4 = _mm_sub_ps( ox4, _mm_load_ps( leaf->v0x ) ), sy4 = _mm_sub_ps( oy4, _mm_load_ps( leaf->v0y ) ), sz4 = _mm_sub_ps( oz4, _mm_load_ps( leaf->v0z ) );
-		const __m128 det4 = _mm_fmadd_ps( _mm_load_ps( leaf->e1z ), hz4, _mm_fmadd_ps( _mm_load_ps( leaf->e1x ), hx4, _mm_mul_ps( _mm_load_ps( leaf->e1y ), hy4 ) ) );
-		const __m128 qz4 = _mm_fmsub_ps( sx4, _mm_load_ps( leaf->e1y ), _mm_mul_ps( sy4, _mm_load_ps( leaf->e1x ) ) );
-		const __m128 qx4 = _mm_fmsub_ps( sy4, _mm_load_ps( leaf->e1z ), _mm_mul_ps( sz4, _mm_load_ps( leaf->e1y ) ) );
-		const __m128 qy4 = _mm_fmsub_ps( sz4, _mm_load_ps( leaf->e1x ), _mm_mul_ps( sx4, _mm_load_ps( leaf->e1z ) ) );
-		const __m128 invDet4 = _mm_div_ps( one4, det4 );
-		const __m128 u4 = _mm_mul_ps( _mm_fmadd_ps( sz4, hz4, _mm_fmadd_ps( sx4, hx4, _mm_mul_ps( sy4, hy4 ) ) ), invDet4 );
-		const __m128 v4 = _mm_mul_ps( _mm_fmadd_ps( dz4, qz4, _mm_fmadd_ps( dx4, qx4, _mm_mul_ps( dy4, qy4 ) ) ), invDet4 );
-		const __m128 ta4 = _mm_mul_ps( _mm_fmadd_ps( _mm_load_ps( leaf->e2z ), qz4, _mm_fmadd_ps( _mm_load_ps( leaf->e2x ), qx4, _mm_mul_ps( _mm_load_ps( leaf->e2y ), qy4 ) ) ), invDet4 );
-	#else
-		const __m128 hx4 = _mm_sub_ps( _mm_mul_ps( dy4, _mm_load_ps( leaf->e2z ) ), _mm_mul_ps( dz4, _mm_load_ps( leaf->e2y ) ) );
-		const __m128 hy4 = _mm_sub_ps( _mm_mul_ps( dz4, _mm_load_ps( leaf->e2x ) ), _mm_mul_ps( dx4, _mm_load_ps( leaf->e2z ) ) );
-		const __m128 hz4 = _mm_sub_ps( _mm_mul_ps( dx4, _mm_load_ps( leaf->e2y ) ), _mm_mul_ps( dy4, _mm_load_ps( leaf->e2x ) ) );
-		const __m128 sx4 = _mm_sub_ps( ox4, _mm_load_ps( leaf->v0x ) ), sy4 = _mm_sub_ps( oy4, _mm_load_ps( leaf->v0y ) ), sz4 = _mm_sub_ps( oz4, _mm_load_ps( leaf->v0z ) );
-		const __m128 det4 = _mm_add_ps( _mm_mul_ps( _mm_load_ps( leaf->e1z ), hz4 ), _mm_add_ps( _mm_mul_ps( _mm_load_ps( leaf->e1x ), hx4 ), _mm_mul_ps( _mm_load_ps( leaf->e1y ), hy4 ) ) );
-		const __m128 qz4 = _mm_sub_ps( _mm_mul_ps( sx4, _mm_load_ps( leaf->e1y ) ), _mm_mul_ps( sy4, _mm_load_ps( leaf->e1x ) ) );
-		const __m128 qx4 = _mm_sub_ps( _mm_mul_ps( sy4, _mm_load_ps( leaf->e1z ) ), _mm_mul_ps( sz4, _mm_load_ps( leaf->e1y ) ) );
-		const __m128 qy4 = _mm_sub_ps( _mm_mul_ps( sz4, _mm_load_ps( leaf->e1x ) ), _mm_mul_ps( sx4, _mm_load_ps( leaf->e1z ) ) );
-		const __m128 invDet4 = _mm_div_ps( one4, det4 );
-		const __m128 u4 = _mm_mul_ps( _mm_add_ps( _mm_mul_ps( sz4, hz4 ), _mm_add_ps( _mm_mul_ps( sx4, hx4 ), _mm_mul_ps( sy4, hy4 ) ) ), invDet4 );
-		const __m128 v4 = _mm_mul_ps( _mm_add_ps( _mm_mul_ps( dz4, qz4 ), _mm_add_ps( _mm_mul_ps( dx4, qx4 ), _mm_mul_ps( dy4, qy4 ) ) ), invDet4 );
-		const __m128 ta4 = _mm_mul_ps( _mm_add_ps( _mm_mul_ps( _mm_load_ps( leaf->e2z ), qz4 ), _mm_add_ps( _mm_mul_ps( _mm_load_ps( leaf->e2x ), qx4 ), _mm_mul_ps( _mm_load_ps( leaf->e2y ), qy4 ) ) ), invDet4 );
-	#endif
-		const __m128 mask1 = _mm_and_ps( _mm_cmpge_ps( u4, zero4 ), _mm_cmpge_ps( v4, zero4 ) );
-		const __m128 mask2 = _mm_cmple_ps( _mm_add_ps( u4, v4 ), one4 );
-		const __m128 mask3 = _mm_and_ps( _mm_cmplt_ps( ta4, t4 ), _mm_cmpgt_ps( ta4, zero4 ) );
-		__m128 combined = _mm_and_ps( _mm_and_ps( mask1, mask2 ), mask3 );
-		uint32_t imask = _mm_movemask_ps( combined );
-		// evaluate opacity map, if present (SSE version).
-		if (opmap) if (imask)
+		// Moeller-Trumbore ray/triangle intersection for the triangles of the leaf
+		const BVHTriLeaf* leaf = (BVHTriLeaf*)(bvh4Data + (nodeIdx & 0x1fffffff));
+		bool leafHit;
+		if constexpr (FILTER)
 		{
-			uint32_t idx[4], omask[4] = { 0, 0, 0, 0 };
-			tinybvh_opmap_idx4( u4, v4, opmapN, idx );
-			// proceed with scalar code for gather operation - TODO: better approach?
-			for (int i = 0; i < 4; i++) if ((imask & (1 << i)) && tinybvh_opmap_opaque( opmap, opmapN, leaf->primIdx[i], idx[i] )) omask[i] = 0xffffffff;
-			// combine
-			combined = _mm_and_ps( combined, tinybvh_load4( omask ) );
-			imask = _mm_movemask_ps( combined );
+			ALIGNED( 32 ) float hitT[8], hitU[8], hitV[8], hitDet[8];
+			leafHit = tinybvh_leaf_pick_closest( bvh, leaf, ray, tinybvh_leaf_hits( leaf, leafRay, ray.hit.t, hitT, hitU, hitV, hitDet ), hitT, hitU, hitV, hitDet );
 		}
-		if (imask)
+		else leafHit = tinybvh_leaf_closest( leaf, leafRay, ray, bvh.opmap, bvh.opmapN );
+		if (leafHit)
 		{
-			const __m128 dist4 = _mm_blendv_ps( inf4, ta4, combined );
-			// compute broadcasted horizontal minimum of dist4
-			const __m128 a = _mm_min_ps( dist4, _mm_shuffle_ps( dist4, dist4, _MM_SHUFFLE( 2, 1, 0, 3 ) ) );
-			const __m128 c = _mm_min_ps( a, _mm_shuffle_ps( a, a, _MM_SHUFFLE( 1, 0, 3, 2 ) ) );
-			const uint32_t lane = tinybvh_bfind( _mm_movemask_ps( _mm_cmpeq_ps( c, dist4 ) ) );
-			// update hit record
-			const __m128 _d4 = dist4;
-			const float t = tinybvh_getlane_f( &_d4, lane );
-			const __m128 _u4 = u4, _v4 = v4;
-			ray.hit.t = t, ray.hit.u = tinybvh_getlane_f( &_u4, lane ), ray.hit.v = tinybvh_getlane_f( &_v4, lane );
-		#if INST_IDX_BITS == 32
-			ray.hit.prim = leaf->primIdx[lane], ray.hit.inst = ray.instIdx;
-		#else
-			ray.hit.prim = leaf->primIdx[lane] + ray.instIdx;
-		#endif
-			t4 = _mm_set1_ps( t ), tcur = t;
+			t4 = _mm_set1_ps( ray.hit.t ), tcur = ray.hit.t;
+			if constexpr (FILTER) { if (ray.mask & RAY_FLAG_FIRST_HIT) goto the_end; }
 		}
 		// skip entries behind the current hit
 		do { if (!stackPtr) goto the_end; nodeIdx = nodeStack[--stackPtr]; } while (distStack[stackPtr] > tcur);
@@ -808,10 +1061,25 @@ the_end:
 #endif
 }
 
+template <> PER_OCTANT int32_t impl::BVH4_CPU<float, uint32_t>::IntersectOctant( Ray& ray ) const
+{
+	return tinybvh_bvh4_intersect<posX, posY, posZ, false>( *this, ray );
+}
+template <> PER_OCTANT int32_t impl::BVH4_CPU<float, uint32_t>::IntersectOctantFiltered( Ray& ray ) const
+{
+	return tinybvh_bvh4_intersect<posX, posY, posZ, true>( *this, ray );
+}
+
 #undef SSE_PUSH
 
-template <> PER_OCTANT bool impl::BVH4_CPU<float, uint32_t>::IsOccludedOctant( const Ray& ray ) const
+// BVH4_CPU any hit for one octant; FILTER: with the filter hook, ray flags and the opacity map (bvh). The default kernel
+// applies no opacity map: IsOccludedOctant sends a tree with one to the filter variant.
+template <bool posX, bool posY, bool posZ, bool FILTER> static TINYBVH_FORCEINLINE bool tinybvh_bvh4_occluded(
+	BVH4_CPU::CacheLine* const bvh4Data, const Ray& ray, const BVH4_CPU* bvh = 0 )
 {
+	(void)bvh; // the filter variant uses it
+	using BVHNode = BVH4_CPU::BVHNode;
+	constexpr uint32_t LEAF_BIT = BVH4_CPU::LEAF_BIT;
 	ALIGNED( 64 ) uint32_t nodeStack[TINYBVH_STACK_SIZE * 2 /* wide trees push more nodes per step */];
 	int32_t stackPtr = 0;
 	uint32_t nodeIdx = 0;
@@ -819,9 +1087,8 @@ template <> PER_OCTANT bool impl::BVH4_CPU<float, uint32_t>::IsOccludedOctant( c
 	const __m128 rx4 = _mm_set1_ps( ray.O.x * ray.rD.x ), rdx4 = _mm_set1_ps( ray.rD.x );
 	const __m128 ry4 = _mm_set1_ps( ray.O.y * ray.rD.y ), rdy4 = _mm_set1_ps( ray.rD.y );
 	const __m128 rz4 = _mm_set1_ps( ray.O.z * ray.rD.z ), rdz4 = _mm_set1_ps( ray.rD.z );
-	const __m128 ox4 = _mm_set1_ps( ray.O.x ), oy4 = _mm_set1_ps( ray.O.y ), oz4 = _mm_set1_ps( ray.O.z );
-	const __m128 dx4 = _mm_set1_ps( ray.D.x ), dy4 = _mm_set1_ps( ray.D.y ), dz4 = _mm_set1_ps( ray.D.z );
-	const __m128 one4 = _mm_set1_ps( 1.0f ), zero4 = _mm_setzero_ps();
+	const __m128 zero4 = _mm_setzero_ps();
+	const tinybvh_leafray leafRay( ray );
 	while (1)
 	{
 		while (!(nodeIdx & LEAF_BIT))
@@ -872,53 +1139,29 @@ template <> PER_OCTANT bool impl::BVH4_CPU<float, uint32_t>::IsOccludedOctant( c
 				nodeIdx = nodeStack[--stackPtr];
 			}
 		}
-		// Moeller-Trumbore ray/triangle intersection algorithm for four triangles
-		const BVHTri4Leaf* leaf = (BVHTri4Leaf*)(bvh4Data + (nodeIdx & 0x1fffffff));
-	#ifdef BVH_USEAVX2
-		const __m128 hx4 = _mm_fmsub_ps( dy4, _mm_load_ps( leaf->e2z ), _mm_mul_ps( dz4, _mm_load_ps( leaf->e2y ) ) );
-		const __m128 hy4 = _mm_fmsub_ps( dz4, _mm_load_ps( leaf->e2x ), _mm_mul_ps( dx4, _mm_load_ps( leaf->e2z ) ) );
-		const __m128 hz4 = _mm_fmsub_ps( dx4, _mm_load_ps( leaf->e2y ), _mm_mul_ps( dy4, _mm_load_ps( leaf->e2x ) ) );
-		const __m128 sx4 = _mm_sub_ps( ox4, _mm_load_ps( leaf->v0x ) ), sy4 = _mm_sub_ps( oy4, _mm_load_ps( leaf->v0y ) ), sz4 = _mm_sub_ps( oz4, _mm_load_ps( leaf->v0z ) );
-		const __m128 det4 = _mm_fmadd_ps( _mm_load_ps( leaf->e1z ), hz4, _mm_fmadd_ps( _mm_load_ps( leaf->e1x ), hx4, _mm_mul_ps( _mm_load_ps( leaf->e1y ), hy4 ) ) );
-		const __m128 qz4 = _mm_fmsub_ps( sx4, _mm_load_ps( leaf->e1y ), _mm_mul_ps( sy4, _mm_load_ps( leaf->e1x ) ) );
-		const __m128 qx4 = _mm_fmsub_ps( sy4, _mm_load_ps( leaf->e1z ), _mm_mul_ps( sz4, _mm_load_ps( leaf->e1y ) ) );
-		const __m128 qy4 = _mm_fmsub_ps( sz4, _mm_load_ps( leaf->e1x ), _mm_mul_ps( sx4, _mm_load_ps( leaf->e1z ) ) );
-		const __m128 invDet4 = _mm_div_ps( one4, det4 );
-		const __m128 u4 = _mm_mul_ps( _mm_fmadd_ps( sz4, hz4, _mm_fmadd_ps( sx4, hx4, _mm_mul_ps( sy4, hy4 ) ) ), invDet4 );
-		const __m128 v4 = _mm_mul_ps( _mm_fmadd_ps( dz4, qz4, _mm_fmadd_ps( dx4, qx4, _mm_mul_ps( dy4, qy4 ) ) ), invDet4 );
-		const __m128 ta4 = _mm_mul_ps( _mm_fmadd_ps( _mm_load_ps( leaf->e2z ), qz4, _mm_fmadd_ps( _mm_load_ps( leaf->e2x ), qx4, _mm_mul_ps( _mm_load_ps( leaf->e2y ), qy4 ) ) ), invDet4 );
-	#else
-		const __m128 hx4 = _mm_sub_ps( _mm_mul_ps( dy4, _mm_load_ps( leaf->e2z ) ), _mm_mul_ps( dz4, _mm_load_ps( leaf->e2y ) ) );
-		const __m128 hy4 = _mm_sub_ps( _mm_mul_ps( dz4, _mm_load_ps( leaf->e2x ) ), _mm_mul_ps( dx4, _mm_load_ps( leaf->e2z ) ) );
-		const __m128 hz4 = _mm_sub_ps( _mm_mul_ps( dx4, _mm_load_ps( leaf->e2y ) ), _mm_mul_ps( dy4, _mm_load_ps( leaf->e2x ) ) );
-		const __m128 sx4 = _mm_sub_ps( ox4, _mm_load_ps( leaf->v0x ) ), sy4 = _mm_sub_ps( oy4, _mm_load_ps( leaf->v0y ) ), sz4 = _mm_sub_ps( oz4, _mm_load_ps( leaf->v0z ) );
-		const __m128 det4 = _mm_add_ps( _mm_mul_ps( _mm_load_ps( leaf->e1z ), hz4 ), _mm_add_ps( _mm_mul_ps( _mm_load_ps( leaf->e1x ), hx4 ), _mm_mul_ps( _mm_load_ps( leaf->e1y ), hy4 ) ) );
-		const __m128 qz4 = _mm_sub_ps( _mm_mul_ps( sx4, _mm_load_ps( leaf->e1y ) ), _mm_mul_ps( sy4, _mm_load_ps( leaf->e1x ) ) );
-		const __m128 qx4 = _mm_sub_ps( _mm_mul_ps( sy4, _mm_load_ps( leaf->e1z ) ), _mm_mul_ps( sz4, _mm_load_ps( leaf->e1y ) ) );
-		const __m128 qy4 = _mm_sub_ps( _mm_mul_ps( sz4, _mm_load_ps( leaf->e1x ) ), _mm_mul_ps( sx4, _mm_load_ps( leaf->e1z ) ) );
-		const __m128 invDet4 = _mm_div_ps( one4, det4 );
-		const __m128 u4 = _mm_mul_ps( _mm_add_ps( _mm_mul_ps( sz4, hz4 ), _mm_add_ps( _mm_mul_ps( sx4, hx4 ), _mm_mul_ps( sy4, hy4 ) ) ), invDet4 );
-		const __m128 v4 = _mm_mul_ps( _mm_add_ps( _mm_mul_ps( dz4, qz4 ), _mm_add_ps( _mm_mul_ps( dx4, qx4 ), _mm_mul_ps( dy4, qy4 ) ) ), invDet4 );
-		const __m128 ta4 = _mm_mul_ps( _mm_add_ps( _mm_mul_ps( _mm_load_ps( leaf->e2z ), qz4 ), _mm_add_ps( _mm_mul_ps( _mm_load_ps( leaf->e2x ), qx4 ), _mm_mul_ps( _mm_load_ps( leaf->e2y ), qy4 ) ) ), invDet4 );
-	#endif
-		const __m128 mask1 = _mm_and_ps( _mm_cmpge_ps( u4, zero4 ), _mm_cmpge_ps( v4, zero4 ) );
-		const __m128 mask2 = _mm_cmple_ps( _mm_add_ps( u4, v4 ), one4 );
-		const __m128 mask3 = _mm_and_ps( _mm_cmplt_ps( ta4, t4 ), _mm_cmpgt_ps( ta4, zero4 ) );
-		const __m128 combined = _mm_and_ps( _mm_and_ps( mask1, mask2 ), mask3 );
-		const uint32_t imask = _mm_movemask_ps( combined );
-		if (imask)
+		// Moeller-Trumbore ray/triangle intersection for the triangles of the leaf
+		const BVHTriLeaf* leaf = (BVHTriLeaf*)(bvh4Data + (nodeIdx & 0x1fffffff));
+		if constexpr (FILTER)
 		{
-			if (!opmap) return true;
-			// evaluate opacity map, SSE version.
-			uint32_t idx[4];
-			tinybvh_opmap_idx4( u4, v4, opmapN, idx );
-			// proceed with scalar code for gather operation - TODO: better approach?
-			for (int i = 0; i < 4; i++) if ((imask & (1 << i)) && tinybvh_opmap_opaque( opmap, opmapN, leaf->primIdx[i], idx[i] )) return true;
+			ALIGNED( 32 ) float hitT[8], hitU[8], hitV[8], hitDet[8];
+			if (tinybvh_leaf_pick_any( *bvh, leaf, ray, tinybvh_leaf_hits( leaf, leafRay, ray.hit.t, hitT, hitU, hitV, hitDet ), hitT, hitU, hitV, hitDet )) return true;
 		}
+		else if (tinybvh_leaf_occluded( leaf, leafRay, ray, nullptr, 0 )) return true;
 		// we continue.
 		if (!stackPtr) return false;
 		nodeIdx = nodeStack[--stackPtr];
 	}
+}
+
+template <> PER_OCTANT bool impl::BVH4_CPU<float, uint32_t>::IsOccludedOctant( const Ray& ray ) const
+{
+	// an opacity map takes the filter variant, which applies it, so the default kernel carries no map
+	if (opmap) ISUNLIKELY return tinybvh_bvh4_occluded<posX, posY, posZ, true>( bvh4Data, ray, this );
+	return tinybvh_bvh4_occluded<posX, posY, posZ, false>( bvh4Data, ray );
+}
+template <> PER_OCTANT bool impl::BVH4_CPU<float, uint32_t>::IsOccludedOctantFiltered( const Ray& ray ) const
+{
+	return tinybvh_bvh4_occluded<posX, posY, posZ, true>( bvh4Data, ray, this );
 }
 
 #undef SSE_HIT
@@ -1043,10 +1286,11 @@ template <> void impl::BVH<float, uint32_t>::PrepareSIMDBuild( const bvhvec4slic
 	const uint32_t fragCap = primCount + splitBudget + extraFrags;
 	ReserveNodes( fragCap * 2 );
 	triCount = primCount;
-	SetInput( vertices, indices ); // note: we're not copying this data; don't delete.
+	SetInput( vertices, indices, primCount ); // note: we're not copying this data; don't delete.
 	const int8_t* vertData = verts.data;
 	// prepare threading
 	newNodePtr = 2, threadedBuild = UseThreads( triCount ), StartNodeCounter();
+	TouchNodePool( threadedBuild );
 	if (threadedBuild)
 	{
 		// scratch for the parallel partition of large nodes; released in BuildSIMDFinalize.
@@ -1064,7 +1308,7 @@ template <> void impl::BVH<float, uint32_t>::PrepareSIMDBuild( const bvhvec4slic
 	for (uint32_t i = 1; i < slices; i++)
 		rootMin = _mm_min_ps( rootMin, tinybvh_load4( &slice[i].bmin ) ), rootMax = _mm_max_ps( rootMax, tinybvh_load4( &slice[i].bmax ) );
 	BVHNode& root = bvhNode[0];
-	root.aabbMin = tinybvh_bitcast<bvhvec4>( rootMin ), root.aabbMax = tinybvh_bitcast<bvhvec4>( rootMax );
+	root.aabbMin = tinybvh_xyz( tinybvh_bitcast<bvhvec4>( rootMin ) ), root.aabbMax = tinybvh_xyz( tinybvh_bitcast<bvhvec4>( rootMax ) );
 	// presplitting
 	uint32_t fragCount = primCount;
 	if (SIMDPresplit()) fragCount = Presplit();
@@ -1146,9 +1390,12 @@ template <> void impl::BVH<float, uint32_t>::BuildSIMDSubtree( uint32_t nodeIdx,
 		{
 			BVHNode& node = bvhNode[nodeIdx];
 			if (node.triCount < 2) break; // a single primitive is always a leaf.
-			const uint32_t slices = maxSlices > 2 * depth ? maxSlices - 2 * depth : 1;
+			// keepSplitting forces splits down to hqLeafPrims, if set; below it, SAH decides, except for
+			// nodes of at least bonsaiSplitArea, which Bonsai's pruning would open.
 			const float SAV = node.SurfaceArea();
-			if (SAV == 0 && !settings.keepSplitting) break; // can't split an infinitely small node.
+			const bool force = settings.keepSplitting && (hqLeafPrims == 0 || node.triCount > hqLeafPrims || SAV >= bonsaiSplitArea);
+			const uint32_t slices = maxSlices > 2 * depth ? maxSlices - 2 * depth : 1;
+			if (SAV == 0 && !force) break; // can't split an infinitely small node.
 			if (node.triCount == 2)
 			{
 				// two primitives: the only split puts one in each child, so score it directly, without
@@ -1157,7 +1404,7 @@ template <> void impl::BVH<float, uint32_t>::BuildSIMDSubtree( uint32_t nodeIdx,
 				const __m256 b0 = _mm256_and_ps( _mm256_xor_ps( tinybvh_load8( fragment + primIdx[first] ), bvhc_signFlip8() ), bvhc_xyz8() );
 				const __m256 b1 = _mm256_and_ps( _mm256_xor_ps( tinybvh_load8( fragment + primIdx[first + 1] ), bvhc_signFlip8() ), bvhc_xyz8() );
 				const float rSAV = 1.0f / SAV, splitCost = c_trav + c_int * rSAV * (halfArea( b0 ) + halfArea( b1 ));
-				if (splitCost >= 2.0f * c_int && !settings.keepSplitting) break; // not splitting is better.
+				if (splitCost >= 2.0f * c_int && !force) break; // not splitting is better.
 				const uint32_t n = AllocNodePair();
 				tinybvh_store8( &bvhNode[n], _mm256_xor_ps( b0, bvhc_signFlip8() ) );
 				bvhNode[n].leftFirst = first, bvhNode[n].triCount = 1;
@@ -1174,7 +1421,7 @@ template <> void impl::BVH<float, uint32_t>::BuildSIMDSubtree( uint32_t nodeIdx,
 				uint32_t frag[4], mask = 0;
 				for (uint32_t k = 0; k < cnt; k++) box[k] = _mm256_and_ps( _mm256_xor_ps( tinybvh_load8( fragment + (frag[k] = primIdx[first + k]) ), bvhc_signFlip8() ), bvhc_xyz8() );
 				const float cost = tinybvh_split_tiny( box, cnt, mask, lbox, rbox );
-				if ((c_trav + c_int * cost / SAV >= (float)cnt * c_int && !settings.keepSplitting) || taskCount == BVH_NUM_ELEMS( task )) break; // not splitting is better.
+				if ((c_trav + c_int * cost / SAV >= (float)cnt * c_int && !force) || taskCount == BVH_NUM_ELEMS( task )) break; // not splitting is better.
 				uint32_t left = 0, right = cnt;
 				for (uint32_t k = 0; k < cnt; k++) if (mask & (1u << k)) primIdx[first + left++] = frag[k]; else primIdx[first + --right] = frag[k];
 				const uint32_t n = AllocNodePair();
@@ -1252,7 +1499,7 @@ template <> void impl::BVH<float, uint32_t>::BuildSIMDSubtree( uint32_t nodeIdx,
 			}
 			splitCost = c_trav + c_int * rSAV * splitCost;
 			const float noSplitCost = (float)node.triCount * c_int;
-			if (splitCost >= noSplitCost && !settings.keepSplitting) break; // not splitting is better.
+			if (splitCost >= noSplitCost && !force) break; // not splitting is better.
 			const float rpd = tinybvh_getlane_f( &rpd4, bestAxis ), nmin = tinybvh_getlane_f( &nmin4, bestAxis );
 			uint32_t i = node.leftFirst;
 			if (sliced)
@@ -1317,7 +1564,7 @@ template <> void impl::BVH<float, uint32_t>::BuildSIMDSubtree( uint32_t nodeIdx,
 			}
 			// create child nodes and recurse
 			uint32_t leftCount = i - node.leftFirst, rightCount = node.triCount - leftCount;
-			if ((leftCount == 0 || rightCount == 0) && settings.keepSplitting && node.triCount > 1)
+			if ((leftCount == 0 || rightCount == 0) && force)
 			{
 				// nothing to split on: halve the primitive range, and take the boxes from the halves.
 				i = node.leftFirst + (node.triCount >> 1);
@@ -1438,8 +1685,12 @@ ALIGNED( 64 ) static const uint32_t idxLUT256[256][8] = {
 	{ 0,1,0,0,0,0,0,0 }, { 1,0,0,0,0,0,0,0 }, { 0,0,0,0,0,0,0,0 }, { 0,0,0,0,0,0,0,0 }
 };
 
-template <> PER_OCTANT int32_t impl::BVH8_CPU<float, uint32_t>::IntersectOctant( Ray& ray ) const
+// BVH8_CPU closest hit for one octant; FILTER: with the filter hook and ray flags.
+template <bool posX, bool posY, bool posZ, bool FILTER> static TINYBVH_FORCEINLINE int32_t tinybvh_bvh8_intersect( const BVH8_CPU& bvh, Ray& ray )
 {
+	using BVHNode = BVH8_CPU::BVHNode;
+	constexpr uint32_t LEAF_BIT = BVH8_CPU::LEAF_BIT;
+	BVH8_CPU::CacheLine* const bvh8Data = bvh.bvh8Data;
 	ALIGNED( 64 ) uint32_t nodeStack[TINYBVH_STACK_SIZE * 4 /* wide trees push more nodes per step */ + 8];
 	ALIGNED( 64 ) float distStack[TINYBVH_STACK_SIZE * 4 + 8];
 	const __m256 zero8 = _mm256_setzero_ps();
@@ -1450,9 +1701,7 @@ template <> PER_OCTANT int32_t impl::BVH8_CPU<float, uint32_t>::IntersectOctant(
 	const __m256 ry8 = _mm256_set1_ps( ray.O.y * ray.rD.y ), rdy8 = _mm256_set1_ps( ray.rD.y );
 	const __m256 rz8 = _mm256_set1_ps( ray.O.z * ray.rD.z ), rdz8 = _mm256_set1_ps( ray.rD.z );
 	const __m256i lane8 = _mm256_setr_epi32( 0, 1, 2, 3, 4, 5, 6, 7 );
-	const __m128 ox4 = _mm_set1_ps( ray.O.x ), oy4 = _mm_set1_ps( ray.O.y ), oz4 = _mm_set1_ps( ray.O.z );
-	const __m128 dx4 = _mm_set1_ps( ray.D.x ), dy4 = _mm_set1_ps( ray.D.y ), dz4 = _mm_set1_ps( ray.D.z );
-	const __m128 one4 = _mm_set1_ps( 1 ), inf4 = _mm_set1_ps( 1e34f );
+	const tinybvh_leafray leafRay( ray );
 #ifdef _DEBUG
 	// sorry, not even this can be tolerated in this function. Only in debug.
 	uint32_t steps = 0;
@@ -1558,82 +1807,35 @@ template <> PER_OCTANT int32_t impl::BVH8_CPU<float, uint32_t>::IntersectOctant(
 				_mm_prefetch( next + 128, _MM_HINT_T0 ), _mm_prefetch( next + 192, _MM_HINT_T0 );
 			}
 		#endif
-				// Moeller-Trumbore ray/triangle intersection algorithm for four triangles
-		const BVHTri4Leaf* leaf = (BVHTri4Leaf*)(bvh8Data + (nodeIdx & 0x1fffffff));
-		const __m128 hx4 = _mm_fmsub_ps( dy4, _mm_load_ps( leaf->e2z ), _mm_mul_ps( dz4, _mm_load_ps( leaf->e2y ) ) );
-		const __m128 hy4 = _mm_fmsub_ps( dz4, _mm_load_ps( leaf->e2x ), _mm_mul_ps( dx4, _mm_load_ps( leaf->e2z ) ) );
-		const __m128 hz4 = _mm_fmsub_ps( dx4, _mm_load_ps( leaf->e2y ), _mm_mul_ps( dy4, _mm_load_ps( leaf->e2x ) ) );
-		const __m128 sx4 = _mm_sub_ps( ox4, _mm_load_ps( leaf->v0x ) ), sy4 = _mm_sub_ps( oy4, _mm_load_ps( leaf->v0y ) );
-		const __m128 sz4 = _mm_sub_ps( oz4, _mm_load_ps( leaf->v0z ) );
-		const __m128 det4 = _mm_fmadd_ps( _mm_load_ps( leaf->e1z ), hz4, _mm_fmadd_ps( _mm_load_ps( leaf->e1x ), hx4, _mm_mul_ps( _mm_load_ps( leaf->e1y ), hy4 ) ) );
-		const __m128 qz4 = _mm_fmsub_ps( sx4, _mm_load_ps( leaf->e1y ), _mm_mul_ps( sy4, _mm_load_ps( leaf->e1x ) ) );
-		const __m128 qx4 = _mm_fmsub_ps( sy4, _mm_load_ps( leaf->e1z ), _mm_mul_ps( sz4, _mm_load_ps( leaf->e1y ) ) );
-		const __m128 qy4 = _mm_fmsub_ps( sz4, _mm_load_ps( leaf->e1x ), _mm_mul_ps( sx4, _mm_load_ps( leaf->e1z ) ) );
-		const __m128 signMask4 = _mm_set1_ps( -0.0f );
-		const __m128 detSign4 = _mm_and_ps( det4, signMask4 );
-		const __m128 absDet4 = _mm_andnot_ps( signMask4, det4 );
-		const __m128 U4 = _mm_xor_ps( _mm_fmadd_ps( sz4, hz4, _mm_fmadd_ps( sx4, hx4, _mm_mul_ps( sy4, hy4 ) ) ), detSign4 );
-		const __m128 V4 = _mm_xor_ps( _mm_fmadd_ps( dz4, qz4, _mm_fmadd_ps( dx4, qx4, _mm_mul_ps( dy4, qy4 ) ) ), detSign4 );
-		const __m128 T4 = _mm_xor_ps( _mm_fmadd_ps( _mm_load_ps( leaf->e2z ), qz4, _mm_fmadd_ps( _mm_load_ps( leaf->e2x ), qx4, _mm_mul_ps( _mm_load_ps( leaf->e2y ), qy4 ) ) ), detSign4 );
-		const __m128 mask1 = _mm_cmpge_ps( U4, _mm_setzero_ps() ), mask2 = _mm_cmpge_ps( V4, _mm_setzero_ps() );
-		const __m128 mask3 = _mm_cmple_ps( _mm_add_ps( U4, V4 ), absDet4 );
-		const __m128 mask4 = _mm_cmpgt_ps( T4, _mm_setzero_ps() );
-		const __m128 mask5 = _mm_cmplt_ps( T4, _mm_mul_ps( _mm256_castps256_ps128( t8 ), absDet4 ) );
-		__m128 combined = _mm_and_ps( _mm_and_ps( _mm_and_ps( mask1, mask2 ), _mm_and_ps( mask3, mask4 ) ), mask5 );
-		uint32_t imask = _mm_movemask_ps( combined );
-		if (imask)
+				// Moeller-Trumbore ray/triangle intersection for the triangles of the leaf
+		const BVHTriLeaf* leaf = (BVHTriLeaf*)(bvh8Data + (nodeIdx & 0x1fffffff));
+		bool leafHit;
+		if constexpr (FILTER)
 		{
-			const __m128 invDet4 = _mm_div_ps( one4, absDet4 );
-			const __m128 u4 = _mm_mul_ps( U4, invDet4 );
-			const __m128 v4 = _mm_mul_ps( V4, invDet4 );
-			const __m128 ta4 = _mm_mul_ps( T4, invDet4 );
-			// evaluate opacity map, if present (SSE version).
-			if (opmap) ISUNLIKELY
+			ALIGNED( 32 ) float hitT[8], hitU[8], hitV[8], hitDet[8];
+			leafHit = tinybvh_leaf_pick_closest( bvh, leaf, ray, tinybvh_leaf_hits_nodiv( leaf, leafRay, ray.hit.t, hitT, hitU, hitV, hitDet ), hitT, hitU, hitV, hitDet );
+		}
+		else leafHit = tinybvh_leaf_closest_nodiv( leaf, leafRay, ray, bvh.opmap, bvh.opmapN );
+		if (leafHit)
+		{
+			if constexpr (FILTER) { if (ray.mask & RAY_FLAG_FIRST_HIT) goto the_end; }
+			t8 = _mm256_set1_ps( ray.hit.t );
+			// compress stack
+			int32_t outStackPtr = 0;
+			for (int32_t i = 0; i < stackPtr; i += 8)
 			{
-				uint32_t idx[4], omask[4] = { 0, 0, 0, 0 };
-				tinybvh_opmap_idx4( u4, v4, opmapN, idx );
-				// proceed with scalar code for gather operation - TODO: better approach?
-				for (int i = 0; i < 4; i++) if ((imask & (1 << i)) && tinybvh_opmap_opaque( opmap, opmapN, leaf->primIdx[i], idx[i] )) omask[i] = 0xffffffff;
-				// combine
-				combined = _mm_and_ps( combined, tinybvh_load4( omask ) );
-				imask = _mm_movemask_ps( combined );
+				const int32_t numItems = tinybvh_min( 8, stackPtr - i );
+				const __m256i valid8 = _mm256_cmpgt_epi32( _mm256_set1_epi32( numItems ), lane8 );
+				__m256i node8 = _mm256_maskload_epi32( (const int32_t*)(nodeStack + i), valid8 );
+				__m256 dist8 = _mm256_maskload_ps( distStack + i, valid8 );
+				const uint32_t mask = _mm256_movemask_ps( _mm256_cmp_ps( dist8, t8, _CMP_LE_OQ ) ) & ((1u << numItems) - 1);
+				const __m256i cpi = _mm256_load_si256( (const __m256i*)idxLUT256[255 - mask] );
+				dist8 = _mm256_permutevar8x32_ps( dist8, cpi ), node8 = _mm256_permutevar8x32_epi32( node8, cpi );
+				_mm256_storeu_ps( distStack + outStackPtr, dist8 );
+				_mm256_storeu_si256( (__m256i*)(nodeStack + outStackPtr), node8 );
+				outStackPtr += tinybvh_popc( mask );
 			}
-				if (imask)
-				{
-					// compute broadcasted horizontal minimum of dist4
-					const __m128 dist4 = _mm_blendv_ps( inf4, ta4, combined );
-					const __m128 a = _mm_min_ps( dist4, _mm_shuffle_ps( dist4, dist4, _MM_SHUFFLE( 2, 1, 0, 3 ) ) );
-					const __m128 c = _mm_min_ps( a, _mm_shuffle_ps( a, a, _MM_SHUFFLE( 1, 0, 3, 2 ) ) );
-					const uint32_t lane = tinybvh_bfind( _mm_movemask_ps( _mm_cmpeq_ps( c, dist4 ) ) );
-					// update hit record.
-					const __m128i lane4 = _mm_set1_epi32( (int32_t)lane );
-					const float t = _mm_cvtss_f32( _mm_permutevar_ps( dist4, lane4 ) );
-					ray.hit.t = t;
-					ray.hit.u = _mm_cvtss_f32( _mm_permutevar_ps( u4, lane4 ) );
-					ray.hit.v = _mm_cvtss_f32( _mm_permutevar_ps( v4, lane4 ) );
-				#if INST_IDX_BITS == 32
-					ray.hit.prim = leaf->primIdx[lane], ray.hit.inst = ray.instIdx;
-				#else
-					ray.hit.prim = leaf->primIdx[lane] + ray.instIdx;
-				#endif
-					t8 = _mm256_set1_ps( t );
-					// compress stack
-					int32_t outStackPtr = 0;
-					for (int32_t i = 0; i < stackPtr; i += 8)
-					{
-						const int32_t numItems = tinybvh_min( 8, stackPtr - i );
-						const __m256i valid8 = _mm256_cmpgt_epi32( _mm256_set1_epi32( numItems ), lane8 );
-						__m256i node8 = _mm256_maskload_epi32( (const int32_t*)(nodeStack + i), valid8 );
-						__m256 dist8 = _mm256_maskload_ps( distStack + i, valid8 );
-						const uint32_t mask = _mm256_movemask_ps( _mm256_cmp_ps( dist8, t8, _CMP_LE_OQ ) ) & ((1u << numItems) - 1);
-						const __m256i cpi = _mm256_load_si256( (const __m256i*)idxLUT256[255 - mask] );
-						dist8 = _mm256_permutevar8x32_ps( dist8, cpi ), node8 = _mm256_permutevar8x32_epi32( node8, cpi );
-						_mm256_storeu_ps( distStack + outStackPtr, dist8 );
-						_mm256_storeu_si256( (__m256i*)(nodeStack + outStackPtr), node8 );
-						outStackPtr += tinybvh_popc( mask );
-					}
-					stackPtr = outStackPtr;
-				}
+			stackPtr = outStackPtr;
 		}
 		if (!stackPtr) ISUNLIKELY break;
 		nodeIdx = nodeStack[--stackPtr];
@@ -1646,8 +1848,22 @@ the_end:
 #endif
 }
 
-template <> PER_OCTANT bool impl::BVH8_CPU<float, uint32_t>::IsOccludedOctant( const Ray& ray ) const
+template <> PER_OCTANT int32_t impl::BVH8_CPU<float, uint32_t>::IntersectOctant( Ray& ray ) const
 {
+	return tinybvh_bvh8_intersect<posX, posY, posZ, false>( *this, ray );
+}
+template <> PER_OCTANT int32_t impl::BVH8_CPU<float, uint32_t>::IntersectOctantFiltered( Ray& ray ) const
+{
+	return tinybvh_bvh8_intersect<posX, posY, posZ, true>( *this, ray );
+}
+
+// BVH8_CPU any hit for one octant; farFirst: farthest hit child next, else highest hit lane next. IsOccludedOctant picks per ray.
+// FILTER: with the filter hook, ray flags and the opacity map (bvh). The default kernel applies no opacity map: IsOccluded
+// sends a tree with one to the filter path, which keeps the two map arguments out of this loop.
+template <bool posX, bool posY, bool posZ, bool farFirst, bool FILTER> static TINYBVH_FORCEINLINE bool tinybvh_bvh8_occluded(
+	const BVH8_CPU::CacheLine* bvh8Data, const Ray& ray, const BVH8_CPU* bvh = 0 )
+{
+	(void)bvh; // the filter variant uses it
 	ALIGNED( 64 ) uint32_t nodeStack[TINYBVH_STACK_SIZE * 4 /* wide trees push more nodes per step */ + 8];
 	int32_t stackPtr = 0;
 	uint32_t nodeIdx = 0;
@@ -1656,15 +1872,12 @@ template <> PER_OCTANT bool impl::BVH8_CPU<float, uint32_t>::IsOccludedOctant( c
 	const __m256 rx8 = _mm256_set1_ps( ray.O.x * ray.rD.x ), rdx8 = _mm256_set1_ps( ray.rD.x );
 	const __m256 ry8 = _mm256_set1_ps( ray.O.y * ray.rD.y ), rdy8 = _mm256_set1_ps( ray.rD.y );
 	const __m256 rz8 = _mm256_set1_ps( ray.O.z * ray.rD.z ), rdz8 = _mm256_set1_ps( ray.rD.z );
-	const __m128 ox4 = _mm_set1_ps( ray.O.x ), oy4 = _mm_set1_ps( ray.O.y ), oz4 = _mm_set1_ps( ray.O.z );
-	const __m128 dx4 = _mm_set1_ps( ray.D.x ), dy4 = _mm_set1_ps( ray.D.y ), dz4 = _mm_set1_ps( ray.D.z );
-	const __m128 t4 = _mm_set1_ps( ray.hit.t );
-	const __m128 one4 = _mm_set1_ps( 1.0f ), zero4 = _mm_setzero_ps(), sign4 = _mm_set1_ps( -0.0f );
+	const tinybvh_leafray leafRay( ray );
 	while (1)
 	{
-		while (!(nodeIdx & LEAF_BIT)) ISLIKELY
+		while (!(nodeIdx & BVH8_CPU::LEAF_BIT)) ISLIKELY
 		{
-			const BVHNode * n = (BVHNode*)(bvh8Data + nodeIdx);
+			const BVH8_CPU::BVHNode* n = (const BVH8_CPU::BVHNode*)(bvh8Data + nodeIdx);
 			const __m256i c8 = _mm256_load_si256( (const __m256i*)n->child );
 			const __m256 tx1 = _mm256_fmsub_ps( _mm256_load_ps( posX ? n->xmin : n->xmax ), rdx8, rx8 );
 			const __m256 ty1 = _mm256_fmsub_ps( _mm256_load_ps( posY ? n->ymin : n->ymax ), rdy8, ry8 );
@@ -1684,11 +1897,43 @@ template <> PER_OCTANT bool impl::BVH8_CPU<float, uint32_t>::IsOccludedOctant( c
 			}
 			else if (validNodes > 0)
 			{
-				nodeIdx = (uint32_t)_mm_cvtsi128_si32( _mm256_castsi256_si128(
-					_mm256_permutevar8x32_epi32( c8, _mm256_set1_epi32( (int32_t)tinybvh_bfind( mask ) ) ) ) );
-				const __m256i cpi = _mm256_load_si256( (const __m256i*)idxLUT256[255 - mask] );
-				const __m256i child8 = _mm256_permutevar8x32_epi32( c8, cpi );
-				_mm256_storeu_si256( (__m256i*)(nodeStack + stackPtr), child8 );
+				if constexpr (!farFirst)
+				{
+					nodeIdx = (uint32_t)_mm_cvtsi128_si32( _mm256_castsi256_si128(
+						_mm256_permutevar8x32_epi32( c8, _mm256_set1_epi32( (int32_t)tinybvh_bfind( mask ) ) ) ) );
+					const __m256i cpi = _mm256_load_si256( (const __m256i*)idxLUT256[255 - mask] );
+					const __m256i child8 = _mm256_permutevar8x32_epi32( c8, cpi );
+					_mm256_storeu_si256( (__m256i*)(nodeStack + stackPtr), child8 );
+				}
+				else if (validNodes == 2)
+				{
+					// two children: the farther by entry distance, from two lane extracts
+					const uint32_t lane0 = tinybvh_bfind( mask );
+				#if defined _MSC_VER && !defined __clang__
+					unsigned long lane1;
+					_BitScanForward( &lane1, mask );
+				#else
+					const uint32_t lane1 = __builtin_ctz( mask );
+				#endif
+					const float dist0 = _mm_cvtss_f32( _mm256_castps256_ps128( _mm256_permutevar8x32_ps( tmin, _mm256_set1_epi32( (int32_t)lane0 ) ) ) );
+					const float dist1 = _mm_cvtss_f32( _mm256_castps256_ps128( _mm256_permutevar8x32_ps( tmin, _mm256_set1_epi32( (int32_t)lane1 ) ) ) );
+					nodeIdx = n->child[dist0 >= dist1 ? lane0 : lane1];
+					nodeStack[stackPtr] = n->child[dist0 >= dist1 ? lane1 : lane0];
+				}
+				else
+				{
+					// more: the farthest first, the others in lane order; keys as in IntersectOctant, misses get -1
+					const __m256i lane8 = _mm256_setr_epi32( 0, 1, 2, 3, 4, 5, 6, 7 );
+					const __m256i key8 = _mm256_or_si256( _mm256_and_si256( _mm256_castps_si256( tmin ), _mm256_set1_epi32( -8 ) ), lane8 );
+					__m256i max8 = _mm256_blendv_epi8( _mm256_set1_epi32( -1 ), key8, _mm256_castps_si256( mask8 ) );
+					max8 = _mm256_max_epi32( max8, _mm256_shuffle_epi32( max8, _MM_SHUFFLE( 2, 3, 0, 1 ) ) );
+					max8 = _mm256_max_epi32( max8, _mm256_shuffle_epi32( max8, _MM_SHUFFLE( 1, 0, 3, 2 ) ) );
+					max8 = _mm256_max_epi32( max8, _mm256_permute2x128_si256( max8, max8, 1 ) );
+					const uint32_t farthest = (uint32_t)_mm_cvtsi128_si32( _mm256_castsi256_si128( max8 ) ) & 7;
+					nodeIdx = n->child[farthest];
+					const __m256i cpi = _mm256_load_si256( (const __m256i*)idxLUT256[255 - (mask & ~(1u << farthest))] );
+					_mm256_storeu_si256( (__m256i*)(nodeStack + stackPtr), _mm256_permutevar8x32_epi32( c8, cpi ) );
+				}
 				stackPtr += validNodes - 1;
 			#ifdef _DEBUG
 				BVH_FATAL_ERROR_IF( stackPtr > TINYBVH_STACK_SIZE * 4 - 8, "BVH8_CPU::IsOccluded, traversal stack overflow." );
@@ -1700,51 +1945,46 @@ template <> PER_OCTANT bool impl::BVH8_CPU<float, uint32_t>::IsOccludedOctant( c
 				nodeIdx = nodeStack[--stackPtr];
 			}
 		}
-			if (stackPtr) ISLIKELY
-			{
-				const char* next = (const char*)(bvh8Data + (nodeStack[stackPtr - 1] & 0x1fffffff));
-				_mm_prefetch( next, _MM_HINT_T0 ), _mm_prefetch( next + 128, _MM_HINT_T0 );
-			}
-				// Moeller-Trumbore ray/triangle intersection algorithm for four triangles.
-		const BVHTri4Leaf* leaf = (BVHTri4Leaf*)(bvh8Data + (nodeIdx & 0x1fffffff));
-		const __m128 hx4 = _mm_fmsub_ps( dy4, _mm_load_ps( leaf->e2z ), _mm_mul_ps( dz4, _mm_load_ps( leaf->e2y ) ) );
-		const __m128 hy4 = _mm_fmsub_ps( dz4, _mm_load_ps( leaf->e2x ), _mm_mul_ps( dx4, _mm_load_ps( leaf->e2z ) ) );
-		const __m128 hz4 = _mm_fmsub_ps( dx4, _mm_load_ps( leaf->e2y ), _mm_mul_ps( dy4, _mm_load_ps( leaf->e2x ) ) );
-		const __m128 sx4 = _mm_sub_ps( ox4, _mm_load_ps( leaf->v0x ) );
-		const __m128 sy4 = _mm_sub_ps( oy4, _mm_load_ps( leaf->v0y ) );
-		const __m128 sz4 = _mm_sub_ps( oz4, _mm_load_ps( leaf->v0z ) );
-		const __m128 det4 = _mm_fmadd_ps( _mm_load_ps( leaf->e1z ), hz4, _mm_fmadd_ps( _mm_load_ps( leaf->e1x ), hx4, _mm_mul_ps( _mm_load_ps( leaf->e1y ), hy4 ) ) );
-		const __m128 qz4 = _mm_fmsub_ps( sx4, _mm_load_ps( leaf->e1y ), _mm_mul_ps( sy4, _mm_load_ps( leaf->e1x ) ) );
-		const __m128 qx4 = _mm_fmsub_ps( sy4, _mm_load_ps( leaf->e1z ), _mm_mul_ps( sz4, _mm_load_ps( leaf->e1y ) ) );
-		const __m128 qy4 = _mm_fmsub_ps( sz4, _mm_load_ps( leaf->e1x ), _mm_mul_ps( sx4, _mm_load_ps( leaf->e1z ) ) );
-		const __m128 nu4 = _mm_fmadd_ps( sz4, hz4, _mm_fmadd_ps( sx4, hx4, _mm_mul_ps( sy4, hy4 ) ) );
-		const __m128 nv4 = _mm_fmadd_ps( dz4, qz4, _mm_fmadd_ps( dx4, qx4, _mm_mul_ps( dy4, qy4 ) ) );
-		const __m128 nt4 = _mm_fmadd_ps( _mm_load_ps( leaf->e2z ), qz4, _mm_fmadd_ps( _mm_load_ps( leaf->e2x ), qx4, _mm_mul_ps( _mm_load_ps( leaf->e2y ), qy4 ) ) );
-		const __m128 dsign4 = _mm_and_ps( det4, sign4 ), adet4 = _mm_andnot_ps( sign4, det4 );
-		const __m128 u4 = _mm_xor_ps( nu4, dsign4 ), v4 = _mm_xor_ps( nv4, dsign4 );
-		const __m128 ta4 = _mm_xor_ps( nt4, dsign4 );
-		const __m128 mask1 = _mm_cmpge_ps( u4, zero4 );
-		const __m128 mask2 = _mm_cmpge_ps( v4, zero4 );
-		const __m128 mask3 = _mm_cmple_ps( _mm_add_ps( u4, v4 ), adet4 );
-		const __m128 mask4 = _mm_cmplt_ps( ta4, _mm_mul_ps( t4, adet4 ) );
-		const __m128 mask5 = _mm_cmpgt_ps( ta4, zero4 );
-		const __m128 combined = _mm_and_ps( _mm_and_ps( _mm_and_ps( mask1, mask2 ), _mm_and_ps( mask3, mask4 ) ), mask5 );
-		if (_mm_movemask_ps( combined ))
+		if (stackPtr) ISLIKELY
 		{
-			if (!opmap) return true;
-			// evaluate opacity map, SSE version.
-			const __m128 invDet4 = _mm_div_ps( one4, det4 );
-			const __m128 bu4 = _mm_mul_ps( nu4, invDet4 ), bv4 = _mm_mul_ps( nv4, invDet4 );
-			uint32_t idx[4];
-			tinybvh_opmap_idx4( bu4, bv4, opmapN, idx );
-			// proceed with scalar code for gather operation - TODO: better approach?
-			const uint32_t imask = _mm_movemask_ps( combined );
-			for (int i = 0; i < 4; i++) if ((imask & (1 << i)) && tinybvh_opmap_opaque( opmap, opmapN, leaf->primIdx[i], idx[i] )) return true;
+			const char* next = (const char*)(bvh8Data + (nodeStack[stackPtr - 1] & 0x1fffffff));
+			_mm_prefetch( next, _MM_HINT_T0 ), _mm_prefetch( next + 128, _MM_HINT_T0 );
 		}
+		// Moeller-Trumbore ray/triangle intersection for the triangles of the leaf
+		const BVHTriLeaf* leaf = (const BVHTriLeaf*)(bvh8Data + (nodeIdx & 0x1fffffff));
+		if constexpr (FILTER)
+		{
+			ALIGNED( 32 ) float hitT[8], hitU[8], hitV[8], hitDet[8];
+			if (tinybvh_leaf_pick_any( *bvh, leaf, ray, tinybvh_leaf_hits_nodiv( leaf, leafRay, ray.hit.t, hitT, hitU, hitV, hitDet ), hitT, hitU, hitV, hitDet )) return true;
+		}
+		else if (tinybvh_leaf_occluded_nodiv( leaf, leafRay, ray, nullptr, 0 )) return true;
 		// continue
 		if (!stackPtr) ISUNLIKELY return false;
 		nodeIdx = nodeStack[--stackPtr];
 	}
+}
+
+template <> PER_OCTANT bool impl::BVH8_CPU<float, uint32_t>::IsOccludedOctant( const Ray& ray ) const
+{
+	// farthest child first for a ray that starts inside the scene and spans a tenth of it: its far end meets an occluder sooner
+	const bvhvec3 extent = this->aabbMax - this->aabbMin; // this->: base members, MSVC stops with C2065 without it
+	const float tclamp = tinybvh_min( ray.hit.t, 1e15f );
+	if (tclamp * tclamp * 100.0f > tinybvh_dot( extent, extent ) &&
+		ray.O.x >= this->aabbMin.x && ray.O.y >= this->aabbMin.y && ray.O.z >= this->aabbMin.z &&
+		ray.O.x <= this->aabbMax.x && ray.O.y <= this->aabbMax.y && ray.O.z <= this->aabbMax.z)
+		return tinybvh_bvh8_occluded<posX, posY, posZ, true, false>( bvh8Data, ray );
+	return tinybvh_bvh8_occluded<posX, posY, posZ, false, false>( bvh8Data, ray );
+}
+template <> PER_OCTANT bool impl::BVH8_CPU<float, uint32_t>::IsOccludedOctantFiltered( const Ray& ray ) const
+{
+	// the same choice of order, with the filter hook and ray flags
+	const bvhvec3 extent = this->aabbMax - this->aabbMin;
+	const float tclamp = tinybvh_min( ray.hit.t, 1e15f );
+	if (tclamp * tclamp * 100.0f > tinybvh_dot( extent, extent ) &&
+		ray.O.x >= this->aabbMin.x && ray.O.y >= this->aabbMin.y && ray.O.z >= this->aabbMin.z &&
+		ray.O.x <= this->aabbMax.x && ray.O.y <= this->aabbMax.y && ray.O.z <= this->aabbMax.z)
+		return tinybvh_bvh8_occluded<posX, posY, posZ, true, true>( bvh8Data, ray, this );
+	return tinybvh_bvh8_occluded<posX, posY, posZ, false, true>( bvh8Data, ray, this );
 }
 
 // WiVeC bundle traversal, AVX2. Fuetterling et al., HPG 2017, section 4, and
@@ -1890,7 +2130,7 @@ static TINYBVH_FORCEINLINE __m128 tinybvh_lo4( const __m256 a ) { return _mm256_
 // Extract actual prim count from a leaf; ConvertFrom pads with repetitions.
 static TINYBVH_FORCEINLINE uint32_t tinybvh_leaftris( const uint32_t* primIdx )
 {
-	uint32_t n = 4;
+	uint32_t n = BVHTriLeaf::PRIMS;
 	while (n > 1 && primIdx[n - 1] == primIdx[n - 2]) n--;
 	return n;
 }
@@ -2017,8 +2257,8 @@ PER_OCTANT static int32_t tinybvh_bundle_bvh4( const BVH4_CPU& bvh, RayBundle& b
 		else
 		{
 			// 'active' holds the packets that entered this leaf's box; skip the rest.
-			const BVHTri4Leaf* leaf = (const BVHTri4Leaf*)(bvh.bvh4Data + (nodeIdx & 0x1fffffff));
-			const uint32_t triCount = tinybvh_leaftris( leaf->primIdx );
+			const BVHTriLeaf* leaf = (const BVHTriLeaf*)(bvh.bvh4Data + (nodeIdx & 0x1fffffff));
+			const uint32_t N = tinybvh_leaftris( leaf->primIdx );
 			bool anyHit = false;
 			for (uint32_t a = active; a; a &= a - 1)
 			{
@@ -2029,7 +2269,7 @@ PER_OCTANT static int32_t tinybvh_bundle_bvh4( const BVH4_CPU& bvh, RayBundle& b
 				__m256 u8 = _mm256_undefined_ps(), v8 = _mm256_undefined_ps();
 				__m256 prim8 = _mm256_undefined_ps(), inst8 = _mm256_undefined_ps();
 				bool packetHit = false;
-				for (uint32_t i = 0; i < triCount; i++)
+				for (uint32_t i = 0; i < N; i++)
 				{
 					TINYBVH_PACKET_TRI( i )
 						if (!_mm256_movemask_ps( hit8 )) continue;
@@ -2138,7 +2378,7 @@ PER_OCTANT static int32_t tinybvh_bundle_tlas( const BVH& bvh, RayBundle& b, con
 			{
 				const uint32_t instIdx = bvh.primIdx[node.leftFirst + i];
 				const BLASInstance& inst = bvh.instList[instIdx];
-				if (!(inst.mask & b.mask)) continue;
+				if (!(inst.mask & b.mask & RAY_MASK_INTERSECT_ALL)) continue; // the low 16 bits; flags above
 				uint32_t vn = 0;
 				for (uint32_t a = active; a; a &= a - 1) visiting[vn++] = pk[tinybvh_ctz( a )];
 				b.TransformTo( obj, visiting, vn, inst.invTransform, instIdx << impl::bvh_inst_shift<uint32_t> );
@@ -2205,7 +2445,7 @@ PER_OCTANT static int32_t tinybvh_bundle_tlas( const BVH& bvh, RayBundle& b, con
 static int32_t tinybvh_trace_packets( const BVHBase* bvh, RayBundle& b, const uint32_t* pk, const uint32_t n )
 {
 	const BVH* tlas = (bvh->layout == LAYOUT_BVH && ((const BVH*)bvh)->isTLAS()) ? (const BVH*)bvh : 0;
-	const BVH4_CPU* blas4 = bvh->layout == LAYOUT_BVH4_CPU ? (const BVH4_CPU*)bvh : 0;
+	const BVH4_CPU* blas4 = bvh->layout == LAYOUT_BVH4_CPU && !((const BVH4_CPU*)bvh)->isOriented() ? (const BVH4_CPU*)bvh : 0; // oriented: per ray
 	if (!tlas && !blas4) return tinybvh_packets_per_ray( bvh, b, pk, n );
 	uint32_t bucket[8][TINYBVH_BUNDLE_PACKETS], bn[8] = {}, loose[TINYBVH_BUNDLE_PACKETS], ln = 0;
 	for (uint32_t i = 0; i < n; i++)
@@ -2244,7 +2484,11 @@ template <> int32_t impl::BVH4_CPU<float, uint32_t>::IntersectBundle( Ray* rays 
 template <> int32_t impl::BVH<float, uint32_t>::IntersectBundle( Ray* rays ) const
 {
 	BVH_FATAL_ERROR_IF( !isTLAS(), "BVH::IntersectBundle, not a TLAS." );
-	return tinybvh_intersect_bundle( this, rays );
+	if (!hasMotion) return tinybvh_intersect_bundle( this, rays );
+	// the bundle kernels have no ray time: rays that may see motion go one by one.
+	int32_t cost = 0;
+	for (uint32_t i = 0; i < TINYBVH_BUNDLE_RAYS; i++) cost += Intersect( rays[i] );
+	return cost;
 }
 
 // Bundle traversal for occlusion rays.
@@ -2382,8 +2626,8 @@ PER_OCTANT static int32_t tinybvh_occluded_bvh4( const BVH4_CPU& bvh, RayBundle&
 		}
 		else
 		{
-			const BVHTri4Leaf* leaf = (const BVHTri4Leaf*)(bvh.bvh4Data + (nodeIdx & 0x1fffffff));
-			const uint32_t triCount = tinybvh_leaftris( leaf->primIdx );
+			const BVHTriLeaf* leaf = (const BVHTriLeaf*)(bvh.bvh4Data + (nodeIdx & 0x1fffffff));
+			const uint32_t N = tinybvh_leaftris( leaf->primIdx );
 			bool retired = false;
 			// 'active' was computed at the pop; a packet may have finished since.
 			for (uint32_t a = active & alive; a; a &= a - 1)
@@ -2392,7 +2636,7 @@ PER_OCTANT static int32_t tinybvh_occluded_bvh4( const BVH4_CPU& bvh, RayBundle&
 				const __m256 ox8 = _mm256_load_ps( b.ox + l ), oy8 = _mm256_load_ps( b.oy + l ), oz8 = _mm256_load_ps( b.oz + l );
 				const __m256 dx8 = _mm256_load_ps( b.dx + l ), dy8 = _mm256_load_ps( b.dy + l ), dz8 = _mm256_load_ps( b.dz + l );
 				__m256 tcur8 = tcur[i];
-				for (uint32_t j = 0; j < triCount; j++)
+				for (uint32_t j = 0; j < N; j++)
 				{
 					TINYBVH_PACKET_TRI_ANY( j )
 						const uint32_t hit = (uint32_t)_mm256_movemask_ps( hit8 );
@@ -2487,7 +2731,7 @@ PER_OCTANT static int32_t tinybvh_occluded_tlas( const BVH& bvh, RayBundle& b, c
 			{
 				const uint32_t instIdx = bvh.primIdx[node.leftFirst + i];
 				const BLASInstance& inst = bvh.instList[instIdx];
-				if (!(inst.mask & b.mask)) continue;
+				if (!(inst.mask & b.mask & RAY_MASK_INTERSECT_ALL)) continue; // the low 16 bits; flags above
 				uint32_t vn = 0;
 				for (uint32_t a = active & alive; a; a &= a - 1) visiting[vn++] = pk[tinybvh_ctz( a )];
 				if (!vn) continue;
@@ -2553,7 +2797,7 @@ PER_OCTANT static int32_t tinybvh_occluded_tlas( const BVH& bvh, RayBundle& b, c
 static int32_t tinybvh_occlude_packets( const BVHBase* bvh, RayBundle& b, const uint32_t* pk, const uint32_t n )
 {
 	const BVH* tlas = (bvh->layout == LAYOUT_BVH && ((const BVH*)bvh)->isTLAS()) ? (const BVH*)bvh : 0;
-	const BVH4_CPU* blas4 = bvh->layout == LAYOUT_BVH4_CPU ? (const BVH4_CPU*)bvh : 0;
+	const BVH4_CPU* blas4 = bvh->layout == LAYOUT_BVH4_CPU && !((const BVH4_CPU*)bvh)->isOriented() ? (const BVH4_CPU*)bvh : 0; // oriented: per ray
 	if (!tlas && !blas4) return tinybvh_packets_occluded_per_ray( bvh, b, pk, n );
 	uint32_t bucket[8][TINYBVH_BUNDLE_PACKETS], bn[8] = {}, loose[TINYBVH_BUNDLE_PACKETS], ln = 0;
 	for (uint32_t i = 0; i < n; i++)
@@ -2594,7 +2838,11 @@ template <> int32_t impl::BVH4_CPU<float, uint32_t>::IsOccludedBundle( Ray* rays
 template <> int32_t impl::BVH<float, uint32_t>::IsOccludedBundle( Ray* rays, bool* occluded ) const
 {
 	BVH_FATAL_ERROR_IF( !isTLAS(), "BVH::IsOccludedBundle, not a TLAS." );
-	return tinybvh_isoccluded_bundle( this, rays, occluded );
+	if (!hasMotion) return tinybvh_isoccluded_bundle( this, rays, occluded );
+	// the bundle kernels have no ray time: rays that may see motion go one by one.
+	int32_t cost = 0;
+	for (uint32_t i = 0; i < TINYBVH_BUNDLE_RAYS; i++) occluded[i] = IsOccluded( rays[i] ), cost++;
+	return cost;
 }
 
 #undef OCTANT_DISPATCH_BUNDLE
@@ -2604,6 +2852,10 @@ template <> int32_t impl::BVH<float, uint32_t>::IsOccludedBundle( Ray* rays, boo
 #endif // BVH_USEAVX
 
 } // namespace tinybvh
+
+#ifdef _MSC_VER
+#pragma warning ( pop )
+#endif
 
 #endif // TINY_BVH_X86_FLOAT_H_IMPL
 #endif // TINYBVH_IMPLEMENTATION

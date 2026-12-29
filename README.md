@@ -1,18 +1,21 @@
+# Dev
+This is the **development branch** of TinyBVH. Please submit your PRs here.
+
 # TinyBVH
 
 High-performance header-only BVH construction and traversal library, written in C++14 / "Sane C++" (or "C with classes"), with C++17 for threading. A C API is also provided. **This library has no dependencies.**
 
-Current version: **1.9.2**.
+Current version: **2.0.0**.
 
 TinyBVH is _fast_. Here is, in a nutshell, how it compares to [Intel's Embree](https://www.embree.org) and [Madmann91's BVH library](https://github.com/madmann91/bvh):
 
-![Performance](images/perfgraphs.png)
+![Performance](images/perfgraphs.svg)
 
-TinyBVH builds a SAH BVH faster than Embree and Madmann91, and traces individual primary and occlusion rays faster than those libraries. These results come from `tiny_bvh_benchmark.cpp` and are cautiously presented as 'preliminary'; single-ray traversal is only a small part of Embree. If you suspect an imperfection in the experiment setup, please [let me know](mailto:bikker.j@protonmail.com).
+TinyBVH builds a SAH BVH faster than Embree and Madmann91, and in Crytek's Sponza it traces individual primary and occlusion rays faster than those libraries. These results come from `tiny_bvh_benchmark.cpp`, with TinyBVH and Madmann91 compiled using clang for the build times, and are cautiously presented as 'preliminary'; single-ray traversal is only a small part of Embree. If you suspect an imperfection in the experiment setup, please [let me know](mailto:bikker.j@protonmail.com).
 
-![Performance](images/cpu_vs_gpu.png)
+![Performance](images/cpu_vs_gpu.svg)
 
-On the GPU, (multicore) CPU performance is dwarfed: TinyBVH traces up to _5 billion rays_ per second on a RTX5080 laptop GPU in Crytek's Sponza using the basic binary BVH format, regardless of graphics API and without relying on ray tracing hardware. That is 5 rays per pixel at 4k@120Hz.
+On the GPU, (multicore) CPU performance is dwarfed: TinyBVH traces _2 to 4 billion primary rays_ per second on a RTX5080 laptop GPU in Crytek's Sponza using the basic binary BVH format, in OpenCL and without relying on ray tracing hardware. That is 2 to 4 rays per pixel at 4k@120Hz.
 
 ---
 
@@ -22,7 +25,7 @@ On the GPU, (multicore) CPU performance is dwarfed: TinyBVH traces up to _5 bill
 
 # Getting started
 
-The library is `tiny_bvh.h` plus five headers next to it: `tiny_bvh_base.h` (platform-neutral code) and the SIMD kernels for x86 (`tiny_bvh_x86_float.h`, `tiny_bvh_x86_double.h`) and ARM (`tiny_bvh_arm_float.h`, `tiny_bvh_arm_double.h`). Keep them together, include only `tiny_bvh.h`, and define `TINYBVH_IMPLEMENTATION` in exactly one translation unit. 
+The library is `tiny_bvh.h` plus seven headers next to it: `tiny_bvh_base.h` (platform-neutral code), the SIMD kernels for x86 (`tiny_bvh_x86_float.h`, `tiny_bvh_x86_double.h`) and ARM (`tiny_bvh_arm_float.h`, `tiny_bvh_arm_double.h`), `tiny_bvh_gpu.h` (the GPU layouts and the layouts for ray tracing hardware, with their CPU traversal), and `tiny_bvh_experimental.h` (the experimental layouts `BVH_Motion`, `BVH_Hair`, `BVH_Displaced` and `BVH_DOBB`, and the H-PLOC builder). Keep them together, include only `tiny_bvh.h`, and define `TINYBVH_IMPLEMENTATION` in exactly one translation unit. Define `TINYBVH_NO_GPU` before including `tiny_bvh.h` to leave the GPU layouts out.
 
 For a single header with only the parts you use, see the [online customizer](https://jbikker.github.io/tinybvh/).
 
@@ -40,7 +43,7 @@ bvh.Intersect( ray );   // hit if ray.hit.t < BVH_FAR; see ray.hit.prim, ray.hit
 
 Here, `myTriData` holds three vertices per triangle, each four floats: x, y, z and a dummy value that exists purely for a more efficient memory layout. `bvh.Intersect( ray )` finds the nearest intersection along the ray. Shadow rays use `bvh.IsOccluded( ray )`.
 
-See [`tiny_bvh_minimal.cpp`](https://github.com/jbikker/tinybvh/blob/main/examples/tiny_bvh_minimal.cpp) for a (really) small example, and the [Basic Use](https://jacco.ompf2.com/2025/01/24/tinybvh-manual-basic-use) and [Advanced Topics](https://jacco.ompf2.com/2025/01/25/tinybvh-manual-advanced) manuals for more. New to BVHs? Start with [this series of articles](https://jacco.ompf2.com/2022/04/13/how-to-build-a-bvh-part-1-basics).
+See [`minimal_tinybvh.cpp`](https://github.com/jbikker/tinybvh/blob/main/examples_new/minimal_tinybvh.cpp) for a (really) small example, and the [Basic Use](https://jacco.ompf2.com/2025/01/24/tinybvh-manual-basic-use) and [Advanced Topics](https://jacco.ompf2.com/2025/01/25/tinybvh-manual-advanced) manuals for more. New to BVHs? Start with [this series of articles](https://jacco.ompf2.com/2022/04/13/how-to-build-a-bvh-part-1-basics).
 
 # Builders
 
@@ -80,7 +83,7 @@ TinyBVH offers a broad range of BVH layouts, specialized for various use cases.
 | `BVH_GPU` | 64-byte nodes storing both child AABBs ([Aila & Laine, 2009](https://research.nvidia.com/sites/default/files/pubs/2009-08_Understanding-the-Efficiency/aila2009hpg_paper.pdf)), for a simple GPU kernel. |
 | `BVH4_GPU` | Compact quantized 4-wide format for GPU ray tracing. |
 | `BVH8_CWBVH` | 80-byte compressed 8-wide nodes for state-of-the-art GPU traversal ([Ylitie et al., 2017](https://research.nvidia.com/publication/2017-07_efficient-incoherent-ray-traversal-gpus-through-compressed-wide-bvhs); [code by AlanIWBFT](https://github.com/AlanIWBFT/CWBVH)). `CWBVH_COMPRESSED_TRIS` is off by default. |
-| `BVH4_AMD_HW` | AMD hardware BVH4 format (BOX32 and triangle nodes), RDNA3 and up. By Alessandro Salo. |
+| `BVH4_AMD_HW` | AMD hardware BVH4 format (BOX32 and BOX16 nodes, triangle nodes holding one triangle or an edge-sharing pair), RDNA3 and up. By Alessandro Salo. |
 | `CWBVH8_AMD_HW` | AMD RDNA4 hardware BVH8 format: BOX32 nodes, and primitive nodes holding up to eight triangle pairs. By Alessandro Salo. |
 | `BVH_DOBB` | _Experimental._ 8-wide compressed nodes whose child boxes are stored in one of 104 discrete rotated frames ([Kern et al., 2025](https://arxiv.org/abs/2506.22849)). By [mmmuscus](https://github.com/mmmuscus). |
 | `VoxelSet` | 256³ brick-based voxel object with DDA traversal, usable as a BLAS. |
@@ -96,13 +99,19 @@ bvh.Build( bvhvec4slice( vertices, count, stride ) );   // interleaved vertex bu
 bvh.BuildAABB( aabbs, primCount );                      // BVH over AABBs
 int32_t steps = bvh.Intersect( ray );                   // closest hit; result in ray.hit
 bool occluded = bvh.IsOccluded( ray );                  // any hit, for shadow rays
-bool hit = bvh.IntersectSphere( pos, r );               // sphere/BVH collision detection
+bool hit = bvh.OverlapSphere( pos, r );                 // does any triangle touch the sphere
+bool hit = bvh.OverlapCapsule( p0, p1, r );             // ... the capsule (segment p0-p1, radius r)
+uint32_t n = bvh.OverlapAABB( bmin, bmax, prims, cap ); // all triangles touching the box; first 'cap' in prims
+bool found = bvh.ClosestPoint( p, hit, maxDist );        // nearest point on any triangle: hit.t, u, v, prim
+bool contact = bvh.SweepSphere( ray, r );                // first contact of a sphere moving along the ray: ray.hit
 ```
 
 Geometry passed to `Build` is referenced, not copied. The exception: `BVH::Save` embeds the triangles by default, so a BVH loaded from such a file owns its geometry (`FreeGeometry` releases it).
 
 * **Hit record.** `t`, barycentrics `u` and `v`, `prim`, and the instance index: a separate field, or the top bits of `prim` when `INST_IDX_BITS` is below 32. Plus 64 bytes of user data (a `void*` and a 56-byte union).
 * **Ray masks.** 16-bit masks on rays and `BLASInstance`s; instances are skipped when they do not overlap, as in OptiX (by [Romain Augier](https://github.com/romainaugier)).
+* **Filter hook.** `bvh.filter = fn` (and `bvh.filterData`) on `BVH`, `BVH4_CPU` and `BVH8_CPU`: `fn( ray, prim, t, u, v, data )` sees each candidate hit, after culling and the opacity map, and returns true to accept it. For alpha testing, or multi-hit (record, reject, and keep per-ray data in `ray.hit.auxData`). Without a hook the traversal is unchanged.
+* **Ray flags.** In the upper 16 bits of `Ray::mask`, or the constructor's last argument: `RAY_FLAG_CULL_BACK`, `RAY_FLAG_CULL_FRONT` (front: counterclockwise seen from the origin), `RAY_FLAG_OPAQUE` (skip the hook) and `RAY_FLAG_FIRST_HIT` (`Intersect` stops at the first accepted hit). Same three layouts.
 * **Bundles.** `IntersectBundle` and `IsOccludedBundle` on `BVH` and `BVH4_CPU` trace `TINYBVH_BUNDLE_RAYS` rays at a time (WiVeC, AVX2).
 * **Opacity micro maps.** `SetOpacityMicroMaps( mapData, N )` attaches an N×N opacity map per triangle ([Gruen et al., 2020](https://dl.acm.org/doi/10.1145/3406180)), applied in the SIMD leaf tests.
 * **Triangle tests.** Möller & Trumbore by default; [Baldwin & Weber (2016)](https://jcgt.org/published/0005/03/03/paper.pdf) for the precomputed leaf formats; `WATERTIGHT_TRITEST` selects [watertight intersection](https://jcgt.org/published/0002/01/05/paper.pdf) (Woop et al., 2013).
@@ -142,7 +151,7 @@ bvhopt <file.bvh> [options]                    optimize a binary BVH saved with 
 bvhopt <mesh.bin> --target <list> [options]    build optimized BVHs from a mesh
 ```
 
-The first form writes `<file>_opt.bvh`. The second takes a mesh (a `uint32` triangle count, then three `float4` per triangle) and writes one BVH per target: `bvh`, `bvhgpu`, `bvh4cpu`, `bvh8cpu`, `bvh4gpu`, `bvh8cwbvh`, `bvh4amdhw`, `cwbvh8amdhw`, or `all`; each loads with its layout's static `Load`. It builds SBVH and spatial-split Bonsai candidates, optimizes them, collapses them with and without ray-visit weighting, and keeps the variant with the fewest box tests. Optimization rounds combine reinsertion, exact treelet restructuring, subtree rebuilds and reference unsplitting, followed by exact leaf formation for small subtrees.
+The first form writes `<file>_opt.bvh`. The second takes a mesh (a `uint32` triangle count, then three `float4` per triangle) and writes one BVH per target: `bvh`, `bvhgpu`, `bvh4cpu`, `bvh8cpu`, `bvh4gpu`, `bvh8cwbvh`, `bvh4amdhw`, `cwbvh8amdhw`, or `all`; each loads with its layout's static `Load`. It builds SBVH and spatial-split Bonsai candidates (outside `-profile fast` also a full sweep over presplit triangles, finished with `Optimize`), optimizes them, collapses them with and without ray-visit weighting, and keeps the variant with the fewest box tests. Optimization rounds combine reinsertion, exact treelet restructuring, subtree rebuilds and reference unsplitting, followed by exact leaf formation for small subtrees.
 
 `-profile fast|hq|extreme` sets how hard to look (a higher profile never returns a worse tree); `-metric sah|epo|raycost` sets what to minimize. `-advanced` lists the rest, such as a spatial-split prepass, geometry audit and repair, a measured round gate and fitting `c_trav`/`c_int` to timings.
 
@@ -197,10 +206,24 @@ Define these before including `tiny_bvh.h`:
 | `DOBB_ALPHA` | `BVH_DOBB`: rotate a node if its oriented surface area is below alpha times its AABB area (default 0.9) |
 | `TINYBVH_USE_CUSTOM_VECTOR_TYPES` | 'Bring Your Own Vector Types' (thanks [Tijmen Verhoef](https://github.com/nemjit001)) |
 | `TINYBVH_ALIGNED_ALLOC` / `_FREE` | user-defined aligned allocation; define both (by [Thierry Cantenot](https://github.com/tcantenot)) |
-| `TINYBVH_NO_BUILTIN_POOL` | do not create the built-in thread pool |
-| `TINYBVH_NO_SIMD` | disable the SIMD paths |
 | `PARANOID` | extra bounds checks, for debugging |
-| `NO_DOUBLE_PRECISION_SUPPORT`, `NO_INDEXED_GEOMETRY`, `NO_CUSTOM_GEOMETRY`, `NO_THREADED_BUILDS`, `NO_VOXEL_SUPPORT` | compile out the corresponding feature |
+
+The switches below leave features out, which mostly shortens the compile of the translation unit with `TINYBVH_IMPLEMENTATION`. Define them the same way in every translation unit, for example on the compiler command line. With all features on, that translation unit takes 14.6 s with clang 21 and 25.8 s with GCC 15 in Release (`-O3 -march=native`) on a Ryzen AI 9 HX 370; MSVC 19.51 (`/O2`) spreads its optimizer over several threads, about 8.5 s of wall time for 51 s of CPU time. Saved share of that time:
+
+| define | leaves out | MSVC | clang | GCC |
+| --- | --- | --- | --- | --- |
+| `NO_DOUBLE_PRECISION_SUPPORT` | `BVH_Double`, `BVH4_Double` and the other `<double, uint64_t>` layouts | 43% | 32% | 32% |
+| `NO_THREADED_BUILDS` | threaded builds and the built-in pool; TinyBVH then compiles as C++14 | 21% | 9% | 8% |
+| `TINYBVH_NO_SIMD` | the SSE, AVX and NEON kernels; the wide layouts use their scalar fallback | 17% | 18% | 13% |
+| `TINYBVH_NO_BUILTIN_POOL` | the built-in `std::thread` pool; builds are threaded only through your own `BVHContext` hooks | 13% | 4% | 4% |
+| `TINYBVH_NO_GPU` | the GPU layouts and the layouts for ray tracing hardware (`tiny_bvh_gpu.h`) | 8% | 7% | 8% |
+| `NO_HAIR_SUPPORT` | `BVH_Hair` (`tiny_bvh_experimental.h`) | 5% | 2% | 2% |
+| `NO_VOXEL_SUPPORT` | `VoxelSet` | 2% | 1% | 1% |
+| `NO_INDEXED_GEOMETRY` | builds from indexed vertices | 1% | 1% | 1% |
+| `NO_CUSTOM_GEOMETRY` | custom primitives (the callback interface) | <1% | 1% | <1% |
+| all of the above | | 79% | 64% | 62% |
+
+Debug builds of that translation unit take 2.4 to 6.1 s; there `NO_DOUBLE_PRECISION_SUPPORT` saves 18 to 27%, `TINYBVH_NO_SIMD` 11 to 36% and all switches together 59 to 71%. In other translation units only `TINYBVH_NO_SIMD` matters: it drops `immintrin.h`, which saves 0.04 s (MSVC) to 0.25 s (GCC) per file; the other switches save less than 0.015 s.
 
 Threaded builds are tuned with the `MT_*` defines at the top of `tiny_bvh.h`.
 
@@ -209,24 +232,37 @@ Threaded builds are tuned with the `MT_*` defines at the top of `tiny_bvh.h`.
 A Visual Studio solution and a CMake file are included, but most examples are a single source file:
 
 ```
-g++ examples/tiny_bvh_minimal.cpp
-g++ -mwindows -O3 examples/tiny_bvh_viewer.cpp -I. -o tiny_bvh_viewer               # CPU ray tracing viewer
-g++ -mwindows -O3 examples/tiny_bvh_pt.cpp -I. -o tiny_bvh_pt                       # multi-threaded path tracer
-g++ -mavx2 -mfma -Ofast examples/tiny_bvh_speedtest.cpp -I. -o tiny_bvh_speedtest   # performance measurement
+g++ -std=c++17 -I. examples_new/minimal_tinybvh.cpp -o minimal_tinybvh
+g++ -mwindows -O3 -std=c++17 examples_new/minimal_render.cpp -I. -o minimal_render       # CPU ray tracing renderer
+g++ -mwindows -O3 -mavx2 -mfma -std=c++17 examples_new/demo_crown.cpp -I. -o demo_crown   # path tracer: a crown on a cloth with 500,000 hairs
+g++ -mwindows -O3 -mavx2 -mfma -std=c++17 examples_new/demo_instancing_cpu.cpp -I. -o demo_instancing_cpu   # instancing: two flocks of spaceships near the Moon; needs 1.7 GB of memory, 2.7 GB while it starts
+g++ -mwindows -O3 -mavx2 -mfma -std=c++17 examples_new/demo_instancing_gpu.cpp -I. -Iexternal/OpenCL/inc -o demo_instancing_gpu external/OpenCL/lib/OpenCL.lib   # the same on the GPU, with OpenCL
+g++ -mwindows -O3 -mavx2 -mfma -std=c++17 examples_new/demo_landscape_gpu.cpp -I. -Iexternal/OpenCL/inc -o demo_landscape_gpu external/OpenCL/lib/OpenCL.lib -lopengl32   # a meadow with 30,000 plants, on the GPU; needs 3 GB on the GPU, and a download
 ```
 
-On macOS, use `c++ --std=c++17 -framework Cocoa` for the windowed examples and `-framework OpenCL` for the speedtest. The benchmark tool, which times and validates all builders and traversal kernels, builds with [build.bat](https://github.com/jbikker/tinybvh/tree/main/build.bat) / [build.sh](https://github.com/jbikker/tinybvh/tree/main/build.sh).
+The crown of `demo_crown.cpp` is in `testdata/crown.z`, made by `tools/pack_crown.cpp` from [pbrt-v4-scenes](https://github.com/mmp/pbrt-v4-scenes). Model courtesy of Martin Lubich, www.loramel.net.
 
-The [examples folder](https://github.com/jbikker/tinybvh/tree/main/examples) has many more small demos, among them OpenCL TLAS/BLAS traversal (`tiny_bvh_gpu2.cpp`), AMD hardware ray tracing with BVH4 and BVH8 (`tiny_bvh_amd_hwrt.cpp`, `tiny_bvh_amd_hwrt_bvh8.cpp`), a DOBB-BVH viewer (`tiny_bvh_dobb_test.cpp`), and OpenGL compute (`tiny_bvh_gl_compute`) and interop demos. The 'external' folder holds DXR and Vulkan benchmarks against TinyBVH; the Vulkan one also has OpenCL backends for the AMD hardware layouts.
+The files of `demo_instancing_cpu.cpp` and `demo_instancing_gpu.cpp` are in `testdata/instancing`; `tools/glb2ship.py` made the ships and `tools/pack_instancing.cpp` the images. Hunters: [Gatchaman / Phoenix](https://sketchfab.com/3d-models/gatchaman-phoenix-57333ab452684e63a70cb58e233b61a2) by timblewee, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), converted. The large flock: [Verta Flat Wing](https://sketchfab.com/3d-models/verta-flat-wing-aab2d7be4ecd4dd2a16bbe1670a69ef4) by VertaScan, CC BY 4.0, converted. Earth: [Solar System Scope](https://www.solarsystemscope.com/textures/), CC BY 4.0, clouds added. Moon ([CGI Moon Kit](https://svs.gsfc.nasa.gov/4720)) and stars ([Deep Star Maps 2020](https://svs.gsfc.nasa.gov/4851)): NASA's Scientific Visualization Studio.
+
+The scene of `demo_landscape_gpu.cpp` is not in the repository: unpack [gltf_research_scenes_landscape.zip](https://github.com/ErfanMo77/gltf-research-scenes/releases/tag/v1.4.0) (447 MB) in `testdata`. "Landscape" by Jan-Walter Schliep, Burak Kahraman and Timm Dapper of [Laubwerk](https://www.laubwerk.com), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), from the PBRT scenes; sky "Qwantani (Pure Sky)" by Greg Zaal and Jarod Guest, [Poly Haven](https://polyhaven.com), CC0.
+
+On macOS, use `c++ --std=c++17 -framework Cocoa` for the windowed examples and `-framework OpenCL` for the OpenCL examples. The benchmark tool, which times and validates all builders and traversal kernels, builds with [build.bat](https://github.com/jbikker/tinybvh/tree/main/build.bat) / [build.sh](https://github.com/jbikker/tinybvh/tree/main/build.sh).
+
+The [examples_old folder](https://github.com/jbikker/tinybvh/tree/main/examples_old) has older demos, among them OpenCL path tracers (`tiny_bvh_gpu.cpp`, and `tiny_bvh_gpu2.cpp` with TLAS/BLAS traversal) and a DOBB-BVH viewer (`tiny_bvh_dobb_test.cpp`). There are also OpenGL compute (`tiny_bvh_gl_compute`) and interop demos. The 'external' folder holds DXR and Vulkan benchmarks against TinyBVH; the Vulkan one also has OpenCL backends for the AMD hardware layouts.
 
 # GPU and platforms
 
-GPU traversal examples are provided for OpenCL, OpenGL compute, DirectX12 and Vulkan. `kernels/traverse_cwbvh.slang` is a [Slang](https://shader-slang.org) port of CWBVH traversal (by [Daniel Johansson](https://github.com/djohansson)), which compiles to SPIR-V, Metal, HLSL and the other Slang targets. For OpenCL, `tiny_ocl.h` is a single-header helper that selects a device, loads and compiles kernels (with include expansion, user defines and vendor/architecture `#define`s) and manages host/device buffers, including device-only ones. It links `OpenCL.lib` from the 'external' folder; `tiny_bvh.h` itself stays dependency-free.
+GPU traversal examples are provided for OpenCL, OpenGL compute, DirectX12 and Vulkan. `kernels/traverse_cwbvh.slang` is a [Slang](https://shader-slang.org) port of CWBVH traversal (by [Daniel Johansson](https://github.com/djohansson)), which compiles to SPIR-V, Metal, HLSL and the other Slang targets. For OpenCL, `tiny_ocl.h` is a single-header helper that selects a device, loads and compiles kernels (with include expansion, user defines and vendor/architecture `#define`s) and manages host/device buffers, including device-only ones. It does not link the OpenCL library itself, so your project must: on Windows, add `OpenCL.lib` from `external/OpenCL/lib` to the linker input, as the Visual Studio projects in this repository do; on Linux, link with `-lOpenCL`. `tiny_bvh.h` itself stays dependency-free.
+
+Ray order matters on the GPU: give each warp or wave an 8 x 4 pixel tile of primary rays, not a 32-pixel row (in OpenCL, 2D work-groups 8 pixels wide). On an RTX 5080 laptop GPU this traces `BVH_Displaced` primary rays 1.15-1.21x faster than scan order; `examples_new/minimal_displaced_gpu.cpp` shows how.
+
+Incoherent rays (bounce, AO) benefit from the same idea: write them grouped by direction octant (the three sign bits of the direction), and within an octant by origin, for example by a Morton code of the origin in the scene bounds. With the CWBVH kernels this traces bounce and AO rays 1.09-1.20x faster on an AMD Radeon AI PRO R9700 and 1.06-1.98x on an RTX 5080 laptop GPU. Do it where the rays are generated: a separate GPU sort pass costs about as much as it saves.
 
 ![Bistro](images/combined.jpg)
 
 TinyBVH builds with any C++17 compiler (C++14 without threading), including g++, clang, Visual Studio and Emscripten / WASM. Without AVX2 or NEON, every layout still builds and traverses on scalar code. Specifically supported:
 * **x86-64 Windows/Linux:** optimized SSE / AVX / AVX2 build and traversal kernels.
+* **WebAssembly (Emscripten):** WebAssembly SIMD is 128-bit, but Emscripten accepts AVX and AVX2 intrinsics and splits each 256-bit operation into two 128-bit ones. Compile with `-msimd128 -mavx` for the SIMD builder (`BuildSIMD`), or `-msimd128 -mavx2 -mfma` for the AVX2 kernels as well. Without `-mavx`, `Build` uses the scalar binned builder.
 * **ARM NEON**, including Android and Apple: NEON builder (by [wuyakuma](https://github.com/wuyakuma)) and traversal kernels, aligned allocation on Android, and dedicated Apple paths.
 * **AMD RDNA3 / RDNA4:** `BVH4_AMD_HW` and `CWBVH8_AMD_HW` are traversed from OpenCL using AMD's BVH intersection intrinsics.
 
@@ -234,6 +270,7 @@ TinyBVH builds with any C++17 compiler (C++14 without threading), including g++,
 
 A list of projects using TinyBVH:
 * Remedy's [Northlight](https://www.remedygames.com/northlight) engine uses TinyBVH in their editor and for baking per-micro-vertex displacements.
+* Valve's [Source 2](https://raw.githubusercontent.com/SteamDatabase/GameTracking-CS2/master/game/thirdpartylegalnotices.txt) engine uses TinyBVH, for Counter-Strike 2, Dota 2 and Deadlock.
 * [EA SEED's Gigi](https://github.com/electronicarts/gigi/releases/tag/v1.0.0): uses TinyBVH for WebGPU ray tracing, "..as fast as when using the DXR api in DX12". Try the [demo](https://electronicarts.github.io/gigi/Demos/tinybvh/index.html).
 * SideFX [Houdini](https://www.sidefx.com/docs/houdini/licenses) uses TinyBVH.
 * [MuTracer](https://github.com/pissang/mutracer) by Yi Shen uses TinyBVH for real-time WebGPU path tracing in the browser.
@@ -269,7 +306,7 @@ The development of this library is supported by an AMD hardware grant.
 
 # AI-use Statement
 
-The development of TinyBVH involves the use of AI tools. Specifically, AI is used to steer refactoring, where it recommends improvements which are then manually processed. AI is also occasionally used to translate between ISAs and APIs, e.g. between x86-64 and NEON and between DirectX12 and Vulkan.
+Since version 1.9.0, the development of TinyBVH involves the use of AI tools. Feel free to contact me for more information on this topic.
 
 <br><br>
 

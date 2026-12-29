@@ -192,6 +192,9 @@ typedef struct BINFO {
 	BITMAPINFOHEADER    bmiHeader;
 	RGBQUAD             bmiColors[3];
 }BINFO;
+#ifndef WM_DPICHANGED
+#define WM_DPICHANGED 0x02E0 // older SDKs and MinGW
+#endif
 static LRESULT CALLBACK fenster_wndproc( HWND hwnd, UINT msg, WPARAM wParam,
 	LPARAM lParam ) {
 	struct fenster* f = (struct fenster*)GetWindowLongPtr( hwnd, GWLP_USERDATA );
@@ -199,20 +202,23 @@ static LRESULT CALLBACK fenster_wndproc( HWND hwnd, UINT msg, WPARAM wParam,
 	case WM_PAINT: {
 		PAINTSTRUCT ps;
 		HDC hdc = BeginPaint( hwnd, &ps );
-		HDC memdc = CreateCompatibleDC( hdc );
-		HBITMAP hbmp = CreateCompatibleBitmap( hdc, f->width, f->height );
-		HBITMAP oldbmp = static_cast<HBITMAP>(SelectObject( memdc, hbmp ));
-		BINFO bi = { {sizeof( bi ), f->width, -f->height, 1, 32, BI_BITFIELDS} };
+		RECT client; // the frame, scaled to the client area in one copy (no memory DC, no bitmap)
+		GetClientRect( hwnd, &client );
+		BINFO bi = {}; // all zero, then the header fields
+		bi.bmiHeader.biSize = sizeof( bi ), bi.bmiHeader.biWidth = f->width, bi.bmiHeader.biHeight = -f->height;
+		bi.bmiHeader.biPlanes = 1, bi.bmiHeader.biBitCount = 32, bi.bmiHeader.biCompression = BI_BITFIELDS;
 		bi.bmiColors[0].rgbRed = 0xff;
 		bi.bmiColors[1].rgbGreen = 0xff;
 		bi.bmiColors[2].rgbBlue = 0xff;
-		SetDIBitsToDevice( memdc, 0, 0, f->width, f->height, 0, 0, 0, f->height,
-			f->buf, (BITMAPINFO*)&bi, DIB_RGB_COLORS );
-		BitBlt( hdc, 0, 0, f->width, f->height, memdc, 0, 0, SRCCOPY );
-		SelectObject( memdc, oldbmp );
-		DeleteObject( hbmp );
-		DeleteDC( memdc );
+		SetStretchBltMode( hdc, COLORONCOLOR ); // nearest pixel
+		StretchDIBits( hdc, 0, 0, client.right, client.bottom, 0, 0, f->width, f->height,
+			f->buf, (BITMAPINFO*)&bi, DIB_RGB_COLORS, SRCCOPY );
 		EndPaint( hwnd, &ps );
+	} break;
+	case WM_ERASEBKGND: return 1; // the frame covers the whole client area: no erase, no flicker
+	case WM_DPICHANGED: { // moved to a monitor with another scale: take the size Windows suggests
+		const RECT* r = (const RECT*)lParam;
+		SetWindowPos( hwnd, NULL, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE );
 	} break;
 	case WM_CLOSE:
 		DestroyWindow( hwnd );
@@ -221,9 +227,12 @@ static LRESULT CALLBACK fenster_wndproc( HWND hwnd, UINT msg, WPARAM wParam,
 	case WM_LBUTTONUP:
 		f->mouse = (msg == WM_LBUTTONDOWN);
 		break;
-	case WM_MOUSEMOVE:
-		f->y = HIWORD( lParam ), f->x = LOWORD( lParam );
-		break;
+	case WM_MOUSEMOVE: { // in frame pixels: the client area may be scaled
+		RECT client;
+		GetClientRect( hwnd, &client );
+		f->x = client.right > 0 ? (int)LOWORD( lParam ) * f->width / client.right : 0;
+		f->y = client.bottom > 0 ? (int)HIWORD( lParam ) * f->height / client.bottom : 0;
+	} break;
 	case WM_KEYDOWN:
 	case WM_KEYUP: {
 		f->mod = ((GetKeyState( VK_CONTROL ) & 0x8000) >> 15) |
@@ -243,14 +252,23 @@ static LRESULT CALLBACK fenster_wndproc( HWND hwnd, UINT msg, WPARAM wParam,
 
 FENSTER_API int fenster_open( struct fenster* f ) {
 	HINSTANCE hInstance = GetModuleHandle( NULL );
-	WNDCLASSEX wc = { 0 };
+	WNDCLASSEX wc = {}; // all zero
 	wc.cbSize = sizeof( WNDCLASSEX );
 	wc.style = CS_VREDRAW | CS_HREDRAW;
 	wc.lpfnWndProc = fenster_wndproc;
 	wc.hInstance = hInstance;
 	wc.lpszClassName = f->title;
 	RegisterClassEx( &wc );
-	RECT desiredRect = { 0, 0, f->width, f->height };
+	// Per-monitor DPI awareness, so Windows does not stretch (and blur) the window: the client area gets the frame
+	// size times the display scale and WM_PAINT scales the frame. Looked up at run time: older SDKs and MinGW may lack them.
+	typedef BOOL( WINAPI* SetAwareness )(HANDLE);
+	typedef UINT( WINAPI* GetDpi )(void);
+	const HMODULE user32 = GetModuleHandleA( "user32.dll" );
+	const SetAwareness setAwareness = (SetAwareness)(void*)GetProcAddress( user32, "SetProcessDpiAwarenessContext" );
+	if (!setAwareness || !setAwareness( (HANDLE)(INT_PTR)-4 )) SetProcessDPIAware(); // -4: per monitor, version 2
+	const GetDpi getDpi = (GetDpi)(void*)GetProcAddress( user32, "GetDpiForSystem" );
+	const int dpi = getDpi ? (int)getDpi() : 96;
+	RECT desiredRect = { 0, 0, f->width * dpi / 96, f->height * dpi / 96 };
 	AdjustWindowRectEx( &desiredRect, WS_OVERLAPPEDWINDOW, FALSE, WS_EX_CLIENTEDGE );
 	int adjustedWidth = desiredRect.right - desiredRect.left;
 	int adjustedHeight = desiredRect.bottom - desiredRect.top;
@@ -278,7 +296,7 @@ FENSTER_API int fenster_loop( struct fenster* f ) {
 		TranslateMessage( &msg );
 		DispatchMessage( &msg );
 	}
-	InvalidateRect( f->hwnd, NULL, TRUE );
+	InvalidateRect( f->hwnd, NULL, FALSE );
 	return 0;
 }
 #else

@@ -139,6 +139,8 @@
     <ClInclude Include="..\tiny_bvh_arm_double.h" />
     <ClInclude Include="..\tiny_bvh_arm_float.h" />
     <ClInclude Include="..\tiny_bvh_base.h" />
+    <ClInclude Include="..\tiny_bvh_experimental.h" />
+    <ClInclude Include="..\tiny_bvh_gpu.h" />
     <ClInclude Include="..\tiny_bvh_x86_double.h" />
     <ClInclude Include="..\tiny_bvh_x86_float.h" />
     <ClInclude Include="..\tiny_ocl.h" />
@@ -154,6 +156,8 @@
   <ItemGroup>
     <None Include="..\kernels\raytracer.cl" />
     <None Include="..\kernels\tools.cl" />
+    <None Include="..\kernels\common.cl" />
+    <None Include="..\kernels\tinybvh.cl" />
     <None Include="..\kernels\traverse.cl" />
     <None Include="..\kernels\traverse_bvh2.cl" />
     <None Include="..\kernels\traverse_bvh4.cl" />

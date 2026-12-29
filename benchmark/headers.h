@@ -6,6 +6,9 @@
 // Settings
 #if defined(_WIN32) || defined(__linux__)
 #define ENABLE_OPENCL // required for GPU traversal experiments.
+#ifndef BENCHMARK_NO_VULKAN // set by CMake on Linux when there is no Vulkan loader
+#define ENABLE_VULKAN // the VULKAN_RT layout: the driver's acceleration structures, through ray queries.
+#endif
 #endif
 
 using namespace std;
@@ -15,7 +18,11 @@ using namespace tinybvh;
 #include <cstdlib>
 #include <cstdio>
 
-// Madmann91's BVH traversal
+// Madmann91's BVH traversal (third party: its code generation warnings are not ours)
+#ifdef _MSC_VER
+#pragma warning( push )
+#pragma warning( disable: 4702 4714 )
+#endif
 #include "bvh/v2/bvh.h"
 #include "bvh/v2/vec.h"
 #include "bvh/v2/ray.h"
@@ -25,6 +32,9 @@ using namespace tinybvh;
 #include "bvh/v2/stack.h"
 #include "bvh/v2/tri.h"
 #include "bvh/v2/sphere.h"
+#ifdef _MSC_VER
+#pragma warning( pop )
+#endif
 using _Vec3 = bvh::v2::Vec<float, 3>;
 using _BBox = bvh::v2::BBox<float, 3>;
 using _Tri = bvh::v2::Tri<float, 3>;
@@ -39,6 +49,8 @@ using PrecomputedTri = bvh::v2::PrecomputedTri<float>;
 // Benchmark components
 #include "primitive_set.h"
 #include "ray_distribution.h"
+#include "stats.h"
+#include "vulkan_rt.h"
 #include "acc_struc.h"
 #include "experiment.h"
 
@@ -62,4 +74,7 @@ using PrecomputedTri = bvh::v2::PrecomputedTri<float>;
 
 // Forward declarations
 void PrintHeader();
-bool InitOpenCL();
+bool InitOpenCL( const char* gpuVendor = 0 ); // gpuVendor: e.g. "AMD", "Intel", "NVIDIA"; 0: the first capable GPU
+#ifdef ENABLE_OPENCL
+void PrintKernelResources( tinyocl::Kernel* k, const char* label ); // AMD register / scratch counts, with BENCH_ISA set
+#endif

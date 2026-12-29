@@ -1295,6 +1295,7 @@ static void InitOpenCL()
 	int be[] = { BACKEND_OCL_BVH_GPU , BACKEND_OCL_AMD_BVH8 };
 	for (int i = 0; i < 2; i++)
 	{
+		if (!oclKernel[be[i]]) continue; // albert-002: CL/AMD_BVH8 is null off RDNA4; running it crashed
 		RunOpenCL(be[i]);
 		oclPixels->CopyFromDevice(); // blocking, so this also drains the queue
 		const uint32_t* px = oclPixels->GetHostPtr();
@@ -1971,6 +1972,7 @@ static void Init()
 
 int main()
 {
+	setvbuf( stdout, nullptr, _IONBF, 0 ); // albert-004: keep output when the process crashes with stdout piped
 	CreateAppWindow( rtWidth, rtHeight );
 	Init();
 	while (!windowClosed)

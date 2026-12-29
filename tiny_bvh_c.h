@@ -126,8 +126,8 @@ typedef enum tbvh_layout
 	TBVH_LAYOUT_BVH4_GPU = 4,			/* 4-wide, quantized, GPU traversal */
 	TBVH_LAYOUT_BVH8_CPU = 5,			/* 8-wide, CPU traversal (AVX2) - fastest on x64 */
 	TBVH_LAYOUT_BVH8_CWBVH = 6,			/* compressed wide BVH (Ylitie et al.), GPU traversal */
-	TBVH_LAYOUT_BVH4_AMD_HW = 7,		/* AMD ray tracing hardware, BVH4 (buffers only) */
-	TBVH_LAYOUT_CWBVH8_AMD_HW = 8,		/* AMD ray tracing hardware, BVH8 (buffers only) */
+	TBVH_LAYOUT_BVH4_AMD_HW = 7,		/* AMD ray tracing hardware, BVH4 (RDNA3) */
+	TBVH_LAYOUT_CWBVH8_AMD_HW = 8,		/* AMD ray tracing hardware, BVH8 (RDNA4) */
 	TBVH_LAYOUT_BVH_DOBB = 9,			/* DOBB-BVH (Kern et al., 2025); experimental */
 	/* double precision, 64-bit indices */
 	TBVH_LAYOUT_BVH_DOUBLE = 101,
@@ -193,7 +193,7 @@ typedef struct tbvh_hit
 	float t, u, v;				/* distance along the ray, barycentrics */
 	uint32_t prim;				/* primitive index */
 	void* auxData;				/* free for application use; starts the ray's second cache line */
-	union { uint8_t u8[56]; float f32[14]; uint32_t u32[14]; double f64[7]; uint64_t u64[7]; } user;
+	union { uint8_t u8[52]; float f32[13]; uint32_t u32[13]; double f64[6]; uint64_t u64[6]; } user;
 } tbvh_hit;
 
 typedef struct tbvh_hitd
@@ -202,7 +202,7 @@ typedef struct tbvh_hitd
 	double t, u, v;
 	uint64_t prim;
 	void* auxData;
-	union { uint8_t u8[56]; float f32[14]; uint32_t u32[14]; double f64[7]; uint64_t u64[7]; } user;
+	union { uint8_t u8[52]; float f32[13]; uint32_t u32[13]; double f64[6]; uint64_t u64[6]; } user;
 } tbvh_hitd;
 #pragma pack(pop)
 
@@ -216,6 +216,7 @@ typedef struct tbvh_ray
 	uint32_t instIdx;			/* used internally during TLAS traversal */
 	float rD[3];
 	tbvh_hit hit;				/* closest hit so far; hit.t is the ray extent on input */
+	float time;					/* motion blur: time in the shutter interval, [0, 1] */
 } tbvh_ray;
 
 typedef struct tbvh_rayd
@@ -226,17 +227,16 @@ typedef struct tbvh_rayd
 	uint64_t instIdx;
 	double rD[3];
 	tbvh_hitd hit;
+	float time;					/* single precision, as in tbvh_ray */
 } tbvh_rayd;
 
 TBVH_INLINE float tbvh_safe_rcp( const float x )
 {
-	const float r = 1.0f / x;
-	return fabsf( r ) <= TBVH_RCP_FAR ? r : copysignf( TBVH_RCP_FAR, x );
+	return fabsf( x ) >= 1.0f / TBVH_RCP_FAR ? 1.0f / x : copysignf( TBVH_RCP_FAR, x );
 }
 TBVH_INLINE double tbvh_safe_rcpd( const double x )
 {
-	const double r = 1.0 / x;
-	return fabs( r ) <= TBVH_DBL_RCP_FAR ? r : copysign( TBVH_DBL_RCP_FAR, x );
+	return fabs( x ) >= 1.0 / TBVH_DBL_RCP_FAR ? 1.0 / x : copysign( TBVH_DBL_RCP_FAR, x );
 }
 TBVH_INLINE void tbvh_ray_set_dir( tbvh_ray* ray, const float dx, const float dy, const float dz )
 {
@@ -254,7 +254,7 @@ TBVH_INLINE void tbvh_ray_init( tbvh_ray* ray, const float ox, const float oy, c
 {
 	ray->O[0] = ox, ray->O[1] = oy, ray->O[2] = oz;
 	tbvh_ray_set_dir( ray, dx, dy, dz );
-	ray->mask = TBVH_MASK_ALL, ray->instIdx = 0;
+	ray->mask = TBVH_MASK_ALL, ray->instIdx = 0, ray->time = 0;
 	ray->hit.t = tmax, ray->hit.u = ray->hit.v = 0, ray->hit.prim = 0, ray->hit.inst = 0;
 }
 TBVH_INLINE void tbvh_rayd_init( tbvh_rayd* ray, const double ox, const double oy, const double oz,
@@ -262,7 +262,7 @@ TBVH_INLINE void tbvh_rayd_init( tbvh_rayd* ray, const double ox, const double o
 {
 	ray->O[0] = ox, ray->O[1] = oy, ray->O[2] = oz;
 	tbvh_rayd_set_dir( ray, dx, dy, dz );
-	ray->mask = TBVH_MASK_ALL, ray->instIdx = 0;
+	ray->mask = TBVH_MASK_ALL, ray->instIdx = 0, ray->time = 0;
 	ray->hit.t = tmax, ray->hit.u = ray->hit.v = 0, ray->hit.prim = 0, ray->hit.inst = 0;
 }
 
@@ -271,7 +271,13 @@ TBVH_INLINE void tbvh_rayd_init( tbvh_rayd* ray, const double ox, const double o
 /* ------------------------------------------------------------------------- */
 
 /* transform is row-major, with the translation in elements 3, 7 and 11.
-   invTransform, aabbMin and aabbMax are written by tbvh_build_tlas. */
+   invTransform, aabbMin and aabbMax are written by tbvh_build_tlas.
+   transform1: motion blur, the transform at the end of the shutter interval (16 values,
+   caller-owned), or NULL for an instance that does not move. Rays see the instance through
+   the transform interpolated at tbvh_ray.time.
+   srt: motion blur with scale, rotation and translation interpolated separately: two keys of 16
+   values each (caller-owned), for the start and the end of the shutter interval, in the order
+   of VkSRTDataNV: sx a b pvx sy c pvy sz pvz qx qy qz qw tx ty tz. Overrides transform1. */
 typedef struct tbvh_instance
 {
 	TBVH_ALIGN(64) float transform[16];
@@ -280,6 +286,8 @@ typedef struct tbvh_instance
 	uint32_t blasIdx;			/* index into the BLAS array passed to tbvh_build_tlas */
 	float aabbMax[3];
 	uint32_t mask;				/* tested against tbvh_ray.mask */
+	const float* transform1;
+	const float* srt;
 } tbvh_instance;
 
 typedef struct tbvh_instanced
@@ -290,6 +298,8 @@ typedef struct tbvh_instanced
 	uint64_t blasIdx;
 	double aabbMax[3];
 	uint32_t mask;
+	const double* transform1;
+	const double* srt;
 } tbvh_instanced;
 
 TBVH_INLINE void tbvh_instance_init( tbvh_instance* inst, const uint32_t blasIdx )
@@ -297,14 +307,14 @@ TBVH_INLINE void tbvh_instance_init( tbvh_instance* inst, const uint32_t blasIdx
 	int i;
 	for (i = 0; i < 16; i++) inst->transform[i] = inst->invTransform[i] = (i % 5 == 0) ? 1.0f : 0.0f;
 	for (i = 0; i < 3; i++) inst->aabbMin[i] = TBVH_FAR, inst->aabbMax[i] = -TBVH_FAR;
-	inst->blasIdx = blasIdx, inst->mask = TBVH_MASK_ALL;
+	inst->blasIdx = blasIdx, inst->mask = TBVH_MASK_ALL, inst->transform1 = NULL, inst->srt = NULL;
 }
 TBVH_INLINE void tbvh_instanced_init( tbvh_instanced* inst, const uint64_t blasIdx )
 {
 	int i;
 	for (i = 0; i < 16; i++) inst->transform[i] = inst->invTransform[i] = (i % 5 == 0) ? 1.0 : 0.0;
 	for (i = 0; i < 3; i++) inst->aabbMin[i] = TBVH_DBL_FAR, inst->aabbMax[i] = -TBVH_DBL_FAR;
-	inst->blasIdx = blasIdx, inst->mask = TBVH_MASK_ALL;
+	inst->blasIdx = blasIdx, inst->mask = TBVH_MASK_ALL, inst->transform1 = NULL, inst->srt = NULL;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -473,7 +483,8 @@ TBVH_API tbvh_result tbvh_optimize( tbvh_bvh* bvh, uint32_t iterations );
 
 /* Closest hit: updates ray->hit if a closer hit exists. Returns the traversal cost
    as the layout counts it, or a negated tbvh_result. BVH4_CPU, BVH8_CPU and
-   BVH8_CWBVH do not count, and return 0. Not available for the AMD hardware layouts. */
+   BVH8_CWBVH do not count, and return 0. The AMD hardware layouts decode their nodes
+   as the hardware does: slow, for validation. */
 TBVH_API int32_t tbvh_intersect( const tbvh_bvh* bvh, tbvh_ray* ray );
 TBVH_API int32_t tbvh_intersectd( const tbvh_bvh* bvh, tbvh_rayd* ray );
 /* Any hit closer than ray->hit.t: returns 1 or 0, or a negated tbvh_result. */
@@ -484,6 +495,14 @@ TBVH_API int32_t tbvh_is_occludedd( const tbvh_bvh* bvh, const tbvh_rayd* ray );
    negated tbvh_result. */
 TBVH_API int32_t tbvh_intersect_bundle( const tbvh_bvh* bvh, tbvh_ray* rays );
 TBVH_API int32_t tbvh_is_occluded_bundle( const tbvh_bvh* bvh, tbvh_ray* rays, uint8_t* occluded );
+/* count rays, as tbvh_intersect / tbvh_is_occluded per ray, over the handle context's parallel_for,
+   on at most max_threads threads (0: all); 64-byte aligned. The CPU layouts: BVH (a TLAS too), BVH4_CPU,
+   BVH8_CPU, BVH_DOBB and the double layouts. occluded receives one byte (0 / 1) per ray. Return 0 or a
+   negated tbvh_result. */
+TBVH_API int32_t tbvh_intersect_batch( const tbvh_bvh* bvh, tbvh_ray* rays, uint32_t count, uint32_t max_threads );
+TBVH_API int32_t tbvh_intersect_batchd( const tbvh_bvh* bvh, tbvh_rayd* rays, uint32_t count, uint32_t max_threads );
+TBVH_API int32_t tbvh_is_occluded_batch( const tbvh_bvh* bvh, const tbvh_ray* rays, uint32_t count, uint8_t* occluded, uint32_t max_threads );
+TBVH_API int32_t tbvh_is_occluded_batchd( const tbvh_bvh* bvh, const tbvh_rayd* rays, uint32_t count, uint8_t* occluded, uint32_t max_threads );
 
 /* ------------------------------------------------------------------------- */
 /* Queries                                                                   */
@@ -520,7 +539,8 @@ TBVH_API tbvh_result tbvh_get_sah_cost( const tbvh_bvh* bvh, double* cost );
    TBVH_LAYOUT_BVH4_GPU:       NODES (16-byte blocks: nodes and leaf triangles)
    TBVH_LAYOUT_BVH8_CWBVH:     NODES, TRIANGLES (16-byte blocks)
    TBVH_LAYOUT_*_AMD_HW:       NODES (16-byte blocks, hardware node format)
-   TBVH_LAYOUT_BVH_DOBB:       NODES (80-byte nodes), PRIM_INDICES */
+   TBVH_LAYOUT_BVH_DOBB:       NODES (80-byte nodes), TRIANGLES (v2 - v0, v1 - v0, v0 as
+                               float4; v0.w holds the primitive index) */
 typedef enum tbvh_buffer
 {
 	TBVH_BUFFER_NODES = 0,

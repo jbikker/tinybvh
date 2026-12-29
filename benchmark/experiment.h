@@ -37,12 +37,12 @@ public:
 private:
 	void RunBuildExperiment();
 	void RunTraceExperiment();
-	void WriteImage( char* raySet, const char* tracedRays = 0 );
-	float RunGPU_BVH2( char* raySet, const int N, bool anyHit );
-	float RunGPU_BVH4( char* raySet, const int N, bool anyHit );
-	float RunGPU_CWBVH( char* raySet, const int N, bool anyHit );
-	float RunGPU_AMD4( char* raySet, const int N, bool anyHit );
-	float RunGPU_AMD8( char* raySet, const int N, bool anyHit );
+	void WriteImage( char* rays, const char* tracedHits = 0 ); // tracedHits: 16 bytes per ray, t first
+	float RunGPU_BVH2( char* rayData, const int N, bool anyHit );
+	float RunGPU_BVH4( char* rayData, const int N, bool anyHit );
+	float RunGPU_CWBVH( char* rayData, const int N, bool anyHit );
+	float RunGPU_AMD4( char* rayData, const int N, bool anyHit );
+	float RunGPU_AMD8( char* rayData, const int N, bool anyHit );
 	RaySet raySet = UNSPECIFIED;
 	Scene primSet = (Scene)0;
 	AccStruc* bvh = 0;
@@ -50,7 +50,7 @@ private:
 	char* title = 0, * tgaFile = 0, * bakedBVH = 0;
 	float buildTime = 0; // in seconds.
 	inline static PrimitiveSet* cachedPrimSet[99] = { 0 };
-	inline static RayDistribution* cachedRaySet[99] = { 0 };
+	inline static RayDistribution* cachedRaySet[99][99] = {}; // [scene][ray set]
 };
 
 inline ExperimentFlags operator|( ExperimentFlags a, ExperimentFlags b )

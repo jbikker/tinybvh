@@ -4,6 +4,7 @@
 #pragma OPENCL EXTENSION cl_khr_global_int32_base_atomics : enable
 
 #define DEPRECATED_TLAS_PATH
+#define CWBVH_TEX 0 // the BLAS nodes are program-scope pointers (traverse_tlas.cl)
 #include "traverse.cl"
 #include "tools.cl"
 

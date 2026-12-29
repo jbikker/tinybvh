@@ -44,10 +44,25 @@ AccStruc::AccStruc( BVHLayout bvhLayout, BuildFlags bvhFlags )
 		if (flags & BuildFlags::SIMDBUILD) bvh->settings.useSIMDifavailable = true;
 		if (flags & BuildFlags::OPTIMIZE) bvh->settings.postOptimize = true;
 	}
-	// fix flags for Embree / Madmann91
+	// rotation: most tinybvh layouts carry it themselves (orientation), VULKAN_RT in its TLAS instance; others can't
+	const bool canRotate = layout == BVH2 || layout == BVH4_WIVE || layout == BVH8_WIVE || layout == GPU_BVH ||
+		layout == GPU_BVH4 || layout == CWBVH || layout == VULKAN_RT;
+	if ((flags & ROTATE) && !canRotate)
+	{
+		printf( "note: ROTATE is not supported by this layout; ignored.\n" );
+		flags = (BuildFlags)(flags & ~ROTATE);
+	}
+	if (bvh && (flags & ROTATE)) bvh->settings.autoOrient = true;
+	// fix flags for Embree / Madmann91 / the Vulkan driver
 	if (layout == EMBREE || layout == MADMANN91)
 	{
 		if ((flags & (MEDIUM | HIGH)) == 0) flags = LOW;
+	}
+	if (layout == VULKAN_RT)
+	{
+		vulkan = new VulkanRT();
+		if ((flags & (MEDIUM | HIGH)) == 0) flags = flags | LOW;
+		flags = (BuildFlags)(flags & (LOW | MEDIUM | HIGH | INDEXED | ROTATE));
 	}
 	// construct description
 	switch (layout)
@@ -118,6 +133,12 @@ AccStruc::AccStruc( BVHLayout bvhLayout, BuildFlags bvhFlags )
 		strncpy( shrt, "Embree", sizeof( shrt ) );
 		break;
 	}
+	case VULKAN_RT:
+	{
+		strncpy( desc, "Vulkan driver BVH", sizeof( desc ) );
+		strncpy( shrt, "VkRT", sizeof( shrt ) );
+		break;
+	}
 	default:
 	{
 		strncpy( desc, "UNKNOWN LAYOUT", sizeof( desc ) );
@@ -141,9 +162,11 @@ AccStruc::AccStruc( BVHLayout bvhLayout, BuildFlags bvhFlags )
 		else if (f & BuildFlags::SPATIALSPLITS) { strncat( desc, "SBVH", 100 ); strncat( flagShrt, "S", 32 ); f -= BuildFlags::SPATIALSPLITS; }
 		else if (f & BuildFlags::PRESPLIT) { strncat( desc, "presplit", 100 ); strncat( flagShrt, "P", 32 ); f -= BuildFlags::PRESPLIT; }
 		else if (f & BuildFlags::OPTIMIZE) { strncat( desc, "optimize", 100 ); strncat( flagShrt, "O", 32 ); f -= BuildFlags::OPTIMIZE; }
-		else if (f & BuildFlags::LOW) { strncat( desc, "LOW", 100 ); strncpy( flagShrt, "LOW", 32 ); f -= BuildFlags::LOW; }
+		else if (f & BuildFlags::LOW) { strncat( desc, "LOW", 100 ); strncat( flagShrt, "LOW", 32 ); f -= BuildFlags::LOW; }
 		else if (f & BuildFlags::MEDIUM) { strncat( desc, "MEDIUM", 100 ); strncat( flagShrt, "MED", 32 ); f -= BuildFlags::MEDIUM; }
 		else if (f & BuildFlags::HIGH) { strncat( desc, "HIGH", 100 ); strncat( flagShrt, "HI", 32 ); f -= BuildFlags::HIGH; }
+		else if (f & BuildFlags::ROTATE) { strncat( desc, "rotate", 100 ); strncat( flagShrt, "R", 32 ); f -= BuildFlags::ROTATE; }
+		else break; // a flag without a description
 		first = false;
 	}
 	if (flags) strncat( desc, ")", 128 );
@@ -159,8 +182,8 @@ void AccStruc::PrepareBuild()
 		if (flags & HIGH) q = RTC_BUILD_QUALITY_HIGH;
 		rtcSetGeometryBuildQuality( embreeGeom, q );
 		rtcCommitGeometry( embreeGeom );
-		rtcAttachGeometry( embreeScene, embreeGeom );
-		rtcReleaseGeometry( embreeGeom );
+		static RTCScene attached = 0; // once per scene, or Embree builds several copies
+		if (attached != embreeScene) rtcAttachGeometry( embreeScene, embreeGeom ), attached = embreeScene;
 		rtcSetSceneBuildQuality( embreeScene, q );
 		rtcSetSceneFlags( embreeScene, RTC_SCENE_FLAG_NONE );
 	}
@@ -181,60 +204,55 @@ BVHBase* AccStruc::LoadBVH( const char* bakedBVH )
 	{
 	case BVH2:
 	{
-		BVH* accstruc = (BVH*)bvh;
 		loadedBVH = BVH::Load( bakedBVH );
 		bvh = &loadedBVH;
 		break;
 	}
 	case BVH4_WIVE:
 	{
-		BVH4_CPU* accstruc = (BVH4_CPU*)bvh;
 		loadedBVH4 = BVH4_CPU::Load( bakedBVH );
 		bvh = &loadedBVH4;
 		break;
 	}
 	case BVH8_WIVE:
 	{
-		BVH8_CPU* accstruc = (BVH8_CPU*)bvh;
 		loadedBVH8 = BVH8_CPU::Load( bakedBVH );
 		bvh = &loadedBVH8;
 		break;
 	}
 	case GPU_BVH:
 	{
-		BVH_GPU* accstruc = (BVH_GPU*)bvh;
 		loadedBVHGPU = BVH_GPU::Load( bakedBVH );
 		bvh = &loadedBVHGPU;
 		break;
 	}
 	case GPU_BVH4:
 	{
-		BVH4_GPU* accstruc = (BVH4_GPU*)bvh;
 		loadedBVH4GPU = BVH4_GPU::Load( bakedBVH );
 		bvh = &loadedBVH4GPU;
 		break;
 	}
 	case CWBVH:
 	{
-		BVH8_CWBVH* accstruc = (BVH8_CWBVH*)bvh;
 		loadedBVH8GPU = BVH8_CWBVH::Load( bakedBVH );
 		bvh = &loadedBVH8GPU;
 		break;
 	}
 	case AMD_HWRT:
 	{
-		BVH4_AMD_HW* accstruc = (BVH4_AMD_HW*)bvh;
 		loadedAMD4 = BVH4_AMD_HW::Load( bakedBVH );
 		bvh = &loadedAMD4;
 		break;
 	}
 	case AMD_HWRT8:
 	{
-		CWBVH8_AMD_HW* accstruc = (CWBVH8_AMD_HW*)bvh;
 		loadedAMD8 = CWBVH8_AMD_HW::Load( bakedBVH );
 		bvh = &loadedAMD8;
 		break;
 	}
+	default:
+		// bad.
+		break;
 	}
 	return bvh;
 }
@@ -320,14 +338,14 @@ BVHBase* AccStruc::Build( PrimitiveSet* prims )
 	}
 	case MADMANN91:
 	{
-		bvh::v2::ThreadPool thread_pool;
-		bvh::v2::ParallelExecutor executor( thread_pool );
+		bvh::v2::ThreadPool pool;
+		bvh::v2::ParallelExecutor exec( pool );
 		typename bvh::v2::DefaultBuilder<_Node>::Config config;
 		// abuse tinybvh flags to steer madmann91 build speed / quality tradeoff.
 		if (flags & MEDIUM) config.quality = bvh::v2::DefaultBuilder<_Node>::Quality::Medium;
 		else if (flags & HIGH) config.quality = bvh::v2::DefaultBuilder<_Node>::Quality::High;
 		else config.quality = bvh::v2::DefaultBuilder<_Node>::Quality::Low;
-		madmannbvh = bvh::v2::DefaultBuilder<_Node>::build( thread_pool, primSet->bboxes, primSet->centers, config );
+		madmannbvh = bvh::v2::DefaultBuilder<_Node>::build( pool, primSet->bboxes, primSet->centers, config );
 		break;
 	}
 	case EMBREE:
@@ -337,10 +355,66 @@ BVHBase* AccStruc::Build( PrimitiveSet* prims )
 		rtcCommitScene( embreeScene );
 		break;
 	}
+	case VULKAN_RT:
+	{
+		if (vulkanPrims != primSet)
+		{
+			// geometry upload, once per scene and outside the build time (as Embree's). ROTATE: the vertices in the
+			// frame BVH::Orient picks, and the TLAS instance turns them back (the transpose of the rotation). The
+			// angle search is outside the build time here, unlike BVH2's. The probe is not indexed: PrimitiveSet's
+			// indices are the identity, so they also index the rotated copy.
+			BVH probe;
+			const bvhvec4* v = primSet->verts;
+			float xf[12] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 };
+			if (flags & ROTATE)
+			{
+				probe.settings.autoOrient = true;
+				probe.BuildQuick( primSet->verts, primSet->primCount );
+				if (probe.isOriented())
+				{
+					v = (const bvhvec4*)probe.verts.data;
+					for (int r = 0; r < 3; r++) for (int c = 0; c < 3; c++) xf[r * 4 + c] = probe.orientation[c * 4 + r];
+				}
+				ReportRotation( probe.isOriented(), &probe.orientation[0] );
+			}
+			vulkan->SetGeometry( v, (flags & INDEXED) ? primSet->indices : 0, primSet->primCount, xf );
+			vulkanPrims = primSet;
+		}
+		vulkan->Build( (flags & HIGH) ? 2 : (flags & MEDIUM) ? 1 : 0 );
+		break;
+	}
 	default:
 		exit( 0 ); // unsupported layout. See note in constructor.
 	};
+	if (layout == BVH2 && (flags & ROTATE))
+	{
+		const BVH* b = (const BVH*)bvh;
+		ReportRotation( b->isOriented(), &b->orientation[0] );
+	}
+	if (flags & ROTATE) switch (layout)
+	{
+	case BVH4_WIVE: ReportRotation( ((const BVH4_CPU*)bvh)->isOriented(), &((const BVH4_CPU*)bvh)->orientation[0] ); break;
+	case BVH8_WIVE: ReportRotation( ((const BVH8_CPU*)bvh)->isOriented(), &((const BVH8_CPU*)bvh)->orientation[0] ); break;
+	case GPU_BVH: ReportRotation( ((const BVH_GPU*)bvh)->isOriented(), &((const BVH_GPU*)bvh)->orientation[0] ); break;
+	case GPU_BVH4: ReportRotation( ((const BVH4_GPU*)bvh)->isOriented(), &((const BVH4_GPU*)bvh)->orientation[0] ); break;
+	case CWBVH: ReportRotation( ((const BVH8_CWBVH*)bvh)->isOriented(), &((const BVH8_CWBVH*)bvh)->orientation[0] ); break;
+	default: break;
+	}
 	return bvh;
+}
+
+// ROTATE: say once which rotation was chosen (about x, y or z), or that none beat the identity
+void AccStruc::ReportRotation( const bool oriented, const float* m )
+{
+	if (rotationReported) return;
+	rotationReported = true;
+	if (!oriented) { printf( "rotation: none (no angle beats the identity)\n" ); return; }
+	for (int axis = 0; axis < 3; axis++) if (m[axis * 5] == 1.0f)
+	{
+		const int a0 = axis == 0 ? 1 : 0, a1 = axis == 2 ? 1 : 2;
+		printf( "rotation: %.1f degrees about %c\n", atan2f( m[a0 * 4 + a1], m[a0 * 4 + a0] ) * 57.29578f, "xyz"[axis] );
+		return;
+	}
 }
 
 void AccStruc::PostBuild()
@@ -604,14 +678,14 @@ float AccStruc::IntersectBatch( char* rayData, int rayCount )
 	}
 	case EMBREE:
 	{
-		RTCRayHit embreeRay;
+		RTCRayHit embreeRay = {};
 		for (int i = 0; i < rayCount; i++)
 		{
 			const Ray& r = *(Ray*)(rayData + i * 64);
 			embreeRay.ray.org_x = r.O.x, embreeRay.ray.org_y = r.O.y, embreeRay.ray.org_z = r.O.z;
 			embreeRay.ray.dir_x = r.D.x, embreeRay.ray.dir_y = r.D.y, embreeRay.ray.dir_z = r.D.z;
 			embreeRay.ray.tnear = 0, embreeRay.ray.tfar = r.hit.t;
-			embreeRay.ray.mask = -1, embreeRay.ray.flags = 0;
+			embreeRay.ray.mask = ~0u, embreeRay.ray.flags = 0;
 			embreeRay.hit.geomID = RTC_INVALID_GEOMETRY_ID;
 			embreeRay.hit.instID[0] = RTC_INVALID_GEOMETRY_ID;
 			rtcIntersect1( embreeScene, &embreeRay );
@@ -746,7 +820,7 @@ void AccStruc::OcclusionBatch( char* rayData, int rayCount )
 			embreeRay.org_x = r.O.x, embreeRay.org_y = r.O.y, embreeRay.org_z = r.O.z;
 			embreeRay.dir_x = r.D.x, embreeRay.dir_y = r.D.y, embreeRay.dir_z = r.D.z;
 			embreeRay.tnear = 0, embreeRay.tfar = r.hit.t;
-			embreeRay.mask = -1, embreeRay.flags = RTC_RAY_QUERY_FLAG_COHERENT;
+			embreeRay.mask = ~0u, embreeRay.flags = RTC_RAY_QUERY_FLAG_COHERENT;
 			rtcOccluded1( embreeScene, &embreeRay );
 		}
 		break;
@@ -780,13 +854,13 @@ void AccStruc::OcclusionBatchPackets( char* rayData, int rayCount )
 
 bvhvec3 AccStruc::SceneExtent()
 {
-	if (layout == EMBREE || layout == MADMANN91)
+	if (layout == EMBREE || layout == MADMANN91 || layout == VULKAN_RT)
 	{
 		// hacky way to get scene extents, via a TinyBVH bvh.
-		BVH bvh;
-		if (flags & INDEXED) bvh.Build( primSet->verts, primSet->indices, primSet->primCount );
-		else bvh.Build( primSet->verts, primSet->primCount );
-		bvhvec3 extent = bvh.aabbMax - bvh.aabbMin;
+		BVH tmp;
+		if (flags & INDEXED) tmp.Build( primSet->verts, primSet->indices, primSet->primCount );
+		else tmp.Build( primSet->verts, primSet->primCount );
+		bvhvec3 extent = tmp.aabbMax - tmp.aabbMin;
 		return extent;
 	}
 	else return bvh->aabbMax - bvh->aabbMin;

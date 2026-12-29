@@ -1,18 +1,20 @@
-// tinybvh_custom.cpp: builds a custom single-header TinyBVH from tiny_bvh.h and its five
-// platform headers (tiny_bvh_base.h, tiny_bvh_x86_float.h, tiny_bvh_x86_double.h,
-// tiny_bvh_arm_float.h, tiny_bvh_arm_double.h).
+// tinybvh_custom.cpp: builds a custom single-header TinyBVH from tiny_bvh.h and the seven headers
+// it includes (tiny_bvh_base.h, tiny_bvh_x86_float.h, tiny_bvh_x86_double.h, tiny_bvh_arm_float.h,
+// tiny_bvh_arm_double.h, tiny_bvh_gpu.h, tiny_bvh_experimental.h).
 //
 // On Windows this is a small window with a checkbox per part; given arguments, it runs as a
 // command-line tool instead (run it with --help). Elsewhere it is the command-line tool only.
 //
-// Parts that can be left out: each layout except BVH; VoxelSet; presplitting, the full-sweep
-// and H-PLOC builders, the optimizer and BVH::MergeLeafs; threading (the built-in thread pool,
-// and the job hooks in BVHContext); the x86 (SSE / AVX / AVX2) and ARM (NEON) code; and the
+// Parts that can be left out: each layout except BVH, BVH_Hair and BVH_Displaced included; VoxelSet; motion blur (BVH_Motion, moving
+// TLAS instances and Ray::time); presplitting, the full-sweep and H-PLOC builders, the optimizer
+// and BVH::MergeLeafs; the collision queries (BVH::OverlapSphere, OverlapAABB, OverlapCapsule and the old names, ClosestPoint, SweepSphere);
+// threading (the built-in thread pool, and the job hooks in BVHContext); the x86 (SSE / AVX /
+// AVX2) and ARM (NEON) code; and the
 // templating on <Float, Index>, in which case the float / uint32_t code is emitted as plain,
 // non-templated classes. Helpers, macros and comments that only served left-out code go with
 // it. Asking a reduced build for a builder or feature it lacks is a fatal error. MBVH and
 // BVH_Verbose are intermediate layouts: they are included whenever something needs them.
-// With everything included, the result is the six headers merged, code unchanged.
+// With everything included, the result is the eight headers merged, code unchanged.
 //
 // Build:
 //   Visual Studio (Developer Command Prompt):  cl /std:c++17 /O2 /EHsc tinybvh_custom.cpp
@@ -738,7 +740,7 @@ static std::string Directive( const std::string& line, std::string* rest = 0 )
 static bool IsIfLike( const std::string& d ) { return d == "if" || d == "ifdef" || d == "ifndef"; }
 
 // ----------------------------------------------------------------------------
-// Merging the six headers into one text
+// Merging the eight headers into one text
 // ----------------------------------------------------------------------------
 
 struct SourceSet
@@ -747,7 +749,7 @@ struct SourceSet
 	bool crlf = false;
 };
 
-static const char* kHeaders[6] = { "tiny_bvh.h", "tiny_bvh_base.h", "tiny_bvh_x86_float.h", "tiny_bvh_x86_double.h", "tiny_bvh_arm_float.h", "tiny_bvh_arm_double.h" };
+static const char* kHeaders[8] = { "tiny_bvh.h", "tiny_bvh_base.h", "tiny_bvh_x86_float.h", "tiny_bvh_x86_double.h", "tiny_bvh_arm_float.h", "tiny_bvh_arm_double.h", "tiny_bvh_gpu.h", "tiny_bvh_experimental.h" };
 
 static std::string StripIncludeCheck( const std::string& t, const std::string& file )
 {
@@ -766,22 +768,24 @@ static std::string StripIncludeCheck( const std::string& t, const std::string& f
 	return t;
 }
 
-static std::string Merge( const SourceSet& src, std::string& log )
+// 'skip': a header left out whole (its include line goes).
+static std::string Merge( const SourceSet& src, std::string& log, const char* skip = 0 )
 {
 	std::string t = src.files.at( "tiny_bvh.h" );
-	for (int h = 1; h < 6; h++)
+	for (int h = 1; h < 8; h++)
 	{
 		const std::string inc = std::string( "#include \"" ) + kHeaders[h] + "\"";
 		const size_t p = t.find( inc );
 		if (p == std::string::npos || t.find( inc, p + 1 ) != std::string::npos)
 			throw ScanError{ std::string( "tiny_bvh.h: expected exactly one '" ) + inc + "'" };
 		const size_t ls = LineStart( t, p ), le = LineEnd( t, p );
+		if (skip && !strcmp( skip, kHeaders[h] )) { t.erase( ls, le - ls ); continue; }
 		std::string body = StripIncludeCheck( src.files.at( kHeaders[h] ), kHeaders[h] );
 		std::string banner = std::string( "// ---- begin " ) + kHeaders[h] + " ----\n";
 		std::string footer = std::string( "// ---- end " ) + kHeaders[h] + " ----\n";
 		t = t.substr( 0, ls ) + banner + body + footer + t.substr( le );
 	}
-	log += "merged the six headers: " + std::to_string( SplitLines( t ).size() ) + " lines\n";
+	log += "merged the eight headers: " + std::to_string( SplitLines( t ).size() ) + " lines\n";
 	return t;
 }
 
@@ -819,7 +823,7 @@ static void RemoveSwitch( std::vector<std::string>& lines, const char* optout, c
 	throw ScanError{ std::string( "tiny_bvh.h: the switch for " ) + macro + " was not found" };
 }
 
-static void RewritePreamble( std::string& t, bool x86, bool arm, bool templates, bool voxels, bool threading, std::string& log )
+static void RewritePreamble( std::string& t, bool x86, bool arm, bool templates, bool voxels, bool hair, bool displaced, bool threading, std::string& log )
 {
 	std::vector<std::string> lines = SplitLines( t );
 	// the SIMD detection: "#if defined __x86_64__ ..." / "#elif defined __aarch64__ ..." / "#else ..."
@@ -849,6 +853,8 @@ static void RewritePreamble( std::string& t, bool x86, bool arm, bool templates,
 	}
 	if (!templates) RemoveSwitch( lines, "NO_DOUBLE_PRECISION_SUPPORT", "DOUBLE_PRECISION_SUPPORT" );
 	if (!voxels) RemoveSwitch( lines, "NO_VOXEL_SUPPORT", "ENABLE_VOXEL_SUPPORT" ), log += "VoxelSet: excluded\n";
+	if (!hair) RemoveSwitch( lines, "NO_HAIR_SUPPORT", "ENABLE_HAIR_SUPPORT" ), log += "BVH_Hair: excluded\n";
+	if (!displaced) RemoveSwitch( lines, "NO_DISPLACEMENT_SUPPORT", "ENABLE_DISPLACEMENT_SUPPORT" ), log += "BVH_Displaced: excluded\n";
 	if (!threading) RemoveSwitch( lines, "NO_THREADED_BUILDS", "ENABLE_THREADED_BUILDS" ), log += "threading: excluded\n";
 	t = JoinLines( lines );
 }
@@ -1101,9 +1107,11 @@ struct CondTracker
 enum Toggle
 {
 	T_BVH_GPU, T_BVH4_GPU, T_BVH4_CPU, T_BVH8_CPU, T_BVH8_CWBVH, T_BVH4_AMD_HW, T_CWBVH8_AMD_HW, T_BVH_DOBB,
+	T_BVH6_INTEL_HW, T_BVH_HAIR, T_BVH_DISPLACED,
+	T_MOTION,						// BVH_Motion, plus motion blur in the TLAS and the ray
 	T_MBVH, T_BVH_VERBOSE,			// intermediate layouts: forced on when something needs them
 	T_VOXELSET,
-	T_OPTIMIZER, T_MERGELEAFS, T_PRESPLITTING, T_FULLSWEEP, T_HPLOC, T_THREADING,
+	T_OPTIMIZER, T_MERGELEAFS, T_PRESPLITTING, T_FULLSWEEP, T_HPLOC, T_THREADING, T_PHYSICS,
 	T_X86, T_ARM, T_TEMPLATES,
 	T_COUNT
 };
@@ -1118,6 +1126,10 @@ static const ToggleInfo kToggles[T_COUNT] = {
 	{ "bvh4_amd_hw", "BVH4_AMD_HW (AMD RT hardware)", "BVH4_AMD_HW" },
 	{ "cwbvh8_amd_hw", "CWBVH8_AMD_HW (AMD RT hardware)", "CWBVH8_AMD_HW" },
 	{ "bvh_dobb", "BVH_DOBB (8-wide, oriented boxes)", "BVH_DOBB" },
+	{ "bvh6_intel_hw", "BVH6_INTEL_HW (Intel RT hardware)", "BVH6_INTEL_HW" },
+	{ "bvh_hair", "BVH_Hair (hair curves BLAS)", "BVH_Hair" },
+	{ "bvh_displaced", "BVH_Displaced (displaced triangles BLAS)", "BVH_Displaced" },
+	{ "motion", "Motion blur (BVH_Motion, moving instances)", "BVH_Motion" },
 	{ "mbvh", "MBVH (intermediate)", "MBVH" },
 	{ "bvh_verbose", "BVH_Verbose (intermediate)", "BVH_Verbose" },
 	{ "voxelset", "VoxelSet (voxel grid BLAS)", "VoxelSet" },
@@ -1127,6 +1139,7 @@ static const ToggleInfo kToggles[T_COUNT] = {
 	{ "fullsweep", "Full-sweep builder (useFullSweep)", 0 },
 	{ "hploc", "H-PLOC builder (useHPLOC)", 0 },
 	{ "threading", "Threading (thread pool, job hooks)", 0 },
+	{ "physics", "Collision queries (sphere, box, capsule, closest point, sweep)", 0 },
 	{ "x86", "x86 SIMD code (SSE, AVX, AVX2)", 0 },
 	{ "arm", "ARM NEON code", 0 },
 	{ "templates", "Templates (float and double precision)", 0 },
@@ -1142,7 +1155,7 @@ struct Options
 
 // Which intermediate layouts the other choices require: MBVH for the layouts converted through it,
 // BVH_Verbose for the parts that work on it. Resolve, the Windows window and --describe read these.
-static const Toggle kNeedsMBVH[] = { T_BVH4_GPU, T_BVH4_CPU, T_BVH8_CPU, T_BVH8_CWBVH, T_BVH4_AMD_HW, T_CWBVH8_AMD_HW, T_BVH_DOBB };
+static const Toggle kNeedsMBVH[] = { T_BVH4_GPU, T_BVH4_CPU, T_BVH8_CPU, T_BVH8_CWBVH, T_BVH4_AMD_HW, T_CWBVH8_AMD_HW, T_BVH_DOBB, T_BVH6_INTEL_HW, T_BVH_HAIR, T_BVH_DISPLACED };
 static const Toggle kNeedsVerbose[] = { T_OPTIMIZER, T_MERGELEAFS };
 template <size_t N> static bool AnyOn( const Options& o, const Toggle( &list )[N] )
 {
@@ -1157,15 +1170,16 @@ static bool RequiresVerbose( const Options& o ) { return AnyOn( o, kNeedsVerbose
 struct Place { int t, group, col, row; };
 static const Place kPlace[] = {
 	{ T_BVH_GPU, 0, 0, 0 }, { T_BVH4_GPU, 0, 0, 1 }, { T_BVH8_CWBVH, 0, 0, 2 }, { T_BVH4_AMD_HW, 0, 0, 3 }, { T_CWBVH8_AMD_HW, 0, 0, 4 },
-	{ T_BVH_DOBB, 0, 0, 5 },
-	{ T_BVH4_CPU, 0, 1, 0 }, { T_BVH8_CPU, 0, 1, 1 }, { T_VOXELSET, 0, 1, 2 }, { T_MBVH, 0, 1, 3 }, { T_BVH_VERBOSE, 0, 1, 4 },
+	{ T_BVH_DOBB, 0, 0, 5 }, { T_BVH6_INTEL_HW, 0, 0, 6 },
+	{ T_BVH4_CPU, 0, 1, 0 }, { T_BVH8_CPU, 0, 1, 1 }, { T_VOXELSET, 0, 1, 2 }, { T_MOTION, 0, 1, 3 }, { T_MBVH, 0, 1, 4 }, { T_BVH_VERBOSE, 0, 1, 5 },
+	{ T_BVH_HAIR, 0, 1, 6 }, { T_BVH_DISPLACED, 0, 1, 7 },
 	{ T_PRESPLITTING, 1, 0, 0 }, { T_FULLSWEEP, 1, 0, 1 }, { T_HPLOC, 1, 0, 2 },
 	{ T_OPTIMIZER, 1, 1, 0 }, { T_MERGELEAFS, 1, 1, 1 },
-	{ T_THREADING, 2, 0, 0 }, { T_TEMPLATES, 2, 0, 1 },
+	{ T_THREADING, 2, 0, 0 }, { T_TEMPLATES, 2, 0, 1 }, { T_PHYSICS, 2, 0, 2 },
 	{ T_X86, 2, 1, 0 }, { T_ARM, 2, 1, 1 },
 };
 static const char* kGroupTitle[3] = { "Layouts (BVH is always included)", "Builders and optimization", "Code" };
-static const int kRows[3] = { 6, 3, 2 };	// rows per group
+static const int kRows[3] = { 8, 3, 3 };	// rows per group
 static std::string DisplayLabel( const int t )
 {
 	return (t == T_MBVH || t == T_BVH_VERBOSE) ? std::string( kToggles[t].cls ) + ", when needed" : kToggles[t].label;
@@ -1289,12 +1303,11 @@ static bool RefsAny( const std::string& code, const std::set<std::string>& names
 
 static int LineOf( const std::string& t, size_t p ) { return (int)std::count( t.begin(), t.begin() + p, '\n' ) + 1; }
 
-// 'if (...) return ...;' on one line: a dispatch on the layout of a BLAS, removable on its own.
+// 'if (...) statement;' on one line: a dispatch on the layout of a BLAS, removable on its own.
 static bool IsDispatchLine( const std::string& code )
 {
 	const std::string c = Trim( code );
-	return StartsWith( c, "if" ) && (c.size() > 2 && (c[2] == ' ' || c[2] == '(')) && HasWord( c, "return" ) && !c.empty() && c.back() == ';' &&
-		std::count( c.begin(), c.end(), '{' ) == 0;
+	return StartsWith( c, "if" ) && (c.size() > 2 && (c[2] == ' ' || c[2] == '(')) && c.back() == ';' && std::count( c.begin(), c.end(), '{' ) == 0;
 }
 
 struct RemovalPlan
@@ -1302,14 +1315,14 @@ struct RemovalPlan
 	std::set<std::string> classes;		// excluded classes and structs
 	std::set<std::string> members;		// member names removed from every class (features)
 	std::set<std::pair<std::string, std::string>> classMembers; // (class, member): removed from that class only
-	std::set<std::string> macros;		// feature macros that announce a left-out part
 	std::set<std::tuple<std::string, std::string, std::string>> killDecl, killDef; // (class, member, signature)
 };
 
 static void RemoveCode( std::string& t, RemovalPlan& plan, std::string& log )
 {
-	if (plan.classes.empty() && plan.members.empty() && plan.classMembers.empty() && plan.macros.empty()) return;
+	if (plan.classes.empty() && plan.members.empty() && plan.classMembers.empty()) return;
 	int removedEnt = 0, removedMem = 0, removedLines = 0;
+	std::set<std::string> wholeMembers; // members that rule 4 removed whole
 	for (int iter = 0; iter < 32; iter++)
 	{
 		std::vector<Item> items = Scan( t, 0, t.size(), false );
@@ -1372,32 +1385,20 @@ static void RemoveCode( std::string& t, RemovalPlan& plan, std::string& log )
 			}
 			log += "  also removed " + (en.name.empty() ? "'" + en.item.head.substr( 0, 70 ) + "'" : (en.owner.empty() ? en.name : en.owner + "::" + en.name)) +
 				" (line " + std::to_string( LineOf( t, it.b ) ) + "), which uses " + why + "\n";
+			if (en.kind == EK_MEMBERDEF && !en.name.empty()) wholeMembers.insert( en.name );
 			drop( "reference" );
 		}
 		if (edits.empty()) break;
 		ApplyEdits( t, edits );
 	}
+	const std::string code = CodeOnly( t );
+	for (const auto& n : wholeMembers)
+	{
+		const size_t p = FindWord( code, n );
+		if (p != std::string::npos) log += "  warning: " + n + " was removed whole, but is still named at line " + std::to_string( LineOf( code, p ) ) + "\n";
+	}
 	log += "removed " + std::to_string( removedEnt ) + " declarations and definitions, " + std::to_string( removedMem ) +
 		" class members and " + std::to_string( removedLines ) + " dispatch lines\n";
-}
-
-// Feature macros of left-out parts ('#define TINYBVH_DOBB_BUILTIN'), with the comment above them.
-static void RemoveMacros( std::string& t, const std::set<std::string>& macros, std::string& log )
-{
-	if (macros.empty()) return;
-	std::vector<Edit> edits;
-	for (const Item& it : Scan( t, 0, t.size(), false ))
-	{
-		std::string rest;
-		if (it.kind != IT_PP || Directive( it.head, &rest ) != "define") continue;
-		size_t q = 0;
-		while (q < rest.size() && IsIdent( rest[q] )) q++;
-		if (!macros.count( rest.substr( 0, q ) )) continue;
-		const size_t ls = LineStart( t, it.b );
-		edits.push_back( { AttachedCommentStart( t, ls ), LineEnd( t, it.e ), "" } );
-	}
-	if (!edits.empty()) log += "removed " + std::to_string( edits.size() ) + " feature macros of left-out parts\n";
-	ApplyEdits( t, edits );
 }
 
 // Static functions nothing refers to any more (helpers of removed layouts).
@@ -1707,7 +1708,7 @@ static bool ReplaceLine( std::string& t, const std::string& fragment, const std:
 struct Rewrite { const char* when; const char* line; const char* with; bool optional; }; // with == 0: delete the line
 static const Rewrite kRewrites[] = {
 	// ray bundles: the packet tracers serve both a TLAS and a BVH4_CPU BLAS
-	{ "BVH4_CPU", "const BVH4_CPU* blas4 = bvh->layout == LAYOUT_BVH4_CPU ? (const BVH4_CPU*)bvh : 0;", 0, false },
+	{ "BVH4_CPU", "const BVH4_CPU* blas4 = bvh->layout == LAYOUT_BVH4_CPU && !((const BVH4_CPU*)bvh)->isOriented() ? (const BVH4_CPU*)bvh : 0; // oriented: per ray", 0, false },
 	{ "BVH4_CPU", "if (!tlas && !blas4) return tinybvh_packets_per_ray( bvh, b, pk, n );", "if (!tlas) return tinybvh_packets_per_ray( bvh, b, pk, n );", false },
 	{ "BVH4_CPU", "if (!tlas && !blas4) return tinybvh_packets_occluded_per_ray( bvh, b, pk, n );", "if (!tlas) return tinybvh_packets_occluded_per_ray( bvh, b, pk, n );", false },
 	{ "BVH4_CPU", "else OCTANT_DISPATCH_BUNDLE( tinybvh_bundle_bvh4, o, *blas4, b, bucket[o], bn[o] )", 0, false },
@@ -1757,20 +1758,61 @@ static const Rewrite kRewrites[] = {
 	{ "-threading", "// Spawn fn(payload) asynchronously", "// Run fn(payload) now: without threading there is nothing to run it on.", true },
 	{ "-threading", "// Wait for spawned tasks to finish", "// Nothing to wait for: each task ran when it was spawned.", true },
 	{ "-presplitting", "// presplitting", 0, true },
+	// a guard that switches presplitting off for one build; matched after FoldFalse made the flag 'false'
+	{ "-presplitting", "ScopedFlag keep( settings.keepSplitting, true ), noPresplit( false, false );", "ScopedFlag keep( settings.keepSplitting, true );", false },
+	{ "-presplitting", "ScopedFlag noPresplit( false, false );", 0, false }, // BuildFromBounds
+	// no motion blur: the ray loses its time, instances their second transform, the TLAS its flag
+	// (the time argument stays, unnamed, so that rayFlags keeps its place)
+	{ "-motion", "Ray( Vec3 origin, Vec3 direction, Float t = bvh_far<Float>, uint32_t rayMask = RAY_MASK_INTERSECT_ALL, float rayTime = 0, uint32_t rayFlags = 0 )",
+		"Ray( Vec3 origin, Vec3 direction, Float t = bvh_far<Float>, uint32_t rayMask = RAY_MASK_INTERSECT_ALL, float /* time */ = 0, uint32_t rayFlags = 0 )", false },
+	{ "-motion", "time = rayTime;", 0, false },
+	{ "-motion", "// Motion blur: the ray's time in the shutter interval, in [0, 1]. Type is always float.", 0, true },
+	{ "-motion", "float time = 0;", 0, false },
+	{ "-motion", "// cache-aligned Ray, this starts at a cache line boundary; Ray::time takes the last 4 bytes.", "// cache-aligned Ray, this starts at a cache line boundary.", true },
+	{ "-motion", "+ (r).O.y + (r).O.z + (r).time; BVH_FATAL_ERROR_IF( tinybvh_isnan( test ), \"Input ray contains NaNs.\" ); }",
+		"+ (r).O.y + (r).O.z; BVH_FATAL_ERROR_IF( tinybvh_isnan( test ), \"Input ray contains NaNs.\" ); }", false },
+	{ "-motion", "instList = 0, blasList = 0, blasCount = 0, hasMotion = false;", "instList = 0, blasList = 0, blasCount = 0;", false },
+	{ "-motion", "// motion: a moving instance, a motion blur BLAS, or a TLAS with either of these below it.", 0, true },
+	{ "-motion", "if (inst.Moves()) hasMotion = true;", 0, false },
+	{ "-motion", "if (blas && (blas->layout == LAYOUT_BVH_MOTION || (blas->layout == LAYOUT_BVH && ((const BVH*)blas)->hasMotion))) hasMotion = true;", 0, false },
+	{ "-motion", "Mat4 invAtTime; // the inverse transform of a moving instance, at the ray's time", 0, false },
+	{ "-motion", "const Mat4& invT = inst.Moves() ? (invAtTime = inst.InvTransformAt( ray.time )) : inst.invTransform;", "const Mat4& invT = inst.invTransform;", false },
+	// SRT motion keys on the instance (the struct and its members go in PlanFor)
+	{ "-motion", "// SRT motion: the keys at t = 0 and t = 1 (caller-owned), or 0. Scale, shear, pivot and translation are interpolated", 0, true },
+	{ "-motion", "// linearly, the rotation with slerp, in the direction the sign of the second quaternion picks. Overrides transform1;", 0, true },
+	{ "-motion", "// Update sets transform to the first key.", 0, true },
+	{ "-motion", "if (srt) transform = srt[0].Matrix();", 0, false },
+	{ "-motion", "tmpRay.time = ray.time;", 0, false },
+	{ "-motion", "BVH_FATAL_ERROR_IF( bvh.hasMotion, \"BVH_GPU::Build( BLASInstance*, .. ), no motion blur on the GPU yet.\" );", 0, false },
+	{ "-motion", "const Mat4* transform1 = 0; // The transform at t=1, or 0 for an instance that does not move.", 0, false },
+	{ "-motion", "if (!transform1) continue; // below this line is just for motion blur.", 0, false },
+	{ "-motion", "const Vec3 t1 = tinybvh_transform_point( p, *transform1 );", 0, false },
+	{ "-motion", "aabbMin = tinybvh_min( aabbMin, t1 ), aabbMax = tinybvh_max( aabbMax, t1 );", 0, false },
+	{ "-motion", "// #define MOTIONBVHBINS 16 - the number of bins to use in BVH_Motion construction. Default is 16.", 0, true },
+	{ "-motion", "if (blas->layout == LAYOUT_BVH_MOTION) return tinybvh_experimental_intersect( blas, ray );", 0, false },
+	{ "-motion", "if (blas->layout == LAYOUT_BVH_MOTION) return tinybvh_experimental_occluded( blas, ray );", 0, false },
 	// the SIMD detection's notes, for the platforms that are left
 	{ "-x86&-arm", "// SSE/AVX/AVX2/NEON support.", 0, true },
+	{ "-motion&-bvh_hair&-bvh_displaced&-hploc&-bvh_dobb", "// Experimental layouts: BVH_Motion, BVH_Hair and BVH_Displaced (NO_HAIR_SUPPORT, NO_DISPLACEMENT_SUPPORT: left out).", 0, false },
+	{ "-hploc", "// It also holds the H-PLOC builder, BVH::BuildHPLOC.", 0, false },
+	{ "-bvh_dobb", "// It also holds BVH_DOBB, the 8-wide BVH with oriented child boxes.", 0, false },
+	{ "-bvh_dobb", "if (blas->layout == LAYOUT_DOBB) return tinybvh_experimental_intersect( blas, ray );", 0, false },
+	{ "-bvh_dobb", "if (blas->layout == LAYOUT_DOBB) return tinybvh_experimental_occluded( blas, ray );", 0, false },
 	{ "-x86", "// SSE/AVX/AVX2/NEON support.", "// NEON support.", true },
 	{ "-arm", "// SSE/AVX/AVX2/NEON support.", "// SSE/AVX/AVX2 support.", true },
 	{ "-x86", "// SSE4.2 availability: Since Nehalem (2008)", 0, true },
 	{ "-x86", "// AVX1 availability: Since Sandy Bridge (2011)", 0, true },
 	{ "-x86", "// AVX2 availability: Since Haswell (2013)", 0, true },
-	// a reduced build: the six-file layout described at the top no longer applies
+	// a reduced build: the eight-file layout described at the top no longer applies
 	{ "+reduced", "// The library consists of this file plus the headers it includes:", "// This is a single-header build of TinyBVH; the configuration it holds is listed at the top.", true },
 	{ "+reduced", "//   tiny_bvh_base.h        platform-neutral code: types, builders and traversal", 0, true },
 	{ "+reduced", "//   tiny_bvh_x86_float.h   SSE / AVX / AVX2 kernels for the single precision layouts", 0, true },
 	{ "+reduced", "//   tiny_bvh_x86_double.h  x86 kernels for the double precision layouts", 0, true },
 	{ "+reduced", "//   tiny_bvh_arm_float.h   NEON kernels for the single precision layouts", 0, true },
 	{ "+reduced", "//   tiny_bvh_arm_double.h  ARM kernels for the double precision layouts", 0, true },
+	{ "+reduced", "//   tiny_bvh_gpu.h         GPU layouts and layouts for ray tracing hardware (TINYBVH_NO_GPU: left out)", 0, true },
+	{ "+reduced", "//   tiny_bvh_experimental.h  BVH_Motion, BVH_Hair and BVH_Displaced (NO_HAIR_SUPPORT, NO_DISPLACEMENT_SUPPORT: left out)", 0, true },
+	{ "+reduced", "//                            plus the H-PLOC builder and BVH_DOBB", 0, true },
 	{ "+reduced", "// Keep them together; only tiny_bvh.h is included by application code.", 0, true },
 };
 
@@ -1780,6 +1822,11 @@ static const Phrase kPhrases[] = {
 	{ "-threading", " via the thread pool", "" },
 	{ "-threading", ", optionally sliced over the thread pool", "" },
 	{ "-threading", ", scheduled via the threading hooks;", ";" },
+	{ "-motion", "; BVH_Motion interpolates them first.", "." },
+	{ "-motion", "BVH_Motion, BVH_Hair and BVH_Displaced", "BVH_Hair and BVH_Displaced" },
+	{ "-motion", "(BVH_Motion, BVH_Hair, BVH_Displaced)", "(BVH_Hair, BVH_Displaced)" },
+	{ "-motion", "BVH_Motion (motion blur), ", "" },
+	{ "-bvh_dobb", "BVH_Displaced) and BVH_DOBB;", "BVH_Displaced);" },
 };
 
 // 'active': the excluded classes, plus "-<id>" for every toggle that is off. A rule that is not
@@ -2005,6 +2052,13 @@ static void Tidy( std::string& t )
 					if (IsIfLike( d )) { i = j, changed = true; continue; }			// #if ... #endif with nothing inside
 					if (d == "else") { i = j - 1, changed = true; continue; }	// an empty #else branch: keep the #endif
 				}
+			}
+			const std::string tl = Trim( lines[i] );
+			if (StartsWith( tl, "namespace " ) && tl.size() > 12 && tl.compare( tl.size() - 2, 2, " {" ) == 0) // a namespace with nothing left inside
+			{
+				size_t j = i + 1;
+				while (j < lines.size() && BlankLine( lines[j], 0, lines[j].size() )) j++;
+				if (j < lines.size() && Trim( lines[j] ) == "} // " + tl.substr( 0, tl.size() - 2 )) { i = j, changed = true; continue; }
 			}
 			out.push_back( lines[i] );
 		}
@@ -2284,7 +2338,7 @@ static RemovalPlan PlanFor( const Options& o, std::string& log )
 	RemovalPlan plan;
 	for (int i = 0; i < T_COUNT; i++) if (kToggles[i].cls && !o.on[i]) plan.classes.insert( kToggles[i].cls );
 	// BVH_DOBB's lookup tables and conversion data; its constants go as orphans
-	if (!o.on[T_BVH_DOBB]) plan.classes.insert( "DOBB_LUT" ), plan.classes.insert( "DOBBSidebandData" ), plan.macros.insert( "TINYBVH_DOBB_BUILTIN" );
+	if (!o.on[T_BVH_DOBB]) plan.classes.insert( "DOBB_LUT" ), plan.classes.insert( "DOBBSidebandData" );
 	// the CPU layouts' leaf blocks
 	if (!o.on[T_BVH4_CPU] && !o.on[T_BVH8_CPU]) plan.classes.insert( "BVHTri4Leaf" ), plan.classes.insert( "BVHTri1Leaf" );
 	if (!o.on[T_OPTIMIZER]) for (const char* m : { "Optimize", "OptimizeSearch", "OptimizeNodes", "OptimizeReinsert" }) plan.members.insert( m );
@@ -2299,6 +2353,16 @@ static RemovalPlan PlanFor( const Options& o, std::string& log )
 		plan.classes.insert( "BVHBuildFullSweepSubtree" );
 	}
 	if (!o.on[T_HPLOC]) plan.members.insert( "BuildHPLOC" );
+	// without motion blur, BVH_Motion goes as a class; the TLAS and the instances lose their motion
+	// members, and the kRewrites rules take out the code that reads them
+	if (!o.on[T_MOTION])
+	{
+		plan.classMembers.insert( { "BVH", "hasMotion" } );
+		for (const char* m : { "InvTransformAt", "TransformAt", "SRTAt", "SRT", "srt", "Moves" }) plan.classMembers.insert( { "BLASInstance", m } );
+		for (const char* m : { "Matrix", "InverseMatrix" }) plan.classMembers.insert( { "SRT", m } ); // BLASInstance::SRT's, defined outside it
+	}
+	if (!o.on[T_PHYSICS]) for (const char* m : { "IntersectSphere", "IntersectCapsule", "OverlapSphere", "OverlapAABB", "OverlapCapsule",
+		"OverlapSphereWalk", "OverlapAABBWalk", "OverlapCapsuleWalk", "OverlapWalk", "ClosestPoint", "SweepSphere" }) plan.members.insert( m );
 	// without threading, BVHContext loses its job hooks; the built-in pool and the threaded build
 	// paths go with ENABLE_THREADED_BUILDS
 	if (!o.on[T_THREADING]) for (const char* m : { "spawn", "barrier", "parallel_for" }) plan.classMembers.insert( { "BVHContext", m } );
@@ -2315,17 +2379,24 @@ static GenResult Generate( const SourceSet& src, Options o )
 	try
 	{
 		for (const char* h : kHeaders) if (!src.files.count( h )) throw ScanError{ std::string( "missing " ) + h };
-		std::string t = Merge( src, res.log );
+		const bool experimental = o.on[T_MOTION] || o.on[T_BVH_HAIR] || o.on[T_BVH_DISPLACED] || o.on[T_HPLOC] || o.on[T_BVH_DOBB]; // H-PLOC and BVH_DOBB live there too
+		std::string t = Merge( src, res.log, experimental ? 0 : "tiny_bvh_experimental.h" );
 		const std::string merged = t;
-		RewritePreamble( t, o.on[T_X86], o.on[T_ARM], o.on[T_TEMPLATES], o.on[T_VOXELSET], o.on[T_THREADING], res.log );
+		RewritePreamble( t, o.on[T_X86], o.on[T_ARM], o.on[T_TEMPLATES], o.on[T_VOXELSET], o.on[T_BVH_HAIR], o.on[T_BVH_DISPLACED], o.on[T_THREADING], res.log );
 		RemovalPlan plan = PlanFor( o, res.log );
+		if (!o.on[T_MOTION]) // free functions: go like a class, not listed (tinybvh_spawn_larger: only BVH_Motion uses it)
+			plan.classes.insert( "tinybvh_motion_lerp" ), plan.classes.insert( "tinybvh_spawn_larger" );
+		if (!experimental) // the TLAS dispatch into tiny_bvh_experimental.h, likewise
+			plan.classes.insert( "tinybvh_experimental_intersect" ), plan.classes.insert( "tinybvh_experimental_occluded" );
 		// the hand-written edits come first, while the code of every platform is still there: a
 		// rule that does not match then means that the source changed, not that a platform's code
 		// (the x86 ray bundles, for one) was left out
 		if (!o.on[T_OPTIMIZER])
 		{
-			if (!ReplaceLine( t, "if (settings.postOptimize) Optimize(", "BVH_FATAL_ERROR_IF( settings.postOptimize, \"BVH::Build( .. ), settings.postOptimize: the optimizer is not part of this build of TinyBVH.\" );" ))
-				res.log += "  warning: the postOptimize call in BVH::Build was not found\n";
+			// every build path that ends with the optimizer (BVH::Build, the paired-leaf build)
+			int calls = 0;
+			while (ReplaceLine( t, "if (settings.postOptimize) Optimize(", "BVH_FATAL_ERROR_IF( settings.postOptimize, \"BVH::Build( .. ), settings.postOptimize: the optimizer is not part of this build of TinyBVH.\" );" )) calls++;
+			if (!calls) res.log += "  warning: the postOptimize calls in BVH::Build were not found\n";
 			// the optimizer's own tuning constants
 			for (const char* d : { "#define OPTIMIZE_TASKS ", "#define OPTIMIZE_NODES_PER_TASK " })
 			{
@@ -2336,17 +2407,47 @@ static GenResult Generate( const SourceSet& src, Options o )
 		std::set<std::string> active = plan.classes;
 		for (int i = 0; i < T_COUNT; i++) if (!o.on[i]) active.insert( std::string( "-" ) + kToggles[i].id ), active.insert( "+reduced" );
 		if (!o.on[T_X86] && !o.on[T_ARM]) active.insert( "-x86&-arm" );
+		if (!experimental) active.insert( "-motion&-bvh_hair&-bvh_displaced&-hploc&-bvh_dobb" );
 		if (!o.on[T_PRESPLITTING]) FoldFalse( t, { "settings.usePresplitting", "SIMDPresplit()" }, res.log );
+		if (!o.on[T_MOTION])
+		{
+			// the TLAS bundles' per-ray fallback for moving scenes, and BVH_Motion's bin count
+			const char* blocks[][2] = {
+				{ "\tif (!hasMotion) return tinybvh_intersect_bundle( this, rays );\n"
+				  "\t// the bundle kernels have no ray time: rays that may see motion go one by one.\n"
+				  "\tint32_t cost = 0;\n"
+				  "\tfor (uint32_t i = 0; i < TINYBVH_BUNDLE_RAYS; i++) cost += Intersect( rays[i] );\n"
+				  "\treturn cost;\n", "\treturn tinybvh_intersect_bundle( this, rays );\n" },
+				{ "\tif (!hasMotion) return tinybvh_isoccluded_bundle( this, rays, occluded );\n"
+				  "\t// the bundle kernels have no ray time: rays that may see motion go one by one.\n"
+				  "\tint32_t cost = 0;\n"
+				  "\tfor (uint32_t i = 0; i < TINYBVH_BUNDLE_RAYS; i++) occluded[i] = IsOccluded( rays[i] ), cost++;\n"
+				  "\treturn cost;\n", "\treturn tinybvh_isoccluded_bundle( this, rays, occluded );\n" },
+				{ "#ifndef MOTIONBVHBINS\n#define MOTIONBVHBINS 16\n#endif\n", "" },
+			};
+			for (const auto& b : blocks)
+			{
+				const size_t p = t.find( b[0] );
+				if (p == std::string::npos) res.log += std::string( "  warning: rewrite for leaving out motion no longer matches: '" ) + Trim( std::string( b[0] ).substr( 0, std::string( b[0] ).find( '\n' ) ) ) + "'\n";
+				else t.replace( p, strlen( b[0] ), b[1] );
+			}
+			// the SRT branch of BLASInstance::Update: from 'if (srt)' to its 'return;' and closing brace
+			const char* srtFrom = "\tif (srt)\n\t{\n\t\t// SRT motion: the corners at N + 1 points in time.\n", * srtTo = "\t\treturn;\n\t}\n";
+			const size_t sp = t.find( srtFrom ), se = sp == std::string::npos ? sp : t.find( srtTo, sp );
+			if (se == std::string::npos) res.log += "  warning: rewrite for leaving out motion no longer matches: the SRT branch of BLASInstance::Update\n";
+			else t.erase( sp, se + strlen( srtTo ) - sp );
+		}
 		ApplyRewrites( t, active, res.log );
 		std::set<std::string> undef;
 		if (!o.on[T_X86]) undef.insert( "BVH_USESSE" ), undef.insert( "BVH_USEAVX" ), undef.insert( "BVH_USEAVX2" );
 		if (!o.on[T_ARM]) undef.insert( "BVH_USENEON" );
 		if (!o.on[T_TEMPLATES]) undef.insert( "DOUBLE_PRECISION_SUPPORT" );
 		if (!o.on[T_VOXELSET]) undef.insert( "ENABLE_VOXEL_SUPPORT" );
+		if (!o.on[T_BVH_HAIR]) undef.insert( "ENABLE_HAIR_SUPPORT" );
+		if (!o.on[T_BVH_DISPLACED]) undef.insert( "ENABLE_DISPLACEMENT_SUPPORT" );
 		if (!o.on[T_THREADING]) undef.insert( "ENABLE_THREADED_BUILDS" );
 		t = Unifdef( t, undef, res.log );
 		RemoveCode( t, plan, res.log );
-		RemoveMacros( t, plan.macros, res.log );
 		if (!plan.classes.empty() || !plan.members.empty()) RemoveUnusedStatics( t, res.log );
 		if (t != merged)
 		{
@@ -2394,11 +2495,31 @@ static GenResult Generate( const SourceSet& src, Options o )
 				}
 			}
 			if (!o.on[T_VOXELSET] && code.find( "ENABLE_VOXEL_SUPPORT" ) != std::string::npos) res.log += "error: ENABLE_VOXEL_SUPPORT is still used\n", problems++;
+			if (!o.on[T_BVH_HAIR] && code.find( "ENABLE_HAIR_SUPPORT" ) != std::string::npos) res.log += "error: ENABLE_HAIR_SUPPORT is still used\n", problems++;
+			if (!o.on[T_BVH_DISPLACED] && code.find( "ENABLE_DISPLACEMENT_SUPPORT" ) != std::string::npos) res.log += "error: ENABLE_DISPLACEMENT_SUPPORT is still used\n", problems++;
+			// without motion blur, nothing may read a ray's time or an instance's second transform
+			if (!o.on[T_MOTION])
+			{
+				for (const char* w : { "hasMotion", "transform1", "InvTransformAt", "TransformAt", "SRTAt", "Moves", "invAtTime", "rayTime", "MOTIONBVHBINS", "tinybvh_motion_lerp", "tinybvh_motion_centroid4" })
+				{
+					const size_t p = FindWord( code, w );
+					if (p != std::string::npos && problems++ < 12) res.log += std::string( "error: '" ) + w + "' is still used at line " + std::to_string( LineOf( code, p ) ) + "\n";
+				}
+				for (const char* w : { ".time", "->time" })
+				{
+					for (size_t p = code.find( w ); p != std::string::npos; p = code.find( w, p + 1 ))
+					{
+						if (p + strlen( w ) < code.size() && IsIdent( code[p + strlen( w )] )) continue;
+						if (problems++ < 12) res.log += std::string( "error: '" ) + w + "' is still used at line " + std::to_string( LineOf( code, p ) ) + "\n";
+						break;
+					}
+				}
+			}
 			if (problems) throw ScanError{ std::to_string( problems ) + " problem(s); the generated header would not compile" };
 		}
 		// header comment
-		std::string head = "// This file was generated by tinybvh_custom from tiny_bvh.h and its five platform\n"
-			"// headers; edit those, not this. Configuration:\n//   " + ConfigSummary( o ) + "\n\n";
+		std::string head = "// This file was generated by tinybvh_custom from tiny_bvh.h and the headers it\n"
+			"// includes; edit those, not this. Configuration:\n//   " + ConfigSummary( o ) + "\n\n";
 		res.text = head + t;
 		if (src.crlf)
 		{
@@ -2485,7 +2606,7 @@ static bool HasHeadersIn( const std::string& dir )
 	return std::filesystem::exists( std::filesystem::u8path( JoinPath( dir, "tiny_bvh.h" ) ), ec );
 }
 
-// Would writing 'file' overwrite one of the six headers in 'dir'?
+// Would writing 'file' overwrite one of the eight headers in 'dir'?
 static bool IsSourceFile( const std::string& dir, const std::string& file )
 {
 	namespace fs = std::filesystem;
@@ -2504,7 +2625,7 @@ static bool IsSourceFile( const std::string& dir, const std::string& file )
 
 static void PrintUsage( FILE* f )
 {
-	fprintf( f, "usage: tinybvh_custom [--in <folder with the six headers>] [--out <header>] [options]\n"
+	fprintf( f, "usage: tinybvh_custom [--in <folder with the eight headers>] [--out <header>] [options]\n"
 		"  without --in, the headers are read from the current folder, or from the one above it.\n"
 		"  --no-<id> leaves a part out, --with-<id> puts it in; everything is in by default,\n"
 		"  except mbvh and bvh_verbose, which are in only when something needs them.\n"
@@ -2578,7 +2699,7 @@ static int RunCommandLine( const std::vector<std::string>& args, FILE* out, FILE
 	SourceSet src;
 	std::string log;
 	if (!LoadSources( in, src, log )) { fputs( log.c_str(), err ); return 1; }
-	if (IsSourceFile( in, file )) { fprintf( err, "refusing to overwrite %s, one of the six source headers\n", file.c_str() ); return 1; }
+	if (IsSourceFile( in, file )) { fprintf( err, "refusing to overwrite %s, one of the eight source headers\n", file.c_str() ); return 1; }
 	GenResult r = Generate( src, o );
 	fputs( r.log.c_str(), out );
 	if (!r.ok) return 1;
@@ -2589,7 +2710,7 @@ static int RunCommandLine( const std::vector<std::string>& args, FILE* out, FILE
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
-// The web page's entry: the command line's arguments, one per line. The page puts the six headers
+// The web page's entry: the command line's arguments, one per line. The page puts the eight headers
 // into the module's file system first, and reads the result from it afterwards.
 extern "C" EMSCRIPTEN_KEEPALIVE int tinybvh_custom_run( const char* argLines )
 {
@@ -2714,7 +2835,7 @@ static void BrowseSource()
 {
 	BROWSEINFOW bi = {};
 	bi.hwndOwner = g_wnd;
-	bi.lpszTitle = L"Folder with tiny_bvh.h and its five platform headers";
+	bi.lpszTitle = L"Folder with tiny_bvh.h and its six other headers";
 	bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
 	PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW( &bi );
 	if (!pidl) return;
@@ -2748,8 +2869,8 @@ static void GenerateHeader()
 	if (outFile.find_first_of( L"\\/:" ) == std::wstring::npos) outFile = srcDir + L"\\" + outFile;
 	gen::SourceSet src;
 	std::string log;
-	if (!gen::LoadSources( Utf8( srcDir ), src, log )) { Log( log + "\nPick the folder that holds tiny_bvh.h and its five platform headers.\n" ); return; }
-	if (gen::IsSourceFile( Utf8( srcDir ), Utf8( outFile ) )) { Log( "The output would overwrite one of the six source headers; choose another name.\n" ); return; }
+	if (!gen::LoadSources( Utf8( srcDir ), src, log )) { Log( log + "\nPick the folder that holds tiny_bvh.h and its six other headers.\n" ); return; }
+	if (gen::IsSourceFile( Utf8( srcDir ), Utf8( outFile ) )) { Log( "The output would overwrite one of the eight source headers; choose another name.\n" ); return; }
 	SetWindowTextW( g_status, L"Generating..." );
 	UpdateWindow( g_status );
 	gen::GenResult r = gen::Generate( src, CurrentOptions() );
@@ -2766,7 +2887,7 @@ static HWND Make( const wchar_t* cls, const wchar_t* text, DWORD style, int x, i
 	return c;
 }
 
-static const int kMinW = 560, kMinH = 600; // smallest client area, in 96 dpi units
+static const int kMinW = 560, kMinH = 658; // smallest client area, in 96 dpi units: the three groups, and a 60-unit log
 
 // Places the controls for the current client size: the fields and the log stretch, the
 // buttons stay right, and the two checkbox columns split the width.
@@ -2805,7 +2926,7 @@ static void LayoutControls()
 static void CreateControls()
 {
 	// created in tab order; LayoutControls places them
-	g_srcLabel = Make( L"STATIC", L"Folder with tiny_bvh.h and its five platform headers:", 0, 0, 0, 10, 10, -1 );
+	g_srcLabel = Make( L"STATIC", L"Folder with tiny_bvh.h and its six other headers:", 0, 0, 0, 10, 10, -1 );
 	g_src = Make( L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, 0, 0, 10, 10, IDC_SRC, WS_EX_CLIENTEDGE );
 	g_srcBrowse = Make( L"BUTTON", L"Browse...", WS_TABSTOP | BS_PUSHBUTTON, 0, 0, 10, 10, IDC_SRC_BROWSE );
 	for (int g = 0; g < 3; g++) g_group[g] = Make( L"BUTTON", Wide( gen::kGroupTitle[g] ).c_str(), BS_GROUPBOX, 0, 0, 10, 10, -1 );
@@ -2834,7 +2955,7 @@ static void CreateControls()
 	SetWindowTextW( g_src, dir.c_str() );
 	UpdateDependencies();
 	Log( "Untick what you do not need and press Generate. With everything ticked, the result holds\n"
-		"all the code of the six headers. MBVH and BVH_Verbose are included whenever a ticked layout\n"
+		"all the code of the eight headers. MBVH and BVH_Verbose are included whenever a ticked layout\n"
 		"or feature needs them; tick them to keep them regardless.\n" );
 }
 

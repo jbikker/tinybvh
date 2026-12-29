@@ -59,6 +59,7 @@ THE SOFTWARE.
 #else
 #include <cl.h>
 #endif
+#include <string>
 #include <vector>
 #include <stdlib.h> // for posix_memalign / free
 #include <stdint.h> // for SIZE_MAX
@@ -154,6 +155,11 @@ public:
 	inline static OpenCL* ocl = 0;
 };
 
+// The CWBVH kernels' node argument for a raw buffer of the given size (kernels/traverse_cwbvh.cl, CWBVH_TEX): on NVIDIA
+// a new image1d_buffer_t view of it, which the caller releases; elsewhere the buffer itself. Buffer::CWBVHNodes does
+// the same for a Buffer and keeps the view.
+cl_mem CWBVHNodeView( cl_mem buffer, size_t bytes );
+
 // OpenCL buffer
 class Buffer
 {
@@ -174,13 +180,18 @@ public:
 	void CopyFromDevice( const int offset, const int size, const bool blocking = true );
 	void CopyTo( Buffer* buffer );
 	void Clear();
+	// An image1d_buffer_t view of the buffer (CL_RGBA, CL_UNSIGNED_INT32: one texel per 16 bytes), made on first use
+	// and released with the buffer. CWBVHNodes: what the CWBVH kernels take as their node argument, the view on NVIDIA
+	// and the buffer elsewhere (kernels/traverse_cwbvh.cl, CWBVH_TEX).
+	cl_mem* ImageView();
+	cl_mem* CWBVHNodes();
 private:
 	// data members
 public:
 	// note: all members are initialized here; a default-constructed Buffer used
 	// to leave size/type/ownData indeterminate, which the destructor then read.
 	unsigned int* hostBuffer = 0;
-	cl_mem deviceBuffer = 0;
+	cl_mem deviceBuffer = 0, imageView = 0;
 	unsigned int type = DEFAULT, size = 0 /* in bytes */, textureID = 0;
 	bool ownData = false;
 };
@@ -203,6 +214,8 @@ public:
 	static cl_command_queue& GetQueue2() { return queue2; }
 	static cl_context& GetContext() { return context; }
 	static cl_device_id& GetDevice() { return device; }
+	// The text of a cl file with the files it includes pasted in, for clCreateProgramWithSource. The constructor uses it too.
+	static std::string ReadSource( const char* file );
 	// run methods
 #if 1
 	void Run( cl_event* eventToWaitFor = 0, cl_event* eventToSet = 0 );
@@ -381,7 +394,8 @@ private:
 	}
 	// other methods
 public:
-	static bool InitCL();
+	// vendor: 0 for the first capable GPU, or e.g. "AMD", "Intel", "NVIDIA".
+	static bool InitCL( const char* vendor = 0 );
 	static void CheckCLStarted();
 	static void KillCL();
 	static cl_device_id GetDeviceID() { return device; }
@@ -396,7 +410,6 @@ private:
 	inline static cl_context context; // simplifies some things, but limits us to one device
 	inline static cl_command_queue queue, queue2;
 	inline static char* log = 0;
-	inline static int vendorLines = 0;
 	inline static std::vector<Kernel*> loadedKernels;
 public:
 	inline static bool isNVidia = false, isAMD = false, isIntel = false, isApple = false, isOther = false;
@@ -419,23 +432,24 @@ public:
 
 #ifdef TINY_OCL_IMPLEMENTATION
 
-#ifdef _MSC_VER
-#ifndef SKIPLIB
-#pragma comment( lib, "../external/OpenCL/lib/OpenCL.lib" )
-#endif
-#endif
 #ifdef TINY_OCL_GLINTEROP
 #include "cl_gl.h"
 #include "cl_ext.h"
 GLFWwindow* GetGLFWWindow(); // we need access to the glfw window..
 #endif
 
-using namespace std;
 using namespace tinyocl;
 
 #include <stdarg.h>
 #include <stdlib.h> // EXIT_FAILURE
 #include <string.h> // memset, strlen, strstr
+#include <ctype.h> // tolower
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h> // LoadLibraryA in InitCL
+#endif
 #ifdef _MSC_VER
 #include <direct.h>
 #define getcwd _getcwd
@@ -463,20 +477,79 @@ void FatalError( const char* fmt, ... )
 	exit( EXIT_FAILURE );
 }
 
-static string ReadTextFile( const char* _File )
+static std::string ReadTextFile( const char* _File )
 {
-	ifstream s( _File );
-	string str( (istreambuf_iterator<char>( s )), istreambuf_iterator<char>() );
+	std::ifstream s( _File );
+	std::string str( (std::istreambuf_iterator<char>( s )), std::istreambuf_iterator<char>() );
 	s.close();
 	return str;
 }
 
-int LineCount( const string s )
+// IncludeName: the file of an #include "file" line, or an empty string.
+static std::string IncludeName( const std::string& line )
 {
-	const char* p = s.c_str();
-	int lines = 0;
-	while (*p) if (*p++ == '\n') lines++;
-	return lines;
+	size_t p = line.find_first_not_of( " \t" );
+	if (p == std::string::npos || line[p] != '#') return "";
+	p = line.find_first_not_of( " \t", p + 1 );
+	if (p == std::string::npos || line.compare( p, 7, "include" )) return "";
+	p = line.find_first_not_of( " \t", p + 7 );
+	if (p == std::string::npos || line[p] != '"') return "";
+	const size_t end = line.find( '"', p + 1 );
+	return end == std::string::npos ? "" : line.substr( p + 1, end - p - 1 );
+}
+
+// ExpandIncludes: paste the files that a cl file includes. Not every driver finds them, and NVIDIA's program cache does
+// not see a change in one. A name is relative to the including file, or else to the working folder. A file that is not
+// found keeps its #include: the compiler reports it, if it is in use. The #line directives are for error messages.
+// Files may be pasted more than once: their include guards handle that, and the first one may be in an inactive #if.
+static std::string ExpandIncludes( const std::string& file, const std::string& text, std::vector<std::string>& parents )
+{
+	if (parents.size() == 64) FatalError( "%s: #includes nested too deep.", file.c_str() );
+	parents.push_back( file );
+	const size_t slash = file.find_last_of( '/' );
+	const std::string folder = slash == std::string::npos ? "" : file.substr( 0, slash + 1 );
+	std::string out = "#line 1 \"" + file + "\"\n";
+	bool comment = false; // inside a comment of more than one line
+	size_t pos = 0;
+	while (pos < text.size() && (unsigned char)text[pos] > 127) pos++; // skip a byte order mark
+	for (int lineNr = 1; pos < text.size(); lineNr++)
+	{
+		const size_t end = text.find( '\n', pos );
+		const std::string line = text.substr( pos, end == std::string::npos ? end : end - pos );
+		pos = end == std::string::npos ? text.size() : end + 1;
+		std::string name = comment ? "" : IncludeName( line ), incText;
+		if (name.size())
+		{
+			incText = ReadTextFile( (folder + name).c_str() );
+			if (incText.size()) name = folder + name; else incText = ReadTextFile( name.c_str() );
+		}
+		if (incText.size())
+		{
+			for (char& c : name) if (c == '\\') c = '/';
+			bool open = false; // a file that includes itself: its guard would skip the inner one
+			for (const std::string& p : parents) if (p == name) open = true;
+			if (!open) out += ExpandIncludes( name, incText, parents );
+			out += "#line " + std::to_string( lineNr + 1 ) + " \"" + file + "\"\n";
+			continue;
+		}
+		out += line + "\n";
+		for (size_t i = 0; i + 1 < line.size(); i++)
+			if (comment) { if (line[i] == '*' && line[i + 1] == '/') comment = false, i++; }
+			else if (line[i] == '/' && line[i + 1] == '/') break;
+			else if (line[i] == '/' && line[i + 1] == '*') comment = true, i++;
+	}
+	parents.pop_back();
+	return out;
+}
+
+std::string Kernel::ReadSource( const char* file )
+{
+	const std::string text = ReadTextFile( file );
+	if (text.size() == 0) FatalError( "File %s not found", file );
+	std::string name = file;
+	for (char& c : name) if (c == '\\') c = '/';
+	std::vector<std::string> parents;
+	return ExpandIncludes( name, text, parents );
 }
 
 // CHECKCL method
@@ -561,15 +634,29 @@ static cl_device_id getFirstDevice( cl_context context )
 
 // getPlatformID
 // ----------------------------------------------------------------------------
-static cl_int getPlatformID( cl_platform_id* platform )
+// 'needle' anywhere in 'hay', ignoring case.
+static bool containsNoCase( const char* hay, const char* needle )
+{
+	for (; *hay; hay++)
+	{
+		size_t i = 0;
+		while (needle[i] && hay[i] && tolower( (unsigned char)hay[i] ) == tolower( (unsigned char)needle[i] )) i++;
+		if (!needle[i]) return true;
+	}
+	return false;
+}
+
+// vendor: 0, or part of the platform name of the GPU to use (see Kernel::InitCL).
+static cl_int getPlatformID( cl_platform_id* platform, const char* vendor = 0 )
 {
 	char chBuffer[1024];
 	cl_uint num_platforms, devCount;
 	cl_platform_id* clPlatformIDs;
 	cl_int error;
 	*platform = NULL;
-	CHECKCL( error = clGetPlatformIDs( 0, NULL, &num_platforms ) );
-	if (num_platforms == 0) CHECKCL( -1 );
+	error = clGetPlatformIDs( 0, NULL, &num_platforms ); // no ICD: CL_PLATFORM_NOT_FOUND_KHR
+	if (error != CL_SUCCESS) return error;
+	if (num_platforms == 0) return CL_INVALID_PLATFORM;
 	clPlatformIDs = (cl_platform_id*)malloc( num_platforms * sizeof( cl_platform_id ) );
 	error = clGetPlatformIDs( num_platforms, clPlatformIDs, NULL );
 	cl_uint deviceType[2] = { CL_DEVICE_TYPE_GPU, CL_DEVICE_TYPE_CPU };
@@ -579,6 +666,22 @@ static cl_int getPlatformID( cl_platform_id* platform )
 	{
 		CHECKCL( error = clGetPlatformInfo( clPlatformIDs[i], CL_PLATFORM_NAME, 1024, &chBuffer, NULL ) );
 		printf( "#%i: %s\n", i, chBuffer );
+	}
+	if (vendor && vendor[0])
+	{
+		// a GPU platform from the requested vendor, or nothing: benchmarks should not silently use another card
+		for (cl_uint i = 0; i < num_platforms && !*platform; ++i)
+		{
+			error = clGetDeviceIDs( clPlatformIDs[i], CL_DEVICE_TYPE_GPU, 0, NULL, &devCount );
+			if ((error != CL_SUCCESS) || (devCount == 0)) continue;
+			CHECKCL( error = clGetPlatformInfo( clPlatformIDs[i], CL_PLATFORM_NAME, 1024, &chBuffer, NULL ) );
+			if (!containsNoCase( chBuffer, vendor )) continue;
+			fprintf( stderr, "OpenCL device: %s\n", chBuffer );
+			*platform = clPlatformIDs[i];
+		}
+		free( clPlatformIDs );
+		if (!*platform) FatalError( "No OpenCL GPU platform from vendor '%s' found.", vendor );
+		return CL_SUCCESS;
 	}
 	for (cl_uint j = 0; j < 2; j++) for (int k = 0; k < 3; k++) for (cl_uint i = 0; i < num_platforms; ++i)
 	{
@@ -610,7 +713,7 @@ void OpenCL::AlignedFree( void* ptr )
 // ----------------------------------------------------------------------------
 Buffer::Buffer( unsigned int N, void* ptr, unsigned int t )
 {
-	if (!Kernel::clStarted) Kernel::InitCL();
+	if (!Kernel::clStarted && !Kernel::InitCL()) FatalError( "No OpenCL platform found." );
 	type = t;
 	ownData = false;
 	int rwFlags = 0;
@@ -660,12 +763,36 @@ Buffer::~Buffer()
 		OpenCL::GetInstance()->AlignedFree( hostBuffer );
 		hostBuffer = 0;
 	}
+	if (imageView) clReleaseMemObject( imageView ), imageView = 0; // before the buffer it views
 	if (deviceBuffer)
 	{
 	clReleaseMemObject( deviceBuffer );
 	deviceBuffer = 0;
 	}
 }
+
+// Image view of a buffer
+// ----------------------------------------------------------------------------
+static cl_mem MakeImageView( cl_mem buffer, size_t bytes ) // CL_RGBA, CL_UNSIGNED_INT32: one texel per 16 bytes
+{
+	size_t maxTexels = 0;
+	clGetDeviceInfo( Kernel::GetDevice(), CL_DEVICE_IMAGE_MAX_BUFFER_SIZE, sizeof( maxTexels ), &maxTexels, 0 );
+	if (bytes / 16 > maxTexels) FatalError( "Image view: %zu bytes exceed the device's image buffer size (%zu texels).", bytes, maxTexels );
+	cl_image_format format = { CL_RGBA, CL_UNSIGNED_INT32 };
+	cl_image_desc desc = {};
+	desc.image_type = CL_MEM_OBJECT_IMAGE1D_BUFFER, desc.image_width = bytes / 16, desc.buffer = buffer;
+	cl_int error = 0;
+	cl_mem view = clCreateImage( Kernel::GetContext(), CL_MEM_READ_ONLY, &format, &desc, 0, &error );
+	CHECKCL( error );
+	return view;
+}
+cl_mem* Buffer::ImageView()
+{
+	if (!imageView) imageView = MakeImageView( deviceBuffer, size );
+	return &imageView;
+}
+cl_mem* Buffer::CWBVHNodes() { return Kernel::isNVidia ? ImageView() : &deviceBuffer; }
+cl_mem tinyocl::CWBVHNodeView( cl_mem buffer, size_t bytes ) { return Kernel::isNVidia ? MakeImageView( buffer, bytes ) : buffer; }
 
 // GetHostPtr method
 // ----------------------------------------------------------------------------
@@ -769,7 +896,7 @@ void Buffer::Clear()
 // ----------------------------------------------------------------------------
 Kernel::Kernel( const char* file, const char* entryPoint, const char* defines )
 {
-	if (!clStarted) InitCL();
+	if (!clStarted && !InitCL()) FatalError( "No OpenCL platform found." );
 	// see if we have seen this source file before
 	for (int s = (int)loadedKernels.size(), i = 0; i < s; i++)
 	{
@@ -792,10 +919,10 @@ Kernel::Kernel( const char* file, const char* entryPoint, const char* defines )
 	}
 	// backup working folder
 	char dirBackup[2048];
-	getcwd( dirBackup, 2047 );
+	if (!getcwd( dirBackup, 2047 )) dirBackup[0] = 0;
 	// change directory
 	char* dir = new char[strlen( file ) + 1], * lastSlash, * fileName = dir;
-	strcpy( dir, file );
+	memcpy( dir, file, strlen( file ) + 1 );
 	lastSlash = strstr( dir, "/" );
 	if (!lastSlash) lastSlash = strstr( dir, "\\" );
 	while (lastSlash)
@@ -809,81 +936,43 @@ Kernel::Kernel( const char* file, const char* entryPoint, const char* defines )
 	{
 		*lastSlash = 0;
 		fileName = lastSlash + 1;
-		chdir( dir );
+		if (chdir( dir )) {} // a failure shows up as "File not found" below
 	}
 	// load a cl file
 	sourceFile = new char[strlen( file ) + 1];
-	strcpy( sourceFile, file );
-	string csText = ReadTextFile( fileName );
+	memcpy( sourceFile, file, strlen( file ) + 1 );
+	const std::string topText = ReadTextFile( fileName ), topName = fileName;
+	if (topText.size() == 0) FatalError( "File %s not found", file );
+	std::string csText = ReadSource( fileName );
 	delete[] dir; // note: fileName points into dir; neither is valid past here
-	if (csText.size() == 0) FatalError( "File %s not found", file );
 	// add user defines; these end up directly above the source text, below the
 	// vendor defines, so they can be written in terms of ISNVIDIA and friends.
-	vendorLines = 0;
+	std::string userText;
 	if (defines && *defines)
 	{
 		sourceDefines = new char[strlen( defines ) + 1];
-		strcpy( sourceDefines, defines );
-		string userText = defines;
+		memcpy( sourceDefines, defines, strlen( defines ) + 1 );
+		userText = defines;
 		if (userText.back() != '\n') userText += "\n";
-		vendorLines += LineCount( userText );
-		csText = userText + csText;
+		csText = "#line 1 \"defines\"\n" + userText + csText;
 	}
 	// add vendor defines
-	if (isNVidia) csText = "#define ISNVIDIA\n" + csText, vendorLines++;
-	if (isAMD) csText = "#define ISAMD\n" + csText, vendorLines++;
-	if (isIntel) csText = "#define ISINTEL\n" + csText, vendorLines++;
-	if (isApple) csText = "#define ISAPPLE\n" + csText, vendorLines++;
-	if (isOther) csText = "#define ISOTHER\n" + csText, vendorLines++;
-	if (isAmpere) csText = "#define ISAMPERE\n" + csText, vendorLines++;
-	if (isTuring) csText = "#define ISTURING\n" + csText, vendorLines++;
-	if (isPascal) csText = "#define ISPASCAL\n" + csText, vendorLines++;
-	if (isAda) csText = "#define ISADA\n" + csText, vendorLines++;
-	if (isGCN) csText = "#define ISGCN\n" + csText, vendorLines++;
-	if (isCDNA) csText = "#define ISCDNA\n" + csText, vendorLines++;
-	if (isRDNA1) csText = "#define ISRDNA1\n" + csText, vendorLines++;
-	if (isRDNA2) csText = "#define ISRDNA2\n" + csText, vendorLines++;
-	if (isRDNA3) csText = "#define ISRDNA3\n" + csText, vendorLines++;
-	if (isRDNA35) csText = "#define ISRDNA35\n" + csText, vendorLines++;
-	if (isRDNA4) csText = "#define ISRDNA4\n" + csText, vendorLines++;
-	// expand #include directives: cl compiler doesn't support these natively
-	// warning: this simple system does not handle nested includes.
-	struct Include { int start, end; string file; } includes[64];
-	int Ninc = 0;
-#if 1 // should not be needed, but AMD seems to require it anyway...
-	if (isAMD) while (1)
-	{
-		// see if any #includes remain
-		size_t pos = csText.find( "#include" );
-		if (pos == string::npos) break;
-		// start of expanded source construction
-		string tmp;
-		if (pos > 0)
-			tmp = csText.substr( 0, pos - 1 ) + "\n",
-			includes[Ninc].start = LineCount( tmp ); // record first line of #include content
-		else
-			includes[Ninc].start = 0;
-		// parse filename of include file
-		pos = csText.find( "\"", pos + 1 );
-		if (pos == string::npos) FatalError( "Expected \" after #include in shader." );
-		size_t end = csText.find( "\"", pos + 1 );
-		if (end == string::npos) FatalError( "Expected second \" after #include in shader." );
-		string incFile = csText.substr( pos + 1, end - pos - 1 );
-		// load include file content
-		string incText = ReadTextFile( incFile.c_str() );
-		includes[Ninc].end = includes[Ninc].start + LineCount( incText );
-		includes[Ninc++].file = incFile;
-		if (incText.size() == 0) FatalError( "#include file not found:\n%s", incFile.c_str() );
-		// cleanup include file content: we get some crap first sometimes, but why?
-		int firstValidChar = 0;
-		while (incText[firstValidChar] < 0) firstValidChar++;
-		// add include file content and remainder of source to expanded source string
-		tmp += incText.substr( firstValidChar, string::npos );
-		tmp += csText.substr( end + 1, string::npos ) + "\n";
-		// repeat until no #includes left
-		csText = tmp;
-	}
-#endif
+	if (isNVidia) csText = "#define ISNVIDIA\n" + csText;
+	if (isAMD) csText = "#define ISAMD\n" + csText;
+	if (isIntel) csText = "#define ISINTEL\n" + csText;
+	if (isApple) csText = "#define ISAPPLE\n" + csText;
+	if (isOther) csText = "#define ISOTHER\n" + csText;
+	if (isAmpere) csText = "#define ISAMPERE\n" + csText;
+	if (isTuring) csText = "#define ISTURING\n" + csText;
+	if (isPascal) csText = "#define ISPASCAL\n" + csText;
+	if (isAda) csText = "#define ISADA\n" + csText;
+	if (isGCN) csText = "#define ISGCN\n" + csText;
+	if (isCDNA) csText = "#define ISCDNA\n" + csText;
+	if (isRDNA1) csText = "#define ISRDNA1\n" + csText;
+	if (isRDNA2) csText = "#define ISRDNA2\n" + csText;
+	if (isRDNA3) csText = "#define ISRDNA3\n" + csText;
+	if (isRDNA35) csText = "#define ISRDNA35\n" + csText;
+	if (isRDNA4) csText = "#define ISRDNA4\n" + csText;
 	// attempt to compile the loaded source text
 	const char* source = csText.c_str();
 	size_t size = strlen( source );
@@ -894,16 +983,24 @@ Kernel::Kernel( const char* file, const char* entryPoint, const char* defines )
 	// -cl-nv-maxrregcount=64 not faster than leaving it out (same for 128)
 	// -cl-no-subgroup-ifp ? fails on nvidia.
 	// AMD-compatible compilation, thanks Rosalie de Winther
-	char buildString[1024];
-	strcpy( buildString, "-cl-std=CL2.0 " );
-	strcat( buildString, "-cl-strict-aliasing " );
-	strcat( buildString, "-cl-fast-relaxed-math " );
-	strcat( buildString, "-cl-single-precision-constant " );
-	// strcat( buildString, "-cl-uniform-work-group-size " );
-	// strcat( buildString, "-cl-no-subgroup-ifp " );
-	if (isNVidia) strcat( buildString, "-cl-nv-opt-level=9 " );
-	// strcat( buildString, "-cl-nv-maxrregcount=32 " );
-	error = clBuildProgram( program, 0, NULL, buildString, NULL, NULL );
+	std::string buildString = "-cl-std=CL2.0 -cl-strict-aliasing -cl-fast-relaxed-math -cl-single-precision-constant ";
+	// not used: -cl-uniform-work-group-size, -cl-no-subgroup-ifp, -cl-nv-maxrregcount=32
+	if (isNVidia) buildString += "-cl-nv-opt-level=9 ";
+	// "#define TINYOCL_NV_MAXRREGCOUNT n" in the defines or the program file caps registers on NVIDIA. It holds for the
+	// whole program, so one in an included file does not count.
+	const std::string capText = userText + topText;
+	if (isNVidia) for (size_t p = capText.find( "#define TINYOCL_NV_MAXRREGCOUNT " ); p != std::string::npos;
+		p = capText.find( "#define TINYOCL_NV_MAXRREGCOUNT ", p + 1 ))
+	{
+		size_t q = p; // only a define at the start of a line, so a commented-out one is ignored
+		while (q > 0 && (capText[q - 1] == ' ' || capText[q - 1] == '\t')) q--;
+		if (q > 0 && capText[q - 1] != '\n') continue;
+		char opt[48];
+		const int n = atoi( capText.c_str() + p + 32 );
+		if (n > 0) snprintf( opt, sizeof( opt ), "-cl-nv-maxrregcount=%i ", n ), buildString += opt;
+		break;
+	}
+	error = clBuildProgram( program, 0, NULL, buildString.c_str(), NULL, NULL );
 	// handle errors
 	if (error == CL_SUCCESS)
 	{
@@ -945,63 +1042,47 @@ Kernel::Kernel( const char* file, const char* entryPoint, const char* defines )
 			clGetProgramBuildInfo( program, getFirstDevice( context ), CL_PROGRAM_BUILD_LOG, logSize, log, 0 );
 		log[logSize] = 0;
 		// save error log for closer inspection
-		FILE* f = fopen( "errorlog.txt", "wb" );
-		if (f) // may fail: we chdir'ed into the kernel folder, which can be read-only.
-		{
-			fwrite( log, 1, strlen( log ), f );
-			fclose( f );
-		}
+		std::ofstream( "errorlog.txt", std::ios::binary ).write( log, strlen( log ) ); // may fail: we chdir'ed into the kernel folder, which can be read-only.
 	#if 0
 		// find and display the first errormat; just dump it to a window
 		log[2048] = 0; // truncate very long logs
 		FatalError( "%s", log );
 	#else
-		// find and display the first error. Note: platform specific sadly; code below is for NVIDIA
+		// find and display the first error: "file:line:pos: error: text"
 		char* errorString = strstr( log, ": error:" );
 		if (errorString)
 		{
-			size_t errorPos = (size_t)(errorString - log);
-			while (errorPos > 0) if (log[errorPos - 1] == '\n') break; else errorPos--;
-			// translate file and line number of error and report
-			log[errorPos + 2048] = 0;
-			int lineNr = 0, linePos = 0;
-			char* lns = strstr( log + errorPos, ">:" ), * eol;
-			if (!lns) FatalError( "%s", log + errorPos ); else
+			char* eol = strchr( errorString, '\n' );
+			if (eol) *eol = 0;
+			*errorString = 0;
+			char* line = strrchr( log, '\n' ), * pos = strrchr( line = line ? line + 1 : log, ':' ), * nr = 0;
+			if (pos) { *pos = 0, nr = strrchr( line, ':' ); if (nr) *nr = 0; }
+			if (!nr) FatalError( "%s:%s", line, errorString + 8 );
+			std::string errorFile = line;
+			int lineNr = atoi( nr + 1 );
+			if (csText.find( " \"" + errorFile + "\"\n" ) == std::string::npos)
 			{
-				lns += 2;
-				while (*lns >= '0' && *lns <= '9') lineNr = lineNr * 10 + (*lns++ - '0');
-				lns++; // proceed to line number
-				while (*lns >= '0' && *lns <= '9') linePos = linePos * 10 + (*lns++ - '0');
-				lns += 9; // proceed to error message
-				eol = lns;
-				while (*eol != '\n' && *eol != 0) eol++;
-				*eol = 0;
-				lineNr--; // we count from 0 instead of 1
-				// adjust file and linenr based on include file data
-				string errorFile = file;
-				bool errorInInclude = false;
-				for (int i = Ninc - 1; i >= 0; i--)
+				// NVIDIA ignores #line: this is a line of the whole text; follow the directives up to there
+				int fileLine = 0;
+				size_t p = 0;
+				for (int i = 1; i <= lineNr && p < csText.size(); i++, fileLine++)
 				{
-					if (lineNr > includes[i].end)
+					const size_t end = csText.find( '\n', p );
+					if (!csText.compare( p, 6, "#line " ))
 					{
-						for (int j = 0; j <= i; j++) lineNr -= includes[j].end - includes[j].start;
-						break;
+						const size_t name = csText.find( '"', p ) + 1;
+						fileLine = atoi( csText.c_str() + p + 6 ) - 1, errorFile = csText.substr( name, end - name - 1 );
 					}
-					else if (lineNr > includes[i].start)
-					{
-						errorFile = includes[i].file;
-						lineNr -= includes[i].start;
-						errorInInclude = true;
-						break;
+					p = end == std::string::npos ? csText.size() : end + 1;
 					}
+				lineNr = fileLine - 1; // fileLine is one past it
 				}
-				if (!errorInInclude) lineNr -= vendorLines;
-				// present error message
+			// included files are relative to the folder of the program file
+			if (errorFile == topName) errorFile = file;
 				char t[1024];
-				snprintf( t, 1024, "file %s, line %i, pos %i:\n%s", errorFile.c_str(), lineNr + 1, linePos, lns );
+			snprintf( t, 1024, "file %s, line %i, pos %s:\n%s", errorFile.c_str(), lineNr, pos + 1, errorString + 8 );
 				FatalError( "%s", t );
 			}
-		}
 		else
 		{
 			// error string has unknown format; just dump it to a window
@@ -1016,7 +1097,7 @@ Kernel::Kernel( const char* file, const char* entryPoint, const char* defines )
 	CHECKCL( error );
 	loadedKernels.push_back( this );
 	// restore working directory
-	chdir( dirBackup );
+	if (chdir( dirBackup )) {} // best effort
 }
 
 Kernel::Kernel( cl_program& existingProgram, char* entryPoint )
@@ -1049,7 +1130,7 @@ Kernel::~Kernel()
 
 // InitCL method
 // ----------------------------------------------------------------------------
-bool Kernel::InitCL()
+bool Kernel::InitCL( const char* vendor )
 {
 	// prepare memory management
 	if (!OpenCL::ocl) OpenCL::ocl = new OpenCL(); // use the default memory allocation functions
@@ -1058,7 +1139,10 @@ bool Kernel::InitCL()
 	cl_device_id* devices;
 	cl_uint devCount;
 	cl_int error;
-	if (!CHECKCL( error = getPlatformID( &platform ) )) return false;
+#ifdef _WIN32
+	if (!LoadLibraryA( "OpenCL.dll" )) return false; // no OpenCL runtime; the tests delay-load the DLL to start without it
+#endif
+	if (getPlatformID( &platform, vendor ) != CL_SUCCESS) return false;
 	if (!CHECKCL( error = clGetDeviceIDs( platform, CL_DEVICE_TYPE_ALL, 0, NULL, &devCount ) )) return false;
 	devices = new cl_device_id[devCount];
 	if (!CHECKCL( error = clGetDeviceIDs( platform, CL_DEVICE_TYPE_ALL, devCount, devices, NULL ) )) return false;
@@ -1074,9 +1158,9 @@ bool Kernel::InitCL()
 			char* extensions = (char*)malloc( extensionSize );
 			CHECKCL( error = clGetDeviceInfo( devices[i], CL_DEVICE_EXTENSIONS, extensionSize, extensions, &extensionSize ) );
 			// pad with spaces so the first and last name in the list match too
-			string deviceList = " " + string( extensions ) + " ";
+			std::string deviceList = " " + std::string( extensions ) + " ";
 			free( extensions );
-			const string mustHave[] = {
+			const std::string mustHave[] = {
 #if defined(__APPLE__) && defined(__MACH__)
 				"cl_APPLE_gl_sharing",
 #else
@@ -1086,7 +1170,7 @@ bool Kernel::InitCL()
 			};
 			bool hasAll = true;
 			for (size_t j = 0; j < sizeof( mustHave ) / sizeof( mustHave[0] ); j++)
-				if (deviceList.find( " " + mustHave[j] + " " ) == string::npos) hasAll = false;
+				if (deviceList.find( " " + mustHave[j] + " " ) == std::string::npos) hasAll = false;
 			if (hasAll)
 			{
 				cl_context_properties props[] =
@@ -1098,11 +1182,16 @@ bool Kernel::InitCL()
 					CL_CONTEXT_PLATFORM, (cl_context_properties)platform, 0
 				};
 				// attempt to create a context with the requested features
+			#ifdef TINY_OCL_GLINTEROP
+				const bool withGL = props[1] != 0; // without a current OpenGL context: plain OpenCL
+				context = clCreateContext( withGL ? props : props + 4, 1, &devices[i], NULL, NULL, &error );
+			#else
 				context = clCreateContext( props, 1, &devices[i], NULL, NULL, &error );
+			#endif
 				if (error == CL_SUCCESS)
 				{
 				#ifdef TINY_OCL_GLINTEROP
-					candoInterop = true;
+					candoInterop = withGL;
 				#endif
 					deviceUsed = i;
 					break;
@@ -1350,7 +1439,7 @@ void Kernel::KillCL()
 	isAmpere = isTuring = isPascal = false;
 	isAda = isBlackwell = isRubin = isHopper = false;
 	isGCN = isCDNA = isRDNA1 = isRDNA2 = isRDNA3 = isRDNA35 = isRDNA4 = false;
-	candoInterop = false, vendorLines = 0;
+	candoInterop = false;
 	clStarted = false;
 }
 

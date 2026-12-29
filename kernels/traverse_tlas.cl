@@ -10,6 +10,10 @@
 // For scenes with lots of BLAS nodes you may want to use a wider BVH, e.g.
 // BVH4_GPU.
 
+#if CWBVH_TEX
+#error "traverse_tlas.cl reads CWBVH nodes through program-scope pointers: build with CWBVH_TEX 0"
+#endif
+
 float4 traverse_tlas( const float4 O4, const float4 D4, const float4 rD4, const float tmax, uint* stepCount )
 {
 	// initialize return data
