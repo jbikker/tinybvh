@@ -520,6 +520,7 @@ static HDC windowDC = 0;
 static bool InitCL() // together with OpenGL, if there is a window and one GPU does both
 {
 	EnumThreadWindows( GetCurrentThreadId(), []( HWND w, LPARAM ) { if (IsWindowVisible( w )) window = w; return (BOOL)!window; }, 0 );
+	DisableProcessWindowsGhosting(); // or a click while the demo loads turns the window white
 	PIXELFORMATDESCRIPTOR format = { sizeof( format ), 1, PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER, PFD_TYPE_RGBA, 32 };
 	RECT r = { 0, 0, SCRWIDTH, SCRHEIGHT }; // one pixel of the screen for each of the picture: enlarging it, for a screen set to 125% for example, would blur it
 	if (window) AdjustWindowRectEx( &r, GetWindowLong( window, GWL_STYLE ), FALSE, GetWindowLong( window, GWL_EXSTYLE ) ), SetWindowPos( window, 0, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER );
@@ -566,6 +567,10 @@ void Init()
 {
 	if (!InitCL()) printf( "no OpenCL GPU found\n" ), exit( 1 );
 	hardware = tinyocl::Kernel::isRDNA4;
+}
+
+static void LoadScene()
+{
 	std::ifstream( Find( folder + "landscape_extended.gltf" ) ) >> gltf;
 	std::ifstream file( Find( folder + "landscape.bin" ), std::ios::binary | std::ios::ate );
 	binary.resize( (size_t)file.tellg() );
@@ -577,17 +582,20 @@ void Init()
 	size_t bytes = 0;
 	for (size_t b : { top.size() * 16, records.size() * 64, nodes.size() * 16, tris.size() * 16, data.size() * 4, texels.size() * 4, sky.size() * 16 }) bytes += b;
 	printf( "On the GPU: %.2f GB\n", bytes * 1e-9f );
-	const std::string count = std::to_string( records.size() );
 	for (size_t n = records.size(), i = 0; i < n * 3; i++) records.push_back( Instance( records[i] ) ); // four sets, see the kernel 'pick'
 	plantBuffer = new tinyocl::Buffer( (uint32_t)(plants.size() * sizeof( Plant )), plants.data(), tinyocl::Buffer::READONLY | tinyocl::Buffer::DEVICEONLY );
 	Upload( top ), Upload( records, tinyocl::Buffer::DEVICEONLY ), Upload( blasses ), Upload( nodes ), Upload( tris ), Upload( data ), Upload( texels ), Upload( sky );
 	const uint32_t pixels = SCRWIDTH * SCRHEIGHT;
 	for (int i = 0; i < 2; i++) picture[i] = new tinyocl::Buffer( pixels * 16 ), counts[i] = new tinyocl::Buffer( pixels * 4 );
 	samples = new tinyocl::Buffer( pixels * 16 ), total = new tinyocl::Buffer( pixels * 16 ), imageBuffer = new tinyocl::Buffer( SCRWIDTH * SCRHEIGHT * 4, image.data() ), largest = new tinyocl::Buffer( tiles * 4 );
+}
+
+static void PrepareLight() // the light that does not change, and the kernels
+{
 	options = std::string( "#define STACK_SIZE 64\n#define " ) + (hardware ? "BLAS_AMD_HW_CWBVH8" : "BLAS_AILALAINE") + " 1\n#define SKY_WIDTH " +
 		std::to_string( skyWidth ) + "\n#define SKY_HEIGHT " + std::to_string( skyHeight ) + "\n#define WIDTH " + std::to_string( SCRWIDTH ) +
-		"\n#define HEIGHT " + std::to_string( SCRHEIGHT ) + "\n#define INSTANCES " + count + (texture ? "\n#define TO_TEXTURE 1\n" : "\n");
-	// The light that does not change. In parts: Windows stops a kernel that runs for seconds.
+		"\n#define HEIGHT " + std::to_string( SCRHEIGHT ) + "\n#define INSTANCES " + std::to_string( plants.size() ) + (texture ? "\n#define TO_TEXTURE 1\n" : "\n");
+	// In parts: Windows stops a kernel that runs for seconds.
 	const std::string code = Find( "examples_new/demo_landscape_gpu.cl" );
 	tinyocl::Kernel fillSky( code.c_str(), "fill_sky", options.c_str() ), fillSun( code.c_str(), "fill_sun", options.c_str() ), fillBounce( code.c_str(), "fill_bounce", options.c_str() );
 	tinyocl::Buffer** s = scene.data();
@@ -624,8 +632,30 @@ static void Render( const Camera& camera, const int still = 0 ) // still: 0, or 
 	lastCamera = camera, frame++;
 }
 
+static void Title( uint32_t* buf, const bool on ) // while the demo loads: an image in the middle of a black window, or only black
+{
+	memset( buf, 0, SCRWIDTH * SCRHEIGHT * 4 );
+	int w = 0, h = 0, n;
+	unsigned char* p = 0;
+	for (const char* path : { "testdata/tinybvh.png", "../testdata/tinybvh.png", "../../testdata/tinybvh.png" }) if (on && !p) p = stbi_load( path, &w, &h, &n, 3 );
+	for (int i = 0; p && i < w * h; i++) buf[(SCRWIDTH - w) / 2 + i % w + ((SCRHEIGHT - h) / 2 + i / w) * SCRWIDTH] = (p[i * 3] << 16) + (p[i * 3 + 1] << 8) + p[i * 3 + 2];
+	stbi_image_free( p );
+#ifdef _WIN32
+	if (texture) glTexSubImage2D( GL_TEXTURE_2D, 0, 0, 0, SCRWIDTH, SCRHEIGHT, GL_BGRA_EXT, GL_UNSIGNED_BYTE, buf ), Show();
+#endif
+}
+
 void Tick( float deltaTime, fenster& f, uint32_t* buf ) // deltaTime: seconds since the previous frame
 {
+	static int step = 0; // the demo loads in the first few frames; the ones in between let the window show the title
+	if (step < 8)
+	{
+		if (step == 0) Title( buf, true );
+		if (step == 3) LoadScene(), Title( buf, false ); // black for the last seconds
+		if (step == 6) PrepareLight();
+		step++;
+		return;
+	}
 	static float time = 0;
 	static int still = 0, up = 2; // up: how many frames the spacebar has been up. One can be the system's repeat of a key that is down
 	if (f.keys[' '] && up > 1) still = still ? 0 : 1; else if (still) still++;
