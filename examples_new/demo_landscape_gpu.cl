@@ -289,7 +289,7 @@ void kernel pick( const global struct Plant* plants, global struct Instance* ins
 #define RAYS 2 // per pixel
 // The light that arrives at O from direction D, and in w the distance that it travels. exact: a ray may look for the sun.
 float4 Sample( SCENE_PARAMS, const global uint* texels, const global float4* sky, const global uchar* grid, const global float* sunMap,
-	const global float4* bounce, float3 O, float3 D, uint* seed, const bool exact BLAS_STACK_PARAM )
+	const global float4* bounce, float3 O, float3 D, uint* seed, const bool exact, const bool still BLAS_STACK_PARAM )
 {
 	float3 light = 0, weight = 1;
 	float distance = 0;
@@ -314,9 +314,9 @@ float4 Sample( SCENE_PARAMS, const global uint* texels, const global float4* sky
 		int lit = 0;
 		if (c > 0 || s.leaf)
 		{
-			// In a reflection, far away, and for the other samples of a pixel the map is good enough.
+			// In a reflection, far away, and for the other samples of a pixel the map is good enough, if the camera moves.
 			const bool near = distance < SUN_NEAR * (1 + 0.4f * Random( seed )); // near and far mix over some metres
-			lit = exact && near && !i ? GuessSun( sunMap, P ) : InSun( sunMap, P, seed );
+			lit = still ? -1 : exact && near && !i ? GuessSun( sunMap, P ) : InSun( sunMap, P, seed );
 			if (lit < 0)
 			{
 				const float2 sun = OnSun( seed );
@@ -339,7 +339,7 @@ float4 Sample( SCENE_PARAMS, const global uint* texels, const global float4* sky
 }
 
 void kernel GROUP trace( SCENE_PARAMS, const global uint* texels, const global float4* sky, const global uchar* grid, const global float* sunMap,
-	const global float4* bounce, global float4* samples, const float16 camera, const int frame )
+	const global float4* bounce, global float4* samples, const float16 camera, const int frame, const int still )
 {
 	STACK
 	// in tiles of 8 x 8 pixels; those at the edge can stick out
@@ -357,7 +357,7 @@ void kernel GROUP trace( SCENE_PARAMS, const global uint* texels, const global f
 		const uint3 r = (uint)(frame * RAYS + n) * (uint3)( 3518319155u, 2882110345u, 2360945575u ) + (uint3)( sx, sy, sz );
 		const global struct Instance* set = instances + (r.z >> 30) * INSTANCES;
 		const float3 D = Direction( camera, x + r.x * 2.3283064e-10f, y + r.y * 2.3283064e-10f );
-		const float4 s = Sample( tlas, set, blasses, nodes, tris, data, texels, sky, grid, sunMap, bounce, camera.s012, D, &seed, n == 0 BLAS_STACK_ARG );
+		const float4 s = Sample( tlas, set, blasses, nodes, tris, data, texels, sky, grid, sunMap, bounce, camera.s012, D, &seed, n == 0, still > 0 BLAS_STACK_ARG );
 		sum += s.xyz, nearest = min( nearest, s.w );
 	}
 	samples[pixel] = (float4)( sum / RAYS, nearest );
@@ -432,9 +432,16 @@ float3 Project( const float16 camera, const float3 v ) // v: seen from the camer
 // Blends this frame's samples with the previous picture, moved along with the camera. 'old' and 'new'
 // have the colour and the distance of each pixel; the counts say how many samples are in it.
 void kernel resolve( const global float4* samples, const global float4* old, const global float* oldCount, global float4* new, global float* newCount,
-	const float16 camera, const float16 last )
+	global float4* total, const float16 camera, const float16 last, const int still )
 {
 	const int pixel = get_global_id( 0 ), x = pixel % WIDTH, y = pixel / WIDTH;
+	if (still) // the camera stands still for this many frames: the average of all their samples
+	{
+		const float4 s = samples[pixel], t = still == 1 ? s : (float4)( total[pixel].xyz + s.xyz, min( total[pixel].w, s.w ) );
+		total[pixel] = t, newCount[pixel] = LONGEST;
+		new[pixel] = (float4)( mix( old[pixel].xyz, t.xyz / still, 1 / max( 9.0f - still, 1.0f ) ), t.w ); // step by step in the first 8, to hide their noise
+		return;
+	}
 	const float3 D = Direction( camera, x + 0.5f, y + 0.5f ), step = camera.s012 - last.s012;
 	const float parallax = length( step - dot( step, D ) * D ) * HEIGHT / (2 * last.s3);
 	// Where the point that this sample hit was in the previous picture.

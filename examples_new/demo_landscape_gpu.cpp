@@ -3,6 +3,7 @@
 // an alpha test: the filter hook of kernels/tlas.cl. On AMD GPUs of the RDNA4 family, the GPU's own hardware finds the hits.
 // What makes it fast: small plants in the distance are three flat cards, and the light of the sky and a map of the sun's shadows
 // are computed once, at the start. Two samples per pixel, and a short blend with the previous pictures against the noise.
+// The spacebar pauses: the camera stops, and the picture gets better with every frame. Press it again to go on.
 // Kernel code: demo_landscape_gpu.cl. Needs 3 GB of memory on the GPU, and 5 GB of normal memory while it starts.
 // The scene is not in the repository. Download gltf_research_scenes_landscape.zip (447 MB) from
 //   https://github.com/ErfanMo77/gltf-research-scenes/releases/tag/v1.4.0
@@ -405,6 +406,7 @@ static void LoadInstances()
 {
 	for (const json& node : gltf["nodes"]) if (node.contains( "mesh" ))
 	{
+		if (node.value( "name", "" ) == "299_diffuse_119") continue; // the birds: they would hang still in the sky
 		const std::vector<float> M = node.value( "matrix", std::vector<float>{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 } );
 		if (!node.contains( "extensions" )) { AddInstance( node["mesh"], M.data() ); continue; }
 		const json& a = node["extensions"]["EXT_mesh_gpu_instancing"]["attributes"];
@@ -495,7 +497,7 @@ static Camera CameraAt( const float seconds )
 // The GPU side.
 static tinyocl::Kernel* pick = 0, * trace = 0, * resolve = 0, * show = 0, * discs = 0;
 static std::vector<tinyocl::Buffer*> scene;
-static tinyocl::Buffer* skyGrid = 0, * sunMap = 0, * bounce = 0, * samples = 0, * picture[2], * counts[2], * imageBuffer = 0, * largest = 0, * plantBuffer = 0; // this picture and the previous one
+static tinyocl::Buffer* skyGrid = 0, * sunMap = 0, * bounce = 0, * samples = 0, * picture[2], * counts[2], * total = 0, * imageBuffer = 0, * largest = 0, * plantBuffer = 0; // this picture and the previous one
 static float cardTexel = 0.5f; // a plant is drawn with cards if their texels are smaller than this many pixels
 static std::string options; // for the kernels
 static tinyocl::Buffer* texture = 0; // where 'show' puts the picture if it stays on the GPU; else that is imageBuffer
@@ -581,7 +583,7 @@ void Init()
 	Upload( top ), Upload( records, tinyocl::Buffer::DEVICEONLY ), Upload( blasses ), Upload( nodes ), Upload( tris ), Upload( data ), Upload( texels ), Upload( sky );
 	const uint32_t pixels = SCRWIDTH * SCRHEIGHT;
 	for (int i = 0; i < 2; i++) picture[i] = new tinyocl::Buffer( pixels * 16 ), counts[i] = new tinyocl::Buffer( pixels * 4 );
-	samples = new tinyocl::Buffer( pixels * 16 ), imageBuffer = new tinyocl::Buffer( SCRWIDTH * SCRHEIGHT * 4, image.data() ), largest = new tinyocl::Buffer( tiles * 4 );
+	samples = new tinyocl::Buffer( pixels * 16 ), total = new tinyocl::Buffer( pixels * 16 ), imageBuffer = new tinyocl::Buffer( SCRWIDTH * SCRHEIGHT * 4, image.data() ), largest = new tinyocl::Buffer( tiles * 4 );
 	options = std::string( "#define STACK_SIZE 64\n#define " ) + (hardware ? "BLAS_AMD_HW_CWBVH8" : "BLAS_AILALAINE") + " 1\n#define SKY_WIDTH " +
 		std::to_string( skyWidth ) + "\n#define SKY_HEIGHT " + std::to_string( skyHeight ) + "\n#define WIDTH " + std::to_string( SCRWIDTH ) +
 		"\n#define HEIGHT " + std::to_string( SCRHEIGHT ) + "\n#define INSTANCES " + count + (texture ? "\n#define TO_TEXTURE 1\n" : "\n");
@@ -606,15 +608,15 @@ void Init()
 	discs = new tinyocl::Kernel( code.c_str(), "discs", options.c_str() ), show = new tinyocl::Kernel( code.c_str(), "show", options.c_str() );
 }
 
-static void Render( const Camera& camera )
+static void Render( const Camera& camera, const int still = 0 ) // still: 0, or how many frames the camera has been standing still, this one too
 {
 	tinyocl::Buffer** s = scene.data();
 	if (frame == 0) lastCamera = camera;
 	const int now = frame & 1, before = 1 - now;
 	pick->SetArguments( plantBuffer, s[1], camera, cardTexel ), pick->Run( plants.size() * 4 );
-	trace->SetArguments( s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], skyGrid, sunMap, bounce, samples, camera, frame );
+	trace->SetArguments( s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], skyGrid, sunMap, bounce, samples, camera, frame, still );
 	trace->Run( tiles * 64, 64 );
-	resolve->SetArguments( samples, picture[before], counts[before], picture[now], counts[now], camera, lastCamera );
+	resolve->SetArguments( samples, picture[before], counts[before], picture[now], counts[now], total, camera, lastCamera, still );
 	resolve->Run( SCRWIDTH * SCRHEIGHT );
 	discs->SetArguments( picture[now], largest, camera ), discs->Run( tiles );
 	show->SetArguments( picture[now], largest, texture ? texture : imageBuffer, camera ), show->Run( SCRWIDTH * SCRHEIGHT );
@@ -622,11 +624,14 @@ static void Render( const Camera& camera )
 	lastCamera = camera, frame++;
 }
 
-void Tick( float deltaTime, fenster&, uint32_t* buf ) // deltaTime: seconds since the previous frame
+void Tick( float deltaTime, fenster& f, uint32_t* buf ) // deltaTime: seconds since the previous frame
 {
 	static float time = 0;
-	time += deltaTime;
-	Render( CameraAt( time ) );
+	static int still = 0, up = 2; // up: how many frames the spacebar has been up. One can be the system's repeat of a key that is down
+	if (f.keys[' '] && up > 1) still = still ? 0 : 1; else if (still) still++;
+	up = f.keys[' '] ? 0 : up + 1;
+	if (!still) time += deltaTime;
+	Render( CameraAt( time ), still );
 	if (texture) Show(); else memcpy( buf, image.data(), SCRWIDTH * SCRHEIGHT * 4 );
 }
 
