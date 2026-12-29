@@ -1,7 +1,7 @@
 // Landscape demo, on the GPU with OpenCL: a camera moves through a meadow with trees and a pond. 100 meshes with 17 million
 // triangles make 30,000 plants, which is 4 billion triangles. Leaves and grass have holes in their textures, so each hit gets
 // an alpha test: the filter hook of kernels/tlas.cl. On AMD GPUs of the RDNA4 family, the GPU's own hardware finds the hits.
-// What makes it fast: each frame traces half of the pixels and takes the others from the previous picture, small plants in the
+// What makes it fast: each picture is blended with the previous ones, so that one sample per pixel is enough, small plants in the
 // distance are three flat cards, and the light of the sky and the sun's shadows far away are computed once, at the start.
 // Kernel code: demo_landscape_gpu.cl. Needs 3 GB of memory on the GPU, and 5 GB of normal memory while it starts.
 // The scene is not in the repository. Download gltf_research_scenes_landscape.zip (447 MB) from
@@ -15,8 +15,8 @@
 // polyhaven.com (CC0).
 
 #define FENSTER_APP_IMPLEMENTATION // fenster opens the window and calls Init, Tick and Shutdown.
-#define SCRWIDTH 1920
-#define SCRHEIGHT 1080
+#define SCRWIDTH 1600
+#define SCRHEIGHT 900
 #include "external/fenster.h" // Header-only, cross-platform graphics.
 #define TINYBVH_IMPLEMENTATION // Add this line to one source file in your project.
 #include "tiny_bvh.h"
@@ -95,7 +95,7 @@ static void LoadMaterials()
 		const std::vector<float> color = pbr.value( "baseColorFactor", std::vector<float>( 4, 1.0f ) );
 		uint32_t scale[3]; // the colour, 0..255 like the texels
 		for (int i = 0; i < 3; i++) scale[i] = (uint32_t)(255 * powf( color[i], 1 / 2.2f ) + 0.5f);
-		if (m["name"] == "diffuse_119") for (uint32_t& s : scale) s *= 4; // the soil: its texture is almost black, at most 52
+		for (uint32_t& s : scale) s *= m["name"] == "diffuse_119" ? 4 : m["name"] == "coateddiffuse_135" ? 2 : 1; // the soil and the path: almost black
 		if (pbr.contains( "baseColorTexture" ))
 		{
 			const Image& image = images[gltf["textures"][pbr["baseColorTexture"]["index"].get<int>()]["source"].get<int>()];
@@ -103,7 +103,9 @@ static void LoadMaterials()
 			for (int i = 0; i < count; i++)
 			{
 				const stbi_uc* p = image.pixels + i * 4;
-				texels.push_back( p[0] * scale[0] / 255 + (p[1] * scale[1] / 255 << 8) + (p[2] * scale[2] / 255 << 16) );
+				uint32_t texel = 0;
+				for (int j = 0; j < 3; j++) texel += tinybvh_min( p[j] * scale[j] / 255, 255u ) << (8 * j);
+				texels.push_back( texel );
 			}
 			material.size = image.w + (image.h << 16);
 			if (alpha)
@@ -246,7 +248,7 @@ static void AddCards( Mesh& mesh, const std::vector<Corner>& c, const Triangle* 
 				if ((source[t].material & ALPHA) && !(data[from.firstAlpha + texel / 32] >> (texel & 31) & 1)) continue;
 				const bvhvec3 N = b0 * v[0].N + b1 * v[1].N + b2 * v[2].N;
 				nearest[i + j * R] = distance;
-				texels[m.firstTexel + i + j * R] = texels[from.firstTexel + texel] + (source[t].material & LEAF ? 1u << 24 : 0);
+				texels[m.firstTexel + i + j * R] = texels[from.firstTexel + texel] + (source[t].material & LEAF ? 1u << 24 : 0) + ((uint32_t)(from.coat * 127) << 25);
 				texels[m.firstTexel + R * R + i + j * R] = PackNormal( &N.x );
 				data[m.firstAlpha + (i + j * R) / 32] |= 1u << (i & 31);
 			}
@@ -378,7 +380,7 @@ static void LoadSky()
 	for (int i = 0; i < skyWidth * skyHeight; i++) // without the sun, which has its own ray
 		sky.push_back( bvhvec4( 3 * tinybvh_min( bvhvec3( d[i * 3], d[i * 3 + 1], d[i * 3 + 2] ), bvhvec3( 5 ) ), 0 ) );
 	stbi_image_free( d );
-	// The light on a surface that faces +x, -x, +y, -y, +z or -z and sees the whole sky; the ground is green.
+	// The light on a surface that faces +x, -x, +y, -y, +z or -z and sees the whole sky.
 	for (int axis = 0; axis < 6; axis++)
 	{
 		bvhvec3 sum( 0 );
@@ -387,7 +389,7 @@ static void LoadSky()
 		{
 			const float theta = (y + 0.5f) / skyHeight * PI, phi = ((x + 0.5f) / skyWidth - 0.5f) * 2 * PI;
 			const float D[3] = { sinf( theta ) * cosf( phi ), cosf( theta ), sinf( theta ) * sinf( phi ) }, w = (axis & 1 ? -1 : 1) * D[axis / 2] * sinf( theta );
-			if (w > 0) sum += w * (D[1] < 0 ? bvhvec3( 0.12f, 0.15f, 0.06f ) : bvhvec3( sky[x + y * skyWidth] )), total += w;
+			if (w > 0) sum += w * (D[1] < 0 ? bvhvec3( 0 ) : bvhvec3( sky[x + y * skyWidth] )), total += w;
 		}
 		light[axis] = bvhvec4( sum / total, 0 );
 	}
@@ -400,11 +402,11 @@ struct Camera { bvhvec3 eye; float zoom; bvhvec3 right; float exposure; bvhvec3 
 struct Key { float x, y, z, yaw, pitch, zoom, exposure, focus; };
 static const Key keys[] = {
 	{ 3038, 180, -3689, -23, 2, 0.40f, 1, 900 }, { 2650, 185, -2800, -20, -3, 0.42f, 1, 800 }, { 2330, 190, -1950, -35, -4, 0.45f, 1, 700 }, // along the stone path
-	{ 1550, 185, -930, -40, -5, 0.45f, 1, 600 }, { 711, 180, 66, -38, -6, 0.45f, 1, 600 }, { 150, 170, 800, -10, -8, 0.45f, 1, 600 },
-	{ 60, 140, 1550, 3, -12, 0.45f, 1, 500 }, { 130, 130, 2150, 5, -12, 0.45f, 1, 500 }, // the dock
-	{ 250, 150, 3000, 15, -11, 0.45f, 1.8f, 900 }, { 300, 900, 3700, 110, -49, 0.38f, 1.6f, 2000 }, { 495, 2200, 5439, 180, -33, 0.28f, 1.7f, 4000 }, // over the pond, and up
-	{ -2600, 2500, 2300, 125, -42, 0.31f, 1.7f, 3700 }, { -4200, 2800, -2000, 70, -42, 0.31f, 1.7f, 4000 }, { -2300, 2600, -4400, 30, -38, 0.32f, 1.7f, 4000 },
-	{ 1300, 1700, -4900, 0, -33, 0.34f, 1.5f, 3000 }, { 3038, 900, -4300, -18, -16, 0.38f, 1.2f, 2000 } }; // down between the birches
+	{ 1550, 185, -930, -40, -5, 0.45f, 1, 600 }, { 711, 180, 66, -38, -6, 0.45f, 1, 600 }, { 150, 170, 800, -10, -8, 0.45f, 1.1f, 600 },
+	{ 60, 140, 1550, 3, -12, 0.45f, 1.6f, 500 }, { 130, 130, 2150, 5, -12, 0.45f, 2.1f, 500 }, // the dock
+	{ 250, 150, 3000, 15, -11, 0.45f, 2.5f, 900 }, { 300, 900, 3700, 110, -49, 0.38f, 1.7f, 2000 }, { 495, 2200, 5439, 180, -33, 0.28f, 1.45f, 4000 }, // over the pond, and up
+	{ -2600, 2500, 2300, 125, -42, 0.31f, 1.45f, 3700 }, { -4200, 2800, -2000, 70, -42, 0.31f, 1.45f, 4000 }, { -2300, 2600, -4400, 30, -38, 0.32f, 1.45f, 4000 },
+	{ 1300, 1700, -4900, 0, -33, 0.34f, 1.35f, 3000 }, { 3038, 900, -4300, -18, -16, 0.38f, 1.2f, 2000 } }; // down between the birches
 static Camera CameraAt( const float seconds )
 {
 	const int count = sizeof( keys ) / sizeof( Key ), i = (int)(seconds / 4);
@@ -424,7 +426,7 @@ static Camera CameraAt( const float seconds )
 // The GPU side.
 static tinyocl::Kernel* pick = 0, * trace = 0, * resolve = 0, * show = 0;
 static std::vector<tinyocl::Buffer*> scene;
-static tinyocl::Buffer* skyGrid = 0, * sunMap = 0, * samples = 0, * picture[2], * counts[2], * imageBuffer = 0, * plantBuffer = 0; // this picture and the previous one
+static tinyocl::Buffer* skyGrid = 0, * sunMap = 0, * bounce = 0, * samples = 0, * picture[2], * counts[2], * imageBuffer = 0, * plantBuffer = 0; // this picture and the previous one
 static float cardTexel = 0.5f; // a plant is drawn with cards if their texels are smaller than this many pixels
 static std::string options; // for the kernels
 static int frame = 0;
@@ -466,12 +468,20 @@ void Init()
 		"\n#define HEIGHT " + std::to_string( SCRHEIGHT ) + "\n#define INSTANCES " + count + "\n";
 	// The light that does not change. In parts: Windows stops a kernel that runs for seconds.
 	const std::string code = Find( "examples_new/demo_landscape_gpu.cl" );
-	tinyocl::Kernel fillSky( code.c_str(), "fill_sky", options.c_str() ), fillSun( code.c_str(), "fill_sun", options.c_str() );
+	tinyocl::Kernel fillSky( code.c_str(), "fill_sky", options.c_str() ), fillSun( code.c_str(), "fill_sun", options.c_str() ), fillBounce( code.c_str(), "fill_bounce", options.c_str() );
 	tinyocl::Buffer** s = scene.data();
 	const uint32_t cells = 220 * 92 * 220, sunSize = 8192;
 	skyGrid = new tinyocl::Buffer( cells ), sunMap = new tinyocl::Buffer( sunSize * sunSize * 4 ), skyGrid->Clear();
 	for (int i = 0; i < 85; i++) fillSky.SetArguments( s[0], s[1], s[2], s[3], s[4], s[5], skyGrid, i ), fillSky.Run( (cells + 63) & ~63, 64 ), clFinish( tinyocl::Kernel::GetQueue() );
 	for (uint32_t i = 0; i < 64; i++) fillSun.SetArguments( s[0], s[1], s[2], s[3], s[4], s[5], sunMap, i * sunSize * 128 ), fillSun.Run( sunSize * 128, 64 ), clFinish( tinyocl::Kernel::GetQueue() );
+	bounce = new tinyocl::Buffer( cells / 4 * 16 ), bounce->Clear(); // an eighth of the cells, with two values
+	tinyocl::Buffer* before = new tinyocl::Buffer( cells / 4 * 16 );
+	for (int slices : { 30, 30, 85 }) // three bounces
+	{
+		std::swap( before, bounce ), bounce->Clear();
+		for (int i = 0; i < slices; i++) fillBounce.SetArguments( s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], skyGrid, sunMap, before, bounce, i ), fillBounce.Run( (cells / 4 + 63) & ~63, 64 ), clFinish( tinyocl::Kernel::GetQueue() );
+	}
+	delete before;
 	pick = new tinyocl::Kernel( code.c_str(), "pick", options.c_str() );
 	trace = new tinyocl::Kernel( code.c_str(), "trace", options.c_str() ), resolve = new tinyocl::Kernel( code.c_str(), "resolve", options.c_str() );
 	show = new tinyocl::Kernel( code.c_str(), "show", options.c_str() );
@@ -483,9 +493,9 @@ static void Render( const Camera& camera )
 	if (frame == 0) lastCamera = camera;
 	const int now = frame & 1, before = 1 - now;
 	pick->SetArguments( plantBuffer, s[1], camera, cardTexel ), pick->Run( plants.size() * 4 );
-	trace->SetArguments( s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], skyGrid, sunMap, samples, camera, frame );
-	trace->Run( (SCRWIDTH / 2 + 7) / 8 * ((SCRHEIGHT + 7) / 8) * 64, 64 ); // half of the pixels, in tiles of 8 x 8
-	resolve->SetArguments( samples, picture[before], counts[before], picture[now], counts[now], camera, lastCamera, frame );
+	trace->SetArguments( s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], skyGrid, sunMap, bounce, samples, camera, frame );
+	trace->Run( (SCRWIDTH + 7) / 8 * ((SCRHEIGHT + 7) / 8) * 64, 64 ); // in tiles of 8 x 8 pixels
+	resolve->SetArguments( samples, picture[before], counts[before], picture[now], counts[now], camera, lastCamera );
 	resolve->Run( SCRWIDTH * SCRHEIGHT );
 	show->SetArguments( picture[now], imageBuffer, camera ), show->Run( SCRWIDTH * SCRHEIGHT );
 	imageBuffer->CopyFromDevice(); // waits for the kernels, then copies the image back
