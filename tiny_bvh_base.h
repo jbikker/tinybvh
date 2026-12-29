@@ -3594,14 +3594,15 @@ TEMPLATED void BVH<Float, Index>::PrepareHQBuild( const Slice& vertices, const I
 {
 	BVH_FATAL_ERROR_IF( vertices.count == 0, "BVH::PrepareHQBuild( .. ), zero primitives." );
 	Index primCount = prims > 0 ? prims : (Index)(vertices.count / 3);
-	const Index slack = primCount >> 1; // for split prims
-	// room for primCount + slack fragments, and a partly used node block per task: the root, then per spawn depth min( splits above, fragments / MT_SPAWN_MIN_PRIMS )
+	const Index splitBudget = settings.usePresplitting ? (Index)(primCount * settings.presplitFactor) : 0;
+	const Index maxFrags = primCount + splitBudget, maxSlack = maxFrags >> 1; // presplit, then spatial splits
+	// room for maxFrags + maxSlack fragments, and a partly used node block per task: the root, then per spawn depth min( splits above, fragments / MT_SPAWN_MIN_PRIMS )
 	uint64_t blockTasks = 1;
 	for (uint32_t d = 1; d <= (uint32_t)MT_HQ_SPAWN_DEPTH; d++)
-		blockTasks += tinybvh_min( (uint64_t)1 << tinybvh_min( d - 1, 40u ), (uint64_t)(primCount + slack) / MT_SPAWN_MIN_PRIMS );
-	ReserveNodes( primCount * 3 + (Index)blockTasks * MT_HQ_NODE_BLOCK );
+		blockTasks += tinybvh_min( (uint64_t)1 << tinybvh_min( d - 1, 40u ), (uint64_t)(maxFrags + maxSlack) / MT_SPAWN_MIN_PRIMS );
+	ReserveNodes( maxFrags * 3 + (Index)blockTasks * MT_HQ_NODE_BLOCK );
 	SetInput( vertices, indices, primCount ); // note: we're not copying this data; don't delete.
-	idxCount = primCount + slack, triCount = primCount;
+	triCount = primCount;
 	// threading; decided here because fragment setup below is threaded too.
 	threadedBuild = UseThreads( primCount );
 	// leaves of up to hqLeafPrims: at least 2 * primCount / hqLeafPrims nodes, of the 3 * primCount reserved
@@ -3619,6 +3620,10 @@ TEMPLATED void BVH<Float, Index>::PrepareHQBuild( const Slice& vertices, const I
 	root.leftFirst = 0, root.triCount = triCount, root.aabbMin = bounds[0].bmin, root.aabbMax = bounds[0].bmax;
 	for (uint32_t t = 1; t < tasks; t++)
 		root.aabbMin = tinybvh_min( root.aabbMin, bounds[t].bmin ), root.aabbMax = tinybvh_max( root.aabbMax, bounds[t].bmax );
+	// presplitting
+	const Index fragCount = settings.usePresplitting ? Presplit() : primCount;
+	const Index slack = fragCount >> 1; // for split prims
+	root.triCount = triCount = fragCount, idxCount = fragCount + slack;
 	// clear remainder of index array
 	memset( primIdx + triCount, 0, slack * sizeof( Index ) );
 	bvhOverIndices = indices != nullptr;
@@ -3648,6 +3653,7 @@ TEMPLATED void BVH<Float, Index>::BuildHQ()
 #endif
 	FinishBuild( newNodePtr, false ); // no refit for an SBVH
 	Compact(); // holes in the index list, and between the tasks' node blocks
+	if (settings.usePresplitting && settings.presplitPostPass) PresplitPostPass();
 }
 
 // Helper function to build a subtree via the thread pool
