@@ -413,6 +413,7 @@ static void LoadInstances()
 		const float* T = Data<float>( a["TRANSLATION"] ), * q = Data<float>( a["ROTATION"] ), * S = Data<float>( a["SCALE"] );
 		for (int count = gltf["accessors"][a["TRANSLATION"].get<int>()]["count"], i = 0; i < count; i++, T += 3, q += 4, S += 3)
 		{
+			if (T[0] > 20 && T[0] < 208 && T[2] > 2067 && T[2] < 2357) continue; // under the jetty: these reeds would grow through its wood
 			const float x = q[0], y = q[1], z = q[2], w = q[3]; // a rotation as a quaternion
 			const float R[16] = {
 				S[0] * (1 - 2 * (y * y + z * z)), S[0] * 2 * (x * y + z * w), S[0] * 2 * (x * z - y * w), 0,
