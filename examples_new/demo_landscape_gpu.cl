@@ -188,6 +188,7 @@ float Blocker( const global float* sunMap, const float3 P, const float2 offset )
 	const float distance = 20000 - dot( P, TO_SUN ) - sunMap[i.x + i.y * SUN_SIZE];
 	return distance < 6 ? 0 : distance;
 }
+bool OnMap( const float3 P ) { return max( fabs( dot( P, SUN_RIGHT ) ), fabs( dot( P, SUN_UP ) ) ) < SUN_SIZE / 2 * SUN_CM; }
 bool InSun( const global float* sunMap, const float3 P, uint* seed )
 {
 	// The first look guesses the size of the shadow's soft edge, the second one uses it.
@@ -288,8 +289,9 @@ void kernel pick( const global struct Plant* plants, global struct Instance* ins
 
 #define RAYS 2 // per pixel
 // The light that arrives at O from direction D, and in w the distance that it travels. exact: a ray may look for the sun.
+// water: did the ray hit water? If it was true already, the pixel's first sample did too, and its light 'same' is good enough for this one.
 float4 Sample( SCENE_PARAMS, const global uint* texels, const global float4* sky, const global uchar* grid, const global float* sunMap,
-	const global float4* bounce, float3 O, float3 D, uint* seed, const bool exact, const bool still BLAS_STACK_PARAM )
+	const global float4* bounce, float3 O, float3 D, uint* seed, const bool exact, const bool still, const float4 same, bool* water BLAS_STACK_PARAM )
 {
 	float3 light = 0, weight = 1;
 	float distance = 0;
@@ -306,6 +308,8 @@ float4 Sample( SCENE_PARAMS, const global uint* texels, const global float4* sky
 		if (s.water)
 		{
 			if (i) { light += weight * DEEP; break; }
+			if (*water) { light = same.xyz, distance = same.w; break; } // "return same" would take 96 registers on NVIDIA GPUs, not 80
+			*water = true;
 			const float c = -dot( D, N ), F = 0.017f + 0.983f * pow( 1 - clamp( c, 0.0f, 1.0f ), 5.0f );
 			light += weight * (1 - F) * DEEP, weight *= F, O = P, D += 2 * c * N;
 			continue;
@@ -315,8 +319,9 @@ float4 Sample( SCENE_PARAMS, const global uint* texels, const global float4* sky
 		if (c > 0 || s.leaf)
 		{
 			// In a reflection, far away, and for the other samples of a pixel the map is good enough, if the camera moves.
+			// Outside the map all is sunny, also when the camera stands still: the trees in the back must not turn dark.
 			const bool near = distance < SUN_NEAR * (1 + 0.4f * Random( seed )); // near and far mix over some metres
-			lit = still ? -1 : exact && near && !i ? GuessSun( sunMap, P ) : InSun( sunMap, P, seed );
+			lit = still && OnMap( P ) ? -1 : exact && near && !i ? GuessSun( sunMap, P ) : InSun( sunMap, P, seed );
 			if (lit < 0)
 			{
 				const float2 sun = OnSun( seed );
@@ -351,13 +356,16 @@ void kernel GROUP trace( SCENE_PARAMS, const global uint* texels, const global f
 	const uint sx = start, sy = (Random( &start ), start), sz = (Random( &start ), start);
 	float3 sum = 0;
 	float nearest = FAR;
+	bool water = false;
 	for (int n = 0; n < RAYS; n++)
 	{
 		// Where in the pixel, and which set of instances: a sequence that covers all combinations evenly, from a random start per pixel.
-		const uint3 r = (uint)(frame * RAYS + n) * (uint3)( 3518319155u, 2882110345u, 2360945575u ) + (uint3)( sx, sy, sz );
+		// The second sample of a frame is half a pixel to the side and half a pixel down.
+		const uint3 r = (uint)frame * (uint3)( 2541332149u, 3611208502u, 2360945575u ) + (uint3)( sx, sy, sz ) + n * 0x80000000u;
 		const global struct Instance* set = instances + (r.z >> 30) * INSTANCES;
 		const float3 D = Direction( camera, x + r.x * 2.3283064e-10f, y + r.y * 2.3283064e-10f );
-		const float4 s = Sample( tlas, set, blasses, nodes, tris, data, texels, sky, grid, sunMap, bounce, camera.s012, D, &seed, n == 0, still > 0 BLAS_STACK_ARG );
+		const float4 s = Sample( tlas, set, blasses, nodes, tris, data, texels, sky, grid, sunMap, bounce, camera.s012, D, &seed, n == 0, still > 0, (float4)( sum, nearest ), &water BLAS_STACK_ARG );
+		if (still) water = false; // then each sample has its own ray from the water
 		sum += s.xyz, nearest = min( nearest, s.w );
 	}
 	samples[pixel] = (float4)( sum / RAYS, nearest );
@@ -390,13 +398,13 @@ float4 Sharp( const global float4* old, const float2 at, const float distance, c
 	}
 	return sum.w < 0.3f || lo.x > hi.x ? (float4)( 0 ) : (float4)( clamp( sum.xyz / sum.w, lo, hi ), 1 ); // no rings around bright pixels
 }
-float3 Around( const global float4* samples, const int x, const int y ) // the average of the samples around a pixel
+float3 Around( const global float4* samples, const int x, const int y ) // the average of the samples of a pixel and its neighbours
 {
 	float4 sum = 0;
-	for (int i = 0; i < 25; i++)
+	for (int i = 0; i < 9; i++)
 	{
-		const int nx = clamp( x + i % 5 - 2, 0, WIDTH - 1 ), ny = clamp( y + i / 5 - 2, 0, HEIGHT - 1 );
-		sum += (float4)( samples[nx + ny * WIDTH].xyz, 1 ) / (1.0f + abs( i % 5 - 2 ) + abs( i / 5 - 2 ));
+		const int nx = clamp( x + i % 3 - 1, 0, WIDTH - 1 ), ny = clamp( y + i / 3 - 1, 0, HEIGHT - 1 );
+		sum += (float4)( samples[nx + ny * WIDTH].xyz, 1 ) / (1.0f + abs( i % 3 - 1 ) + abs( i / 3 - 1 ));
 	}
 	return sum.xyz / sum.w;
 }
