@@ -267,15 +267,15 @@ template <class T> inline static void tinybvh_swap( T& a, T& b ) { T t = a; a = 
 template <class T> TINYBVH_FORCEINLINE T&& tinybvh_move( T& a ) { return static_cast<T&&>( a ); }
 // Move assignment of the layouts: release what 'self' holds, then take over 'other'.
 template <class T> T& tinybvh_move_assign( T& self, T& other ) { if (&self != &other) self.~T(), new (&self) T( tinybvh_move( other ) ); return self; }
-// ScopedFlag: sets a flag for the lifetime of the object and restores it afterwards.
-struct ScopedFlag
+// ScopedFlag: sets a flag (or another value) for the lifetime of the object and restores it afterwards.
+template <typename T> struct ScopedFlag
 {
-	ScopedFlag( bool& f, const bool value ) : flag( f ), saved( f ) { flag = value; }
+	ScopedFlag( T& f, const T value ) : flag( f ), saved( f ) { flag = value; }
 	~ScopedFlag() { flag = saved; }
 	ScopedFlag( const ScopedFlag& ) = delete;
 	ScopedFlag& operator=( const ScopedFlag& ) = delete;
-	bool& flag;
-	const bool saved;
+	T& flag;
+	const T saved;
 };
 TINYBVH_FORCEINLINE float tinybvh_halfarea( const bvhvec3& v ) { return v.x < -BVH_FAR ? 0 : (v.x * v.y + v.y * v.z + v.z * v.x); } // for SAH calculations
 TINYBVH_FORCEINLINE uint32_t tinybvh_maxdim( const bvhvec3& v ) { uint32_t r = fabs( v.x ) > fabs( v.y ) ? 0 : 1; return fabs( v.z ) > fabs( v[r] ) ? 2 : r; }
@@ -843,6 +843,7 @@ public:
 	BVHBuildSettings settings;		// build settings: presplitting, full-sweep etc.
 	float c_trav = C_TRAV;			// cost of a traversal step, used to steer SAH construction.
 	float c_int = C_INT;			// cost of a primitive intersection, used to steer SAH construction.
+	float c_inst = C_INST;			// cost of an instance: replaces c_int while a TLAS is built.
 	BVHContext context;				// context used to provide user-defined allocation functions.
 	BVHType layout = LAYOUT_UNDEFINED; // BVH layout identifier.
 	// Keep track of allocated buffer size to avoid repeated allocation during layout conversion.
@@ -933,7 +934,7 @@ protected:
 	static Index SliceStart( const Index n, const uint32_t s, const uint32_t slices ) { return (Index)(((uint64_t)n * s) / slices); }
 	void CopyBasePropertiesFrom( const BVHBase& original );	// copy flags from one BVH to another
 	// a layout passes its build settings on to the layout it is built from.
-	void PassSettingsTo( BVHBase& dst ) const { dst.context = context, dst.settings = settings, dst.settings.autoOrient = false, dst.c_int = c_int, dst.c_trav = c_trav; }
+	void PassSettingsTo( BVHBase& dst ) const { dst.context = context, dst.settings = settings, dst.settings.autoOrient = false, dst.c_int = c_int, dst.c_trav = c_trav, dst.c_inst = c_inst; }
 	~BVHBase() {}
 	TINYBVH_FORCEINLINE bool TriHit( const Ray& ray, const Slice& verts, const Index i0, const Index i1, const Index i2, Float& tHit, Float& uHit, Float& vHit ) const;
 	TINYBVH_FORCEINLINE void IntersectTri( Ray& ray, const Index idx, const Slice& verts, const Index i0, const Index i1, const Index i2 ) const;
@@ -967,6 +968,7 @@ public:
 	using Base::settings;
 	using Base::c_trav;
 	using Base::c_int;
+	using Base::c_inst;
 	using Base::context;
 	using Base::layout;
 	using Base::allocatedNodes;
@@ -1105,6 +1107,7 @@ public:
 	Index PrimCount( const Index nodeIdx = 0 ) const;
 	// BVH type identification
 	bool isTLAS() const { return instList != 0; }
+	float PrimCost() const { return isTLAS() ? c_inst : c_int; } // SAH price of what the leaves hold
 	bool isBLAS() const { return instList == 0; }
 	bool isIndexed() const { return vertIdx != 0; }
 	bool hasCustomGeom() const { return customIntersect != 0; }
@@ -1443,6 +1446,7 @@ public:
 	using Base::settings;
 	using Base::c_trav;
 	using Base::c_int;
+	using Base::c_inst;
 	using Base::context;
 	using Base::layout;
 	using Base::allocatedNodes;
@@ -1548,6 +1552,7 @@ public:
 	using Base::settings;
 	using Base::c_trav;
 	using Base::c_int;
+	using Base::c_inst;
 	using Base::context;
 	using Base::layout;
 	using Base::usedNodes;
@@ -1704,6 +1709,7 @@ public:
 	using Base::settings;
 	using Base::c_trav;
 	using Base::c_int;
+	using Base::c_inst;
 	using Base::context;
 	using Base::layout;
 	using Base::usedNodes;
@@ -2018,7 +2024,7 @@ template <typename F> void tinybvh_batch( const BVHContext& ctx, const uint32_t 
 			for (;;)
 			{
 				for (uint64_t r = own.load( std::memory_order_relaxed ); (uint32_t)r < (uint32_t)(r >> 32); )
-			{
+				{
 					const uint32_t first = (uint32_t)r, end = (uint32_t)(r >> 32), last = first + tinybvh_min( step, (end - first + 1) / 2 );
 					if (!own.compare_exchange_weak( r, last | (uint64_t)end << 32, std::memory_order_relaxed )) continue;
 					body( first, last );
@@ -2530,6 +2536,7 @@ TEMPLATED void BVH<Float, Index>::Build( BLASInstance* insts, const Index instCo
 	BVH_FATAL_ERROR_IF( instCount == 0, "BVH::Build( BLASInstance*, instCount ), instCount == 0." );
 	SetInput( Slice( nullptr, 0, 0 ), 0, 0 );
 	instList = insts, blasList = blasses, blasCount = bCount;
+	ScopedFlag instancePrice( c_int, c_inst ); // SAH decides how many instances share a leaf
 	BuildFromBounds( instCount, [&]( const Index i, Vec3& bmin, Vec3& bmax )
 	{
 		BLASInstance& inst = instList[i];
@@ -4315,7 +4322,7 @@ template <typename Float, typename Node, typename Index, typename Area> Float ti
 TEMPLATED Float BVH<Float, Index>::SAHCost( const Index nodeIdx, uint32_t ) const
 {
 	BVH_FATAL_ERROR_IF( bvhNode == 0, "BVH::SAHCost( .. ), bvhNode == 0." );
-	return tinybvh_sah_cost<Float>( bvhNode, nodeIdx, c_int, c_trav, []( const BVHNode& n ) { return n.SurfaceArea(); }, "BVH::SAHCost, tree too deep." );
+	return tinybvh_sah_cost<Float>( bvhNode, nodeIdx, PrimCost(), c_trav, []( const BVHNode& n ) { return n.SurfaceArea(); }, "BVH::SAHCost, tree too deep." );
 }
 
 TEMPLATED void BVH<Float, Index>::ConvertFrom( const BVH_Verbose& original, bool compact )
@@ -4790,7 +4797,7 @@ TEMPLATED void BVH<Float, Index>::Optimize( const uint32_t iterations, uint32_t 
 {
 	BVH_FATAL_ERROR_IF( bvhNode == 0, "BVH::Optimize( .. ), bvhNode == 0." );
 	BVH_Verbose verbose; // ~BVH_Verbose only releases its own node pool
-	this->PassSettingsTo( verbose );
+	this->PassSettingsTo( verbose ), verbose.c_int = PrimCost();
 	verbose.ConvertFrom( *this );
 	verbose.Optimize( iterations, mu, epsilon );
 	verbose.SortIndices();
@@ -4800,7 +4807,7 @@ TEMPLATED void BVH<Float, Index>::Optimize( const uint32_t iterations, uint32_t 
 TEMPLATED void BVH<Float, Index>::MergeLeafs( const Index maxLeafPrims )
 {
 	BVH_Verbose verbose; // ~BVH_Verbose only releases its own node pool
-	this->PassSettingsTo( verbose );
+	this->PassSettingsTo( verbose ), verbose.c_int = PrimCost();
 	verbose.ConvertFrom( *this );
 	verbose.mergeLeafCap = maxLeafPrims;
 	verbose.MergeLeafs();
@@ -7049,10 +7056,11 @@ TEMPLATED_M Float MBVH<M, Float, Index>::SAHCost( const Index nodeIdx ) const
 {
 	BVH_FATAL_ERROR_IF( mbvhNode == 0, "MBVH::SAHCost( .. ), mbvhNode == 0." );
 	double cost = 0;
+	const double c_prim = bvh.isTLAS() ? c_inst : c_int;
 	auto add = [&]( const MBVHNode& n )
 	{
-			const double sa = (double)BVH::SA( n.aabbMin, n.aabbMax );
-			cost += n.isLeaf() ? ((double)c_int * sa * (double)n.triCount) : ((double)c_trav * sa);
+		const double sa = (double)BVH::SA( n.aabbMin, n.aabbMax );
+		cost += n.isLeaf() ? (c_prim * sa * (double)n.triCount) : ((double)c_trav * sa);
 	};
 	if (nodeIdx == 0 && !hasHoles) for (Index i = 0; i < usedNodes; i++) add( mbvhNode[i] ); // the root: a flat scan
 	else WalkNodes( nodeIdx, add );
@@ -7167,7 +7175,7 @@ TEMPLATED_M void MBVH<M, Float, Index>::ConvertFrom( BVH& original, bool compact
 	Index* outNodes = exact ? (Index*)AlignedAlloc( (size_t)N * M * sizeof( Index ) ) : 0;
 	// the cost of node n, from those of its children: bottom-up dynamic programming.
 	// a leaf's prims, and the fixed cost on top of them, at the price leafCostScale sets.
-	const Float c_prim = c_int * leafCostScale;
+	const Float c_prim = (original.isTLAS() ? c_inst : c_int) * leafCostScale;
 	const Float c_leaf = leafFixedCost * c_prim; // fixed cost of a leaf, on top of its primitives
 	// costL and costR: the M costs of the left and right child; the node's own go to 'cost'. Likewise
 	// 'terms': per slot count, the subtrees the decode turns this one into, as DecodeWalk finds them.
@@ -7659,7 +7667,7 @@ TEMPLATED void BVH4_CPU<Float, Index>::ConvertFrom( MBVH<4, Float, Index>& origi
 	rebuildable = ownBVH4; // false: Refit and Optimize modify the external tree in place
 	bvh4.ReferenceFrom( original );
 	const bool discard = settings.discardIntermediates && ownBVH4;
-	bvh4.lQuads = lQuads, bvh4.c_int = c_int, bvh4.c_trav = c_trav, bvh4.acceptOriented = true;
+	bvh4.lQuads = lQuads, bvh4.c_int = c_int, bvh4.c_trav = c_trav, bvh4.c_inst = c_inst, bvh4.acceptOriented = true;
 	oriented = bvh4.bvh.isOriented(), orientation = bvh4.bvh.orientation; // the identity when not oriented
 	bvh4.ConvertForCPULayout();
 	if (&original != &bvh4) original = bvh4; // avoid caller holding freed pointer.
@@ -7784,7 +7792,7 @@ TEMPLATED void BVH8_CPU<Float, Index>::ConvertFrom( MBVH<8, Float, Index>& origi
 	rebuildable = ownBVH8; // false: Refit and Optimize modify the external tree in place
 	bvh8.ReferenceFrom( original );
 	const bool discard = settings.discardIntermediates && ownBVH8;
-	bvh8.lQuads = lQuads, bvh8.c_int = c_int, bvh8.c_trav = c_trav, bvh8.acceptOriented = true;
+	bvh8.lQuads = lQuads, bvh8.c_int = c_int, bvh8.c_trav = c_trav, bvh8.c_inst = c_inst, bvh8.acceptOriented = true;
 	oriented = bvh8.bvh.isOriented(), orientation = bvh8.bvh.orientation; // the identity when not oriented
 	bvh8.ConvertForCPULayout();
 	if (&original != &bvh8) original = bvh8; // avoid caller from holding freed pointer.
