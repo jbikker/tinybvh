@@ -1,9 +1,11 @@
+#define FENSTER_APP_IMPLEMENTATION
 #define SCRWIDTH 800
 #define SCRHEIGHT 600
 #include "external/fenster.h"
 #include "tiny_bvh.h"
 #include <fstream>
 #include <thread>
+#define TINYSCENE_IMPLEMENTATION // includes the implementation of tiny_bvh.h
 #define TINYSCENE_USE_CUSTOM_VECTOR_TYPES
 namespace tinyscene // override tinyscene's vector types with tinybvh's for easier interop
 {
