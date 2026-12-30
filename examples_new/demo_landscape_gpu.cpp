@@ -20,10 +20,8 @@
 #define FENSTER_APP_IMPLEMENTATION // fenster opens the window and calls Init, Tick and Shutdown.
 #define SCRWIDTH 1600
 #define SCRHEIGHT 900
-// For a video: writes one round of the camera to this folder, as frame_0000.png and so on, 30 per second of the animation. Then the
-// demo stops. Each picture is as good as a paused one after this many frames; at least 8.
+// For a video of exactly 30 frames per second: writes one round of the camera to this folder, as frame_0000.png and so on, and stops.
 // #define EXPORT_FRAMES "landscape_frames"
-#define EXPORT_QUALITY 64
 #include "external/fenster.h" // Header-only, cross-platform graphics.
 #define TINYBVH_IMPLEMENTATION // Add this line to one source file in your project.
 #include "tiny_bvh.h"
@@ -1187,7 +1185,8 @@ static bool SavePNG( const std::string& name )
 static bool ExportFrame( const int i ) // false after the last one
 {
 	if (i >= (int)(ROUND * 30)) return false;
-	for (int still = 1; still <= EXPORT_QUALITY; still++) Render( CameraAt( i / 30.0f ), still );
+	Render( CameraAt( i / 30.0f ) );
+	if (i < 0) return true; // the frames before the first one: a frame needs the pictures of the previous ones
 	char name[32];
 	snprintf( name, sizeof( name ), "/frame_%04i.png", i );
 	std::filesystem::create_directories( EXPORT_FRAMES );
@@ -1221,7 +1220,7 @@ void Tick( float deltaTime, fenster& f, uint32_t* buf ) // deltaTime: seconds si
 		return;
 	}
 #ifdef EXPORT_FRAMES
-	static int next = 0;
+	static int next = -8;
 	if (!ExportFrame( next++ )) exit( 0 );
 	memcpy( buf, image.data(), SCRWIDTH * SCRHEIGHT * 4 );
 #else
