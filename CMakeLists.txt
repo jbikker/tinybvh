@@ -229,7 +229,14 @@ foreach (t ${gpu_tests})
 endforeach()
 # OpenCL examples with a window (fenster): where an OpenCL loader is found and a window can open
 if (gpu_test_opencl AND (WIN32 OR (UNIX AND X11_FOUND AND NOT APPLE AND NOT EMSCRIPTEN)))
-	foreach (t minimal_subdiv_gpu demo_instancing_gpu demo_landscape_gpu)
+	set(gpu_demos minimal_subdiv_gpu demo_instancing_gpu)
+	if (NOT WIN32)
+		find_package(ZLIB) # for demo_landscape_gpu; external/zlib has the library for Windows
+	endif()
+	if (WIN32 OR ZLIB_FOUND)
+		list(APPEND gpu_demos demo_landscape_gpu)
+	endif()
+	foreach (t ${gpu_demos})
 		add_executable(${t} examples_new/${t}.cpp)
 		list(APPEND own_targets ${t})
 		target_include_directories(${t} PRIVATE ${CMAKE_CURRENT_LIST_DIR} ${CMAKE_CURRENT_LIST_DIR}/external/OpenCL/inc)
@@ -245,6 +252,12 @@ if (gpu_test_opencl AND (WIN32 OR (UNIX AND X11_FOUND AND NOT APPLE AND NOT EMSC
 			target_link_libraries(${t} PRIVATE ${gpu_test_opencl} Threads::Threads X11::X11)
 		endif()
 	endforeach()
+	if (WIN32)
+		target_include_directories(demo_landscape_gpu PRIVATE ${CMAKE_CURRENT_LIST_DIR}/external/zlib)
+		target_link_libraries(demo_landscape_gpu PRIVATE ${CMAKE_CURRENT_LIST_DIR}/external/zlib/libz-static.lib)
+	elseif (ZLIB_FOUND)
+		target_link_libraries(demo_landscape_gpu PRIVATE ZLIB::ZLIB)
+	endif()
 endif()
 
 # Hardware ray tracing through Vulkan (tiny_bvh_vk.h): the programs open the Vulkan loader at run time, so building needs
