@@ -181,7 +181,7 @@ static std::vector<Box> Parts( const BVH& bvh )
 	return boxes;
 }
 
-struct Mesh { uint32_t blas, firstTriangle, cardBlas, cardTriangle; bvhvec3 size; int resolution; }; // resolution: 0 without cards
+struct Mesh { uint32_t blas, firstTriangle, cardBlas, cardTriangle; bvhvec3 size; int resolution; bvhmat4 turn; }; // resolution: 0 without cards
 struct Corner { bvhvec3 P, N; float u, v; };
 static std::vector<Mesh> meshes;
 static std::vector<std::vector<Box>> parts; // per BLAS
@@ -568,14 +568,14 @@ static void LoadMeshes()
 	data.insert( data.begin() + MATERIALS * 4, count * 8, 0 );
 	for (size_t i = 0; i < flags.size(); i++) if (flags[i] & ALPHA) data[i * 4 + 2] += (uint32_t)count * 8;
 	Triangle* tri = (Triangle*)(data.data() + MATERIALS * 4), * const all = tri;
-	std::map<std::string, uint32_t> known; // some meshes only have other colours: those share a BLAS
+	std::map<std::string, size_t> known; // some meshes only have other colours: those share a BLAS
 	for (const json& mesh : gltf["meshes"])
 	{
 		if (mesh["primitives"].empty()) { meshes.push_back( {} ); continue; } // now a part of another mesh
 		std::string key;
 		for (const json& p : mesh["primitives"]) key += p["attributes"].dump() + p["indices"].dump() + (flags[p["material"].get<int>()] & ALPHA ? p["material"].dump() : " ");
 		const bool isNew = !known.count( key );
-		Mesh m = { 0, (uint32_t)(tri - all), 0, (uint32_t)(cards + meshes.size() * 6), bvhvec3( 0 ), 0 };
+		Mesh m = { 0, (uint32_t)(tri - all), 0, (uint32_t)(cards + meshes.size() * 6), bvhvec3( 0 ), 0, {} };
 		std::vector<bvhvec4> corners; // three per triangle, for the BVH
 		std::vector<Corner> full;
 		for (const json& p : mesh["primitives"])
@@ -602,14 +602,29 @@ static void LoadMeshes()
 				}
 				for (int k = 0; k < 3; k++)
 				{
-					tri->uv[k] = PackHalf( c[k].u ) + (PackHalf( c[k].v ) << 16), tri->normal[k] = PackNormal( &c[k].N.x );
+					tri->uv[k] = PackHalf( c[k].u ) + (PackHalf( c[k].v ) << 16);
 					corners.push_back( bvhvec4( c[k].P, 0 ) ), full.push_back( c[k] );
 				}
 				tri->material = material;
 			}
 		}
-		if (isNew) known[key] = AddBLAS( corners );
-		m.blas = known[key];
+		// A mesh that lies askew has large boxes: the library knows how to turn it. The instances turn it back.
+		if (isNew)
+		{
+			BVH bvh;
+			bvh.settings.autoOrient = true;
+			bvh.Build( corners.data(), (uint32_t)corners.size() / 3 );
+			m.turn = bvh.orientation;
+		}
+		else m.turn = meshes[known[key]].turn;
+		for (size_t i = 0; i < full.size(); i++)
+		{
+			Corner& c = full[i];
+			c.P = tinybvh_transform_vector( c.P, m.turn ), c.N = tinybvh_transform_vector( c.N, m.turn );
+			corners[i] = bvhvec4( c.P, 0 ), all[m.firstTriangle + i / 3].normal[i % 3] = PackNormal( &c.N.x );
+		}
+		m.blas = isNew ? AddBLAS( corners ) : meshes[known[key]].blas;
+		if (isNew) known[key] = meshes.size();
 		AddCards( m, full, all + m.firstTriangle, all + m.cardTriangle );
 		meshes.push_back( m );
 	}
@@ -624,7 +639,7 @@ static void LoadMeshes()
 			t.uv[k] = PackHalf( c.u ) + (PackHalf( c.v ) << 16), t.normal[k] = PackNormal( &c.N.x ), t.material = pose.materials[corners.size() / 3];
 			corners.push_back( bvhvec4( c.P, 0 ) );
 		}
-		meshes.push_back( { AddBLAS( corners ), (uint32_t)life, 0, 0, bvhvec3( 0 ), 0 } );
+		meshes.push_back( { AddBLAS( corners ), (uint32_t)life, 0, 0, bvhvec3( 0 ), 0, {} } );
 		life += corners.size() / 3;
 	}
 }
@@ -634,7 +649,12 @@ static std::vector<BLASInstance> instances; // blasIdx: the mesh
 static void AddInstance( const int mesh, const float* M, std::vector<BLASInstance>& list = instances ) // M: a matrix as in glTF, by column
 {
 	BLASInstance instance( mesh );
-	for (int i = 0; i < 16; i++) instance.transform[i] = M[(i & 3) * 4 + i / 4];
+	const bvhmat4& turn = meshes[mesh].turn; // undone here: a rotation, so its transpose does that
+	for (int i = 0; i < 16; i++)
+	{
+		instance.transform[i] = 0;
+		for (int k = 0; k < 4; k++) instance.transform[i] += M[k * 4 + i / 4] * turn[(i & 3) * 4 + k];
+	}
 	instance.InvertTransform();
 	bvhvec3 lo( BVH_FAR ), hi( -BVH_FAR );
 	for (const Box& b : parts[meshes[mesh].blas]) for (int i = 0; i < 8; i++)
@@ -893,7 +913,7 @@ static uint32_t MoveLife( const Camera& camera ) // returns the number of busy t
 // The GPU side.
 static tinyocl::Kernel* pick = 0, * trace = 0, * resolve = 0, * life = 0, * specks = 0, * show = 0, * discs = 0;
 static std::vector<tinyocl::Buffer*> scene;
-static tinyocl::Buffer* skyGrid = 0, * sunMap = 0, * bounce = 0, * samples = 0, * picture[2], * counts[2], * total = 0, * imageBuffer = 0, * largest = 0, * plantBuffer = 0; // this picture and the previous one
+static tinyocl::Buffer* skyGrid = 0, * sunMap = 0, * bounce = 0, * samples = 0, * picture[2], * counts[2], * total = 0, * imageBuffer = 0, * largest = 0, * quiet = 0, * plantBuffer = 0; // this picture and the previous one
 static tinyocl::Buffer* moverNodeBuffer = 0, * moverBuffer = 0, * busyBuffer = 0, * shown = 0; // shown: the picture with all that moves in it
 static float cardTexel = 0.5f; // a plant is drawn with cards if their texels are smaller than this many pixels
 static std::string options; // for the kernels
@@ -983,7 +1003,7 @@ static void LoadScene()
 	Upload( top ), Upload( records, tinyocl::Buffer::DEVICEONLY ), Upload( blasses ), Upload( nodes ), Upload( tris ), Upload( data ), Upload( texels ), Upload( sky );
 	const uint32_t pixels = SCRWIDTH * SCRHEIGHT;
 	for (int i = 0; i < 2; i++) picture[i] = new tinyocl::Buffer( pixels * 16 ), counts[i] = new tinyocl::Buffer( pixels * 4 );
-	samples = new tinyocl::Buffer( pixels * 16 ), total = new tinyocl::Buffer( pixels * 16 ), imageBuffer = new tinyocl::Buffer( SCRWIDTH * SCRHEIGHT * 4, image.data() ), largest = new tinyocl::Buffer( tiles * 4 );
+	samples = new tinyocl::Buffer( pixels * 16 ), total = new tinyocl::Buffer( pixels * 16 ), imageBuffer = new tinyocl::Buffer( SCRWIDTH * SCRHEIGHT * 4, image.data() ), largest = new tinyocl::Buffer( tiles * 4 ), quiet = new tinyocl::Buffer( tiles * 2 );
 	moverNodeBuffer = new tinyocl::Buffer( sizeof( moverNodes ), moverNodes ), moverBuffer = new tinyocl::Buffer( sizeof( moverRecords ), moverRecords );
 	busyBuffer = new tinyocl::Buffer( tiles * 4, busy.data() ), shown = new tinyocl::Buffer( pixels * 16 );
 }
@@ -1021,7 +1041,7 @@ static void Render( const Camera& camera, const int still = 0 ) // still: 0, or 
 	if (frame == 0) lastCamera = camera;
 	const int now = frame & 1, before = 1 - now;
 	pick->SetArguments( plantBuffer, s[1], camera, cardTexel ), pick->Run( plants.size() * 4 );
-	trace->SetArguments( s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], skyGrid, sunMap, bounce, samples, camera, frame, still );
+	trace->SetArguments( s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], skyGrid, sunMap, bounce, samples, quiet, camera, frame, still );
 	trace->Run( tiles * 64, 64 );
 	resolve->SetArguments( samples, picture[before], counts[before], picture[now], counts[now], total, camera, lastCamera, still );
 	resolve->Run( SCRWIDTH * SCRHEIGHT );
@@ -1034,7 +1054,7 @@ static void Render( const Camera& camera, const int still = 0 ) // still: 0, or 
 		life->Run( count * 64, 64 );
 	}
 	specks->SetArguments( sunMap, picture[now], shown, camera ), specks->Run( SPECKS );
-	discs->SetArguments( shown, largest, camera ), discs->Run( tiles );
+	discs->SetArguments( shown, largest, quiet, camera ), discs->Run( tiles );
 	show->SetArguments( shown, largest, texture ? texture : imageBuffer, camera ), show->Run( SCRWIDTH * SCRHEIGHT );
 	if (texture) clFinish( tinyocl::Kernel::GetQueue() ); else imageBuffer->CopyFromDevice(); // also waits for the kernels
 	lastCamera = camera, frame++;

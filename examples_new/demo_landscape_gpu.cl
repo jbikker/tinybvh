@@ -298,6 +298,7 @@ void kernel pick( const global struct Plant* plants, global struct Instance* ins
 }
 
 #define RAYS 2 // per pixel
+#define QUIET 0.02f // a block of pixels is quiet when its brightness varies less than this
 // The light that arrives at O from direction D, and in w the distance that it travels. exact: a ray may look for the sun.
 // water: did the ray hit water? If it was true already, the pixel's first sample did too, and its light 'same' is good enough for this one.
 float4 Sample( SCENE_PARAMS, const global uint* texels, const global float4* sky, const global uchar* grid, const global float* sunMap,
@@ -354,7 +355,7 @@ float4 Sample( SCENE_PARAMS, const global uint* texels, const global float4* sky
 }
 
 void kernel GROUP trace( SCENE_PARAMS, const global uint* texels, const global float4* sky, const global uchar* grid, const global float* sunMap,
-	const global float4* bounce, global float4* samples, const float16 camera, const int frame, const int still )
+	const global float4* bounce, global float4* samples, const global uchar* quiet, const float16 camera, const int frame, const int still )
 {
 	STACK
 	// in tiles of 8 x 8 pixels; those at the edge can stick out
@@ -363,13 +364,15 @@ void kernel GROUP trace( SCENE_PARAMS, const global uint* texels, const global f
 	const int pixel = x + y * WIDTH;
 	uint seed = (pixel + 1) * 0x9e3779b1u ^ (frame + 1) * 0x85ebca6bu, start = (pixel + 1) * 0x9e3779b1u;
 	for (int i = 0; i < 4; i++) Random( &seed ), Random( &start );
-	const uint sx = start, sy = (Random( &start ), start), sz = (Random( &start ), start);
+	const uint sx = start, sy = (Random( &start ), start);
+	const uint sz = (id / 32 + 1) * 0x9e3779b1u; // the same for 8 x 4 pixels: they run together on the GPU, and then meet the same plants
 	float3 sum = 0;
 	float nearest = FAR;
 	bool water = false;
-	for (int n = 0; n < RAYS; n++)
+	// one sample is enough where the previous picture is quiet; a paused picture gets them all
+	for (int n = 0; n < RAYS; n++) if (n == 0 || still || !quiet[id / 32])
 	{
-		// Where in the pixel, and which set of instances: a sequence that covers all combinations evenly, from a random start per pixel.
+		// Where in the pixel, and which set of instances: a sequence that covers all combinations evenly, from a random start.
 		// The second sample of a frame is half a pixel to the side and half a pixel down.
 		const uint3 r = (uint)frame * (uint3)( 2541332149u, 3611208502u, 2360945575u ) + (uint3)( sx, sy, sz ) + n * 0x80000000u;
 		const global struct Instance* set = instances + (r.z >> 30) * INSTANCES;
@@ -381,7 +384,7 @@ void kernel GROUP trace( SCENE_PARAMS, const global uint* texels, const global f
 		if (still) water = false; // then each sample has its own ray from the water
 		sum += s.xyz, nearest = min( nearest, s.w );
 	}
-	samples[pixel] = (float4)( sum / RAYS, nearest );
+	samples[pixel] = (float4)( sum * (!still && quiet[id / 32] ? 1.0f : 1.0f / RAYS), nearest );
 }
 
 #define SIMILAR 0.02f // how much the distances may differ
@@ -487,12 +490,23 @@ float Disc( const float16 camera, const float distance ) // the size of a point'
 }
 #define TILE 8 // more than LARGEST
 #define TILES ((WIDTH + TILE - 1) / TILE)
-void kernel discs( const global float4* picture, global float* largest, const float16 camera ) // the largest disc in each tile
+// The largest disc in each tile, and whether the picture is quiet in the tile's upper and lower half: then one ray per pixel is enough there
+// in the next frame. Half a tile is what runs together on the GPU.
+void kernel discs( const global float4* picture, global float* largest, global uchar* quiet, const float16 camera )
 {
 	const int id = get_global_id( 0 ), x = id % TILES * TILE, y = id / TILES * TILE;
 	float disc = 0;
-	for (int i = 0; i < TILE * TILE; i++)
-		disc = max( disc, Disc( camera, picture[min( x + i % TILE, WIDTH - 1 ) + min( y + i / TILE, HEIGHT - 1 ) * WIDTH].w ) );
+	for (int part = 0; part < 2; part++)
+	{
+		float sum = 0, squares = 0;
+		for (int i = part * 32; i < part * 32 + 32; i++)
+		{
+			const float4 c = picture[min( x + i % TILE, WIDTH - 1 ) + min( y + i / TILE, HEIGHT - 1 ) * WIDTH];
+			const float light = camera.s7 * 1.5f * dot( c.xyz, LUMA ), shade = pow( light / (1 + light), 1 / 2.2f ); // about as on the screen
+			disc = max( disc, Disc( camera, c.w ) ), sum += shade, squares += shade * shade;
+		}
+		quiet[id * 2 + part] = squares / 32 - sum * sum / 1024 < QUIET * QUIET;
+	}
 	largest[id] = disc;
 }
 #if TO_TEXTURE
