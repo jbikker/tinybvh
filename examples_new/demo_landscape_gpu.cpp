@@ -8,9 +8,9 @@
 // The scene is not in the repository. Download gltf_research_scenes_landscape.zip (447 MB) from
 //   https://github.com/ErfanMo77/gltf-research-scenes/releases/tag/v1.4.0
 // and unpack it in testdata, so that testdata/landscape/gltf/landscape_extended.gltf exists. Build using:
-// Windows: cl /O2 /EHsc /bigobj /std:c++17 /arch:AVX2 /I. /I.. /I../external/OpenCL/inc demo_landscape_gpu.cpp user32.lib gdi32.lib ../external/OpenCL/lib/OpenCL.lib
-// Linux:   g++ -O2 -std=c++17 -mavx2 -mfma -pthread -I. -I.. demo_landscape_gpu.cpp -o demo_landscape_gpu -lX11 -lOpenCL
-//          (needs your distribution's OpenCL headers and library)
+// Windows: cl /O2 /MD /EHsc /bigobj /std:c++17 /arch:AVX2 /I. /I.. /I../external/OpenCL/inc /I../external/zlib demo_landscape_gpu.cpp user32.lib gdi32.lib ../external/OpenCL/lib/OpenCL.lib ../external/zlib/libz-static.lib
+// Linux:   g++ -O2 -std=c++17 -mavx2 -mfma -pthread -I. -I.. demo_landscape_gpu.cpp -o demo_landscape_gpu -lX11 -lOpenCL -lz
+//          (needs your distribution's OpenCL and zlib headers and libraries)
 // Scene: "Landscape" by Jan-Walter Schliep, Burak Kahraman and Timm Dapper of Laubwerk, www.laubwerk.com (CC BY 4.0), from
 // the PBRT scenes, converted to glTF by gltf-research-scenes. Sky: "Qwantani (Pure Sky)" by Greg Zaal and Jarod Guest,
 // polyhaven.com (CC0). The animals go in testdata/landscape_life; without their files, the demo runs without them. All three are
@@ -20,6 +20,10 @@
 #define FENSTER_APP_IMPLEMENTATION // fenster opens the window and calls Init, Tick and Shutdown.
 #define SCRWIDTH 1600
 #define SCRHEIGHT 900
+// For a video: writes one round of the camera to this folder, as frame_0000.png and so on, 30 per second of the animation. Then the
+// demo stops. Each picture is as good as a paused one after this many frames; at least 8.
+// #define EXPORT_FRAMES "landscape_frames"
+#define EXPORT_QUALITY 64
 #include "external/fenster.h" // Header-only, cross-platform graphics.
 #define TINYBVH_IMPLEMENTATION // Add this line to one source file in your project.
 #include "tiny_bvh.h"
@@ -36,6 +40,7 @@ extern "C" { __declspec(dllexport) DWORD NvOptimusEnablement = 1, AmdPowerXpress
 #include "tiny_ocl.h"
 #define STB_IMAGE_IMPLEMENTATION // stb_image loads the images.
 #include "external/stb_image.h"
+#include <zlib.h> // gzopen, gzread; compress2 for EXPORT_FRAMES
 #include "external/json.hpp" // reads the glTF file
 #include <algorithm> // sort
 #include <array> // array
@@ -43,6 +48,7 @@ extern "C" { __declspec(dllexport) DWORD NvOptimusEnablement = 1, AmdPowerXpress
 #include <cstdio> // printf
 #include <cstdlib> // exit
 #include <cstring> // memcpy
+#include <filesystem> // create_directories
 #include <fstream> // ifstream
 #include <map> // map
 #include <string> // string
@@ -194,7 +200,60 @@ static std::string OptimizedFile( const std::vector<bvhvec4>& corners )
 {
 	uint64_t hash = 0xcbf29ce484222325;
 	for (const bvhvec4& c : corners) for (int i = 0; i < 3; i++) hash = (hash ^ tinybvh_as_uint( c[i] )) * 0x100000001b3;
-	return optimized + std::to_string( hash ) + ".bvh";
+	return optimized + std::to_string( hash ) + ".gz";
+}
+
+// What follows from the rest is not in the file: a node's box is the box of its children, and most sides of a leaf's box are those of the
+// box of its triangles, so only the difference is there. That and zlib make the files ten times smaller than those of BVH::Save.
+static bool LoadOptimized( BVH& bvh, const std::string& name, const std::vector<bvhvec4>& corners )
+{
+	gzFile file = 0;
+	for (const char* p : { "", "../", "../../" }) if (!file) file = gzopen( (p + name).c_str(), "rb" );
+	if (!file) return false;
+	uint32_t size[3] = {};
+	gzread( file, size, sizeof( size ) );
+	const uint32_t nodeCount = size[0], leaves = size[1], indices = size[2];
+	std::vector<uint8_t> packed( nodeCount + 24 * (size_t)leaves + 4 * (size_t)indices );
+	const bool complete = nodeCount > 0 && gzread( file, packed.data(), (unsigned)packed.size() ) == (int)packed.size();
+	if (gzclose( file ) != Z_OK || !complete) return false;
+	// First the number of triangles per node, 0 if it isn't a leaf. Then lists of differences: the lowest bytes of all, then the next
+	// ones. The lowest bit of a difference is its sign.
+	const uint8_t* counts = packed.data(), * index = counts + nodeCount, * boxes = index + 4 * (size_t)indices;
+	auto Get = []( const uint8_t* list, const size_t length, const size_t i )
+	{
+		const uint32_t v = list[i] + (list[i + length] << 8) + (list[i + length * 2] << 16) + ((uint32_t)list[i + length * 3] << 24);
+		return (v >> 1) ^ (0 - (v & 1));
+	};
+	bvh.bvhNode = (BVH::BVHNode*)tinybvh::malloc64( (nodeCount + 1) * sizeof( BVH::BVHNode ) ), bvh.primIdx = (uint32_t*)tinybvh::malloc64( indices * 4 );
+	uint32_t used = 2, first = 0, leaf = 0, triangle = 0; // node 1 is not in use
+	std::vector<uint32_t> stack( 1, 0 );
+	for (uint32_t n = 0; n < nodeCount; n++) // left before right
+	{
+		BVH::BVHNode& node = bvh.bvhNode[stack.back()];
+		stack.pop_back(), node.triCount = counts[n], node.leftFirst = node.triCount ? first : used;
+		if (!node.triCount) { stack.push_back( used + 1 ), stack.push_back( used ), used += 2; continue; }
+		bvhvec3 box[2] = { bvhvec3( BVH_FAR ), bvhvec3( -BVH_FAR ) };
+		for (uint32_t i = 0; i < node.triCount; i++, first++)
+		{
+			bvh.primIdx[first] = triangle += Get( index, indices, first );
+			for (int j = 0; j < 3; j++) box[0] = tinybvh_min( box[0], bvhvec3( corners[triangle * 3 + j] ) ), box[1] = tinybvh_max( box[1], bvhvec3( corners[triangle * 3 + j] ) );
+		}
+		for (int i = 0; i < 6; i++)
+		{
+			float& side = box[i / 3][i % 3];
+			side = tinybvh_as_float( (side == 0 ? 0 : tinybvh_as_uint( side )) + Get( boxes + i * 4 * (size_t)leaves, leaves, leaf ) );
+		}
+		node.aabbMin = box[0], node.aabbMax = box[1], leaf++;
+	}
+	for (uint32_t i = used; i-- > 0;) if (i != 1 && !bvh.bvhNode[i].triCount) // children come after their parent
+	{
+		BVH::BVHNode& node = bvh.bvhNode[i];
+		const BVH::BVHNode& left = bvh.bvhNode[node.leftFirst], & right = bvh.bvhNode[node.leftFirst + 1];
+		node.aabbMin = tinybvh_min( left.aabbMin, right.aabbMin ), node.aabbMax = tinybvh_max( left.aabbMax, right.aabbMax );
+	}
+	bvh.verts = bvhvec4slice( corners.data(), (uint32_t)corners.size() ), bvh.triCount = (uint32_t)corners.size() / 3, bvh.idxCount = indices;
+	bvh.usedNodes = bvh.allocatedNodes = used, bvh.aabbMin = bvh.bvhNode[0].aabbMin, bvh.aabbMax = bvh.bvhNode[0].aabbMax;
+	return true;
 }
 
 static uint32_t AddBLAS( const std::vector<bvhvec4>& corners )
@@ -202,9 +261,7 @@ static uint32_t AddBLAS( const std::vector<bvhvec4>& corners )
 	BLASDesc d = {};
 	BVH bvh;
 	const uint32_t count = (uint32_t)corners.size() / 3;
-	const std::string file = count > 1000 ? OptimizedFile( corners ) : "";
-	bool ready = false;
-	for (const char* p : { "", "../", "../../" }) ready = ready || (count > 1000 && bvh.Load( (p + file).c_str(), corners.data(), count ));
+	const bool ready = count > 1000 && LoadOptimized( bvh, OptimizedFile( corners ), corners );
 	if (!ready) bvh.BuildHQ( corners.data(), count );
 	parts.push_back( Parts( bvh ) );
 	if (hardware)
@@ -965,7 +1022,7 @@ template <class T> static void Upload( std::vector<T>& v, const uint32_t type = 
 	std::vector<T>().swap( v );
 }
 
-#ifdef _WIN32
+#if defined _WIN32 && !defined EXPORT_FRAMES
 static HWND window = 0;
 static HDC windowDC = 0;
 static bool InitCL() // together with OpenGL, if there is a window and one GPU does both
@@ -1100,6 +1157,45 @@ static void Render( const Camera& camera, const int still = 0 ) // still: 0, or 
 	lastCamera = camera, frame++;
 }
 
+#ifdef EXPORT_FRAMES
+static bool SavePNG( const std::string& name )
+{
+	std::vector<unsigned char> raw, png = { 0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n' };
+	for (int y = 0; y < SCRHEIGHT; y++)
+	{
+		raw.push_back( 1 ); // each byte minus the one of the pixel on the left: smaller files
+		for (int x = 0; x < SCRWIDTH; x++) for (int shift = 16; shift >= 0; shift -= 8)
+			raw.push_back( (unsigned char)((image[x + y * SCRWIDTH] >> shift) - (x ? image[x - 1 + y * SCRWIDTH] >> shift : 0)) );
+	}
+	uLongf size = compressBound( (uLong)raw.size() );
+	std::vector<unsigned char> packed( size );
+	compress2( packed.data(), &size, raw.data(), (uLong)raw.size(), 6 ), packed.resize( size );
+	auto Number = [&]( const uint32_t v ) { for (int i = 24; i >= 0; i -= 8) png.push_back( (unsigned char)(v >> i) ); };
+	auto Chunk = [&]( const char* type, const std::vector<unsigned char>& d )
+	{
+		Number( (uint32_t)d.size() );
+		const size_t start = png.size();
+		png.insert( png.end(), type, type + 4 ), png.insert( png.end(), d.begin(), d.end() );
+		Number( (uint32_t)crc32( 0, png.data() + start, (uInt)(png.size() - start) ) );
+	};
+	Chunk( "IHDR", { 0, 0, SCRWIDTH >> 8, SCRWIDTH & 255, 0, 0, SCRHEIGHT >> 8, SCRHEIGHT & 255, 8, 2, 0, 0, 0 } ); // 8 bits, RGB
+	Chunk( "IDAT", packed ), Chunk( "IEND", {} );
+	std::ofstream file( name, std::ios::binary );
+	file.write( (const char*)png.data(), (std::streamsize)png.size() ), file.close();
+	return !file.fail();
+}
+static bool ExportFrame( const int i ) // false after the last one
+{
+	if (i >= (int)(ROUND * 30)) return false;
+	for (int still = 1; still <= EXPORT_QUALITY; still++) Render( CameraAt( i / 30.0f ), still );
+	char name[32];
+	snprintf( name, sizeof( name ), "/frame_%04i.png", i );
+	std::filesystem::create_directories( EXPORT_FRAMES );
+	if (!SavePNG( std::string( EXPORT_FRAMES ) + name )) printf( "can't write %s%s\n", EXPORT_FRAMES, name ), exit( 1 );
+	return true;
+}
+#endif
+
 static void Title( uint32_t* buf, const bool on ) // while the demo loads: an image in the middle of a black window, or only black
 {
 	memset( buf, 0, SCRWIDTH * SCRHEIGHT * 4 );
@@ -1108,7 +1204,7 @@ static void Title( uint32_t* buf, const bool on ) // while the demo loads: an im
 	for (const char* path : { "testdata/tinybvh.png", "../testdata/tinybvh.png", "../../testdata/tinybvh.png" }) if (on && !p) p = stbi_load( path, &w, &h, &n, 3 );
 	for (int i = 0; p && i < w * h; i++) buf[(SCRWIDTH - w) / 2 + i % w + ((SCRHEIGHT - h) / 2 + i / w) * SCRWIDTH] = (p[i * 3] << 16) + (p[i * 3 + 1] << 8) + p[i * 3 + 2];
 	stbi_image_free( p );
-#ifdef _WIN32
+#if defined _WIN32 && !defined EXPORT_FRAMES
 	if (texture) glTexSubImage2D( GL_TEXTURE_2D, 0, 0, 0, SCRWIDTH, SCRHEIGHT, GL_BGRA_EXT, GL_UNSIGNED_BYTE, buf ), Show();
 #endif
 }
@@ -1124,6 +1220,11 @@ void Tick( float deltaTime, fenster& f, uint32_t* buf ) // deltaTime: seconds si
 		step++;
 		return;
 	}
+#ifdef EXPORT_FRAMES
+	static int next = 0;
+	if (!ExportFrame( next++ )) exit( 0 );
+	memcpy( buf, image.data(), SCRWIDTH * SCRHEIGHT * 4 );
+#else
 	static float time = 0;
 	static int still = 0, up = 2; // up: how many frames the spacebar has been up. One can be the system's repeat of a key that is down
 	if (f.keys[' '] && up > 1) still = still ? 0 : 1; else if (still) still++;
@@ -1131,6 +1232,7 @@ void Tick( float deltaTime, fenster& f, uint32_t* buf ) // deltaTime: seconds si
 	if (!still) time += deltaTime;
 	Render( CameraAt( time ), still );
 	if (texture) Show(); else memcpy( buf, image.data(), SCRWIDTH * SCRHEIGHT * 4 );
+#endif
 }
 
 void Shutdown() {}
