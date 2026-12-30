@@ -37,6 +37,7 @@ extern "C" { __declspec(dllexport) DWORD NvOptimusEnablement = 1, AmdPowerXpress
 #define STB_IMAGE_IMPLEMENTATION // stb_image loads the images.
 #include "external/stb_image.h"
 #include "external/json.hpp" // reads the glTF file
+#include <algorithm> // sort
 #include <array> // array
 #include <cmath> // powf, tanf
 #include <cstdio> // printf
@@ -51,6 +52,7 @@ using namespace tinybvh; // Or prepend tinybvh:: to every TinyBVH object.
 using nlohmann::json;
 
 static std::string folder = "testdata/landscape/gltf/";
+static std::string optimized = "testdata/landscape_optimized/"; // see AddBLAS
 static json gltf;
 static std::vector<char> binary; // the glTF file's data
 static BVHContext threads;
@@ -81,7 +83,7 @@ static std::vector<uint32_t> flags; // per material
 static std::vector<bvhvec4> nodes, tris, sky;
 static std::vector<BLASDesc> blasses;
 static std::vector<Instance> records;
-struct Plant { bvhvec3 lo; float texel; bvhvec3 hi; uint32_t unused, blas[2], first[2]; }; // per record; texel: the size of a card's; [1]: the cards
+struct Plant { bvhvec3 lo; float texel; bvhvec3 hi; uint32_t unused, blas[4], first[4]; }; // per record; texel: the size of a card's; [0]: in full, [1]: layers of cards, [2]: the cards
 static std::vector<Plant> plants;
 static BVH_GPU tlas;
 static bool hardware = false; // hardware: use the ray tracing hardware of RDNA4
@@ -181,27 +183,40 @@ static std::vector<Box> Parts( const BVH& bvh )
 	return boxes;
 }
 
-struct Mesh { uint32_t blas, firstTriangle, cardBlas, cardTriangle; bvhvec3 size; int resolution; bvhmat4 turn; }; // resolution: 0 without cards
+struct Mesh { uint32_t blas, firstTriangle, cardBlas, cardTriangle, lightBlas, lightTriangle; bvhvec3 size; int resolution; bvhmat4 turn; }; // resolution: 0 without cards
 struct Corner { bvhvec3 P, N; float u, v; };
 static std::vector<Mesh> meshes;
 static std::vector<std::vector<Box>> parts; // per BLAS
+
+// The big meshes can come with a better BVH from a file, made with tools/bvhopt.cpp. The name of
+// the file is a hash of the triangles: when those change, the file is not found, and the demo builds a BVH like for all other meshes.
+static std::string OptimizedFile( const std::vector<bvhvec4>& corners )
+{
+	uint64_t hash = 0xcbf29ce484222325;
+	for (const bvhvec4& c : corners) for (int i = 0; i < 3; i++) hash = (hash ^ tinybvh_as_uint( c[i] )) * 0x100000001b3;
+	return optimized + std::to_string( hash ) + ".bvh";
+}
 
 static uint32_t AddBLAS( const std::vector<bvhvec4>& corners )
 {
 	BLASDesc d = {};
 	BVH bvh;
-	bvh.BuildHQ( corners.data(), (uint32_t)corners.size() / 3 );
+	const uint32_t count = (uint32_t)corners.size() / 3;
+	const std::string file = count > 1000 ? OptimizedFile( corners ) : "";
+	bool ready = false;
+	for (const char* p : { "", "../", "../../" }) ready = ready || (count > 1000 && bvh.Load( (p + file).c_str(), corners.data(), count ));
+	if (!ready) bvh.BuildHQ( corners.data(), count );
 	parts.push_back( Parts( bvh ) );
 	if (hardware)
 	{
 		CWBVH8_AMD_HW b;
-		b.BuildHQ( corners.data(), (uint32_t)corners.size() / 3 );
+		b.BuildHQ( corners.data(), count );
 		d.type = 3, d.nodes = Append( nodes, b.bvh8Data, b.usedBlocks ); // 3: a CWBVH8_AMD_HW; its nodes hold the triangles
 	}
 	else
 	{
 		BVH_GPU b;
-		bvh.Optimize( 25 ); // 4 seconds in all; the rays are 7% faster
+		if (!ready) bvh.Optimize( 25 ); // 4 seconds in all; the rays are 7% faster
 		b.ConvertFrom( bvh );
 		d.type = 0, d.nodes = Append( nodes, b.bvhNode, b.usedNodes * 4 ); // 0: a BVH_GPU
 		d.tris = Append( tris, b.orderedVerts.data, b.orderedVerts.count );
@@ -212,7 +227,9 @@ static uint32_t AddBLAS( const std::vector<bvhvec4>& corners )
 
 // A plant in the distance is three crossed cards, one per axis, with a picture of the plant: each triangle is drawn on the
 // card that it faces most, and the surface nearest to the card stays. After the colours of a card come its normals.
-static void AddCards( Mesh& mesh, const std::vector<Corner>& c, const Triangle* source, Triangle* card )
+// Nearer by, there are several layers of cards per axis, next to each other in one picture; each gets an equal part of the leaves.
+static int LIGHTSCALE = 2, LAYERS = 4; // how much larger the pictures are for these
+static uint32_t AddCards( Mesh& mesh, const std::vector<Corner>& c, const Triangle* source, Triangle* card, const int scale, const int layers )
 {
 	bvhvec3 lo( BVH_FAR ), hi( -BVH_FAR );
 	for (const Corner& k : c) lo = tinybvh_min( lo, k.P ), hi = tinybvh_max( hi, k.P );
@@ -220,29 +237,42 @@ static void AddCards( Mesh& mesh, const std::vector<Corner>& c, const Triangle* 
 	const float longest = tinybvh_max( mesh.size.x, tinybvh_max( mesh.size.y, mesh.size.z ) );
 	bool alpha = false;
 	for (size_t i = 0; i < c.size() / 3; i++) alpha |= (source[i].material & ALPHA) != 0;
-	if (!alpha || longest > 400 || c.size() < 15000) return;
-	const int R = mesh.resolution = longest > 60 ? 256 : 128;
+	if (!alpha || longest > 400 || c.size() < 15000) return 0;
+	mesh.resolution = longest > 60 ? 256 : 128;
+	const int R = mesh.resolution * scale;
 	std::vector<bvhvec4> corners;
 	for (int a = 0; a < 3; a++)
 	{
 		const int x = (a + 1) % 3, y = (a + 2) % 3;
-		// the card goes through the average place of what it shows, so that low leaves stay low
-		float sum = 0, total = 0;
-		for (size_t t = 0; t < c.size(); t += 3)
-		{
-			const bvhvec3 n = tinybvh_cross( c[t + 1].P - c[t].P, c[t + 2].P - c[t].P );
-			const float area = fabsf( n[a] );
-			if (area >= fabsf( n[x] ) && area >= fabsf( n[y] )) sum += area * (c[t].P[a] + c[t + 1].P[a] + c[t + 2].P[a]) / 3, total += area;
-		}
-		const float middle = total > 0 ? sum / total : 0.5f * (lo[a] + hi[a]);
-		Material m = { (uint32_t)texels.size(), (uint32_t)(R + (R << 16)), (uint32_t)data.size(), 0 };
-		texels.resize( texels.size() + R * R * 2 ), data.resize( data.size() + R * R / 32 ); // within what LoadMeshes reserved
-		std::vector<float> nearest( R * R, BVH_FAR );
+		// a card goes through the average place of what it shows, so that low leaves stay low
+		struct Part { float place, area; size_t triangle; };
+		std::vector<Part> list;
+		float total = 0, before = 0;
 		for (size_t t = 0; t < c.size() / 3; t++)
 		{
 			const Corner* v = &c[t * 3];
 			const bvhvec3 n = tinybvh_cross( v[1].P - v[0].P, v[2].P - v[0].P );
-			if (fabsf( n[a] ) < fabsf( n[x] ) || fabsf( n[a] ) < fabsf( n[y] )) continue;
+			const float area = fabsf( n[a] );
+			if (area > 0 && area >= fabsf( n[x] ) && area >= fabsf( n[y] )) list.push_back( { (v[0].P[a] + v[1].P[a] + v[2].P[a]) / 3, area, t } ), total += area;
+		}
+		std::sort( list.begin(), list.end(), []( const Part& p, const Part& q ) { return p.place < q.place; } );
+		std::vector<float> middle( layers ), mass( layers );
+		std::vector<int> layerOf( list.size() );
+		for (size_t i = 0; i < list.size(); before += list[i++].area)
+		{
+			const int k = layerOf[i] = tinybvh_min( layers - 1, (int)(before / total * layers) );
+			mass[k] += list[i].area, middle[k] += list[i].area * list[i].place;
+		}
+		for (int k = 0; k < layers; k++) middle[k] = mass[k] > 0 ? middle[k] / mass[k] : 0.5f * (lo[a] + hi[a]);
+		const int texelsPerCard = R * R * layers;
+		Material m = { (uint32_t)texels.size(), (uint32_t)(R + (R * layers << 16)), (uint32_t)data.size(), 0 };
+		texels.resize( texels.size() + texelsPerCard * 2 ), data.resize( data.size() + texelsPerCard / 32 ); // within what LoadMeshes reserved
+		std::vector<float> nearest( texelsPerCard, BVH_FAR );
+		for (size_t part = 0; part < list.size(); part++)
+		{
+			const size_t t = list[part].triangle;
+			const int layer = layerOf[part], at = layer * R * R;
+			const Corner* v = &c[t * 3];
 			float px[3], py[3];
 			for (int k = 0; k < 3; k++) px[k] = (v[k].P[x] - lo[x]) / mesh.size[x] * R - 0.5f, py[k] = (v[k].P[y] - lo[y]) / mesh.size[y] * R - 0.5f;
 			const float area = (px[1] - px[0]) * (py[2] - py[0]) - (px[2] - px[0]) * (py[1] - py[0]);
@@ -255,31 +285,31 @@ static void AddCards( Mesh& mesh, const std::vector<Corner>& c, const Triangle* 
 			{
 				const float b1 = ((i - px[0]) * (py[2] - py[0]) - (px[2] - px[0]) * (j - py[0])) / area, b2 = ((px[1] - px[0]) * (j - py[0]) - (i - px[0]) * (py[1] - py[0])) / area, b0 = 1 - b1 - b2;
 				if (b1 < 0 || b2 < 0 || b0 < 0) continue;
-				const float distance = fabsf( b0 * v[0].P[a] + b1 * v[1].P[a] + b2 * v[2].P[a] - middle );
-				if (distance >= nearest[i + j * R]) continue;
+				const float distance = fabsf( b0 * v[0].P[a] + b1 * v[1].P[a] + b2 * v[2].P[a] - middle[layer] );
+				if (distance >= nearest[at + i + j * R]) continue;
 				const float tu = b0 * v[0].u + b1 * v[1].u + b2 * v[2].u, tv = b0 * v[0].v + b1 * v[1].v + b2 * v[2].v;
 				const int texel = tinybvh_min( w - 1, (int)((tu - floorf( tu )) * w) ) + tinybvh_min( h - 1, (int)((tv - floorf( tv )) * h) ) * w;
 				if ((source[t].material & ALPHA) && !(data[from.firstAlpha + texel / 32] >> (texel & 31) & 1)) continue;
 				const bvhvec3 N = b0 * v[0].N + b1 * v[1].N + b2 * v[2].N;
-				nearest[i + j * R] = distance;
-				texels[m.firstTexel + i + j * R] = texels[from.firstTexel + texel] + (source[t].material & LEAF ? 1u << 24 : 0) + ((uint32_t)(from.coat * 127) << 25);
-				texels[m.firstTexel + R * R + i + j * R] = PackNormal( &N.x );
-				data[m.firstAlpha + (i + j * R) / 32] |= 1u << (i & 31);
+				nearest[at + i + j * R] = distance;
+				texels[m.firstTexel + at + i + j * R] = texels[from.firstTexel + texel] + (source[t].material & LEAF ? 1u << 24 : 0) + ((uint32_t)(from.coat * 127) << 25);
+				texels[m.firstTexel + texelsPerCard + at + i + j * R] = PackNormal( &N.x );
+				data[m.firstAlpha + (at + i + j * R) / 32] |= 1u << (i & 31);
 			}
 		}
 		memcpy( &data[flags.size() * 4], &m, sizeof( Material ) );
 		flags.push_back( (uint32_t)flags.size() + ALPHA + CARD );
-		for (int k : { 0, 1, 2, 0, 2, 3 })
+		for (int layer = 0; layer < layers; layer++) for (int k : { 0, 1, 2, 0, 2, 3 })
 		{
 			const bool right = k == 1 || k == 2, top = k > 1;
 			bvhvec4 p( 0 );
-			p[a] = middle, p[x] = right ? hi[x] : lo[x], p[y] = top ? hi[y] : lo[y];
+			p[a] = middle[layer], p[x] = right ? hi[x] : lo[x], p[y] = top ? hi[y] : lo[y];
 			Triangle& t = card[corners.size() / 3];
-			t.uv[corners.size() % 3] = PackHalf( right ? 1.0f : 0 ) + (PackHalf( top ? 1.0f : 0 ) << 16), t.material = flags.back();
+			t.uv[corners.size() % 3] = PackHalf( right ? 1.0f : 0 ) + (PackHalf( (layer + (top ? 1.0f : 0)) / layers ) << 16), t.material = flags.back();
 			corners.push_back( p );
 		}
 	}
-	mesh.cardBlas = AddBLAS( corners );
+	return AddBLAS( corners );
 }
 
 // A leaf is often smaller than its triangle; the rest is hole. This moves the edges of the triangle inwards, until they touch the
@@ -564,7 +594,9 @@ static void LoadMeshes()
 	count += gltf["meshes"].size() * 6;
 	size_t life = count; // and after those, what moves
 	for (const Pose& p : poses) count += p.corners.size() / 3;
-	data.reserve( data.size() + count * 8 + gltf["meshes"].size() * 6144 );
+	const size_t light = count; // and the layers of cards, for plants not so far away
+	count += gltf["meshes"].size() * 6 * LAYERS;
+	data.reserve( data.size() + count * 8 + gltf["meshes"].size() * 6144 * (1 + LIGHTSCALE * LIGHTSCALE * LAYERS) );
 	data.insert( data.begin() + MATERIALS * 4, count * 8, 0 );
 	for (size_t i = 0; i < flags.size(); i++) if (flags[i] & ALPHA) data[i * 4 + 2] += (uint32_t)count * 8;
 	Triangle* tri = (Triangle*)(data.data() + MATERIALS * 4), * const all = tri;
@@ -575,7 +607,7 @@ static void LoadMeshes()
 		std::string key;
 		for (const json& p : mesh["primitives"]) key += p["attributes"].dump() + p["indices"].dump() + (flags[p["material"].get<int>()] & ALPHA ? p["material"].dump() : " ");
 		const bool isNew = !known.count( key );
-		Mesh m = { 0, (uint32_t)(tri - all), 0, (uint32_t)(cards + meshes.size() * 6), bvhvec3( 0 ), 0, {} };
+		Mesh m = { 0, (uint32_t)(tri - all), 0, (uint32_t)(cards + meshes.size() * 6), 0, 0, bvhvec3( 0 ), 0, {} };
 		std::vector<bvhvec4> corners; // three per triangle, for the BVH
 		std::vector<Corner> full;
 		for (const json& p : mesh["primitives"])
@@ -625,7 +657,9 @@ static void LoadMeshes()
 		}
 		m.blas = isNew ? AddBLAS( corners ) : meshes[known[key]].blas;
 		if (isNew) known[key] = meshes.size();
-		AddCards( m, full, all + m.firstTriangle, all + m.cardTriangle );
+		m.cardBlas = AddCards( m, full, all + m.firstTriangle, all + m.cardTriangle, 1, 1 );
+		m.lightTriangle = (uint32_t)(light + meshes.size() * 6 * LAYERS);
+		m.lightBlas = AddCards( m, full, all + m.firstTriangle, all + m.lightTriangle, LIGHTSCALE, LAYERS );
 		meshes.push_back( m );
 	}
 	printf( "%zu meshes, %.1f million triangles\n", meshes.size(), count * 1e-6f );
@@ -639,7 +673,7 @@ static void LoadMeshes()
 			t.uv[k] = PackHalf( c.u ) + (PackHalf( c.v ) << 16), t.normal[k] = PackNormal( &c.N.x ), t.material = pose.materials[corners.size() / 3];
 			corners.push_back( bvhvec4( c.P, 0 ) );
 		}
-		meshes.push_back( { AddBLAS( corners ), (uint32_t)life, 0, 0, bvhvec3( 0 ), 0, {} } );
+		meshes.push_back( { AddBLAS( corners ), (uint32_t)life, 0, 0, 0, 0, bvhvec3( 0 ), 0, {} } );
 		life += corners.size() / 3;
 	}
 }
@@ -702,7 +736,7 @@ static void LoadInstances()
 		const float* M = &instances[k].transform[0];
 		float size = 0;
 		for (int a = 0; a < 3; a++) size = tinybvh_max( size, mesh.size[a] * sqrtf( M[a] * M[a] + M[a + 4] * M[a + 4] + M[a + 8] * M[a + 8] ) );
-		plants.push_back( { instances[k].aabbMin, mesh.resolution ? size / mesh.resolution : BVH_FAR, instances[k].aabbMax, 0, { mesh.blas, mesh.cardBlas }, { mesh.firstTriangle, mesh.cardTriangle } } );
+		plants.push_back( { instances[k].aabbMin, mesh.resolution ? size / mesh.resolution : BVH_FAR, instances[k].aabbMax, 0, { mesh.blas, mesh.lightBlas, mesh.cardBlas, 0 }, { mesh.firstTriangle, mesh.lightTriangle, mesh.cardTriangle, 0 } } );
 	}
 	printf( "%zu instances\n", instances.size() );
 }
@@ -736,7 +770,7 @@ struct Camera { bvhvec3 eye; float zoom; bvhvec3 right; float exposure; bvhvec3 
 
 // The camera's path: a loop through these points, four seconds apart. Position and focus distance in cm; the angles are in degrees, 0 is +z.
 struct Key { float x, y, z, yaw, pitch, zoom, exposure, focus; };
-static const Key keys[] = {
+static const Key keys[] = { // if you change the part near the ground: the fine map of the sun's shadows in the .cl must cover it
 	{ 3038, 180, -3689, -23, 2, 0.40f, 1, 900 }, { 2650, 185, -2800, -20, -3, 0.42f, 1, 800 }, { 2330, 190, -1950, -35, -4, 0.45f, 1, 700 }, // along the stone path
 	{ 1550, 185, -930, -40, -5, 0.45f, 1, 600 }, { 711, 180, 66, -38, -6, 0.45f, 1, 600 }, { 150, 170, 800, -10, -8, 0.45f, 1.1f, 600 },
 	{ 60, 140, 1550, 3, -12, 0.45f, 1.6f, 500 }, { 130, 130, 2150, 5, -12, 0.45f, 2.1f, 500 }, // the dock
@@ -911,11 +945,12 @@ static uint32_t MoveLife( const Camera& camera ) // returns the number of busy t
 }
 
 // The GPU side.
-static tinyocl::Kernel* pick = 0, * trace = 0, * resolve = 0, * life = 0, * specks = 0, * show = 0, * discs = 0;
+static tinyocl::Kernel* pick = 0, * find = 0, * trace = 0, * tracePaused = 0, * resolve = 0, * life = 0, * specks = 0, * show = 0, * discs = 0;
 static std::vector<tinyocl::Buffer*> scene;
-static tinyocl::Buffer* skyGrid = 0, * sunMap = 0, * bounce = 0, * samples = 0, * picture[2], * counts[2], * total = 0, * imageBuffer = 0, * largest = 0, * quiet = 0, * plantBuffer = 0; // this picture and the previous one
+static tinyocl::Buffer* skyGrid = 0, * sunMap = 0, * bounce = 0, * samples = 0, * hits = 0, * hitRecords = 0, * picture[2], * counts[2], * total = 0, * imageBuffer = 0, * largest = 0, * quiet = 0, * plantBuffer = 0; // this picture and the previous one
 static tinyocl::Buffer* moverNodeBuffer = 0, * moverBuffer = 0, * busyBuffer = 0, * shown = 0; // shown: the picture with all that moves in it
 static float cardTexel = 0.5f; // a plant is drawn with cards if their texels are smaller than this many pixels
+static float lightTexel = 1; // and with layers of cards if those texels are smaller than this; not in a paused picture
 static std::string options; // for the kernels
 static tinyocl::Buffer* texture = 0; // where 'show' puts the picture if it stays on the GPU; else that is imageBuffer
 static int frame = 0;
@@ -1003,6 +1038,7 @@ static void LoadScene()
 	Upload( top ), Upload( records, tinyocl::Buffer::DEVICEONLY ), Upload( blasses ), Upload( nodes ), Upload( tris ), Upload( data ), Upload( texels ), Upload( sky );
 	const uint32_t pixels = SCRWIDTH * SCRHEIGHT;
 	for (int i = 0; i < 2; i++) picture[i] = new tinyocl::Buffer( pixels * 16 ), counts[i] = new tinyocl::Buffer( pixels * 4 );
+	hits = new tinyocl::Buffer( tiles * 64 * 4 * 16, 0, tinyocl::Buffer::DEVICEONLY ), hitRecords = new tinyocl::Buffer( tiles * 64 * 4 * 4, 0, tinyocl::Buffer::DEVICEONLY );
 	samples = new tinyocl::Buffer( pixels * 16 ), total = new tinyocl::Buffer( pixels * 16 ), imageBuffer = new tinyocl::Buffer( SCRWIDTH * SCRHEIGHT * 4, image.data() ), largest = new tinyocl::Buffer( tiles * 4 ), quiet = new tinyocl::Buffer( tiles * 2 );
 	moverNodeBuffer = new tinyocl::Buffer( sizeof( moverNodes ), moverNodes ), moverBuffer = new tinyocl::Buffer( sizeof( moverRecords ), moverRecords );
 	busyBuffer = new tinyocl::Buffer( tiles * 4, busy.data() ), shown = new tinyocl::Buffer( pixels * 16 );
@@ -1017,10 +1053,10 @@ static void PrepareLight() // the light that does not change, and the kernels
 	const std::string code = Find( "examples_new/demo_landscape_gpu.cl" );
 	tinyocl::Kernel fillSky( code.c_str(), "fill_sky", options.c_str() ), fillSun( code.c_str(), "fill_sun", options.c_str() ), fillBounce( code.c_str(), "fill_bounce", options.c_str() );
 	tinyocl::Buffer** s = scene.data();
-	const uint32_t cells = 220 * 92 * 220, sunSize = 8192;
-	skyGrid = new tinyocl::Buffer( cells ), sunMap = new tinyocl::Buffer( sunSize * sunSize * 4 ), skyGrid->Clear();
+	const uint32_t cells = 220 * 92 * 220, sunSize = 8192; // two maps of the sun's shadows, with as many texels each
+	skyGrid = new tinyocl::Buffer( cells ), sunMap = new tinyocl::Buffer( sunSize * sunSize * 8 ), skyGrid->Clear();
 	for (int i = 0; i < 85; i++) fillSky.SetArguments( s[0], s[1], s[2], s[3], s[4], s[5], skyGrid, i ), fillSky.Run( (cells + 63) & ~63, 64 ), clFinish( tinyocl::Kernel::GetQueue() );
-	for (uint32_t i = 0; i < 64; i++) fillSun.SetArguments( s[0], s[1], s[2], s[3], s[4], s[5], sunMap, i * sunSize * 128 ), fillSun.Run( sunSize * 128, 64 ), clFinish( tinyocl::Kernel::GetQueue() );
+	for (uint32_t i = 0; i < 128; i++) fillSun.SetArguments( s[0], s[1], s[2], s[3], s[4], s[5], sunMap, i * sunSize * 128 ), fillSun.Run( sunSize * 128, 64 ), clFinish( tinyocl::Kernel::GetQueue() );
 	bounce = new tinyocl::Buffer( cells / 4 * 16 ), bounce->Clear(); // an eighth of the cells, with two values
 	tinyocl::Buffer* before = new tinyocl::Buffer( cells / 4 * 16 );
 	for (int slices : { 30, 30, 85 }) // three bounces
@@ -1029,8 +1065,9 @@ static void PrepareLight() // the light that does not change, and the kernels
 		for (int i = 0; i < slices; i++) fillBounce.SetArguments( s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], skyGrid, sunMap, before, bounce, i ), fillBounce.Run( (cells / 4 + 63) & ~63, 64 ), clFinish( tinyocl::Kernel::GetQueue() );
 	}
 	delete before;
-	pick = new tinyocl::Kernel( code.c_str(), "pick", options.c_str() );
-	trace = new tinyocl::Kernel( code.c_str(), "trace", options.c_str() ), resolve = new tinyocl::Kernel( code.c_str(), "resolve", options.c_str() );
+	pick = new tinyocl::Kernel( code.c_str(), "pick", options.c_str() ), find = new tinyocl::Kernel( code.c_str(), "find", options.c_str() );
+	trace = new tinyocl::Kernel( code.c_str(), "trace", options.c_str() ), tracePaused = new tinyocl::Kernel( code.c_str(), "trace", (options + "#define STILL 1\n").c_str() );
+	resolve = new tinyocl::Kernel( code.c_str(), "resolve", options.c_str() );
 	life = new tinyocl::Kernel( code.c_str(), "life", options.c_str() ), specks = new tinyocl::Kernel( code.c_str(), "specks", options.c_str() );
 	discs = new tinyocl::Kernel( code.c_str(), "discs", options.c_str() ), show = new tinyocl::Kernel( code.c_str(), "show", options.c_str() );
 }
@@ -1040,9 +1077,12 @@ static void Render( const Camera& camera, const int still = 0 ) // still: 0, or 
 	tinyocl::Buffer** s = scene.data();
 	if (frame == 0) lastCamera = camera;
 	const int now = frame & 1, before = 1 - now;
-	pick->SetArguments( plantBuffer, s[1], camera, cardTexel ), pick->Run( plants.size() * 4 );
-	trace->SetArguments( s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], skyGrid, sunMap, bounce, samples, quiet, camera, frame, still );
-	trace->Run( tiles * 64, 64 );
+	pick->SetArguments( plantBuffer, s[1], camera, cardTexel, still ? cardTexel : lightTexel ), pick->Run( plants.size() * 4 );
+	find->SetArguments( s[0], s[1], s[2], s[3], s[4], s[5], hits, hitRecords, quiet, camera, frame, still );
+	find->Run( tiles * 64, 64 );
+	tinyocl::Kernel* shade = still ? tracePaused : trace;
+	shade->SetArguments( s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], skyGrid, sunMap, bounce, samples, hits, hitRecords, quiet, camera, frame );
+	shade->Run( tiles * 64, 64 );
 	resolve->SetArguments( samples, picture[before], counts[before], picture[now], counts[now], total, camera, lastCamera, still );
 	resolve->Run( SCRWIDTH * SCRHEIGHT );
 	// What moves goes into a copy: the next frame starts from the picture without it, so nothing that moves leaves a trail.
