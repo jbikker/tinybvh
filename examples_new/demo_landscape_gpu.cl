@@ -1,5 +1,5 @@
 // The OpenCL side of demo_landscape_gpu.cpp: traces and shades two samples per pixel, and blends them with the previous picture.
-// Per sample: a camera ray and, near the camera where a map is not sure, a ray to the sun; on water, the camera ray first bounces off.
+// Per sample: a camera ray, which bounces off water; two maps tell where the sun shines. In a paused picture, rays to the sun do.
 
 #define TINYBVH_TLAS 1
 #define TINYBVH_FUNCTIONS_ONLY
@@ -61,6 +61,15 @@ float3 Normal( const uint n ) // the host's PackNormal, the other way around
 	return normalize( (float3)( f.x + (f.x >= 0 ? -t : t), f.y + (f.y >= 0 ? -t : t), z ) );
 }
 
+float3 Smooth( const global struct Triangle* tri, const float4 hit ) // the normal between those of the corners
+{
+	return (1 - hit.y - hit.z) * Normal( tri->normal[0] ) + hit.y * Normal( tri->normal[1] ) + hit.z * Normal( tri->normal[2] );
+}
+float3 ToWorld( const global struct Instance* instance, const float3 N )
+{
+	return normalize( N.x * instance->inv0.xyz + N.y * instance->inv1.xyz + N.z * instance->inv2.xyz );
+}
+
 struct Surface { float3 N, color; float coat; bool leaf, water, back; }; // back: hit from behind
 struct Surface GetSurface( const global uint* data, const global uint* texels, const global struct Instance* instance, const float4 hit, const float3 D )
 {
@@ -70,9 +79,8 @@ struct Surface GetSurface( const global uint* data, const global uint* texels, c
 	const global struct Material* m = (const global struct Material*)data + (material & 255);
 	const uint t = m->firstTexel + TexelIndex( m->size, tri, hit.y, hit.z ), texel = texels[t];
 	const bool card = (material & CARD) != 0;
-	const float3 N = card ? Normal( texels[t + (m->size & 0xffff) * (m->size >> 16)] ) :
-		(1 - hit.y - hit.z) * Normal( tri->normal[0] ) + hit.y * Normal( tri->normal[1] ) + hit.z * Normal( tri->normal[2] );
-	s.N = normalize( N.x * instance->inv0.xyz + N.y * instance->inv1.xyz + N.z * instance->inv2.xyz ); // to the world
+	const float3 N = card ? Normal( texels[t + (m->size & 0xffff) * (m->size >> 16)] ) : Smooth( tri, hit );
+	s.N = ToWorld( instance, N );
 	s.back = dot( s.N, D ) > 0;
 	if (s.back) s.N = -s.N;
 	s.color = pow( convert_float3( as_uchar4( texel ).xyz ) / 255, 2.2f );
@@ -161,16 +169,27 @@ float3 FromSun( const struct Surface s, const float3 D )
 }
 
 // Then the distance that the sun's rays travel, for surfaces that are far away.
-#define SUN_NEAR 1200 // closer than this, a ray looks for the sun
 #define SUN_SIZE 8192
 #define SUN_CM 1.45f // per texel
 #define SUN_RIGHT normalize( (float3)( TO_SUN.z, 0, -TO_SUN.x ) )
 #define SUN_UP cross( TO_SUN, SUN_RIGHT )
+// Close to the camera, shadows need finer texels. A second map, stored behind the first one, has them for a strip along
+// the part of the path that is near the ground. The strip is turned 8 degrees, to follow the path.
+#define SUN_NEAR 1200 // closer than this, the fine map is used
+#define FINE_WIDTH 16384
+#define FINE_HEIGHT 4096
+#define FINE_CM 0.5f
+#define FINE_RIGHT (0.99027f * SUN_RIGHT - 0.13917f * SUN_UP)
+#define FINE_UP (0.13917f * SUN_RIGHT + 0.99027f * SUN_UP)
+#define FINE_CENTER (float2)( 304, -164 )
 void kernel GROUP fill_sun( SCENE_PARAMS, global float* sunMap, const int first )
 {
 	STACK
 	const int id = first + get_global_id( 0 );
-	const float3 O = 20000 * TO_SUN + SUN_CM * ((id % SUN_SIZE - SUN_SIZE / 2 + 0.5f) * SUN_RIGHT + (id / SUN_SIZE - SUN_SIZE / 2 + 0.5f) * SUN_UP);
+	const int fine = id - SUN_SIZE * SUN_SIZE; // below 0: a texel of the first map
+	const float2 at = FINE_CENTER + FINE_CM * (float2)( fine % FINE_WIDTH - FINE_WIDTH / 2 + 0.5f, fine / FINE_WIDTH - FINE_HEIGHT / 2 + 0.5f );
+	const float3 O = 20000 * TO_SUN + (fine >= 0 ? at.x * FINE_RIGHT + at.y * FINE_UP :
+		SUN_CM * ((id % SUN_SIZE - SUN_SIZE / 2 + 0.5f) * SUN_RIGHT + (id / SUN_SIZE - SUN_SIZE / 2 + 0.5f) * SUN_UP));
 	uint record;
 	sunMap[id] = traverse_tlas( SCENE, O, -TO_SUN, native_recip( -TO_SUN ), ~0u, FAR BLAS_STACK_ARG, &record, data ).x;
 }
@@ -197,26 +216,22 @@ bool InSun( const global float* sunMap, const float3 P, uint* seed )
 	return Blocker( sunMap, P, s * (distance > 0 ? distance : 1000) / SUN_CM + smooth ) == 0;
 }
 
-// Near the camera the map is too coarse for the edges of the shadows, but it knows most points: 1: in the sun, 0: not, -1: unknown.
-#define LIT_BELOW 5.0f // cm: what is this little above the point may be its own surface
-#define SHADE_ABOVE 6.0f
-int GuessSun( const global float* sunMap, const float3 P )
+// The same with the fine map, where there is one. c: how much the surface faces the sun.
+float FineBlocker( const global float* sunMap, const float2 at, const float height )
 {
-	const float2 at = (float2)( dot( P, SUN_RIGHT ), dot( P, SUN_UP ) ) / SUN_CM + SUN_SIZE / 2;
-	const float height = 20000 - dot( P, TO_SUN );
-	const int2 c = convert_int2_rtn( at );
-	if (c.x < 16 || c.y < 16 || c.x >= SUN_SIZE - 16 || c.y >= SUN_SIZE - 16) return -1;
-	const float middle = height - sunMap[c.x + c.y * SUN_SIZE]; // how far above P the first thing in the sun's light is
-	const bool shade = middle > SHADE_ABOVE;
-	if (!shade && middle > LIT_BELOW) return -1;
-	// high things make wide soft edges
-	const int step = shade ? clamp( (int)(SUN_RADIUS * middle / SUN_CM + 0.5f), 1, 15 ) : 1;
-	for (int i = 0; i < 9; i++) if (i != 4)
-	{
-		const float d = height - sunMap[c.x + (i % 3 - 1) * step + (c.y + (i / 3 - 1) * step) * SUN_SIZE];
-		if (shade ? d < SHADE_ABOVE : d > LIT_BELOW) return -1;
-	}
-	return !shade;
+	return max( height - sunMap[SUN_SIZE * SUN_SIZE + (int)at.x + (int)at.y * FINE_WIDTH], 0.0f );
+}
+bool InSunNear( const global float* sunMap, const float3 P, const float c, uint* seed )
+{
+	const float2 at = ((float2)( dot( P, FINE_RIGHT ), dot( P, FINE_UP ) ) - FINE_CENTER) / FINE_CM + (float2)( FINE_WIDTH / 2, FINE_HEIGHT / 2 );
+	if (at.x < 20 || at.y < 20 || at.x > FINE_WIDTH - 20 || at.y > FINE_HEIGHT - 20) return InSun( sunMap, P, seed );
+	// Within a texel, a surface that the sun's light only grazes has large differences in height: that must not become a shadow.
+	const float slope = min( sqrt( max( 1 - c * c, 0.0f ) ) / max( fabs( c ), 0.01f ), 8.0f );
+	const float height = 20000 - dot( P, TO_SUN ) - FINE_CM * (0.3f + 0.5f * slope);
+	const float2 s = OnSun( seed ) / FINE_CM, smooth = (float2)( Random( seed ), Random( seed ) ) - 0.5f;
+	float distance = FineBlocker( sunMap, at, height );
+	if (distance == 0) distance = FineBlocker( sunMap, at + s * 1000, height );
+	return FineBlocker( sunMap, at + clamp( s * (distance > 0 ? distance : 1000), -19.0f, 19.0f ) + smooth, height ) == 0;
 }
 
 // And last, the light from everything around: for each cell of another grid, from below and from above. w: the number of rays.
@@ -285,55 +300,101 @@ float3 Direction( const float16 camera, const float x, const float y ) // of the
 	return normalize( camera.s3 * ((2 * x - WIDTH) * camera.s456 + (HEIGHT - 2 * y) * camera.s89a) / HEIGHT - camera.scde );
 }
 
-// Plants in the distance are drawn as three cards. Each frame makes the choice for four sets of instances, with other distances;
-// a pixel uses another set each frame, so that the blending of frames makes one fade into the other.
-struct Plant { float4 lo, hi; uint blas[2], first[2]; }; // the host's struct Plant; lo.w: the size of a texel on the cards
-void kernel pick( const global struct Plant* plants, global struct Instance* instances, const float16 camera, const float cardTexel )
+// Plants in the distance are drawn as three cards, and nearer by as layers of cards. Each frame makes the choice for four sets of
+// instances, with other distances; a pixel uses another set each frame, so that the blending of frames makes one fade into the other.
+struct Plant { float4 lo, hi; uint blas[4], first[4]; }; // the host's struct Plant; lo.w: the size of a texel on the cards
+void kernel pick( const global struct Plant* plants, global struct Instance* instances, const float16 camera, const float cardTexel, const float lightTexel )
 {
 	const int id = get_global_id( 0 );
 	const global struct Plant* p = plants + id % INSTANCES;
 	const float distance = length( clamp( camera.s012, p->lo.xyz, p->hi.xyz ) - camera.s012 ), pixel = 2 * camera.s3 / HEIGHT * distance;
-	const int card = p->lo.w < cardTexel * pixel * (0.85f + 0.1f * (id / INSTANCES));
-	instances[id].blasIdx = p->blas[card], instances[id].dummy = p->first[card];
+	const float size = p->lo.w / (pixel * (0.85f + 0.1f * (id / INSTANCES)));
+	const int version = size < cardTexel ? 2 : size < lightTexel ? 1 : 0;
+	instances[id].blasIdx = p->blas[version], instances[id].dummy = p->first[version];
 }
 
+#ifndef STILL
+#define STILL 0 // 1: for a paused picture. That is a build of its own: its extra code would cost a moving picture time, also when it doesn't run
+#endif
 #define RAYS 2 // per pixel
 #define QUIET 0.02f // a block of pixels is quiet when its brightness varies less than this
-// The light that arrives at O from direction D, and in w the distance that it travels. exact: a ray may look for the sun.
+// The camera's ray for sample n of a pixel, and which set of instances it meets: a sequence that covers all combinations evenly, from a
+// random start. The second sample of a frame is half a pixel to the side and half a pixel down.
+float3 CameraRay( const float16 camera, const int id, const int x, const int y, const int frame, const int n, uint* set )
+{
+	uint start = (x + y * WIDTH + 1) * 0x9e3779b1u;
+	for (int i = 0; i < 4; i++) Random( &start );
+	const uint sx = start, sy = (Random( &start ), start);
+	const uint sz = (id / 32 + 1) * 0x9e3779b1u; // the same for 8 x 4 pixels: they run together on the GPU, and then meet the same plants
+	const uint3 r = (uint)frame * (uint3)( 2541332149u, 3611208502u, 2360945575u ) + (uint3)( sx, sy, sz ) + n * 0x80000000u;
+	*set = (r.z >> 30) * INSTANCES;
+	return Direction( camera, x + r.x * 2.3283064e-10f, y + r.y * 2.3283064e-10f );
+}
+float3 InFront( const float3 O, const float3 D, const float t ) { return O + (t * 0.99999f - 0.02f) * D; } // of the surface; the unit is 1 cm
+
+// Finds what the camera's rays hit, and where water reflects them, what is there. 'trace' does the shading. A kernel with only the rays needs
+// far fewer registers, so that more of them run at the same time. hits and records: for each sample first the one, then the other.
+#define PLACE( n, i ) (id + ((n) * 2 + (i)) * (int)get_global_size( 0 ))
+void kernel GROUP find( SCENE_PARAMS, global float4* hits, global uint* records, const global uchar* quiet,
+	const float16 camera, const int frame, const int still )
+{
+	STACK
+	const int id = get_global_id( 0 ), tile = id / 64, tiles = (WIDTH + 7) / 8, x = tile % tiles * 8 + id % 8, y = tile / tiles * 8 + id / 8 % 8;
+	if (x >= WIDTH || y >= HEIGHT) return;
+	bool water = false;
+	for (int n = 0; n < RAYS; n++) if (n == 0 || still || !quiet[id / 32])
+	{
+		uint set, record = 0;
+		float3 O = camera.s012, D = CameraRay( camera, id, x, y, frame, n, &set );
+		for (int i = 0; i < 2; i++)
+		{
+			const float4 hit = traverse_tlas( tlas, instances + set, blasses, nodes, tris, nodes, tris, nodes, nodes, O, D, native_recip( D ), ~0u, FAR BLAS_STACK_ARG, &record, data );
+			hits[PLACE( n, i )] = hit, records[PLACE( n, i )] = record;
+			if (i || hit.x >= FAR || (water && !still)) break;
+			const global struct Instance* instance = instances + set + record;
+			const global struct Triangle* tri = GetTriangle( data, instance->dummy + as_uint( hit.w ) );
+			if (!(tri->material & WATER)) break;
+			const float3 N = ToWorld( instance, Smooth( tri, hit ) );
+			water = true, O = InFront( O, D, hit.x ), D -= 2 * dot( D, N ) * N;
+		}
+	}
+}
+
+// The light that arrives at O from direction D, and in w the distance that it travels.
 // water: did the ray hit water? If it was true already, the pixel's first sample did too, and its light 'same' is good enough for this one.
 float4 Sample( SCENE_PARAMS, const global uint* texels, const global float4* sky, const global uchar* grid, const global float* sunMap,
-	const global float4* bounce, float3 O, float3 D, uint* seed, const float offset, const bool exact, const bool still, const float4 same, bool* water BLAS_STACK_PARAM )
+	const global float4* bounce, float3 O, float3 D, uint* seed, const float offset, const float4 same, bool* water,
+	const global float4* hits, const global uint* records, const int id, const int n BLAS_STACK_PARAM )
 {
 	float3 light = 0, weight = 1;
 	float distance = 0;
 	for (int i = 0; i < 2; i++)
 	{
-		uint record = 0;
-		const float4 hit = traverse_tlas( SCENE, O, D, native_recip( D ), ~0u, FAR BLAS_STACK_ARG, &record, data );
+		const float4 hit = hits[PLACE( n, i )];
 		if (hit.x >= FAR) { light += weight * Sky( sky, D ), distance = SKY_DISTANCE; break; }
 		const float4 haze = Haze( sky, O, D, hit.x, i ? 0 : Shafts( sunMap, O, D, hit.x, offset ) ); // no sun in the haze of a reflection
 		light += weight * haze.xyz, weight *= haze.w;
 		distance += hit.x; // in a reflection: to the mirror image, which moves with the camera like the real thing
-		const struct Surface s = GetSurface( data, texels, instances + record, hit, D );
-		const float3 N = s.N, P = O + (hit.x * 0.99999f - 0.02f) * D; // just in front of the surface; the unit is 1 cm
+		const struct Surface s = GetSurface( data, texels, instances + records[PLACE( n, i )], hit, D );
+		const float3 N = s.N, P = InFront( O, D, hit.x );
 		if (s.water)
 		{
 			if (i) { light += weight * DEEP; break; }
-			if (*water) { light = same.xyz, distance = same.w; break; } // "return same" would take 96 registers on NVIDIA GPUs, not 80
+			if (*water) { light = same.xyz, distance = same.w; break; } // "return same" would take 70 registers on NVIDIA GPUs, not 60
 			*water = true;
 			const float c = -dot( D, N ), F = 0.017f + 0.983f * pow( 1 - clamp( c, 0.0f, 1.0f ), 5.0f );
-			light += weight * (1 - F) * DEEP, weight *= F, O = P, D += 2 * c * N;
+			light += weight * (1 - F) * DEEP, weight *= F, O = P, D -= 2 * dot( D, N ) * N; // as in 'find'
 			continue;
 		}
 		const float c = dot( N, TO_SUN );
 		int lit = 0;
 		if (c > 0 || s.leaf)
 		{
-			// In a reflection, far away, and for the other samples of a pixel the map is good enough, if the camera moves.
+			// While the camera moves, the maps are good enough: the fine one nearby, the other far away and in a reflection.
 			// Outside the map all is sunny, also when the camera stands still: the trees in the back must not turn dark.
 			const bool near = distance < SUN_NEAR * (1 + 0.4f * Random( seed )); // near and far mix over some metres
-			lit = still && OnMap( P ) ? -1 : exact && near && !i ? GuessSun( sunMap, P ) : InSun( sunMap, P, seed );
-			if (lit < 0)
+			if (!STILL || !OnMap( P )) lit = near && !i ? InSunNear( sunMap, P, c, seed ) : InSun( sunMap, P, seed );
+			else
 			{
 				const float2 sun = OnSun( seed );
 				const float3 L = normalize( TO_SUN + sun.x * SUN_RIGHT + sun.y * SUN_UP );
@@ -355,36 +416,30 @@ float4 Sample( SCENE_PARAMS, const global uint* texels, const global float4* sky
 }
 
 void kernel GROUP trace( SCENE_PARAMS, const global uint* texels, const global float4* sky, const global uchar* grid, const global float* sunMap,
-	const global float4* bounce, global float4* samples, const global uchar* quiet, const float16 camera, const int frame, const int still )
+	const global float4* bounce, global float4* samples, const global float4* hits, const global uint* records, const global uchar* quiet, const float16 camera, const int frame )
 {
 	STACK
 	// in tiles of 8 x 8 pixels; those at the edge can stick out
 	const int id = get_global_id( 0 ), tile = id / 64, tiles = (WIDTH + 7) / 8, x = tile % tiles * 8 + id % 8, y = tile / tiles * 8 + id / 8 % 8;
 	if (x >= WIDTH || y >= HEIGHT) return;
 	const int pixel = x + y * WIDTH;
-	uint seed = (pixel + 1) * 0x9e3779b1u ^ (frame + 1) * 0x85ebca6bu, start = (pixel + 1) * 0x9e3779b1u;
-	for (int i = 0; i < 4; i++) Random( &seed ), Random( &start );
-	const uint sx = start, sy = (Random( &start ), start);
-	const uint sz = (id / 32 + 1) * 0x9e3779b1u; // the same for 8 x 4 pixels: they run together on the GPU, and then meet the same plants
+	uint seed = (pixel + 1) * 0x9e3779b1u ^ (frame + 1) * 0x85ebca6bu, set;
+	for (int i = 0; i < 4; i++) Random( &seed );
 	float3 sum = 0;
 	float nearest = FAR;
 	bool water = false;
 	// one sample is enough where the previous picture is quiet; a paused picture gets them all
-	for (int n = 0; n < RAYS; n++) if (n == 0 || still || !quiet[id / 32])
+	for (int n = 0; n < RAYS; n++) if (n == 0 || STILL || !quiet[id / 32])
 	{
-		// Where in the pixel, and which set of instances: a sequence that covers all combinations evenly, from a random start.
-		// The second sample of a frame is half a pixel to the side and half a pixel down.
-		const uint3 r = (uint)frame * (uint3)( 2541332149u, 3611208502u, 2360945575u ) + (uint3)( sx, sy, sz ) + n * 0x80000000u;
-		const global struct Instance* set = instances + (r.z >> 30) * INSTANCES;
-		const float3 D = Direction( camera, x + r.x * 2.3283064e-10f, y + r.y * 2.3283064e-10f );
+		const float3 D = CameraRay( camera, id, x, y, frame, n, &set );
 		// Where the points for the shafts start: spread evenly over neighbouring pixels, and over the samples of a pixel.
 		float whole;
 		const float offset = fract( 52.9829189f * fract( 0.06711056f * x + 0.00583715f * y, &whole ) + (uint)(frame * RAYS + n) * 2654435769u * 2.3283064e-10f, &whole );
-		const float4 s = Sample( tlas, set, blasses, nodes, tris, data, texels, sky, grid, sunMap, bounce, camera.s012, D, &seed, offset, n == 0, still > 0, (float4)( sum, nearest ), &water BLAS_STACK_ARG );
-		if (still) water = false; // then each sample has its own ray from the water
+		const float4 s = Sample( tlas, instances + set, blasses, nodes, tris, data, texels, sky, grid, sunMap, bounce, camera.s012, D, &seed, offset, (float4)( sum, nearest ), &water, hits, records, id, n BLAS_STACK_ARG );
+		if (STILL) water = false; // then each sample has its own ray from the water
 		sum += s.xyz, nearest = min( nearest, s.w );
 	}
-	samples[pixel] = (float4)( sum * (!still && quiet[id / 32] ? 1.0f : 1.0f / RAYS), nearest );
+	samples[pixel] = (float4)( sum * (!STILL && quiet[id / 32] ? 1.0f : 1.0f / RAYS), nearest );
 }
 
 #define SIMILAR 0.02f // how much the distances may differ
