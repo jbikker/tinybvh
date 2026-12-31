@@ -111,8 +111,14 @@ Overview of changes to TinyBVH on the `main` branch.
   `prmt` and 64 registers per thread (RTX 5080: 1.134x main over 24 cells,
   sphere-1k 1.136, of which 1.045x from these options); other vendors build
   without it.
+- OpenCL kernels on NVIDIA: the triangle test of `BVH_GPU` and the TLAS use the approximate reciprocal.
+  RTX 5080 laptop, TLAS: `CWBVH` 1.03x (nearest hit) and 1.04x (any hit), `BVH_GPU` 1.03x (nearest hit).
+  Other GPUs run the same code as before.
 
 ### Fixed
+- TLAS on the GPU (`kernels/tlas.cl`): rays with a zero in their direction missed nearly all hits, and
+  part of the hits in a `BVH_GPU` BLAS when only the direction in the instance's space had a zero.
+- The same for `BVH_GPU` in `kernels/wavefront.cl` and `kernels/traverse_tlas.cl` (used by `raytracer.cl`).
 - `BVH8_CWBVH` and `BVH4_GPU`: buffer sizes were computed in 32 bits and wrapped above
   about 89 and 44 million triangles, so the conversion wrote past its buffer.
 - `BuildHQ` with `binnedBVH` ignored `settings.usePresplitting`.
