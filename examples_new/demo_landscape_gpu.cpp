@@ -1189,7 +1189,7 @@ static void PrepareLight() // the light that does not change, and the kernels
 		for (int i = 0; i < slices; i++) fillBounce.SetArguments( s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], skyGrid, sunMap, before, bounce, i ), fillBounce.Run( (cells / 4 + 63) & ~63, 64 ), clFinish( tinyocl::Kernel::GetQueue() );
 	}
 	delete before;
-	pick = new tinyocl::Kernel( code.c_str(), "pick", options.c_str() ), find = new tinyocl::Kernel( code.c_str(), "find", (options + "#define TINYOCL_NV_MAXRREGCOUNT 64\n").c_str() ); // it needs 67 registers; with 64, more rays run at once
+	pick = new tinyocl::Kernel( code.c_str(), "pick", options.c_str() ), find = new tinyocl::Kernel( code.c_str(), "find", (options + "#define TINYBVH_SHARED_WALK\n#define TINYOCL_NV_MAXRREGCOUNT 64\n").c_str() ); // with 64 registers, more rays run at once
 	trace = new tinyocl::Kernel( code.c_str(), "trace", options.c_str() ), tracePaused = new tinyocl::Kernel( code.c_str(), "trace", (options + "#define STILL 1\n").c_str() );
 	resolve = new tinyocl::Kernel( code.c_str(), "resolve", options.c_str() );
 	life = new tinyocl::Kernel( code.c_str(), "life", options.c_str() ), specks = new tinyocl::Kernel( code.c_str(), "specks", options.c_str() );
