@@ -77,12 +77,12 @@ global float4* IBL;					// IBL data
 #include "tools.cl"
 #include "traverse_bvh2.cl"
 #include "traverse_cwbvh.cl"
- #include "traverse_tlas.cl"
+#include "traverse_tlas.cl"
 
 void kernel SetRenderData(
 	global struct BVHNode* tlasNodeData, global uint* tlasIdxData,
 	global struct Instance* instanceData,
-	global struct BVHNode* blasNodeData, global uint* blasIdxData, global float4* blasTriData, 
+	global struct BVHNode* blasNodeData, global uint* blasIdxData, global float4* blasTriData,
 	global float4* blasCWNodeData, global float4* blasTri8Data,
 	global uint* blasOpMapData, global struct FatTri* blasFatTriData, global struct BLASDesc* blasDescData,
 	global struct Material* materialData, global uint* texelData,
@@ -119,7 +119,7 @@ float3 SampleSky( const float3 D )
 
 float3 SampleIBL( const float3 D )
 {
-	// diffuse IBL: sample precalculated cosine-weighted hemisphere integral as an 
+	// diffuse IBL: sample precalculated cosine-weighted hemisphere integral as an
 	// approximation of the light from the skydome reflected by a fragment with normal D.
 	float x = (D.x + 1) * 7.49f, fx = x - floor( x );
 	float y = (D.y + 1) * 7.49f, fy = y - floor( y );
@@ -226,7 +226,7 @@ float4 Trace( struct Ray ray )
 		if (t > 0) t = min( hit.x, t ); else t = hit.x;
 		fog = 1 - exp( -t * 0.03f );
 	}
-	
+
 	// finalize shading
 	if (material->flags & HAS_NMAP)
 	{
@@ -244,12 +244,12 @@ float4 Trace( struct Ray ray )
 
 	// direct light
 	bool shaded = false;
-	if (dot( rL, iN ) > 0) 
+	if (dot( rL, iN ) > 0)
 		shaded = isoccluded_tlas( (float4)(I + L * 0.001f, 1), (float4)(L, 1), (float4)(rL, 1), 1000 );
 	float3 ibl = SampleIBL( iN );
 	float3 irr = ibl * 0.7f;
 	if (!shaded) irr += 0.7f * max( 0.0f, dot( iN, L ) ) * suncol;
-	float3 radiance = (1 - fog) * albedo * irr + fog * fogColor;		
+	float3 radiance = (1 - fog) * albedo * irr + fog * fogColor;
 	return (float4)(radiance, 1.0f);
 }
 

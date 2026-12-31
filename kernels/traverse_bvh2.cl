@@ -1,7 +1,7 @@
 ﻿// ============================================================================
 //
 //        T R A V E R S E _ A I L A L A I N E
-// 
+//
 // ============================================================================
 
 #ifndef TRAVERSE_BVH2_CL
@@ -159,7 +159,7 @@ float4 traverse_bvh2( const global struct BVHNode* bvhNode, const global float4*
 #undef BVH2_PUSH
 #undef BVH2_POP
 
-float4 traverse( const global struct BVHNode* bvhNode, 
+float4 traverse( const global struct BVHNode* bvhNode,
 	const global float4* orderedVerts, const global uint* opmap,
 	const float3 O, const float3 D, const float3 rD, const float tmax, uint* stepCount TINYBVH_FILTER_PARAMS )
 {

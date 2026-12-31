@@ -111,7 +111,7 @@ void kernel Extend( global struct PathState* raysIn )
 }
 
 // lightpdf: approximate probability density of hemisphere directions towards light.
-float LightPDF( const float distance, const float3 D )  
+float LightPDF( const float distance, const float3 D )
 {
 	float solidAngle = min( TWOPI, 9 * 5 * (1.0f / (distance * distance)) * fabs( D.y ) /* NLdotL */ );
 	return 1 / solidAngle;
@@ -120,7 +120,7 @@ float LightPDF( const float distance, const float3 D )
 // syncing counters: at this point, we need to reset the extendTasks and connectTasks counters.
 void kernel UpdateCounters1() { if (get_global_id( 0 ) == 0) extendTasks = 0; }
 
-// shade: process intersection results; this evaluates the BRDF and creates 
+// shade: process intersection results; this evaluates the BRDF and creates
 // extension rays and shadow rays.
 void kernel Shade( global float4* accumulator,
 	global struct PathState* raysIn, global struct PathState* raysOut,
@@ -270,8 +270,8 @@ void kernel Connect( global float4* accumulator, global struct Potential* shadow
 }
 
 // finalize: convert the accumulated values into final pixel values.
-// NOTE: rendering result is emitted to global uint array, which needs to be copied back 
-// to the host. This is not efficient. A proper scheme should use OpenGL / D3D / Vulkan 
+// NOTE: rendering result is emitted to global uint array, which needs to be copied back
+// to the host. This is not efficient. A proper scheme should use OpenGL / D3D / Vulkan
 // interop do write directly to a texture.
 void kernel Finalize( global float4* accumulator, const float scale, global uint* pixels )
 {

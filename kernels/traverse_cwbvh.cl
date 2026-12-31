@@ -1,7 +1,7 @@
 // ============================================================================
 //
 //        T R A V E R S E _ C W B V H
-// 
+//
 // ============================================================================
 
 #ifndef TRAVERSE_CWBVH_CL
@@ -278,191 +278,191 @@ float4 traverse_cwbvh( CWBVH_NODES_T cwbvhNodes, global const float4* cwbvhTris,
 		else
 		{
 	#endif
-		const unsigned imask = ngroup.y;
-	#if CWBVH_DIST
-		const unsigned child_node_base_index = ngroup.x; // the child was picked and its group pushed at the end of the loop
-	#else
-		const unsigned child_bit_index = __bfind( ngroup.y );
-		const unsigned child_node_base_index = ngroup.x;
-		ngroup.y &= ~(1 << child_bit_index);
-		if (ngroup.y > 0x00FFFFFF && stackPtr < CWBVH_STACK)
-		{
-		#if CWBVH_GSTACK
-			STACK_PUSH( ngroup );
-		#else
-			STACK_PUSH( (parentNode << 8) | (ngroup.y >> 24) );
-		#endif
-		}
-	#endif
-		{
+			const unsigned imask = ngroup.y;
 		#if CWBVH_DIST
-			const unsigned slot_index = slot;
+			const unsigned child_node_base_index = ngroup.x; // the child was picked and its group pushed at the end of the loop
 		#else
-			const unsigned slot_index = (child_bit_index - 24) ^ (octinv4 & 255);
-		#endif
-			const unsigned relative_index = __popc( imask & ~(0xFFFFFFFF << slot_index) );
-			const unsigned nodeIndex = child_node_base_index + relative_index;
-			const unsigned child_node_index = nodeIndex * 5;
-		#if defined( USE_VLOAD_VSTORE ) && !CWBVH_TEX
-			const global float* p = (const global float*)&cwbvhNodes[child_node_index + 0];
-			float4 n0 = vload4( 0, p ), n1 = vload4( 1, p ), n2 = vload4( 2, p );
-			float4 n3 = vload4( 3, p ), n4 = vload4( 4, p );
-		#else
-			float4 n0 = CWBVH_NODE( child_node_index + 0 ), n1 = CWBVH_NODE( child_node_index + 1 );
-			float4 n2 = CWBVH_NODE( child_node_index + 2 ), n3 = CWBVH_NODE( child_node_index + 3 );
-			float4 n4 = CWBVH_NODE( child_node_index + 4 );
-		#endif
-			// n0.w: three quantization exponents, biased by 127 so that (byte << 23) is 2^e, and imask.
-			const uint e4 = as_uint( n0.w );
-			parentNode = nodeIndex;
-			ngroup.x = as_uint( n1.x ), tgroup = (uint2)(as_uint( n1.y ), 0);
-			unsigned hitmask = 0;
-		#ifdef SIMD_AABBTEST
-			const float4 idir4 = (float4)( as_float( (e4 & 255) << 23 ) * rDs.x, 
-				as_float( ((e4 >> 8) & 255) << 23 ) * rDs.y, as_float( ((e4 >> 16) & 255) << 23 ) * rDs.z, 1 );
-			const float4 orig4 = (n0 - O) * rD - QUNPACK_BIAS * idir4;
-		#else
-			const float idirx = as_float( (e4 & 255) << 23 ) * rDs.x;
-			const float idiry = as_float( ((e4 >> 8) & 255) << 23 ) * rDs.y;
-			const float idirz = as_float( ((e4 >> 16) & 255) << 23 ) * rDs.z;
-			const float origx = (n0.x - O.x) * rD.x - QUNPACK_BIAS * idirx;
-			const float origy = (n0.y - O.y) * rD.y - QUNPACK_BIAS * idiry;
-			const float origz = (n0.z - O.z) * rD.z - QUNPACK_BIAS * idirz;
-		#endif
-			{	// first 4
-				const unsigned meta4 = as_uint( n1.z ), is_inner4 = (meta4 & (meta4 << 1)) & 0x10101010;
-				// 0x10 to 0xFF in each marked byte; no carry into the neighbours
-				const unsigned inner_mask4 = (is_inner4 << 4) - (is_inner4 >> 4);
-				const unsigned bit_index4 = (meta4 ^ (octinv4 & inner_mask4)) & 0x1F1F1F1F;
-				const unsigned child_bits4 = (meta4 >> 5) & 0x07070707;
-				const float4 lox4 = unpack_q8x4( as_uint( rD.x < 0 ? n3.z : n2.x ) ), hix4 = unpack_q8x4( as_uint( rD.x < 0 ? n2.x : n3.z ) );
-				const float4 loy4 = unpack_q8x4( as_uint( rD.y < 0 ? n4.x : n2.z ) ), hiy4 = unpack_q8x4( as_uint( rD.y < 0 ? n2.z : n4.x ) );
-				const float4 loz4 = unpack_q8x4( as_uint( rD.z < 0 ? n4.z : n3.x ) ), hiz4 = unpack_q8x4( as_uint( rD.z < 0 ? n3.x : n4.z ) );
-			#ifdef SIMD_AABBTEST
-				const float4 tminx4 = lox4 * idir4.xxxx + orig4.xxxx, tmaxx4 = hix4 * idir4.xxxx + orig4.xxxx;
-				const float4 tminy4 = loy4 * idir4.yyyy + orig4.yyyy, tmaxy4 = hiy4 * idir4.yyyy + orig4.yyyy;
-				const float4 tminz4 = loz4 * idir4.zzzz + orig4.zzzz, tmaxz4 = hiz4 * idir4.zzzz + orig4.zzzz;
-				const float cmina = fmax( fmax( fmax( tminx4.x, tminy4.x ), tminz4.x ), 0 );
-				const float cmaxa = fmin( fmin( fmin( tmaxx4.x, tmaxy4.x ), tmaxz4.x ), tmax );
-				const float cminb = fmax( fmax( fmax( tminx4.y, tminy4.y ), tminz4.y ), 0 );
-				const float cmaxb = fmin( fmin( fmin( tmaxx4.y, tmaxy4.y ), tmaxz4.y ), tmax );
-				if (cmina <= cmaxa) UPDATE_HITMASK;
-				if (cminb <= cmaxb) UPDATE_HITMASK1;
-				const float cminc = fmax( fmax( fmax( tminx4.z, tminy4.z ), tminz4.z ), 0 );
-				const float cmaxc = fmin( fmin( fmin( tmaxx4.z, tmaxy4.z ), tmaxz4.z ), tmax );
-				const float cmind = fmax( fmax( fmax( tminx4.w, tminy4.w ), tminz4.w ), 0 );
-				const float cmaxd = fmin( fmin( fmin( tmaxx4.w, tmaxy4.w ), tmaxz4.w ), tmax );
-				if (cminc <= cmaxc) UPDATE_HITMASK2;
-				if (cmind <= cmaxd) UPDATE_HITMASK3;
+			const unsigned child_bit_index = __bfind( ngroup.y );
+			const unsigned child_node_base_index = ngroup.x;
+			ngroup.y &= ~(1 << child_bit_index);
+			if (ngroup.y > 0x00FFFFFF && stackPtr < CWBVH_STACK)
+			{
+			#if CWBVH_GSTACK
+				STACK_PUSH( ngroup );
 			#else
-				float tminx0 = _native_fma( lox4.x, idirx, origx ), tminx1 = _native_fma( lox4.y, idirx, origx );
-				float tminy0 = _native_fma( loy4.x, idiry, origy ), tminy1 = _native_fma( loy4.y, idiry, origy );
-				float tminz0 = _native_fma( loz4.x, idirz, origz ), tminz1 = _native_fma( loz4.y, idirz, origz );
-				float tmaxx0 = _native_fma( hix4.x, idirx, origx ), tmaxx1 = _native_fma( hix4.y, idirx, origx );
-				float tmaxy0 = _native_fma( hiy4.x, idiry, origy ), tmaxy1 = _native_fma( hiy4.y, idiry, origy );
-				float tmaxz0 = _native_fma( hiz4.x, idirz, origz ), tmaxz1 = _native_fma( hiz4.y, idirz, origz );
-				n0.x = fmax( fmax_fmax( tminx0, tminy0, tminz0 ), 0 );
-				n0.y = fmin( fmin_fmin( tmaxx0, tmaxy0, tmaxz0 ), tmax );
-				n1.x = fmax( fmax_fmax( tminx1, tminy1, tminz1 ), 0 );
-				n1.y = fmin( fmin_fmin( tmaxx1, tmaxy1, tmaxz1 ), tmax );
-			#if CWBVH_DIST
-				{
-					const uint b0 = CW_HITBITS( n0, 0 ), b1 = CW_HITBITS( n1, 1 );
-					hitmask |= b0 | b1, keys.x = CW_KEYS( n0, b0, n1, b1, 0x00010000u );
-				}
-			#else
-				if (n0.x <= n0.y) UPDATE_HITMASK;
-				if (n1.x <= n1.y) UPDATE_HITMASK1;
-			#endif
-				tminx0 = _native_fma( lox4.z, idirx, origx ), tminx1 = _native_fma( lox4.w, idirx, origx );
-				tminy0 = _native_fma( loy4.z, idiry, origy ), tminy1 = _native_fma( loy4.w, idiry, origy );
-				tminz0 = _native_fma( loz4.z, idirz, origz ), tminz1 = _native_fma( loz4.w, idirz, origz );
-				tmaxx0 = _native_fma( hix4.z, idirx, origx ), tmaxx1 = _native_fma( hix4.w, idirx, origx );
-				tmaxy0 = _native_fma( hiy4.z, idiry, origy ), tmaxy1 = _native_fma( hiy4.w, idiry, origy );
-				tmaxz0 = _native_fma( hiz4.z, idirz, origz ), tmaxz1 = _native_fma( hiz4.w, idirz, origz );
-				n0.x = fmax( fmax_fmax( tminx0, tminy0, tminz0 ), 0 );
-				n0.y = fmin( fmin_fmin( tmaxx0, tmaxy0, tmaxz0 ), tmax );
-				n1.x = fmax( fmax_fmax( tminx1, tminy1, tminz1 ), 0 );
-				n1.y = fmin( fmin_fmin( tmaxx1, tmaxy1, tmaxz1 ), tmax );
-			#if CWBVH_DIST
-				{
-					const uint b0 = CW_HITBITS( n0, 2 ), b1 = CW_HITBITS( n1, 3 );
-					hitmask |= b0 | b1, keys.y = CW_KEYS( n0, b0, n1, b1, 0x00030002u );
-				}
-			#else
-				if (n0.x <= n0.y) UPDATE_HITMASK2;
-				if (n1.x <= n1.y) UPDATE_HITMASK3;
-			#endif
+				STACK_PUSH( (parentNode << 8) | (ngroup.y >> 24) );
 			#endif
 			}
-			{	// second 4
-				const unsigned meta4 = as_uint( n1.w ), is_inner4 = (meta4 & (meta4 << 1)) & 0x10101010;
-				const unsigned inner_mask4 = (is_inner4 << 4) - (is_inner4 >> 4);
-				const unsigned bit_index4 = (meta4 ^ (octinv4 & inner_mask4)) & 0x1F1F1F1F;
-				const unsigned child_bits4 = (meta4 >> 5) & 0x07070707;
-				const float4 lox4 = unpack_q8x4( as_uint( rD.x < 0 ? n3.w : n2.y ) ), hix4 = unpack_q8x4( as_uint( rD.x < 0 ? n2.y : n3.w ) );
-				const float4 loy4 = unpack_q8x4( as_uint( rD.y < 0 ? n4.y : n2.w ) ), hiy4 = unpack_q8x4( as_uint( rD.y < 0 ? n2.w : n4.y ) );
-				const float4 loz4 = unpack_q8x4( as_uint( rD.z < 0 ? n4.w : n3.y ) ), hiz4 = unpack_q8x4( as_uint( rD.z < 0 ? n3.y : n4.w ) );
+		#endif
+			{
+			#if CWBVH_DIST
+				const unsigned slot_index = slot;
+			#else
+				const unsigned slot_index = (child_bit_index - 24) ^ (octinv4 & 255);
+			#endif
+				const unsigned relative_index = __popc( imask & ~(0xFFFFFFFF << slot_index) );
+				const unsigned nodeIndex = child_node_base_index + relative_index;
+				const unsigned child_node_index = nodeIndex * 5;
+			#if defined( USE_VLOAD_VSTORE ) && !CWBVH_TEX
+				const global float* p = (const global float*)&cwbvhNodes[child_node_index + 0];
+				float4 n0 = vload4( 0, p ), n1 = vload4( 1, p ), n2 = vload4( 2, p );
+				float4 n3 = vload4( 3, p ), n4 = vload4( 4, p );
+			#else
+				float4 n0 = CWBVH_NODE( child_node_index + 0 ), n1 = CWBVH_NODE( child_node_index + 1 );
+				float4 n2 = CWBVH_NODE( child_node_index + 2 ), n3 = CWBVH_NODE( child_node_index + 3 );
+				float4 n4 = CWBVH_NODE( child_node_index + 4 );
+			#endif
+				// n0.w: three quantization exponents, biased by 127 so that (byte << 23) is 2^e, and imask.
+				const uint e4 = as_uint( n0.w );
+				parentNode = nodeIndex;
+				ngroup.x = as_uint( n1.x ), tgroup = (uint2)(as_uint( n1.y ), 0);
+				unsigned hitmask = 0;
 			#ifdef SIMD_AABBTEST
-				const float4 tminx4 = lox4 * idir4.xxxx + orig4.xxxx, tmaxx4 = hix4 * idir4.xxxx + orig4.xxxx;
-				const float4 tminy4 = loy4 * idir4.yyyy + orig4.yyyy, tmaxy4 = hiy4 * idir4.yyyy + orig4.yyyy;
-				const float4 tminz4 = loz4 * idir4.zzzz + orig4.zzzz, tmaxz4 = hiz4 * idir4.zzzz + orig4.zzzz;
-				const float cmina = fmax( fmax( fmax( tminx4.x, tminy4.x ), tminz4.x ), 0 );
-				const float cmaxa = fmin( fmin( fmin( tmaxx4.x, tmaxy4.x ), tmaxz4.x ), tmax );
-				const float cminb = fmax( fmax( fmax( tminx4.y, tminy4.y ), tminz4.y ), 0 );
-				const float cmaxb = fmin( fmin( fmin( tmaxx4.y, tmaxy4.y ), tmaxz4.y ), tmax );
-				if (cmina <= cmaxa) UPDATE_HITMASK0;
-				if (cminb <= cmaxb) UPDATE_HITMASK1;
-				const float cminc = fmax( fmax( fmax( tminx4.z, tminy4.z ), tminz4.z ), 0 );
-				const float cmaxc = fmin( fmin( fmin( tmaxx4.z, tmaxy4.z ), tmaxz4.z ), tmax );
-				const float cmind = fmax( fmax( fmax( tminx4.w, tminy4.w ), tminz4.w ), 0 );
-				const float cmaxd = fmin( fmin( fmin( tmaxx4.w, tmaxy4.w ), tmaxz4.w ), tmax );
-				if (cminc <= cmaxc) UPDATE_HITMASK2;
-				if (cmind <= cmaxd) UPDATE_HITMASK3;
+				const float4 idir4 = (float4)( as_float( (e4 & 255) << 23 ) * rDs.x,
+					as_float( ((e4 >> 8) & 255) << 23 ) * rDs.y, as_float( ((e4 >> 16) & 255) << 23 ) * rDs.z, 1 );
+				const float4 orig4 = (n0 - O) * rD - QUNPACK_BIAS * idir4;
 			#else
-				float tminx0 = _native_fma( lox4.x, idirx, origx ), tminx1 = _native_fma( lox4.y, idirx, origx );
-				float tminy0 = _native_fma( loy4.x, idiry, origy ), tminy1 = _native_fma( loy4.y, idiry, origy );
-				float tminz0 = _native_fma( loz4.x, idirz, origz ), tminz1 = _native_fma( loz4.y, idirz, origz );
-				float tmaxx0 = _native_fma( hix4.x, idirx, origx ), tmaxx1 = _native_fma( hix4.y, idirx, origx );
-				float tmaxy0 = _native_fma( hiy4.x, idiry, origy ), tmaxy1 = _native_fma( hiy4.y, idiry, origy );
-				float tmaxz0 = _native_fma( hiz4.x, idirz, origz ), tmaxz1 = _native_fma( hiz4.y, idirz, origz );
-				n0.x = fmax( fmax_fmax( tminx0, tminy0, tminz0 ), 0 );
-				n0.y = fmin( fmin_fmin( tmaxx0, tmaxy0, tmaxz0 ), tmax );
-				n1.x = fmax( fmax_fmax( tminx1, tminy1, tminz1 ), 0 );
-				n1.y = fmin( fmin_fmin( tmaxx1, tmaxy1, tmaxz1 ), tmax );
-			#if CWBVH_DIST
-				{
-					const uint b0 = CW_HITBITS( n0, 0 ), b1 = CW_HITBITS( n1, 1 );
-					hitmask |= b0 | b1, keys.z = CW_KEYS( n0, b0, n1, b1, 0x00050004u );
+				const float idirx = as_float( (e4 & 255) << 23 ) * rDs.x;
+				const float idiry = as_float( ((e4 >> 8) & 255) << 23 ) * rDs.y;
+				const float idirz = as_float( ((e4 >> 16) & 255) << 23 ) * rDs.z;
+				const float origx = (n0.x - O.x) * rD.x - QUNPACK_BIAS * idirx;
+				const float origy = (n0.y - O.y) * rD.y - QUNPACK_BIAS * idiry;
+				const float origz = (n0.z - O.z) * rD.z - QUNPACK_BIAS * idirz;
+			#endif
+				{	// first 4
+					const unsigned meta4 = as_uint( n1.z ), is_inner4 = (meta4 & (meta4 << 1)) & 0x10101010;
+					// 0x10 to 0xFF in each marked byte; no carry into the neighbours
+					const unsigned inner_mask4 = (is_inner4 << 4) - (is_inner4 >> 4);
+					const unsigned bit_index4 = (meta4 ^ (octinv4 & inner_mask4)) & 0x1F1F1F1F;
+					const unsigned child_bits4 = (meta4 >> 5) & 0x07070707;
+					const float4 lox4 = unpack_q8x4( as_uint( rD.x < 0 ? n3.z : n2.x ) ), hix4 = unpack_q8x4( as_uint( rD.x < 0 ? n2.x : n3.z ) );
+					const float4 loy4 = unpack_q8x4( as_uint( rD.y < 0 ? n4.x : n2.z ) ), hiy4 = unpack_q8x4( as_uint( rD.y < 0 ? n2.z : n4.x ) );
+					const float4 loz4 = unpack_q8x4( as_uint( rD.z < 0 ? n4.z : n3.x ) ), hiz4 = unpack_q8x4( as_uint( rD.z < 0 ? n3.x : n4.z ) );
+				#ifdef SIMD_AABBTEST
+					const float4 tminx4 = lox4 * idir4.xxxx + orig4.xxxx, tmaxx4 = hix4 * idir4.xxxx + orig4.xxxx;
+					const float4 tminy4 = loy4 * idir4.yyyy + orig4.yyyy, tmaxy4 = hiy4 * idir4.yyyy + orig4.yyyy;
+					const float4 tminz4 = loz4 * idir4.zzzz + orig4.zzzz, tmaxz4 = hiz4 * idir4.zzzz + orig4.zzzz;
+					const float cmina = fmax( fmax( fmax( tminx4.x, tminy4.x ), tminz4.x ), 0 );
+					const float cmaxa = fmin( fmin( fmin( tmaxx4.x, tmaxy4.x ), tmaxz4.x ), tmax );
+					const float cminb = fmax( fmax( fmax( tminx4.y, tminy4.y ), tminz4.y ), 0 );
+					const float cmaxb = fmin( fmin( fmin( tmaxx4.y, tmaxy4.y ), tmaxz4.y ), tmax );
+					if (cmina <= cmaxa) UPDATE_HITMASK;
+					if (cminb <= cmaxb) UPDATE_HITMASK1;
+					const float cminc = fmax( fmax( fmax( tminx4.z, tminy4.z ), tminz4.z ), 0 );
+					const float cmaxc = fmin( fmin( fmin( tmaxx4.z, tmaxy4.z ), tmaxz4.z ), tmax );
+					const float cmind = fmax( fmax( fmax( tminx4.w, tminy4.w ), tminz4.w ), 0 );
+					const float cmaxd = fmin( fmin( fmin( tmaxx4.w, tmaxy4.w ), tmaxz4.w ), tmax );
+					if (cminc <= cmaxc) UPDATE_HITMASK2;
+					if (cmind <= cmaxd) UPDATE_HITMASK3;
+				#else
+					float tminx0 = _native_fma( lox4.x, idirx, origx ), tminx1 = _native_fma( lox4.y, idirx, origx );
+					float tminy0 = _native_fma( loy4.x, idiry, origy ), tminy1 = _native_fma( loy4.y, idiry, origy );
+					float tminz0 = _native_fma( loz4.x, idirz, origz ), tminz1 = _native_fma( loz4.y, idirz, origz );
+					float tmaxx0 = _native_fma( hix4.x, idirx, origx ), tmaxx1 = _native_fma( hix4.y, idirx, origx );
+					float tmaxy0 = _native_fma( hiy4.x, idiry, origy ), tmaxy1 = _native_fma( hiy4.y, idiry, origy );
+					float tmaxz0 = _native_fma( hiz4.x, idirz, origz ), tmaxz1 = _native_fma( hiz4.y, idirz, origz );
+					n0.x = fmax( fmax_fmax( tminx0, tminy0, tminz0 ), 0 );
+					n0.y = fmin( fmin_fmin( tmaxx0, tmaxy0, tmaxz0 ), tmax );
+					n1.x = fmax( fmax_fmax( tminx1, tminy1, tminz1 ), 0 );
+					n1.y = fmin( fmin_fmin( tmaxx1, tmaxy1, tmaxz1 ), tmax );
+				#if CWBVH_DIST
+					{
+						const uint b0 = CW_HITBITS( n0, 0 ), b1 = CW_HITBITS( n1, 1 );
+						hitmask |= b0 | b1, keys.x = CW_KEYS( n0, b0, n1, b1, 0x00010000u );
+					}
+				#else
+					if (n0.x <= n0.y) UPDATE_HITMASK;
+					if (n1.x <= n1.y) UPDATE_HITMASK1;
+				#endif
+					tminx0 = _native_fma( lox4.z, idirx, origx ), tminx1 = _native_fma( lox4.w, idirx, origx );
+					tminy0 = _native_fma( loy4.z, idiry, origy ), tminy1 = _native_fma( loy4.w, idiry, origy );
+					tminz0 = _native_fma( loz4.z, idirz, origz ), tminz1 = _native_fma( loz4.w, idirz, origz );
+					tmaxx0 = _native_fma( hix4.z, idirx, origx ), tmaxx1 = _native_fma( hix4.w, idirx, origx );
+					tmaxy0 = _native_fma( hiy4.z, idiry, origy ), tmaxy1 = _native_fma( hiy4.w, idiry, origy );
+					tmaxz0 = _native_fma( hiz4.z, idirz, origz ), tmaxz1 = _native_fma( hiz4.w, idirz, origz );
+					n0.x = fmax( fmax_fmax( tminx0, tminy0, tminz0 ), 0 );
+					n0.y = fmin( fmin_fmin( tmaxx0, tmaxy0, tmaxz0 ), tmax );
+					n1.x = fmax( fmax_fmax( tminx1, tminy1, tminz1 ), 0 );
+					n1.y = fmin( fmin_fmin( tmaxx1, tmaxy1, tmaxz1 ), tmax );
+				#if CWBVH_DIST
+					{
+						const uint b0 = CW_HITBITS( n0, 2 ), b1 = CW_HITBITS( n1, 3 );
+						hitmask |= b0 | b1, keys.y = CW_KEYS( n0, b0, n1, b1, 0x00030002u );
+					}
+				#else
+					if (n0.x <= n0.y) UPDATE_HITMASK2;
+					if (n1.x <= n1.y) UPDATE_HITMASK3;
+				#endif
+				#endif
 				}
-			#else
-				if (n0.x <= n0.y) UPDATE_HITMASK0;
-				if (n1.x <= n1.y) UPDATE_HITMASK1;
-			#endif
-				tminx0 = _native_fma( lox4.z, idirx, origx ), tminx1 = _native_fma( lox4.w, idirx, origx );
-				tminy0 = _native_fma( loy4.z, idiry, origy ), tminy1 = _native_fma( loy4.w, idiry, origy );
-				tminz0 = _native_fma( loz4.z, idirz, origz ), tminz1 = _native_fma( loz4.w, idirz, origz );
-				tmaxx0 = _native_fma( hix4.z, idirx, origx ), tmaxx1 = _native_fma( hix4.w, idirx, origx );
-				tmaxy0 = _native_fma( hiy4.z, idiry, origy ), tmaxy1 = _native_fma( hiy4.w, idiry, origy );
-				tmaxz0 = _native_fma( hiz4.z, idirz, origz ), tmaxz1 = _native_fma( hiz4.w, idirz, origz );
-				n0.x = fmax( fmax_fmax( tminx0, tminy0, tminz0 ), 0 );
-				n0.y = fmin( fmin_fmin( tmaxx0, tmaxy0, tmaxz0 ), tmax );
-				n1.x = fmax( fmax_fmax( tminx1, tminy1, tminz1 ), 0 );
-				n1.y = fmin( fmin_fmin( tmaxx1, tmaxy1, tmaxz1 ), tmax );
-			#if CWBVH_DIST
-				{
-					const uint b0 = CW_HITBITS( n0, 2 ), b1 = CW_HITBITS( n1, 3 );
-					hitmask |= b0 | b1, keys.w = CW_KEYS( n0, b0, n1, b1, 0x00070006u );
+				{	// second 4
+					const unsigned meta4 = as_uint( n1.w ), is_inner4 = (meta4 & (meta4 << 1)) & 0x10101010;
+					const unsigned inner_mask4 = (is_inner4 << 4) - (is_inner4 >> 4);
+					const unsigned bit_index4 = (meta4 ^ (octinv4 & inner_mask4)) & 0x1F1F1F1F;
+					const unsigned child_bits4 = (meta4 >> 5) & 0x07070707;
+					const float4 lox4 = unpack_q8x4( as_uint( rD.x < 0 ? n3.w : n2.y ) ), hix4 = unpack_q8x4( as_uint( rD.x < 0 ? n2.y : n3.w ) );
+					const float4 loy4 = unpack_q8x4( as_uint( rD.y < 0 ? n4.y : n2.w ) ), hiy4 = unpack_q8x4( as_uint( rD.y < 0 ? n2.w : n4.y ) );
+					const float4 loz4 = unpack_q8x4( as_uint( rD.z < 0 ? n4.w : n3.y ) ), hiz4 = unpack_q8x4( as_uint( rD.z < 0 ? n3.y : n4.w ) );
+				#ifdef SIMD_AABBTEST
+					const float4 tminx4 = lox4 * idir4.xxxx + orig4.xxxx, tmaxx4 = hix4 * idir4.xxxx + orig4.xxxx;
+					const float4 tminy4 = loy4 * idir4.yyyy + orig4.yyyy, tmaxy4 = hiy4 * idir4.yyyy + orig4.yyyy;
+					const float4 tminz4 = loz4 * idir4.zzzz + orig4.zzzz, tmaxz4 = hiz4 * idir4.zzzz + orig4.zzzz;
+					const float cmina = fmax( fmax( fmax( tminx4.x, tminy4.x ), tminz4.x ), 0 );
+					const float cmaxa = fmin( fmin( fmin( tmaxx4.x, tmaxy4.x ), tmaxz4.x ), tmax );
+					const float cminb = fmax( fmax( fmax( tminx4.y, tminy4.y ), tminz4.y ), 0 );
+					const float cmaxb = fmin( fmin( fmin( tmaxx4.y, tmaxy4.y ), tmaxz4.y ), tmax );
+					if (cmina <= cmaxa) UPDATE_HITMASK0;
+					if (cminb <= cmaxb) UPDATE_HITMASK1;
+					const float cminc = fmax( fmax( fmax( tminx4.z, tminy4.z ), tminz4.z ), 0 );
+					const float cmaxc = fmin( fmin( fmin( tmaxx4.z, tmaxy4.z ), tmaxz4.z ), tmax );
+					const float cmind = fmax( fmax( fmax( tminx4.w, tminy4.w ), tminz4.w ), 0 );
+					const float cmaxd = fmin( fmin( fmin( tmaxx4.w, tmaxy4.w ), tmaxz4.w ), tmax );
+					if (cminc <= cmaxc) UPDATE_HITMASK2;
+					if (cmind <= cmaxd) UPDATE_HITMASK3;
+				#else
+					float tminx0 = _native_fma( lox4.x, idirx, origx ), tminx1 = _native_fma( lox4.y, idirx, origx );
+					float tminy0 = _native_fma( loy4.x, idiry, origy ), tminy1 = _native_fma( loy4.y, idiry, origy );
+					float tminz0 = _native_fma( loz4.x, idirz, origz ), tminz1 = _native_fma( loz4.y, idirz, origz );
+					float tmaxx0 = _native_fma( hix4.x, idirx, origx ), tmaxx1 = _native_fma( hix4.y, idirx, origx );
+					float tmaxy0 = _native_fma( hiy4.x, idiry, origy ), tmaxy1 = _native_fma( hiy4.y, idiry, origy );
+					float tmaxz0 = _native_fma( hiz4.x, idirz, origz ), tmaxz1 = _native_fma( hiz4.y, idirz, origz );
+					n0.x = fmax( fmax_fmax( tminx0, tminy0, tminz0 ), 0 );
+					n0.y = fmin( fmin_fmin( tmaxx0, tmaxy0, tmaxz0 ), tmax );
+					n1.x = fmax( fmax_fmax( tminx1, tminy1, tminz1 ), 0 );
+					n1.y = fmin( fmin_fmin( tmaxx1, tmaxy1, tmaxz1 ), tmax );
+				#if CWBVH_DIST
+					{
+						const uint b0 = CW_HITBITS( n0, 0 ), b1 = CW_HITBITS( n1, 1 );
+						hitmask |= b0 | b1, keys.z = CW_KEYS( n0, b0, n1, b1, 0x00050004u );
+					}
+				#else
+					if (n0.x <= n0.y) UPDATE_HITMASK0;
+					if (n1.x <= n1.y) UPDATE_HITMASK1;
+				#endif
+					tminx0 = _native_fma( lox4.z, idirx, origx ), tminx1 = _native_fma( lox4.w, idirx, origx );
+					tminy0 = _native_fma( loy4.z, idiry, origy ), tminy1 = _native_fma( loy4.w, idiry, origy );
+					tminz0 = _native_fma( loz4.z, idirz, origz ), tminz1 = _native_fma( loz4.w, idirz, origz );
+					tmaxx0 = _native_fma( hix4.z, idirx, origx ), tmaxx1 = _native_fma( hix4.w, idirx, origx );
+					tmaxy0 = _native_fma( hiy4.z, idiry, origy ), tmaxy1 = _native_fma( hiy4.w, idiry, origy );
+					tmaxz0 = _native_fma( hiz4.z, idirz, origz ), tmaxz1 = _native_fma( hiz4.w, idirz, origz );
+					n0.x = fmax( fmax_fmax( tminx0, tminy0, tminz0 ), 0 );
+					n0.y = fmin( fmin_fmin( tmaxx0, tmaxy0, tmaxz0 ), tmax );
+					n1.x = fmax( fmax_fmax( tminx1, tminy1, tminz1 ), 0 );
+					n1.y = fmin( fmin_fmin( tmaxx1, tmaxy1, tmaxz1 ), tmax );
+				#if CWBVH_DIST
+					{
+						const uint b0 = CW_HITBITS( n0, 2 ), b1 = CW_HITBITS( n1, 3 );
+						hitmask |= b0 | b1, keys.w = CW_KEYS( n0, b0, n1, b1, 0x00070006u );
+					}
+				#else
+					if (n0.x <= n0.y) UPDATE_HITMASK2;
+					if (n1.x <= n1.y) UPDATE_HITMASK3;
+				#endif
+				#endif
 				}
-			#else
-				if (n0.x <= n0.y) UPDATE_HITMASK2;
-				if (n1.x <= n1.y) UPDATE_HITMASK3;
-			#endif
-			#endif
+				ngroup.y = (hitmask & 0xFF000000) | (e4 >> 24), tgroup.y = hitmask & 0x00FFFFFF;
 			}
-			ngroup.y = (hitmask & 0xFF000000) | (e4 >> 24), tgroup.y = hitmask & 0x00FFFFFF;
-		}
-		// process the triangles referenced by the current triangle group
+			// process the triangles referenced by the current triangle group
 	#if CWBVH_IFIF == 2
 		}
 		const uint activeLanes = popcount( cw_activemask() );
@@ -641,7 +641,7 @@ bool isoccluded_cwbvh( CWBVH_NODES_T cwbvhNodes, global const float4* cwbvhTris,
 			unsigned hitmask = 0;
 		#ifdef SIMD_AABBTEST
 			const float4 idir4 = (float4)(
-				as_float( (e4 & 255) << 23 ) * rDs.x, 
+				as_float( (e4 & 255) << 23 ) * rDs.x,
 				as_float( ((e4 >> 8) & 255) << 23 ) * rDs.y,
 				as_float( ((e4 >> 16) & 255) << 23 ) * rDs.z, 1
 			);

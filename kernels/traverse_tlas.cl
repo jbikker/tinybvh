@@ -1,11 +1,11 @@
 // ============================================================================
 //
 //        T R A V E R S E _ T L A S
-// 
+//
 // ============================================================================
 
 // Here, the TLAS is expected to be in 'BVH_GPU' format, i.e. a 2-wide BVH
-// in the layout proposed by Aila & Laine. This layout is chosen here for its 
+// in the layout proposed by Aila & Laine. This layout is chosen here for its
 // balance between efficient construction and traversal.
 // For scenes with lots of BLAS nodes you may want to use a wider BVH, e.g.
 // BVH4_GPU.

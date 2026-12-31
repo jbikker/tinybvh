@@ -44,7 +44,7 @@ float3 TransformPoint( const float3 v, const float* T )
 	const float3 res = (float3)(
 		T[0] * v.x + T[1] * v.y + T[2] * v.z + T[3],
 		T[4] * v.x + T[5] * v.y + T[6] * v.z + T[7],
-		T[8] * v.x + T[9] * v.y + T[10] * v.z + T[11] 
+		T[8] * v.x + T[9] * v.y + T[10] * v.z + T[11]
 	);
 	const float w = T[12] * v.x + T[13] * v.y + T[14] * v.z + T[15];
 	if (w == 1.0f) return res; else return res * (1.0f / w);
@@ -58,12 +58,12 @@ float3 TransformVector( const float3 v, const float* T )
 }
 
 // AGX tone mapping - From: https://github.com/sobotka/AgX
-float3 agxDefaultContrastApprox(float3 x) 
+float3 agxDefaultContrastApprox(float3 x)
 {
   float3 y = x * x, z = y * y;
   return 15.5f * z * y - 40.14f * z * x + 31.96f * z - 6.868f * y * x + 0.4298f * y + 0.1191f * x - 0.00232f;
 }
-float3 agx( float3 val ) 
+float3 agx( float3 val )
 {
 	float3 mx = (float3)(0.842479062253094f, 0.0423282422610123f, 0.0423756549057051f);
 	float3 my = (float3)(0.0784335999999992f,  0.878468636469772f,  0.0784336f);
@@ -75,16 +75,16 @@ float3 agx( float3 val )
 	return agxDefaultContrastApprox( val );
 }
 
-float3 unreal( float3 c ) 
+float3 unreal( float3 c )
 {
-    return (float3)( 
+	return (float3)(
 		c.x / (c.x + 0.155f) * 1.019f,
 		c.y / (c.y + 0.155f) * 1.019f,
 		c.z / (c.z + 0.155f) * 1.019f
 	);
 }
 
-float3 aces(float3 x) 
+float3 aces(float3 x)
 {
     // Narkowicz 2015, "ACES Filmic Tone Mapping Curve"
     const float a = 2.51f;
@@ -102,7 +102,7 @@ float3 inferno_quintic( float x ) // https://www.shadertoy.com/view/XtGGzG
 	return (float3)(
 		dot( x1, (float4)( -0.027780558f, +1.228188385f, +0.278906882f, +3.892783760f ) ) + dot( x2.xy, (float2)( -8.490712758f, +4.069046086f ) ),
 		dot( x1, (float4)( +0.014065206f, +0.015360518f, +1.605395918f, -4.821108251f ) ) + dot( x2.xy, (float2)( +8.389314011f, -4.193858954f ) ),
-		dot( x1, (float4)( -0.019628385f, +3.122510347f, -5.893222355f, +2.798380308f ) ) + dot( x2.xy, (float2)( -3.608884658f, +4.324996022f ) ) 
+		dot( x1, (float4)( -0.019628385f, +3.122510347f, -5.893222355f, +2.798380308f ) ) + dot( x2.xy, (float2)( -3.608884658f, +4.324996022f ) )
 	);
 }
 
@@ -113,6 +113,6 @@ float3 plasma_quintic( float x )
 	return (float3)(
 		dot( x1, (float4)( +0.063861086f, +1.992659096f, -1.023901152f, -0.490832805f ) ) + dot( x2.xy, (float2)( +1.308442123f, -0.914547012f ) ),
 		dot( x1, (float4)( +0.049718590f, -0.791144343f, +2.892305078f, +0.811726816f ) ) + dot( x2.xy, (float2)( -4.686502417f, +2.717794514f ) ),
-		dot( x1, (float4)( +0.513275779f, +1.580255060f, -5.164414457f, +4.559573646f ) ) + dot( x2.xy, (float2)( -1.916810682f, +0.570638854f ) ) 
+		dot( x1, (float4)( +0.513275779f, +1.580255060f, -5.164414457f, +4.559573646f ) ) + dot( x2.xy, (float2)( -1.916810682f, +0.570638854f ) )
 	);
 }

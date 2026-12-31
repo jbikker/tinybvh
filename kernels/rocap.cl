@@ -273,10 +273,10 @@ int rocap_segment_count( const int N ) { return N - 3 + 2 * ROCAP_END_DUP; }
 
 // Roving Capsules entry point.
 // If a closer hit is found, *hit is overwritten with:
-//   .x = ray t, 
-//   .y = u in [0,1] within the segment, 
+//   .x = ray t,
+//   .y = u in [0,1] within the segment,
 //   .z = segment index,
-//   .w = strand index. 
+//   .w = strand index.
 void eval_rocap( const uint hairIdx, const float3 O, const float3 D, float4* hit, const global struct Strand* hairs, const global float4* hairVerts )
 {
 	const struct Strand strand = hairs[hairIdx];

@@ -1,7 +1,7 @@
 // ============================================================================
 //
-//        T R A V E R S E _ D O B B 
-// 
+//        T R A V E R S E _ D O B B
+//
 // ============================================================================
 
 #ifndef TRAVERSE_DOBB_CL
@@ -58,7 +58,7 @@ float4 traverse_dobb( global const float4* dobbNodes, global const float4* dobbT
 			ngroup.x = as_uint( n1.x ) & 0x00FFFFFF, tgroup = (uint2)(as_uint( n1.y ), 0);
 			float3 localO = O.xyz, localD = D.xyz, localRD = rD.xyz;
 			const uint rotationIdx = as_uint( n1.x ) >> 24;
-			if (rotationIdx != DOBB_AABB_ROTATION) 
+			if (rotationIdx != DOBB_AABB_ROTATION)
 			{
 				global const uchar* matrixIndex = rotationIndices + rotationIdx * 9;
 				const float m00 = rotationValues[matrixIndex[0]];
@@ -279,7 +279,7 @@ bool isoccluded_dobb( global const float4* dobbNodes, global const float4* dobbT
 			ngroup.x = as_uint( n1.x ) & 0x00FFFFFF, tgroup = (uint2)(as_uint( n1.y ), 0);
 			float3 localO = O.xyz, localD = D.xyz, localRD = rD.xyz;
 			const uint rotationIdx = as_uint( n1.x ) >> 24;
-			if (rotationIdx != DOBB_AABB_ROTATION) 
+			if (rotationIdx != DOBB_AABB_ROTATION)
 			{
 				global const uchar* matrixIndex = rotationIndices + rotationIdx * 9;
 				const float m00 = rotationValues[matrixIndex[0]];
