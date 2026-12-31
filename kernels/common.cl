@@ -104,3 +104,16 @@ struct BLASDesc
 #endif // TINYBVH_TLAS
 
 #endif // TINYBVH_COMMON_CL
+
+#ifndef TINYBVH_FAST_RCP
+#define TINYBVH_FAST_RCP
+// 1 / x for a triangle test or a direction. On NVIDIA the approximate instruction (error at most 1 ulp); it takes
+// denormals for zero. native_recip compiles to a slower division there.
+#ifdef ISNVIDIA
+inline float fast_rcp( const float x ) { float r; asm( "rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x) ); return r; }
+inline float3 fast_rcp3( const float3 d ) { return (float3)( fast_rcp( d.x ), fast_rcp( d.y ), fast_rcp( d.z ) ); }
+#else
+#define fast_rcp native_recip
+#define fast_rcp3 native_recip
+#endif
+#endif

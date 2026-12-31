@@ -30,7 +30,7 @@ inline bool intersect_bvh2_tri( const float4 vert0, const float4 edge1, const fl
 	const float3 O, const float3 D, const global uint* opmap, float4* hit TINYBVH_FILTER_PARAMS )
 {
 				const float3 h = cross( D, edge2.xyz );
-	const float f = native_recip( dot( edge1.xyz, h ) );
+	const float f = fast_rcp( dot( edge1.xyz, h ) );
 				const float3 s = O - vert0.xyz;
 				const float u = f * dot( s, h );
 				const float3 q = cross( s, edge1.xyz );
@@ -92,7 +92,7 @@ float4 traverse_bvh2( const global struct BVHNode* bvhNode, const global float4*
 		bool pop;
 		const bool leaf = (nodeIdx & 0x80000000u) != 0;
 	#ifdef BVH2_UNIFIED_FETCH
-		const global float4* p = leaf ? orderedVerts + (size_t)(nodeIdx & 0xffffff) * 3 : (const global float4*)(bvhNode + nodeIdx);
+		const global float4* p = (leaf ? orderedVerts : (const global float4*)bvhNode) + (size_t)(leaf ? (nodeIdx & 0xffffff) * 3 : nodeIdx * 4);
 		const float4 f0 = p[0], f1 = p[1], f2 = p[2], f3 = p[leaf ? 2 : 3]; // a triangle is 3 float4s
 	#endif
 		if (leaf)

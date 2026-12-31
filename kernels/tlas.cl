@@ -129,6 +129,22 @@ float3 TransformVector( const float3 v, const float4 m0, const float4 m1, const 
 #endif
 #endif
 
+// A zero in the ray direction has an infinite reciprocal. The slab test of BVH_GPU then calculates inf - inf, and misses
+// boxes that the ray is in: TLAS_FINITE limits a reciprocal to 2^100, as safe_rcp does. CWBVH does find all hits with an
+// infinite one, but its test then ignores that axis: such a ray visits many times more nodes, and its launch waits
+// for it. NVIDIA keeps the infinite one for CWBVH: there the limit makes all other rays about 1% slower.
+#define TLAS_FINITE( rD ) clamp( rD, -0x1p100f, 0x1p100f )
+#if BLAS_AILALAINE || !defined ISNVIDIA
+#define BLAS_RCP( D ) TLAS_FINITE( fast_rcp3( D ) )
+#else
+#define BLAS_RCP( D ) fast_rcp3( D )
+#endif
+#if BLAS_AILALAINE
+#define BLAS_RCP_ANY( D ) TLAS_FINITE( native_recip( D ) ) // for any hit, fast_rcp slows some scenes with BVH_GPU by up to 5%
+#else
+#define BLAS_RCP_ANY BLAS_RCP
+#endif
+
 // IntersectBLAS: 'find nearest' against a single BLAS, in BLAS space.
 // Returns (t, u, v, as_float( primIdx )); t is tmax when nothing was hit.
 BLAS_INLINE float4 IntersectBLAS( const global struct BLASDesc* desc, BLAS_POOL_PARAMS,
@@ -205,14 +221,13 @@ BLAS_INLINE bool IsOccludedBLAS( const global struct BLASDesc* desc, BLAS_POOL_P
 BLAS_INLINE float4 traverse_tlas(
 	const global struct BVHNode* tlasNodes,
 	const global struct Instance* instances, const global struct BLASDesc* blasDesc,
-	BLAS_POOL_PARAMS, const float3 O, const float3 D, const float3 rD,
+	BLAS_POOL_PARAMS, const float3 O, const float3 D, const float3 rayRD,
 	const uint rayMask, const float tmax BLAS_STACK_PARAM TLAS_RECORD_PARAM TLAS_FILTER_PARAM )
 {
 	float4 hit = (float4)(tmax, 0, 0, 0);
 	// safety net
 	if (isnan( O.x + O.y + O.z + D.x + D.y + D.z )) return hit;
 	// traverse the TLAS
-	const float3 rO = O * -rD;
 	uint nodeIdx = 0, stack[STACK_SIZE], stackPtr = 0;
 	while (1)
 	{
@@ -231,7 +246,7 @@ BLAS_INLINE float4 traverse_tlas(
 				const float4 m0 = inst->inv0, m1 = inst->inv1, m2 = inst->inv2;
 				const float3 Oblas = TransformPoint( O, m0, m1, m2 );
 				const float3 Dblas = TransformVector( D, m0, m1, m2 );
-				const float3 rDblas = native_recip( Dblas );
+				const float3 rDblas = BLAS_RCP( Dblas );
 				const float4 blasHit = IntersectBLAS( desc, BLAS_POOL_ARGS,
 					Oblas, Dblas, rDblas, hit.x BLAS_STACK_ARG TLAS_BLAS_FILTER_ARGS );
 				if (blasHit.x < hit.x)
@@ -246,6 +261,7 @@ BLAS_INLINE float4 traverse_tlas(
 			}
 			if (stackPtr == 0) break; else nodeIdx = stack[--stackPtr];
 		}
+		const float3 rD = TLAS_FINITE( rayRD ), rO = O * -rD; // here, not before the loop: the BLASses need the registers
 		while (!(nodeIdx & 0x80000000)) // interior nodes, up to the next leaf
 		{
 		const float4 lmin = tlasNodes[nodeIdx].lmin, lmax = tlasNodes[nodeIdx].lmax;
@@ -279,13 +295,12 @@ BLAS_INLINE float4 traverse_tlas(
 BLAS_INLINE bool isoccluded_tlas(
 	const global struct BVHNode* tlasNodes,
 	const global struct Instance* instances, const global struct BLASDesc* blasDesc,
-	BLAS_POOL_PARAMS, const float3 O, const float3 D, const float3 rD,
+	BLAS_POOL_PARAMS, const float3 O, const float3 D, const float3 rayRD,
 	const uint rayMask, const float tmax BLAS_STACK_PARAM TLAS_FILTER_PARAM )
 {
 	// safety net
 	if (isnan( O.x + O.y + O.z + D.x + D.y + D.z )) return true;
 	// traverse the TLAS
-	const float3 rO = O * -rD;
 	uint nodeIdx = 0, stack[STACK_SIZE], stackPtr = 0;
 	while (1)
 	{
@@ -303,12 +318,13 @@ BLAS_INLINE bool isoccluded_tlas(
 				const float4 m0 = inst->inv0, m1 = inst->inv1, m2 = inst->inv2;
 				const float3 Oblas = TransformPoint( O, m0, m1, m2 );
 				const float3 Dblas = TransformVector( D, m0, m1, m2 );
-				const float3 rDblas = native_recip( Dblas );
+				const float3 rDblas = BLAS_RCP_ANY( Dblas );
 				if (IsOccludedBLAS( desc, BLAS_POOL_ARGS,
 					Oblas, Dblas, rDblas, tmax BLAS_STACK_ARG TLAS_BLAS_FILTER_ARGS )) return true;
 			}
 			if (stackPtr == 0) break; else nodeIdx = stack[--stackPtr];
 		}
+		const float3 rD = TLAS_FINITE( rayRD ), rO = O * -rD; // here, not before the loop: the BLASses need the registers
 		while (!(nodeIdx & 0x80000000)) // interior nodes, up to the next leaf
 		{
 		const float4 lmin = tlasNodes[nodeIdx].lmin, lmax = tlasNodes[nodeIdx].lmax;

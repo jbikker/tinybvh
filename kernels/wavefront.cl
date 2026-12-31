@@ -105,7 +105,7 @@ void kernel Extend( global struct PathState* raysIn )
 		if (pathId < 0) break; // someone else could have decreased it before us.
 		const float3 O = raysIn[pathId].O.xyz;
 		const float3 D = raysIn[pathId].D.xyz;
-		const float3 rD = native_recip( D );
+		const float3 rD = clamp( native_recip( D ), -0x1p100f, 0x1p100f ); // finite, for a zero in D
 		raysIn[pathId].hit = traverse( bvhNodes, bvhTris, 0, O, D, rD, 1e30f, 0 );
 	}
 }
@@ -263,7 +263,7 @@ void kernel Connect( global float4* accumulator, global struct Potential* shadow
 		const float4 T4 = shadowIn[rayId].T;
 		const float4 O4 = shadowIn[rayId].O;
 		const float4 D4 = shadowIn[rayId].D;
-		const float3 rD = native_recip( D4.xyz );
+		const float3 rD = clamp( native_recip( D4.xyz ), -0x1p100f, 0x1p100f );
 		if (isoccluded( bvhNodes, bvhTris, 0, O4.xyz, D4.xyz, rD, D4.w )) continue;
 		accumulator[as_uint( O4.w )] += T4;
 	}
