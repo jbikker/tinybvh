@@ -318,6 +318,20 @@ float3 Direction( const float16 camera, const float x, const float y ) // of the
 	return normalize( camera.s3 * ((2 * x - WIDTH) * camera.s456 + (HEIGHT - 2 * y) * camera.s89a) / HEIGHT - camera.scde );
 }
 
+// The koi touches the still water once in a round. From there a ring grows, gets lower and fades. This bends the water's normal N at P.
+#define TOUCH_TIME 33.9f // these two: as in the host's AddKoi
+#define TOUCH (float2)( 707, 3500 )
+float3 Ring( const float3 N, const float3 P, const float time )
+{
+	const float t = time - TOUCH_TIME;
+	if (t <= 0 || t >= 4) return N;
+	const float2 v = P.xz - TOUCH;
+	const float r = length( v ), wide = 3 + t, s = (r - 38 * t) / wide; // 38 cm per second
+	if (fabs( s ) > 2.5f) return N;
+	const float slope = 0.25f * (1 - t / 4) / (1 + 0.5f * t) * 2.3f * s * exp( -s * s ); // of a single crest
+	return normalize( N + slope / max( r, 1.0f ) * (float3)( v.x, 0, v.y ) );
+}
+
 // Plants in the distance are drawn as three cards, and nearer by as layers of cards. Each frame makes the choice for four sets of
 // instances, with other distances; a pixel uses another set each frame, so that the blending of frames makes one fade into the other.
 struct Plant { float4 lo, hi; uint blas[4], first[4]; }; // the host's struct Plant; lo.w: the size of a texel on the cards; hi.w: how much closer the layers start
@@ -377,15 +391,16 @@ void kernel GROUP find( SCENE_PARAMS, global float4* hits, global uint* records,
 			const global struct Instance* instance = instances + set + record;
 			const global struct Triangle* tri = GetTriangle( data, instance->dummy + as_uint( hit.w ) );
 			if (!(tri->material & WATER)) break;
-			const float3 N = ToWorld( instance, Smooth( tri, hit ) );
-			O = InFront( O, D, hit.x ), D -= 2 * dot( D, N ) * N;
+			O = InFront( O, D, hit.x );
+			const float3 N = Ring( ToWorld( instance, Smooth( tri, hit ) ), O, camera.sf );
+			D -= 2 * dot( D, N ) * N;
 		}
 	}
 }
 
 // The light that arrives at O from direction D, and in w the distance that it travels.
 float4 Sample( SCENE_PARAMS, const global uint* texels, const global float4* sky, const global uchar* grid, const global float* sunMap,
-	const global float4* bounce, float3 O, float3 D, uint* seed, const float offset,
+	const global float4* bounce, const float time, float3 O, float3 D, uint* seed, const float offset,
 	const global float4* hits, const global uint* records, const int id, const int n, const float pixel BLAS_STACK_PARAM ) // pixel: its size at 1 cm
 {
 	float3 light = 0, weight = 1;
@@ -402,8 +417,9 @@ float4 Sample( SCENE_PARAMS, const global uint* texels, const global float4* sky
 		if (s.water)
 		{
 			if (i) { light += weight * DEEP; break; }
-			const float c = -dot( D, N ), F = 0.017f + 0.983f * pow( 1 - clamp( c, 0.0f, 1.0f ), 5.0f );
-			light += weight * (1 - F) * DEEP, weight *= F, O = P, D -= 2 * dot( D, N ) * N; // as in 'find'
+			const float3 W = Ring( N, P, time );
+			const float c = -dot( D, W ), F = 0.017f + 0.983f * pow( 1 - clamp( c, 0.0f, 1.0f ), 5.0f );
+			light += weight * (1 - F) * DEEP, weight *= F, O = P, D -= 2 * dot( D, W ) * W; // as in 'find'
 			continue;
 		}
 		const float c = dot( N, TO_SUN );
@@ -462,7 +478,7 @@ void kernel GROUP trace( SCENE_PARAMS, const global uint* texels, const global f
 		// Where the points for the shafts start: spread evenly over neighbouring pixels, and over the samples of a pixel.
 		float whole;
 		const float offset = fract( 52.9829189f * fract( 0.06711056f * x + 0.00583715f * y, &whole ) + (uint)(frame * RAYS + n + pass * 5) * 2654435769u * 2.3283064e-10f, &whole );
-		const float4 s = Sample( tlas, instances + set, blasses, nodes, tris, data, texels, sky, grid, sunMap, bounce, camera.s012, D, &seed, offset, hits, records, id, pass * RAYS + n, 2 * camera.s3 / HEIGHT BLAS_STACK_ARG );
+		const float4 s = Sample( tlas, instances + set, blasses, nodes, tris, data, texels, sky, grid, sunMap, bounce, camera.sf, camera.s012, D, &seed, offset, hits, records, id, pass * RAYS + n, 2 * camera.s3 / HEIGHT BLAS_STACK_ARG );
 		sum += s.xyz, nearest = min( nearest, s.w );
 		const float now = Shade( camera, s.xyz );
 		difference = shade - now, shade = now;
@@ -685,7 +701,7 @@ void kernel GROUP life( SCENE_PARAMS, const global uint* texels, const global fl
 		float through = 1;
 		if (under)
 		{
-			const float3 N = Ripple( W, camera.sf );
+			const float3 N = Ring( Ripple( W, camera.sf ), W, camera.sf );
 			const float c = -dot( D, N ), k = 1 / 1.33f;
 			R = k * D + (k * c - sqrt( 1 - k * k * (1 - c * c) )) * N, through = 0.983f - 0.983f * pow( 1 - clamp( c, 0.0f, 1.0f ), 5.0f );
 			hit = traverse_tlas( SCENE, W, R, native_recip( R ), 2, FAR BLAS_STACK_ARG, &record, data );

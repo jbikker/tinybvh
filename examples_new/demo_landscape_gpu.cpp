@@ -990,8 +990,11 @@ static void AddLeaves( const float time ) // each one passes in front of the cam
 static void AddKoi( const float time ) // it swims in a circle and passes the camera when that is near. The jump back after a round is out of sight
 {
 	const float w = 6.2831853f / ROUND, a = 1.7f - 1.4f * w * (time - 33), beat = 52 * time / ROUND + 0.3f * sinf( 5 * w * time ); // the tail goes faster and slower
-	const bvhvec3 inward( -cosf( a ), 0, -sinf( a ) ), P = bvhvec3( 700, POND - 22 + 5 * sinf( 7 * w * time ), 3250 ) - 250.0f * inward;
+	const bvhvec3 inward( -cosf( a ), 0, -sinf( a ) );
+	bvhvec3 P = bvhvec3( 700, POND - 22 + 5 * sinf( 7 * w * time ), 3250 ) - 250.0f * inward;
 	if (!firstKoi) return;
+	const float up = tinybvh_max( 0.0f, 1 - fabsf( time - 33.9f ) / 1.5f ); // then it comes up and touches the surface; a ring starts there, see the .cl
+	P.y += 10 * up * up * (3 - 2 * up);
 	AddMover( firstKoi + (int)((beat - floorf( beat )) * SWIM) % SWIM, P, inward, bvhvec3( 0, 1, 0 ), bvhvec3( -inward.z, 0, inward.x ), 85 );
 	movers.back().mask = 2, movers.back().aabbMax.y = POND + 2; // light bends at the surface, so it shows higher than it is
 }
