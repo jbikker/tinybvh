@@ -13,6 +13,10 @@
 // arguments: the userData buffer and the index of their first ray (ray = firstRay + global id).
 // The single-ray functions (traverse, isoccluded, traverse_cwbvh, isoccluded_cwbvh) take the ray index and
 // userData as their last two arguments. In a TLAS the arguments differ: see tlas.cl.
+//
+// TINYBVH_TRIANGLE_DATA, only for BVH_GPU: each triangle has 64 bytes instead of 48, with a fourth float4 of your own behind
+// the three in orderedVerts. The hook gets it as its last two arguments: const uint w, const uint4 data, where w is the w of
+// the third float4, also yours. This saves the hook a look-up that rays wait for: 4% of the frame in demo_landscape_gpu.
 
 #ifndef TINYBVH_TRAVERSE_FILTER_CL
 #define TINYBVH_TRAVERSE_FILTER_CL
@@ -64,8 +68,13 @@
 
 // TINYBVH_AND_ACCEPT extends a triangle test's condition with the hook; it is empty without one.
 #ifdef TINYBVH_HOOK
+#ifdef TINYBVH_TRIANGLE_DATA
+#define TINYBVH_DATA_PARAMS , const uint w, const uint4 data
+#else
+#define TINYBVH_DATA_PARAMS
+#endif
 bool tinybvh_filter( const float3 O, const float3 D, const uint ray, const uint prim,
-	const float t, const float u, const float v, global void* userData );
+	const float t, const float u, const float v, global void* userData TINYBVH_DATA_PARAMS );
 #define TINYBVH_ACCEPT( O, D, prim, t, u, v ) tinybvh_filter( (O).xyz, (D).xyz, filterRay_, prim, t, u, v, filterData_ )
 #define TINYBVH_AND_ACCEPT( O, D, prim, t, u, v ) && TINYBVH_ACCEPT( O, D, prim, t, u, v )
 #else
