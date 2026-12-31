@@ -20,6 +20,8 @@ Overview of changes to TinyBVH on the `main` branch.
   `TINYBVH_TLAS_RECORD` returns the instance record's index in its own word, so
   `hit.w` holds the primitive alone. Without these options the kernels compile to
   the same code.
+- `TINYBVH_TRIANGLE_DATA`, for `BVH_GPU` with that hook: 64-byte triangles with data of
+  your own, which the hook gets without a look-up (`kernels/traverse_filter.cl`).
 - `examples_new/demo_landscape_gpu.cpp`: a camera moves through a meadow with 30,000
   plants, 4 billion triangles with alpha tests, on the GPU (OpenCL). The scene is a
   separate download; the demo says where.
