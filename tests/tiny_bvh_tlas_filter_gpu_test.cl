@@ -1,10 +1,17 @@
 // The kernels of tiny_bvh_tlas_filter_gpu_test.cpp. userData: one word per triangle of all meshes. 0: opaque; 1: a
 // checkerboard in u and v, 8 x 8 cells; 2: never hit. 'first' is the last word of the instance record: the mesh's first
-// triangle in that table.
+// triangle in that table. With TINYBVH_TRIANGLE_DATA the word is in the BVH's triangle, with the place in the table behind it.
+#ifdef TINYBVH_TRIANGLE_DATA
+bool tinybvh_filter( const float3 O, const float3 D, const uint first, const uint prim,
+	const float t, const float u, const float v, global void* userData, const uint w, const uint4 data )
+{
+	const uint mode = data.x == first + prim && data.w == ~data.x ? w : 2;
+#else
 bool tinybvh_filter( const float3 O, const float3 D, const uint first, const uint prim,
 	const float t, const float u, const float v, global void* userData )
 {
 	const uint mode = ((global const uint*)userData)[first + prim];
+#endif
 	return mode == 0 || (mode == 1 && ((int)(u * 8) + (int)(v * 8)) % 2 == 0);
 }
 

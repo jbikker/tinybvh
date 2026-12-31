@@ -118,9 +118,11 @@ int main( int argc, char** argv )
 	clGetDeviceInfo( Kernel::GetDeviceID(), CL_DEVICE_PLATFORM, sizeof( platform ), &platform, 0 );
 	if (platform) clGetPlatformInfo( platform, CL_PLATFORM_VERSION, sizeof( version ) - 1, version, 0 );
 	const bool amdRuntime = strstr( version, "AMD-APP" ) != 0;
-	const char* name[4] = { "BVH_GPU", "BVH8_CWBVH", "BVH4_AMD_HW", "CWBVH8_AMD_HW" };
-	for (uint32_t layout = 0; layout < 4; layout++)
+	const char* name[5] = { "BVH_GPU", "BVH8_CWBVH", "BVH4_AMD_HW", "CWBVH8_AMD_HW", "BVH_GPU, data" };
+	for (uint32_t run = 0; run < 5; run++)
 	{
+		const bool data = run == 4; // BVH_GPU once more, with the hook's data in its triangles: TINYBVH_TRIANGLE_DATA
+		const uint32_t layout = data ? 0 : run;
 		if (layout >= 2 && !amdRuntime) continue;
 		if (layout == 2 && !(Kernel::isRDNA3 || Kernel::isRDNA35 || Kernel::isRDNA4)) continue;
 		if (layout == 3 && !Kernel::isRDNA4) continue;
@@ -134,13 +136,22 @@ int main( int argc, char** argv )
 			if (layout == 1) d.nodes = Append( nodes, cwbvh[m].bvh8Data, cwbvh[m].usedBlocks ), d.prims = Append( tris, cwbvh[m].bvh8Tris, cwbvh[m].idxCount * 3 );
 			if (layout == 2) d.nodes = Append( nodes, hw4[m].bvh4Data, hw4[m].usedBlocks );
 			if (layout == 3) d.nodes = Append( nodes, hw8[m].bvh8Data, hw8[m].usedBlocks );
+			if (!data) continue;
+			std::vector<bvhvec4> t;
+			for (uint32_t i = 0; i < bvh[m].orderedVerts.count; i += 3)
+			{
+				const uint32_t place = first[m] + AsUint( bvh[m].orderedVerts[i].w ), more[4] = { place, 0, 0, ~place };
+				for (uint32_t k = 0; k < 3; k++) t.push_back( bvh[m].orderedVerts[i + k] );
+				memcpy( &t.back().w, &mode[place], 4 ), t.push_back( bvhvec4( 0 ) ), memcpy( (void*)&t.back(), more, 16 );
+			}
+			d.prims = Append( tris, t.data(), t.size() );
 		}
 		Buffer desc( MESHES * 32, descs.data() ), nodeBuffer( (uint32_t)nodes.size() * 16, nodes.data() ), triBuffer( (uint32_t)tris.size() * 16, tris.data() ), none( 64 );
 		desc.CopyToDevice(), nodeBuffer.CopyToDevice(), triBuffer.CopyToDevice();
 		Buffer* pool[6] = { &none, &none, &none, &none, &none, &none }; // see BLAS_POOL_PARAMS
 		pool[layout == 0 ? 0 : layout == 1 ? 2 : layout + 2] = &nodeBuffer;
 		if (layout < 2) pool[layout * 2 + 1] = &triBuffer;
-		std::string defines = "#define TINYBVH_FILTER\n";
+		std::string defines = data ? "#define TINYBVH_FILTER\n#define TINYBVH_TRIANGLE_DATA\n" : "#define TINYBVH_FILTER\n";
 		const char* type[4] = { "BLAS_AILALAINE", "BLAS_CWBVH", "BLAS_AMD_HW_BVH4", "BLAS_AMD_HW_CWBVH8" };
 		for (uint32_t i = 0; i < 4; i++) defines += std::string( "#define " ) + type[i] + (i == layout ? " 1\n" : " 0\n");
 		const char* source = "tests/tiny_bvh_tlas_filter_gpu_test.cl";
@@ -169,7 +180,7 @@ int main( int argc, char** argv )
 					fabsf( hits[i].y - ref[i].y ) > 1e-2f || fabsf( hits[i].z - ref[i].z ) > 1e-2f;
 			}
 			const bool ok = wrong * 10000ull <= 5ull * RAYS;
-			printf( "%-14s %-32s %4u of %u rays differ  %s\n", name[layout], test == 0 ? "nearest hit" : test == 1 ? "nearest hit, instance record" : "any hit", wrong, RAYS, ok ? "ok" : "FAIL" );
+			printf( "%-14s %-32s %4u of %u rays differ  %s\n", name[run], test == 0 ? "nearest hit" : test == 1 ? "nearest hit, instance record" : "any hit", wrong, RAYS, ok ? "ok" : "FAIL" );
 			failures += !ok;
 		}
 	}
