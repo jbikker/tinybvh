@@ -1,4 +1,4 @@
-// The OpenCL side of demo_landscape_gpu.cpp: traces and shades two samples per pixel, and blends them with the previous picture.
+// The OpenCL side of demo_landscape_gpu.cpp: traces and shades one to six samples per pixel, and blends them with the previous picture.
 // Per sample: a camera ray, which bounces off water; two maps tell where the sun shines. In a paused picture, rays to the sun do.
 
 #define TINYBVH_TLAS 1
@@ -10,6 +10,7 @@
 #define FAR 1e30f
 #define SKY_DISTANCE 1e7f
 #define PI 3.14159265f
+#define LUMA (float3)( 0.25f, 0.5f, 0.25f ) // the weights of red, green and blue in the brightness
 #define MATERIALS 256 // at the start of the data buffer; then the triangles, then the alpha bits
 #define ALPHA 0x80000000u // these three are in Triangle::material
 #define LEAF 0x40000000u
@@ -316,17 +317,18 @@ void kernel pick( const global struct Plant* plants, global struct Instance* ins
 #ifndef STILL
 #define STILL 0 // 1: for a paused picture. That is a build of its own: its extra code would cost a moving picture time, also when it doesn't run
 #endif
-#define RAYS 2 // per pixel
-#define QUIET 0.02f // a block of pixels is quiet when its brightness varies less than this
+#define RAYS 2 // per pixel, in a paused picture and in one pass of a moving one. A noisy block of 8 x 4 pixels takes part in more passes
+#define PASSES 3 // at most
 // The camera's ray for sample n of a pixel, and which set of instances it meets: a sequence that covers all combinations evenly, from a
-// random start. The second sample of a frame is half a pixel to the side and half a pixel down.
+// random start. The second sample of a pass is half a pixel to the side and half a pixel down; the next passes go in between.
 float3 CameraRay( const float16 camera, const int id, const int x, const int y, const int frame, const int n, uint* set )
 {
 	uint start = (x + y * WIDTH + 1) * 0x9e3779b1u;
 	for (int i = 0; i < 4; i++) Random( &start );
 	const uint sx = start, sy = (Random( &start ), start);
 	const uint sz = (id / 32 + 1) * 0x9e3779b1u; // the same for 8 x 4 pixels: they run together on the GPU, and then meet the same plants
-	const uint3 r = (uint)frame * (uint3)( 2541332149u, 3611208502u, 2360945575u ) + (uint3)( sx, sy, sz ) + n * 0x80000000u;
+	const uint3 r = (uint)frame * (uint3)( 2541332149u, 3611208502u, 2360945575u ) + (uint3)( sx, sy, sz ) + n * 0x80000000u +
+		(n < 2 ? (uint3)( 0, 0, 0 ) : n < 4 ? (uint3)( 0x40000000u, 0xc0000000u, 0x40000000u ) : (uint3)( 0x20000000u, 0x60000000u, 0xa0000000u ));
 	*set = (r.z >> 30) * INSTANCES;
 	return Direction( camera, x + r.x * 2.3283064e-10f, y + r.y * 2.3283064e-10f );
 }
@@ -335,35 +337,33 @@ float3 InFront( const float3 O, const float3 D, const float t ) { return O + (t 
 // Finds what the camera's rays hit, and where water reflects them, what is there. 'trace' does the shading. A kernel with only the rays needs
 // far fewer registers, so that more of them run at the same time. hits and records: for each sample first the one, then the other.
 #define PLACE( n, i ) (id + ((n) * 2 + (i)) * (int)get_global_size( 0 ))
-void kernel GROUP find( SCENE_PARAMS, global float4* hits, global uint* records, const global uchar* quiet,
-	const float16 camera, const int frame, const int still )
+void kernel GROUP find( SCENE_PARAMS, global float4* hits, global uint* records, const global uchar* rays,
+	const float16 camera, const int frame, const int still, const int pass )
 {
 	STACK
 	const int id = get_global_id( 0 ), tile = id / 64, tiles = (WIDTH + 7) / 8, x = tile % tiles * 8 + id % 8, y = tile / tiles * 8 + id / 8 % 8;
 	if (x >= WIDTH || y >= HEIGHT) return;
-	bool water = false;
-	for (int n = 0; n < RAYS; n++) if (n == 0 || still || !quiet[id / 32])
+	for (int n = 0, count = still ? RAYS : min( rays[id / 32] - pass * RAYS, RAYS ); n < count; n++)
 	{
 		uint set, record = 0;
-		float3 O = camera.s012, D = CameraRay( camera, id, x, y, frame, n, &set );
+		float3 O = camera.s012, D = CameraRay( camera, id, x, y, frame, pass * RAYS + n, &set );
 		for (int i = 0; i < 2; i++)
 		{
 			const float4 hit = traverse_tlas( tlas, instances + set, blasses, nodes, tris, nodes, tris, nodes, nodes, O, D, native_recip( D ), ~0u, FAR BLAS_STACK_ARG, &record, data );
 			hits[PLACE( n, i )] = hit, records[PLACE( n, i )] = record;
-			if (i || hit.x >= FAR || (water && !still)) break;
+			if (i || hit.x >= FAR) break;
 			const global struct Instance* instance = instances + set + record;
 			const global struct Triangle* tri = GetTriangle( data, instance->dummy + as_uint( hit.w ) );
 			if (!(tri->material & WATER)) break;
 			const float3 N = ToWorld( instance, Smooth( tri, hit ) );
-			water = true, O = InFront( O, D, hit.x ), D -= 2 * dot( D, N ) * N;
+			O = InFront( O, D, hit.x ), D -= 2 * dot( D, N ) * N;
 		}
 	}
 }
 
 // The light that arrives at O from direction D, and in w the distance that it travels.
-// water: did the ray hit water? If it was true already, the pixel's first sample did too, and its light 'same' is good enough for this one.
 float4 Sample( SCENE_PARAMS, const global uint* texels, const global float4* sky, const global uchar* grid, const global float* sunMap,
-	const global float4* bounce, float3 O, float3 D, uint* seed, const float offset, const float4 same, bool* water,
+	const global float4* bounce, float3 O, float3 D, uint* seed, const float offset,
 	const global float4* hits, const global uint* records, const int id, const int n BLAS_STACK_PARAM )
 {
 	float3 light = 0, weight = 1;
@@ -380,8 +380,6 @@ float4 Sample( SCENE_PARAMS, const global uint* texels, const global float4* sky
 		if (s.water)
 		{
 			if (i) { light += weight * DEEP; break; }
-			if (*water) { light = same.xyz, distance = same.w; break; } // "return same" would take 70 registers on NVIDIA GPUs, not 60
-			*water = true;
 			const float c = -dot( D, N ), F = 0.017f + 0.983f * pow( 1 - clamp( c, 0.0f, 1.0f ), 5.0f );
 			light += weight * (1 - F) * DEEP, weight *= F, O = P, D -= 2 * dot( D, N ) * N; // as in 'find'
 			continue;
@@ -415,36 +413,47 @@ float4 Sample( SCENE_PARAMS, const global uint* texels, const global float4* sky
 	return (float4)( light, distance );
 }
 
+float Shade( const float16 camera, const float3 color ) // its brightness, about as on the screen
+{
+	const float light = camera.s7 * 1.5f * dot( color, LUMA );
+	return pow( light / (1 + light), 1 / 2.2f );
+}
+
+// noise: how much the samples of a pixel differ, the variance of one of them. Below 0: unknown, there is only one.
 void kernel GROUP trace( SCENE_PARAMS, const global uint* texels, const global float4* sky, const global uchar* grid, const global float* sunMap,
-	const global float4* bounce, global float4* samples, const global float4* hits, const global uint* records, const global uchar* quiet, const float16 camera, const int frame )
+	const global float4* bounce, global float4* samples, const global float4* hits, const global uint* records, const global uchar* rays, const float16 camera, const int frame, const int pass, global float* noise )
 {
 	STACK
 	// in tiles of 8 x 8 pixels; those at the edge can stick out
 	const int id = get_global_id( 0 ), tile = id / 64, tiles = (WIDTH + 7) / 8, x = tile % tiles * 8 + id % 8, y = tile / tiles * 8 + id / 8 % 8;
 	if (x >= WIDTH || y >= HEIGHT) return;
-	const int pixel = x + y * WIDTH;
-	uint seed = (pixel + 1) * 0x9e3779b1u ^ (frame + 1) * 0x85ebca6bu, set;
+	const int pixel = x + y * WIDTH, count = STILL ? RAYS : min( rays[id / 32] - pass * RAYS, RAYS );
+	if (count <= 0) return;
+	uint seed = (pixel + 1) * 0x9e3779b1u ^ (frame + 1) * 0x85ebca6bu ^ pass * 0xc2b2ae35u, set;
 	for (int i = 0; i < 4; i++) Random( &seed );
 	float3 sum = 0;
-	float nearest = FAR;
-	bool water = false;
-	// one sample is enough where the previous picture is quiet; a paused picture gets them all
-	for (int n = 0; n < RAYS; n++) if (n == 0 || STILL || !quiet[id / 32])
+	float nearest = FAR, shade = 0, difference = 0; // between the two samples
+	for (int n = 0; n < count; n++)
 	{
-		const float3 D = CameraRay( camera, id, x, y, frame, n, &set );
+		const float3 D = CameraRay( camera, id, x, y, frame, pass * RAYS + n, &set );
 		// Where the points for the shafts start: spread evenly over neighbouring pixels, and over the samples of a pixel.
 		float whole;
-		const float offset = fract( 52.9829189f * fract( 0.06711056f * x + 0.00583715f * y, &whole ) + (uint)(frame * RAYS + n) * 2654435769u * 2.3283064e-10f, &whole );
-		const float4 s = Sample( tlas, instances + set, blasses, nodes, tris, data, texels, sky, grid, sunMap, bounce, camera.s012, D, &seed, offset, (float4)( sum, nearest ), &water, hits, records, id, n BLAS_STACK_ARG );
-		if (STILL) water = false; // then each sample has its own ray from the water
+		const float offset = fract( 52.9829189f * fract( 0.06711056f * x + 0.00583715f * y, &whole ) + (uint)(frame * RAYS + n + pass * 5) * 2654435769u * 2.3283064e-10f, &whole );
+		const float4 s = Sample( tlas, instances + set, blasses, nodes, tris, data, texels, sky, grid, sunMap, bounce, camera.s012, D, &seed, offset, hits, records, id, n BLAS_STACK_ARG );
 		sum += s.xyz, nearest = min( nearest, s.w );
+		const float now = Shade( camera, s.xyz );
+		difference = shade - now, shade = now;
 	}
-	samples[pixel] = (float4)( sum * (!STILL && quiet[id / 32] ? 1.0f : 1.0f / RAYS), nearest );
+	const float variance = count > 1 ? 0.5f * difference * difference : pass ? noise[pixel] : -1;
+	const float4 before = pass ? samples[pixel] : (float4)( 0, 0, 0, FAR ); // the average of the passes before this one
+	samples[pixel] = (float4)( mix( before.xyz, sum / count, count / (float)(pass * RAYS + count) ), min( before.w, nearest ) );
+	noise[pixel] = pass ? mix( noise[pixel], variance, 1.0f / (pass + 1) ) : variance;
 }
 
 #define SIMILAR 0.02f // how much the distances may differ
 #define PARALLAX 0.5f // or how many pixels the motion of the camera moves two points apart
 #define LONGEST 4 // frames in the average: more is smoother, but blurs
+#define NOISY 0.01f // the variance of a sample from which a pixel is noisy
 // Does the previous picture still show the same thing at this pixel? In grass, each sample hits another blade: old and new
 // distances differ a lot, but if the camera hardly moves sideways, all of it is still in its place. parallax: how far a point
 // at 1 cm moves on the screen.
@@ -452,8 +461,9 @@ bool Same( const float before, const float now, const float parallax )
 {
 	return fabs( before - now ) < SIMILAR * now || parallax * fabs( 1 / before - 1 / now ) < PARALLAX;
 }
-// The previous picture between its pixels, with a Catmull-Rom filter: blurs far less than a bilinear one. w: 0 if it shows something else.
-float4 Sharp( const global float4* old, const float2 at, const float distance, const float parallax )
+// The previous picture between its pixels, with a Catmull-Rom filter: blurs far less than a bilinear one. w: 0 if it shows something else,
+// unless 'any' says that this does not matter.
+float4 Sharp( const global float4* old, const float2 at, const float distance, const float parallax, const bool any )
 {
 	const float2 f = floor( at - 0.5f ), t = at - 0.5f - f;
 	const float wx[4] = { t.x * (-0.5f + t.x * (1 - 0.5f * t.x)), 1 + t.x * t.x * (1.5f * t.x - 2.5f), t.x * (0.5f + t.x * (2 - 1.5f * t.x)), t.x * t.x * 0.5f * (t.x - 1) };
@@ -463,15 +473,16 @@ float4 Sharp( const global float4* old, const float2 at, const float distance, c
 	for (int j = 0; j < 4; j++) for (int i = 0; i < 4; i++)
 	{
 		const float4 c = old[clamp( (int)f.x + i - 1, 0, WIDTH - 1 ) + clamp( (int)f.y + j - 1, 0, HEIGHT - 1 ) * WIDTH];
-		if (!Same( c.w, distance, parallax )) continue;
+		if (!any && !Same( c.w, distance, parallax )) continue;
 		sum += wx[i] * wy[j] * (float4)( c.xyz, 1 );
 		if ((i == 1 || i == 2) && (j == 1 || j == 2)) lo = min( lo, c.xyz ), hi = max( hi, c.xyz ); // the four nearest pixels
 	}
 	return sum.w < 0.3f || lo.x > hi.x ? (float4)( 0 ) : (float4)( clamp( sum.xyz / sum.w, lo, hi ), 1 ); // no rings around bright pixels
 }
-float3 Around( const global float4* samples, const int x, const int y ) // the average of the samples of a pixel and its neighbours
+// The average of a pixel and its neighbours. The more rays the pixel got (own), the more it counts itself: that keeps the picture sharp.
+float3 Around( const global float4* samples, const int x, const int y, const int own )
 {
-	float4 sum = 0;
+	float4 sum = (own - 1) * (float4)( samples[x + y * WIDTH].xyz, 1 );
 	for (int i = 0; i < 9; i++)
 	{
 		const int nx = clamp( x + i % 3 - 1, 0, WIDTH - 1 ), ny = clamp( y + i / 3 - 1, 0, HEIGHT - 1 );
@@ -482,7 +493,6 @@ float3 Around( const global float4* samples, const int x, const int y ) // the a
 
 // Against ghosts: keeps an old colour close to the samples around the pixel, within 1.5 standard deviations of their mean. After
 // Marco Salvi, "An excursion in temporal supersampling". In YCoCg, brightness and two colour differences, after a simple tone curve.
-#define LUMA (float3)( 0.25f, 0.5f, 0.25f )
 float3 ToYCoCg( const float3 color )
 {
 	const float3 c = color / (1 + dot( color, LUMA ));
@@ -511,7 +521,7 @@ float3 Project( const float16 camera, const float3 v ) // v: seen from the camer
 // Blends this frame's samples with the previous picture, moved along with the camera. 'old' and 'new'
 // have the colour and the distance of each pixel; the counts say how many samples are in it.
 void kernel resolve( const global float4* samples, const global float4* old, const global float* oldCount, global float4* new, global float* newCount,
-	global float4* total, const float16 camera, const float16 last, const int still )
+	global float4* total, const global uchar* rays, global float* noise, const float16 camera, const float16 last, const int still )
 {
 	const int pixel = get_global_id( 0 ), x = pixel % WIDTH, y = pixel / WIDTH;
 	if (still) // the camera stands still for this many frames: the average of all their samples
@@ -526,11 +536,18 @@ void kernel resolve( const global float4* samples, const global float4* old, con
 	// Where the point that this sample hit was in the previous picture.
 	const float3 v = camera.s012 + samples[pixel].w * D - last.s012, at = Project( last, v );
 	const bool inside = at.z > 0 && at.x >= 0 && at.y >= 0 && at.x < WIDTH && at.y < HEIGHT;
-	const float4 history = inside ? Sharp( old, at.xy, length( v ), parallax ) : (float4)( 0 );
+	// If the samples in a pixel differ a lot, that is mostly grass, thinner than the pixel. Each frame hits other blades, so any old distance will do.
+	const bool noisy = noise[pixel] > NOISY;
+	const float4 history = inside ? Sharp( old, at.xy, length( v ), parallax, noisy ) : (float4)( 0 );
 	const float count = history.w > 0 ? min( oldCount[(int)at.x + (int)at.y * WIDTH] + 1, (float)LONGEST ) : 1;
-	const float3 before = history.w > 0 && parallax > 100 ? Clamp( samples, history.xyz, x, y, camera.s7 ) : history.xyz; // turning makes no ghosts
-	const float3 now = count > 1 ? samples[pixel].xyz : Around( samples, x, y ); // without a history, the samples around the pixel help
+	const float3 before = history.w > 0 && (noisy || parallax > 100) ? Clamp( samples, history.xyz, x, y, camera.s7 ) : history.xyz; // turning makes no ghosts
+	const int block = (x / 8 + y / 8 * ((WIDTH + 7) / 8)) * 2 + y / 4 % 2;
+	const float3 now = count > 1 && !noisy ? samples[pixel].xyz : Around( samples, x, y, rays[block] ); // if noisy or without a history, the samples around the pixel help
 	new[pixel] = (float4)( mix( before, now, 1 / count ), samples[pixel].w ), newCount[pixel] = count;
+	if (noise[pixel] >= 0) return;
+	// A pixel with one sample: if that differs from the history, or else from the pixels around it, more samples may be needed.
+	const float difference = Shade( camera, samples[pixel].xyz ) - Shade( camera, history.w > 0 ? history.xyz : now );
+	noise[pixel] = difference * difference;
 }
 
 // Depth of field, in one pass over the finished picture. After Dennis Gustafsson, "Bokeh depth of field in a single pass",
@@ -545,22 +562,23 @@ float Disc( const float16 camera, const float distance ) // the size of a point'
 }
 #define TILE 8 // more than LARGEST
 #define TILES ((WIDTH + TILE - 1) / TILE)
-// The largest disc in each tile, and whether the picture is quiet in the tile's upper and lower half: then one ray per pixel is enough there
-// in the next frame. Half a tile is what runs together on the GPU.
-void kernel discs( const global float4* picture, global float* largest, global uchar* quiet, const float16 camera )
+// The largest disc in each tile, and how many rays per pixel the tile's upper and lower half get in the next frame. Half a tile is what
+// runs together on the GPU. The noise that is left is about equal everywhere if the number of rays goes with the standard deviation of a
+// sample; 'effort' says how many that are. The lens blurs, which hides noise.
+void kernel discs( const global float4* picture, const global float* noise, global float* largest, global uchar* rays, const float16 camera, const float effort )
 {
 	const int id = get_global_id( 0 ), x = id % TILES * TILE, y = id / TILES * TILE;
 	float disc = 0;
 	for (int part = 0; part < 2; part++)
 	{
-		float sum = 0, squares = 0;
+		float variance = 0;
 		for (int i = part * 32; i < part * 32 + 32; i++)
 		{
-			const float4 c = picture[min( x + i % TILE, WIDTH - 1 ) + min( y + i / TILE, HEIGHT - 1 ) * WIDTH];
-			const float light = camera.s7 * 1.5f * dot( c.xyz, LUMA ), shade = pow( light / (1 + light), 1 / 2.2f ); // about as on the screen
-			disc = max( disc, Disc( camera, c.w ) ), sum += shade, squares += shade * shade;
+			const int pixel = min( x + i % TILE, WIDTH - 1 ) + min( y + i / TILE, HEIGHT - 1 ) * WIDTH;
+			const float own = Disc( camera, picture[pixel].w );
+			disc = max( disc, own ), variance += noise[pixel] / (32 * (1 + own * own));
 		}
-		quiet[id * 2 + part] = squares / 32 - sum * sum / 1024 < QUIET * QUIET;
+		rays[id * 2 + part] = clamp( (int)(effort * sqrt( variance ) + 0.5f), 1, RAYS * PASSES );
 	}
 	largest[id] = disc;
 }
