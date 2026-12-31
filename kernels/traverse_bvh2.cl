@@ -24,9 +24,22 @@
 #endif
 #define BVH2_DONE 0x7fffffffu // no node: interior nodes are below it, leaf references have the msb set
 
+// float4s per triangle: vertex, edge, edge and, with TINYBVH_TRIANGLE_DATA, data for the filter hook.
+#ifdef TINYBVH_TRIANGLE_DATA
+#define BVH2_TRI_SIZE 4
+#define BVH2_DATA_PARAM , const float4 data
+#define BVH2_DATA_ARG( x ) , x
+#define BVH2_ACCEPT( O, D, d, u, v ) tinybvh_filter( O, D, filterRay_, as_uint( vert0.w ), d, u, v, filterData_, as_uint( edge2.w ), as_uint4( data ) )
+#else
+#define BVH2_TRI_SIZE 3
+#define BVH2_DATA_PARAM
+#define BVH2_DATA_ARG( x )
+#define BVH2_ACCEPT( O, D, d, u, v ) TINYBVH_ACCEPT( O, D, as_uint( vert0.w ), d, u, v )
+#endif
+
 // Moller-Trumbore in accept form; with IEEE compares this also rejects the NaNs of degenerate triangles.
 // Order: triangle test, culling (f has the determinant's sign), opacity map, filter hook.
-inline bool intersect_bvh2_tri( const float4 vert0, const float4 edge1, const float4 edge2,
+inline bool intersect_bvh2_tri( const float4 vert0, const float4 edge1, const float4 edge2 BVH2_DATA_PARAM,
 	const float3 O, const float3 D, const global uint* opmap, float4* hit TINYBVH_FILTER_PARAMS )
 {
 				const float3 h = cross( D, edge2.xyz );
@@ -52,7 +65,7 @@ inline bool intersect_bvh2_tri( const float4 vert0, const float4 edge1, const fl
 		valid = (opmap[triIdx * 32 + (idx >> 5)] & (1 << (idx & 31))) != 0;
 				}
 #ifdef TINYBVH_HOOK
-	if (valid) valid = TINYBVH_ACCEPT( O, D, as_uint( vert0.w ), d, u, v );
+	if (valid) valid = BVH2_ACCEPT( O, D, d, u, v );
 #endif
 #ifdef BVH2_BRANCHLESS_TRI
 	*hit = valid ? (float4)( d, u, v, vert0.w ) : *hit;
@@ -92,8 +105,8 @@ float4 traverse_bvh2( const global struct BVHNode* bvhNode, const global float4*
 		bool pop;
 		const bool leaf = (nodeIdx & 0x80000000u) != 0;
 	#ifdef BVH2_UNIFIED_FETCH
-		const global float4* p = (leaf ? orderedVerts : (const global float4*)bvhNode) + (size_t)(leaf ? (nodeIdx & 0xffffff) * 3 : nodeIdx * 4);
-		const float4 f0 = p[0], f1 = p[1], f2 = p[2], f3 = p[leaf ? 2 : 3]; // a triangle is 3 float4s
+		const global float4* p = (leaf ? orderedVerts : (const global float4*)bvhNode) + (size_t)(leaf ? (nodeIdx & 0xffffff) * BVH2_TRI_SIZE : nodeIdx * 4);
+		const float4 f0 = p[0], f1 = p[1], f2 = p[2], f3 = p[leaf ? BVH2_TRI_SIZE - 1 : 3];
 	#endif
 		if (leaf)
 		{
@@ -101,10 +114,10 @@ float4 traverse_bvh2( const global struct BVHNode* bvhNode, const global float4*
 			if (triCount)
 			{
 			#ifdef BVH2_UNIFIED_FETCH
-				const bool found = intersect_bvh2_tri( f0, f1, f2, O, D, opmap, &hit TINYBVH_FILTER_ARGS );
+				const bool found = intersect_bvh2_tri( f0, f1, f2 BVH2_DATA_ARG( f3 ), O, D, opmap, &hit TINYBVH_FILTER_ARGS );
 			#else
-				const global float4* tri = orderedVerts + (size_t)(nodeIdx & 0xffffff) * 3;
-				const bool found = intersect_bvh2_tri( tri[0], tri[1], tri[2], O, D, opmap, &hit TINYBVH_FILTER_ARGS );
+				const global float4* tri = orderedVerts + (size_t)(nodeIdx & 0xffffff) * BVH2_TRI_SIZE;
+				const bool found = intersect_bvh2_tri( tri[0], tri[1], tri[2] BVH2_DATA_ARG( tri[3] ), O, D, opmap, &hit TINYBVH_FILTER_ARGS );
 			#endif
 				if (firstHit && found) { if (stepCount) *stepCount += steps + 1; return hit; }
 			}
@@ -272,8 +285,8 @@ bool isoccluded_bvh2_leaves( const global struct BVHNode* bvhNode, const global 
 		if (nodeIdx & 0x80000000)
 		{
 			const uint triCount = (nodeIdx >> 24) & 127;
-			uint firstVert = (nodeIdx & 0xffffff) * 3;
-			for (uint i = 0; i < triCount; i++, firstVert += 3)
+			uint firstVert = (nodeIdx & 0xffffff) * BVH2_TRI_SIZE;
+			for (uint i = 0; i < triCount; i++, firstVert += BVH2_TRI_SIZE)
 			{
 				const float4 vert0 = orderedVerts[firstVert];
 				const float4 edge1 = orderedVerts[firstVert + 1];
@@ -288,7 +301,12 @@ bool isoccluded_bvh2_leaves( const global struct BVHNode* bvhNode, const global 
 				if (!(true TINYBVH_AND_FACING( f ))) continue;
 				const float d = f * dot( edge2.xyz, q );
 				if (d <= 0.0f || d >= tmax) continue;
-				if (!(true TINYBVH_AND_ACCEPT( O, D, as_uint( vert0.w ), d, u, v ))) continue;
+			#ifdef TINYBVH_TRIANGLE_DATA
+				const float4 data = orderedVerts[firstVert + 3];
+			#endif
+			#ifdef TINYBVH_HOOK
+				if (!BVH2_ACCEPT( O, D, d, u, v )) continue;
+			#endif
 				return true;
 			}
 			if (stackPtr == 0) break;
