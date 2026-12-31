@@ -21,7 +21,7 @@
 #define DEEP (float3)( 0.003f, 0.003f, 0.002f ) // the colour of the pond
 
 struct Material { uint firstTexel, size, firstAlpha; float coat; }; // the host's struct Material
-struct Triangle { uint uv[3], normal[3], material, unused; }; // the host's struct Triangle
+struct Triangle { uint uv[3], normal[3], material; float density; }; // the host's struct Triangle
 
 const global struct Triangle* GetTriangle( const global uint* data, const uint i )
 {
@@ -82,15 +82,19 @@ float3 ToWorld( const global struct Instance* instance, const float3 N )
 }
 
 struct Surface { float3 N, color; float coat; bool leaf, water, back; }; // back: hit from behind
-struct Surface GetSurface( const global uint* data, const global uint* texels, const global struct Instance* instance, const float4 hit, const float3 D )
+// pixel: its size at the hit, in cm. The colour comes from the copy of the picture with texels of about that size; 0: from the picture itself.
+struct Surface GetSurface( const global uint* data, const global uint* texels, const global struct Instance* instance, const float4 hit, const float3 D, const float pixel )
 {
 	struct Surface s;
 	const global struct Triangle* tri = GetTriangle( data, instance->dummy + as_uint( hit.w ) ); // dummy: the mesh's first
 	const uint material = tri->material;
 	const global struct Material* m = (const global struct Material*)data + (material & 255);
-	const uint t = m->firstTexel + TexelIndex( m->size, vload3( 0, tri->uv ), hit.y, hit.z ), texel = texels[t];
 	const bool card = (material & CARD) != 0;
-	const float3 N = card ? Normal( texels[t + (m->size & 0xffff) * (m->size >> 16)] ) : Smooth( tri, hit );
+	uint first = m->firstTexel, w = m->size & 0xffff, h = m->size >> 16;
+	for (float level = pixel > 0 ? tri->density + log2( pixel * length( instance->inv0.xyz ) ) : 0; level > 0.5f && w > 1 && h > 1; level--)
+		first += w * h * (card ? 2 : 1), w /= 2, h /= 2;
+	const uint t = first + TexelIndex( w + (h << 16), vload3( 0, tri->uv ), hit.y, hit.z ), texel = texels[t];
+	const float3 N = card ? Normal( texels[t + w * h] ) : Smooth( tri, hit );
 	s.N = ToWorld( instance, N );
 	s.back = dot( s.N, D ) > 0;
 	if (s.back) s.N = -s.N;
@@ -278,7 +282,7 @@ void kernel GROUP fill_bounce( SCENE_PARAMS, const global uint* texels, const gl
 	float3 light = 0;
 	if (hit.x < FAR)
 	{
-		const struct Surface s = GetSurface( data, texels, instances + record, hit, D );
+		const struct Surface s = GetSurface( data, texels, instances + record, hit, D, 0 );
 		if (s.back && !s.leaf) return; // below the ground
 		const float3 P = O + (hit.x * 0.99999f - 0.02f) * D;
 		light = s.water ? DEEP : s.color * (FromSky( sky, grid, P, s.N, s.leaf ) + FromBelowAndAbove( before, P, s.leaf ? 0 : s.N.y ));
@@ -382,7 +386,7 @@ void kernel GROUP find( SCENE_PARAMS, global float4* hits, global uint* records,
 // The light that arrives at O from direction D, and in w the distance that it travels.
 float4 Sample( SCENE_PARAMS, const global uint* texels, const global float4* sky, const global uchar* grid, const global float* sunMap,
 	const global float4* bounce, float3 O, float3 D, uint* seed, const float offset,
-	const global float4* hits, const global uint* records, const int id, const int n BLAS_STACK_PARAM )
+	const global float4* hits, const global uint* records, const int id, const int n, const float pixel BLAS_STACK_PARAM ) // pixel: its size at 1 cm
 {
 	float3 light = 0, weight = 1;
 	float distance = 0;
@@ -393,7 +397,7 @@ float4 Sample( SCENE_PARAMS, const global uint* texels, const global float4* sky
 		const float4 haze = Haze( sky, O, D, hit.x, i ? 0 : Shafts( sunMap, O, D, hit.x, offset ) ); // no sun in the haze of a reflection
 		light += weight * haze.xyz, weight *= haze.w;
 		distance += hit.x; // in a reflection: to the mirror image, which moves with the camera like the real thing
-		const struct Surface s = GetSurface( data, texels, instances + records[PLACE( id, n, i )], hit, D );
+		const struct Surface s = GetSurface( data, texels, instances + records[PLACE( id, n, i )], hit, D, STILL ? 0 : distance * pixel );
 		const float3 N = s.N, P = InFront( O, D, hit.x );
 		if (s.water)
 		{
@@ -458,7 +462,7 @@ void kernel GROUP trace( SCENE_PARAMS, const global uint* texels, const global f
 		// Where the points for the shafts start: spread evenly over neighbouring pixels, and over the samples of a pixel.
 		float whole;
 		const float offset = fract( 52.9829189f * fract( 0.06711056f * x + 0.00583715f * y, &whole ) + (uint)(frame * RAYS + n + pass * 5) * 2654435769u * 2.3283064e-10f, &whole );
-		const float4 s = Sample( tlas, instances + set, blasses, nodes, tris, data, texels, sky, grid, sunMap, bounce, camera.s012, D, &seed, offset, hits, records, id, pass * RAYS + n BLAS_STACK_ARG );
+		const float4 s = Sample( tlas, instances + set, blasses, nodes, tris, data, texels, sky, grid, sunMap, bounce, camera.s012, D, &seed, offset, hits, records, id, pass * RAYS + n, 2 * camera.s3 / HEIGHT BLAS_STACK_ARG );
 		sum += s.xyz, nearest = min( nearest, s.w );
 		const float now = Shade( camera, s.xyz );
 		difference = shade - now, shade = now;
@@ -691,7 +695,7 @@ void kernel GROUP life( SCENE_PARAMS, const global uint* texels, const global fl
 		float open = 0;
 		for (int j = 0; j < 9; j++) open += picture[clamp( x + j % 3 - 1, 0, WIDTH - 1 ) + clamp( y + j / 3 - 1, 0, HEIGHT - 1 ) * WIDTH].w > distance ? 1 / 9.0f : 0;
 		if (open == 0) continue;
-		const struct Surface s = GetSurface( data, texels, instances + record, hit, R );
+		const struct Surface s = GetSurface( data, texels, instances + record, hit, R, 0 );
 		const float3 P = under ? W + (float3)( 0, 2, 0 ) : W; // for the fish: the light that arrives at the water
 		float3 light = s.color * (FromSky( sky, grid, P, s.N, s.leaf ) + FromBelowAndAbove( bounce, P, s.leaf ? 0 : s.N.y ));
 		const float r = under ? 7 * sqrt( (i + 0.5f) / POINTS ) : 0; // the water makes the sunlight softer, and takes a part

@@ -77,7 +77,7 @@ template <class T> static const T* Data( const int accessor )
 
 // What the GPU needs, in the structs of the kernel files.
 struct Material { uint32_t firstTexel, size, firstAlpha; float coat; }; // coat: the roughness of a clear coat; 0: none
-struct Triangle { uint32_t uv[3], normal[3], material, unused; };
+struct Triangle { uint32_t uv[3], normal[3], material; float density; }; // density: of the texels, as a power of two per cm
 struct Instance { bvhvec4 rows[3]; uint32_t blas, mask, index, firstTriangle; }; // struct Instance in kernels/common.cl
 struct BLASDesc { uint32_t type, nodes, tris, more[5]; }; // struct BLASDesc there; offsets in blocks of 16 bytes
 static const uint32_t SPECKS = 1600, MATERIALS = 256, ALPHA = 1u << 31, LEAF = 1u << 30, WATER = 1u << 29, CARD = 1u << 28;
@@ -92,6 +92,62 @@ static std::vector<Plant> plants;
 static BVH_GPU tlas;
 static bool hardware = false; // hardware: use the ray tracing hardware of RDNA4
 static int skyWidth, skyHeight;
+
+static uint32_t PackHalf( const float f ) // to 16 bits
+{
+	const uint32_t bits = tinybvh_bitcast<uint32_t>( f ) + 0x1000, size = bits & 0x7fffffff;
+	return ((bits >> 16) & 0x8000) + (size < 0x38800000 ? 0 : (size - 0x38000000) >> 13);
+}
+static uint32_t PackNormal( const float* n ) // on an octahedron, folded open
+{
+	const float s = 1 / (fabsf( n[0] ) + fabsf( n[1] ) + fabsf( n[2] ));
+	float x = n[0] * s, y = n[1] * s;
+	if (n[2] < 0) { const float a = x; x = (1 - fabsf( y )) * (a >= 0 ? 1 : -1), y = (1 - fabsf( a )) * (y >= 0 ? 1 : -1); }
+	return (uint32_t)((x * 0.5f + 0.5f) * 65535) + ((uint32_t)((y * 0.5f + 0.5f) * 65535) << 16);
+}
+
+static bvhvec3 UnpackNormal( const uint32_t n )
+{
+	const float x = (n & 0xffff) / 32767.5f - 1, y = (n >> 16) / 32767.5f - 1, z = 1 - fabsf( x ) - fabsf( y ), t = tinybvh_max( -z, 0.0f );
+	return tinybvh_normalize( bvhvec3( x + (x >= 0 ? -t : t), y + (y >= 0 ? -t : t), z ) );
+}
+
+// Behind each picture come copies of it, each half as large as the one before: for a ray that sees many texels in a pixel, one of
+// theirs is the average. Holes don't count. For a card, the normals follow the colours in each copy.
+static void AddCopies( size_t from, int w, int h, const uint32_t* alpha, const bool card )
+{
+	std::vector<float> solid( w * h, 1.0f ), less;
+	for (int i = 0; alpha && i < w * h; i++) solid[i] = (float)(alpha[i / 32] >> (i & 31) & 1);
+	for (; w > 1 && h > 1; w /= 2, h /= 2, solid.swap( less ))
+	{
+		const size_t to = from + (size_t)w * h * (card ? 2 : 1), count = (size_t)(w / 2) * (h / 2);
+		texels.resize( to + count * (card ? 2 : 1) ), less.assign( count, 0 );
+		tinybvh_parallel_for( threads, h / 2, [&]( uint32_t y )
+		{
+			for (int x = 0; x < w / 2; x++)
+			{
+				const size_t at = x + (size_t)y * (w / 2);
+				float sum = 0, square[3] = {};
+				uint32_t top = 0; // a card's flags
+				bvhvec3 N( 0 );
+				for (int k = 0; k < 4; k++)
+				{
+					const size_t i = x * 2 + k % 2 + (y * 2 + k / 2) * (size_t)w;
+					const uint32_t c = texels[from + i];
+					if (solid[i] == 0) continue;
+					for (int j = 0; j < 3; j++) { const float v = (float)(c >> (8 * j) & 255); square[j] += solid[i] * v * v; } // about linear
+					if (card) N += solid[i] * UnpackNormal( texels[from + (size_t)w * h + i] );
+					sum += solid[i], top = c & 0xff000000;
+				}
+				if (sum == 0) continue;
+				for (int j = 0; j < 3; j++) top += (uint32_t)(sqrtf( square[j] / sum ) + 0.5f) << (8 * j);
+				texels[to + at] = top, less[at] = sum / 4;
+				if (card) texels[to + count + at] = PackNormal( &N.x );
+			}
+		} );
+		from = to;
+	}
+}
 
 static void LoadMaterials()
 {
@@ -133,6 +189,7 @@ static void LoadMaterials()
 				data.resize( data.size() + (count + 31) / 32 );
 				for (int i = 0; i < count; i++) if (image.pixels[i * 4 + 3] >= 128) data[material.firstAlpha + i / 32] |= 1u << (i & 31);
 			}
+			AddCopies( material.firstTexel, image.w, image.h, alpha ? &data[material.firstAlpha] : 0, false );
 		}
 		else texels.push_back( scale[0] + (scale[1] << 8) + (scale[2] << 16) ); // one texel with the colour
 		memcpy( &data[flags.size() * 4], &material, sizeof( Material ) );
@@ -140,19 +197,6 @@ static void LoadMaterials()
 			(extensions.contains( "KHR_materials_transmission" ) ? WATER : 0) );
 	}
 	for (Image& image : images) stbi_image_free( image.pixels );
-}
-
-static uint32_t PackHalf( const float f ) // to 16 bits
-{
-	const uint32_t bits = tinybvh_bitcast<uint32_t>( f ) + 0x1000, size = bits & 0x7fffffff;
-	return ((bits >> 16) & 0x8000) + (size < 0x38800000 ? 0 : (size - 0x38000000) >> 13);
-}
-static uint32_t PackNormal( const float* n ) // on an octahedron, folded open
-{
-	const float s = 1 / (fabsf( n[0] ) + fabsf( n[1] ) + fabsf( n[2] ));
-	float x = n[0] * s, y = n[1] * s;
-	if (n[2] < 0) { const float a = x; x = (1 - fabsf( y )) * (a >= 0 ? 1 : -1), y = (1 - fabsf( a )) * (y >= 0 ? 1 : -1); }
-	return (uint32_t)((x * 0.5f + 0.5f) * 65535) + ((uint32_t)((y * 0.5f + 0.5f) * 65535) << 16);
 }
 
 static uint32_t Append( std::vector<bvhvec4>& pool, const void* blocks, const size_t count ) // returns the first block
@@ -362,6 +406,7 @@ static uint32_t AddCards( Mesh& mesh, const std::vector<Corner>& c, const Triang
 				data[m.firstAlpha + (at + i + j * R) / 32] |= 1u << (i & 31);
 			}
 		}
+		AddCopies( m.firstTexel, R, R * layers, &data[m.firstAlpha], true );
 		memcpy( &data[flags.size() * 4], &m, sizeof( Material ) );
 		flags.push_back( (uint32_t)flags.size() + ALPHA + CARD );
 		for (int layer = 0; layer < layers; layer++) for (int k : { 0, 1, 2, 0, 2, 3 })
@@ -371,6 +416,7 @@ static uint32_t AddCards( Mesh& mesh, const std::vector<Corner>& c, const Triang
 			p[a] = middle[layer], p[x] = right ? hi[x] : lo[x], p[y] = top ? hi[y] : lo[y];
 			Triangle& t = card[corners.size() / 3];
 			t.uv[corners.size() % 3] = PackHalf( right ? 1.0f : 0 ) + (PackHalf( (layer + (top ? 1.0f : 0)) / layers ) << 16), t.material = flags.back();
+			t.density = log2f( R / sqrtf( mesh.size[x] * mesh.size[y] ) );
 			corners.push_back( p );
 		}
 	}
@@ -719,6 +765,14 @@ static void LoadMeshes()
 			Corner& c = full[i];
 			c.P = tinybvh_transform_vector( c.P, m.turn ), c.N = tinybvh_transform_vector( c.N, m.turn );
 			corners[i] = bvhvec4( c.P, 0 ), all[m.firstTriangle + i / 3].normal[i % 3] = PackNormal( &c.N.x );
+		}
+		for (size_t i = 0; i < full.size(); i += 3)
+		{
+			const Corner* c = &full[i];
+			Triangle& t = all[m.firstTriangle + i / 3];
+			const uint32_t size = ((Material*)data.data())[t.material & 255].size;
+			const float u1 = c[1].u - c[0].u, v1 = c[1].v - c[0].v, u2 = c[2].u - c[0].u, v2 = c[2].v - c[0].v;
+			t.density = 0.5f * log2f( fabsf( u1 * v2 - u2 * v1 ) * (size & 0xffff) * (size >> 16) / tinybvh_length( tinybvh_cross( c[1].P - c[0].P, c[2].P - c[0].P ) ) );
 		}
 		m.blas = isNew ? AddBLAS( corners, all + m.firstTriangle ) : meshes[known[key]].blas;
 		if (isNew) known[key] = meshes.size();
