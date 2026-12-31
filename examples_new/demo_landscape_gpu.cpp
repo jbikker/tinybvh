@@ -1002,7 +1002,7 @@ static uint32_t MoveLife( const Camera& camera ) // returns the number of busy t
 // The GPU side.
 static tinyocl::Kernel* pick = 0, * find = 0, * trace = 0, * tracePaused = 0, * resolve = 0, * life = 0, * specks = 0, * show = 0, * discs = 0;
 static std::vector<tinyocl::Buffer*> scene;
-static tinyocl::Buffer* skyGrid = 0, * sunMap = 0, * bounce = 0, * samples = 0, * hits = 0, * hitRecords = 0, * picture[2], * counts[2], * total = 0, * imageBuffer = 0, * largest = 0, * quiet = 0, * plantBuffer = 0; // this picture and the previous one
+static tinyocl::Buffer* skyGrid = 0, * sunMap = 0, * bounce = 0, * samples = 0, * hits = 0, * hitRecords = 0, * picture[2], * counts[2], * total = 0, * imageBuffer = 0, * largest = 0, * rays = 0, * noise = 0, * plantBuffer = 0; // this picture and the previous one
 static tinyocl::Buffer* moverNodeBuffer = 0, * moverBuffer = 0, * busyBuffer = 0, * shown = 0; // shown: the picture with all that moves in it
 static float cardTexel = 0.5f; // a plant is drawn with cards if their texels are smaller than this many pixels
 static float lightTexel = 1; // and with layers of cards if those texels are smaller than this; not in a paused picture
@@ -1094,7 +1094,8 @@ static void LoadScene()
 	const uint32_t pixels = SCRWIDTH * SCRHEIGHT;
 	for (int i = 0; i < 2; i++) picture[i] = new tinyocl::Buffer( pixels * 16 ), counts[i] = new tinyocl::Buffer( pixels * 4 );
 	hits = new tinyocl::Buffer( tiles * 64 * 4 * 16, 0, tinyocl::Buffer::DEVICEONLY ), hitRecords = new tinyocl::Buffer( tiles * 64 * 4 * 4, 0, tinyocl::Buffer::DEVICEONLY );
-	samples = new tinyocl::Buffer( pixels * 16 ), total = new tinyocl::Buffer( pixels * 16 ), imageBuffer = new tinyocl::Buffer( SCRWIDTH * SCRHEIGHT * 4, image.data() ), largest = new tinyocl::Buffer( tiles * 4 ), quiet = new tinyocl::Buffer( tiles * 2 );
+	samples = new tinyocl::Buffer( pixels * 16 ), total = new tinyocl::Buffer( pixels * 16 ), imageBuffer = new tinyocl::Buffer( SCRWIDTH * SCRHEIGHT * 4, image.data() ), largest = new tinyocl::Buffer( tiles * 4 );
+	rays = new tinyocl::Buffer( tiles * 2 ), memset( rays->GetHostPtr(), 2, tiles * 2 ), rays->CopyToDevice(), noise = new tinyocl::Buffer( pixels * 4 );
 	moverNodeBuffer = new tinyocl::Buffer( sizeof( moverNodes ), moverNodes ), moverBuffer = new tinyocl::Buffer( sizeof( moverRecords ), moverRecords );
 	busyBuffer = new tinyocl::Buffer( tiles * 4, busy.data() ), shown = new tinyocl::Buffer( pixels * 16 );
 }
@@ -1127,18 +1128,34 @@ static void PrepareLight() // the light that does not change, and the kernels
 	discs = new tinyocl::Kernel( code.c_str(), "discs", options.c_str() ), show = new tinyocl::Kernel( code.c_str(), "show", options.c_str() );
 }
 
+// Noisy places get more rays, as many as there is time for: 'effort' goes up slowly while the GPU needs less than this for a frame, and down
+// when it needs more. In small steps, so that the picture does not go back and forth between calm and noisy.
+#define FRAME_TIME 33.0f // ms
+#define PASSES 3 // as in the kernels
+static float effort = 20, gpuTime = 0; // about what two rays per pixel are; the GPU's time for the last frame, in ms
+static bool follow = true; // false: 'effort' stays as it is
+static void Steer( const float ms )
+{
+	const float step = tinybvh_max( 0.95f, tinybvh_min( 1.02f, powf( FRAME_TIME / ms, 0.2f ) ) );
+	effort = tinybvh_max( 1.0f, tinybvh_min( 200.0f, effort * step ) );
+}
+
 static void Render( const Camera& camera, const int still = 0 ) // still: 0, or how many frames the camera has been standing still, this one too
 {
 	tinyocl::Buffer** s = scene.data();
 	if (frame == 0) lastCamera = camera;
 	const int now = frame & 1, before = 1 - now;
-	pick->SetArguments( plantBuffer, s[1], camera, cardTexel, still ? cardTexel : lightTexel ), pick->Run( plants.size() * 4 );
-	find->SetArguments( s[0], s[1], s[2], s[3], s[4], s[5], hits, hitRecords, quiet, camera, frame, still );
-	find->Run( tiles * 64, 64 );
+	cl_event first = 0, last = 0;
+	pick->SetArguments( plantBuffer, s[1], camera, cardTexel, still ? cardTexel : lightTexel ), pick->Run( plants.size() * 4, 0, 0, &first );
 	tinyocl::Kernel* shade = still ? tracePaused : trace;
-	shade->SetArguments( s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], skyGrid, sunMap, bounce, samples, hits, hitRecords, quiet, camera, frame );
-	shade->Run( tiles * 64, 64 );
-	resolve->SetArguments( samples, picture[before], counts[before], picture[now], counts[now], total, camera, lastCamera, still );
+	for (int pass = 0; pass < (still ? 1 : PASSES); pass++) // each with up to two rays per pixel, where the picture needs them
+	{
+		find->SetArguments( s[0], s[1], s[2], s[3], s[4], s[5], hits, hitRecords, rays, camera, frame, still, pass );
+		find->Run( tiles * 64, 64 );
+		shade->SetArguments( s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], skyGrid, sunMap, bounce, samples, hits, hitRecords, rays, camera, frame, pass, noise );
+		shade->Run( tiles * 64, 64 );
+	}
+	resolve->SetArguments( samples, picture[before], counts[before], picture[now], counts[now], total, rays, noise, camera, lastCamera, still );
 	resolve->Run( SCRWIDTH * SCRHEIGHT );
 	// What moves goes into a copy: the next frame starts from the picture without it, so nothing that moves leaves a trail.
 	clEnqueueCopyBuffer( tinyocl::Kernel::GetQueue(), *picture[now]->GetDevicePtr(), *shown->GetDevicePtr(), 0, 0, SCRWIDTH * SCRHEIGHT * 16, 0, 0, 0 );
@@ -1149,9 +1166,13 @@ static void Render( const Camera& camera, const int still = 0 ) // still: 0, or 
 		life->Run( count * 64, 64 );
 	}
 	specks->SetArguments( sunMap, picture[now], shown, camera ), specks->Run( SPECKS );
-	discs->SetArguments( shown, largest, quiet, camera ), discs->Run( tiles );
-	show->SetArguments( shown, largest, texture ? texture : imageBuffer, camera ), show->Run( SCRWIDTH * SCRHEIGHT );
+	discs->SetArguments( shown, noise, largest, rays, camera, effort ), discs->Run( tiles );
+	show->SetArguments( shown, largest, texture ? texture : imageBuffer, camera ), show->Run( SCRWIDTH * SCRHEIGHT, 0, 0, &last );
 	if (texture) clFinish( tinyocl::Kernel::GetQueue() ); else imageBuffer->CopyFromDevice(); // also waits for the kernels
+	cl_ulong start = 0, end = 0;
+	clGetEventProfilingInfo( first, CL_PROFILING_COMMAND_START, 8, &start, 0 ), clGetEventProfilingInfo( last, CL_PROFILING_COMMAND_END, 8, &end, 0 );
+	clReleaseEvent( first ), clReleaseEvent( last ), gpuTime = (end - start) * 1e-6f;
+	if (!still && follow) Steer( gpuTime );
 	lastCamera = camera, frame++;
 }
 
