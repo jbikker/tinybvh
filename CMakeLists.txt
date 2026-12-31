@@ -197,7 +197,7 @@ if (TARGET cpu_baseline)
 endif()
 
 # OpenCL tests: built where an OpenCL loader is found (the vendored one on Windows); they skip without a device
-set(gpu_tests hair_gpu_test displaced_gpu_test ocl_test cwbvh_shared_test tlas_filter_gpu_test)
+set(gpu_tests hair_gpu_test displaced_gpu_test ocl_test cwbvh_shared_test tlas_filter_gpu_test tlas_axis_ray_gpu_test)
 if (WIN32)
 	set(gpu_test_opencl ${CMAKE_CURRENT_LIST_DIR}/external/OpenCL/lib/OpenCL.lib)
 elseif (UNIX AND NOT APPLE AND NOT EMSCRIPTEN)
