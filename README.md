@@ -16,11 +16,11 @@ TinyBVH is _fast_. Here is, in a nutshell, how its build time and traversal comp
 
 ![Performance](images/perfgraphs.svg)
 
-TinyBVH builds a SAH BVH faster than Embree and Madmann91, and in Crytek's Sponza it traces individual primary and occlusion rays faster than those libraries. You can verify these results using `tiny_bvh_benchmark.cpp`. If you suspect an imperfection in the experiment setup, please [let me know](mailto:bikker.j@protonmail.com).
+TinyBVH builds a SAH BVH faster than Embree and Madmann91, and in Crytek's Sponza it traces individual primary and occlusion rays faster than those libraries. You can verify these results using `tiny_bvh_benchmark.cpp`. If you suspect an imperfection in the experiment setup, please [let me know](mailto:bikker.j@protonmail.com).<center>
 
 <img title="" src="images/cpu_vs_gpu.svg" alt="Performance" width="385" data-align="center" />
 
-On the GPU, (multicore) CPU performance is dwarfed: TinyBVH traces _2 to 4 billion primary rays_ per second on a RTX5080 laptop GPU in Crytek's Sponza using the basic binary BVH format, in OpenCL and without relying on ray tracing hardware. That is 2 to 4 rays per pixel at 4k@120Hz. Even higher throughput is achieved on AMD devices, where low-level ray tracing hardware can be leveraged directly from TinyBVH.
+</center>On the GPU, (multicore) CPU performance is dwarfed: TinyBVH traces _2 to 4 billion primary rays_ per second on a RTX5080 laptop GPU in Crytek's Sponza using the basic binary BVH format, in OpenCL and without relying on ray tracing hardware. That is 2 to 4 rays per pixel at 4k@120Hz. Even higher throughput is achieved on AMD devices, where low-level ray tracing hardware can be leveraged directly from TinyBVH.
 
 ---
 
@@ -263,7 +263,7 @@ The [examples_old folder](https://github.com/jbikker/tinybvh/tree/main/examples_
 
 GPU traversal examples are provided for OpenCL, OpenGL compute, DirectX12 and Vulkan. `kernels/traverse_cwbvh.slang` is a [Slang](https://shader-slang.org) port of CWBVH traversal (by [Daniel Johansson](https://github.com/djohansson)), which compiles to SPIR-V, Metal, HLSL and the other Slang targets. 
 
-For OpenCL, `tiny_ocl.h` is a single-header helper that selects a device, loads and compiles kernels (with include expansion, user defines and vendor/architecture `#define`s) and manages host/device buffers, including device-only ones. It does not link the OpenCL library itself, so your project must: on Windows, add `OpenCL.lib` from `external/OpenCL/lib` to the linker input, as the Visual Studio projects in this repository do; on Linux, link with `-lOpenCL`. `tiny_bvh.h` itself stays dependency-free.
+For OpenCL, `tiny_ocl.h` is a single-header helper that selects a device, loads and compiles kernels (with include expansion, user defines and vendor/architecture `#define`s) and manages host/device buffers, including device-only ones. It does not link the OpenCL library itself, so your project must: on Windows, add `OpenCL.lib` from `external/OpenCL/lib` to the linker input, as the Visual Studio projects in this repository do; on Linux, link with `-lOpenCL`. `tiny_bvh.h` itself stays dependency-free.<center>
 
 <img title="" src="images/crown.png" alt="Bistro" width="509" data-align="center" />
 
