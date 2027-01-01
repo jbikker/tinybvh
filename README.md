@@ -9,7 +9,7 @@ High-performance header-only BVH construction and traversal library, written in 
 Current version: **2.0.0**.
 
 <p align="center">
-![Performance](images/landscape.png)
+<img src="images/landscape.png" alt="Bistro" width="100%"></img>
 <sub><i>"Landscape", by Laubwerk, converted to glTF by Erfan Momeni. Rendered in real-time on a mobile RTX 5080 using TinyBVH.</i></sub>
 <br><br></p>
 
