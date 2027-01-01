@@ -1,5 +1,6 @@
 // The OpenCL side of demo_landscape_gpu.cpp: traces and shades one to six samples per pixel, and blends them with the previous picture.
 // Per sample: a camera ray, which bounces off water; two maps tell where the sun shines. In a paused picture, rays to the sun do.
+// The fill_ kernels run once, at the start. A frame is: pick, find, trace, resolve, life, specks, discs and show.
 
 #define TINYBVH_TLAS 1
 #define TINYBVH_FUNCTIONS_ONLY
@@ -84,6 +85,11 @@ float Random( uint* seed ) // 0..1
 	*seed ^= *seed << 13, *seed ^= *seed >> 17, *seed ^= *seed << 5;
 	return (*seed >> 8) * 5.9604645e-8f;
 }
+uint Stir( uint seed ) // or seeds that are close together start with similar numbers
+{
+	for (int i = 0; i < 4; i++) Random( &seed );
+	return seed;
+}
 
 float3 Normal( const uint n ) // the host's PackNormal, the other way around
 {
@@ -142,16 +148,12 @@ float3 Glint( const float3 N, const float3 D, const float roughness ) // of the 
 
 // All geometry is in one buffer of nodes and one of triangles; the layout in use finds them here.
 #define SCENE tlas, instances, blasses, nodes, tris, nodes, tris, nodes, nodes
-#if BLAS_HW_STACK
+#if BLAS_HW_STACK // the hardware of AMD GPUs needs a fixed size of the work-groups, and a stack in local memory
 #define GROUP __attribute__(( reqd_work_group_size( HW_BVH_WORKGROUP_SIZE, 1, 1 ) ))
 #define STACK __local uint hwStack[HW_BVH_WORKGROUP_SIZE * HW_BVH_STACK_ENTRIES];
 #else
 #define GROUP
-#ifdef BVH2_LOCAL_STACK
-#define STACK BLAS_LOCAL_STACK_DECL
-#else
 #define STACK
-#endif
 #endif
 #define SCENE_PARAMS const global struct BVHNode* tlas, const global struct Instance* instances, const global struct BLASDesc* blasses, \
 	const global float4* nodes, const global float4* tris, global uint* data
@@ -165,8 +167,7 @@ void kernel GROUP fill_sky( SCENE_PARAMS, global uchar* grid, const int part ) /
 	STACK
 	const int id = get_global_id( 0 ), n = GRID.x * GRID.y * GRID.z;
 	if (id >= n) return;
-	uint seed = (id + part * n + 1) * 0x9e3779b1u;
-	for (int i = 0; i < 4; i++) Random( &seed );
+	uint seed = Stir( (id + part * n + 1) * 0x9e3779b1u );
 	const float3 cell = (float3)( id % GRID.x, id / GRID.x % GRID.y, id / (GRID.x * GRID.y) );
 	const float x = Random( &seed ), y = Random( &seed ), z = Random( &seed ), a = 2 * PI * Random( &seed ), r2 = Random( &seed ), r = sqrt( r2 );
 	const float3 O = GRID_CORNER + (cell + (float3)( x, y, z )) * CELL, D = (float3)( r * cos( a ), sqrt( 1 - r2 ), r * sin( a ) );
@@ -242,9 +243,7 @@ float Blocker( const global float* sunMap, const float3 P, const float2 offset )
 	const float distance = 20000 - dot( P, TO_SUN ) - sunMap[i.x + i.y * SUN_SIZE];
 	return distance < 6 ? 0 : distance;
 }
-#ifndef SUNS
 #define SUNS (STILL ? 1 : 4) // points on the sun per hit: far cheaper than more rays
-#endif
 bool OnMap( const float3 P ) { return max( fabs( dot( P, SUN_RIGHT ) ), fabs( dot( P, SUN_UP ) ) ) < SUN_SIZE / 2 * SUN_CM; }
 bool InSun( const global float* sunMap, const float3 P, uint* seed )
 {
@@ -293,8 +292,7 @@ void kernel GROUP fill_bounce( SCENE_PARAMS, const global uint* texels, const gl
 	STACK
 	const int id = get_global_id( 0 ), n = CELLS.x * CELLS.y * CELLS.z * 2, i = id >> 1;
 	if (id >= n) return;
-	uint seed = (id + part * n + 1) * 0x9e3779b1u, record = 0;
-	for (int i = 0; i < 4; i++) Random( &seed );
+	uint seed = Stir( (id + part * n + 1) * 0x9e3779b1u ), record = 0;
 	const float3 cell = (float3)( i % CELLS.x, i / CELLS.x % CELLS.y, i / (CELLS.x * CELLS.y) );
 	const float x = Random( &seed ), y = Random( &seed ), z = Random( &seed ), a = 2 * PI * Random( &seed ), r2 = Random( &seed ), r = sqrt( r2 );
 	const float3 O = GRID_CORNER + (cell + (float3)( x, y, z )) * 2 * CELL, D = (float3)( r * cos( a ), (id & 1 ? 1 : -1) * sqrt( 1 - r2 ), r * sin( a ) );
@@ -354,14 +352,14 @@ float3 Ring( const float3 N, const float3 P, const float time )
 
 // Plants in the distance are drawn as three cards, and nearer by as layers of cards. Each frame makes the choice for four sets of
 // instances, with other distances; a pixel uses another set each frame, so that the blending of frames makes one fade into the other.
-struct Plant { float4 lo, hi; uint blas[4], first[4]; }; // the host's struct Plant; lo.w: the size of a texel on the cards; hi.w: how much closer the layers start
-void kernel pick( const global struct Plant* plants, global struct Instance* instances, const float16 camera, const float cardTexel, const float lightTexel )
+struct Plant { float4 lo, hi; uint blas[4], first[4]; }; // the host's struct Plant; lo.w: the size of a texel on the cards; hi.w: how much closer by the layers start
+void kernel pick( const global struct Plant* plants, global struct Instance* instances, const float16 camera, const float cardTexel, const float layerTexel )
 {
 	const int id = get_global_id( 0 );
 	const global struct Plant* p = plants + id % INSTANCES;
 	const float distance = length( clamp( camera.s012, p->lo.xyz, p->hi.xyz ) - camera.s012 ), pixel = 2 * camera.s3 / HEIGHT * distance;
 	const float size = p->lo.w / (pixel * (0.85f + 0.1f * (id / INSTANCES)));
-	const int version = size < cardTexel ? 2 : size < lightTexel * p->hi.w ? 1 : 0;
+	const int version = size < cardTexel ? 2 : size < layerTexel * p->hi.w ? 1 : 0;
 	instances[id].blasIdx = p->blas[version], instances[id].dummy = p->first[version];
 }
 
@@ -374,8 +372,7 @@ void kernel pick( const global struct Plant* plants, global struct Instance* ins
 // random start. The second sample of a pass is half a pixel to the side and half a pixel down; the next passes go in between.
 float3 CameraRay( const float16 camera, const int id, const int x, const int y, const int frame, const int n, uint* set )
 {
-	uint start = (x + y * WIDTH + 1) * 0x9e3779b1u;
-	for (int i = 0; i < 4; i++) Random( &start );
+	uint start = Stir( (x + y * WIDTH + 1) * 0x9e3779b1u );
 	const uint sx = start, sy = (Random( &start ), start);
 	const uint sz = (id / 32 + 1) * 0x9e3779b1u; // the same for 8 x 4 pixels: they run together on the GPU, and then meet the same plants
 	const uint3 r = (uint)frame * (uint3)( 2541332149u, 3611208502u, 2360945575u ) + (uint3)( sx, sy, sz ) + n * 0x80000000u +
@@ -405,7 +402,8 @@ void kernel GROUP find( SCENE_PARAMS, global float4* hits, global uint* records,
 		float3 O = camera.s012, D = CameraRay( camera, id, x, y, frame, n, &set );
 		for (int i = 0; i < 2; i++)
 		{
-			const float4 hit = traverse_tlas( tlas, instances + set, blasses, nodes, tris, nodes, tris, nodes, nodes, O, D, native_recip( D ), ~0u, FAR BLAS_STACK_ARG, &record, data );
+			const float4 hit = traverse_tlas( tlas, instances + set, blasses, nodes, tris, nodes, tris, nodes, nodes,
+				O, D, native_recip( D ), ~0u, FAR BLAS_STACK_ARG, &record, data );
 			hits[PLACE( pixel, n, i )] = hit, records[PLACE( pixel, n, i )] = record;
 			if (i || hit.x >= FAR) break;
 			const global struct Instance* instance = instances + set + record;
@@ -480,7 +478,8 @@ float Shade( const float16 camera, const float3 color ) // its brightness, about
 
 // noise: how much the samples of a pixel differ, the variance of one of them. Below 0: unknown, there is only one.
 void kernel GROUP trace( SCENE_PARAMS, const global uint* texels, const global float4* sky, const global uchar* grid, const global float* sunMap,
-	const global float4* bounce, global float4* samples, const global float4* hits, const global uint* records, const global uchar* rays, const float16 camera, const int frame, const int pass, global float* noise )
+	const global float4* bounce, global float4* samples, const global float4* hits, const global uint* records, const global uchar* rays,
+	const float16 camera, const int frame, const int pass, global float* noise )
 {
 	STACK
 	// in tiles of 8 x 8 pixels; those at the edge can stick out
@@ -488,8 +487,7 @@ void kernel GROUP trace( SCENE_PARAMS, const global uint* texels, const global f
 	if (x >= WIDTH || y >= HEIGHT) return;
 	const int pixel = x + y * WIDTH, count = STILL ? RAYS : min( rays[id / 32] - pass * RAYS, RAYS );
 	if (count <= 0) return;
-	uint seed = (pixel + 1) * 0x9e3779b1u ^ (frame + 1) * 0x85ebca6bu ^ pass * 0xc2b2ae35u, set;
-	for (int i = 0; i < 4; i++) Random( &seed );
+	uint seed = Stir( (pixel + 1) * 0x9e3779b1u ^ (frame + 1) * 0x85ebca6bu ^ pass * 0xc2b2ae35u ), set;
 	float3 sum = 0;
 	float nearest = FAR, shade = 0, difference = 0; // between the two samples
 	for (int n = 0; n < count; n++)
@@ -497,8 +495,9 @@ void kernel GROUP trace( SCENE_PARAMS, const global uint* texels, const global f
 		const float3 D = CameraRay( camera, id, x, y, frame, pass * RAYS + n, &set );
 		// Where the points for the shafts start: spread evenly over neighbouring pixels, and over the samples of a pixel.
 		float whole;
-		const float offset = fract( 52.9829189f * fract( 0.06711056f * x + 0.00583715f * y, &whole ) + (uint)(frame * RAYS + n + pass * 5) * 2654435769u * 2.3283064e-10f, &whole );
-		const float4 s = Sample( tlas, instances + set, blasses, nodes, tris, data, texels, sky, grid, sunMap, bounce, camera.sf, camera.s012, D, &seed, offset, hits, records, id, pass * RAYS + n, 2 * camera.s3 / HEIGHT BLAS_STACK_ARG );
+		const float place = fract( 0.06711056f * x + 0.00583715f * y, &whole ), turn = (uint)(frame * RAYS + n + pass * 5) * 2654435769u * 2.3283064e-10f;
+		const float4 s = Sample( tlas, instances + set, blasses, nodes, tris, data, texels, sky, grid, sunMap, bounce, camera.sf, camera.s012, D, &seed,
+			fract( 52.9829189f * place + turn, &whole ), hits, records, id, pass * RAYS + n, 2 * camera.s3 / HEIGHT BLAS_STACK_ARG );
 		sum += s.xyz, nearest = min( nearest, s.w );
 		const float now = Shade( camera, s.xyz );
 		difference = shade - now, shade = now;
@@ -624,9 +623,7 @@ float Disc( const float16 camera, const float distance ) // the size of a point'
 // The largest disc in each tile, and how many rays per pixel the tile's upper and lower half get in the next frame. Half a tile is what
 // runs together on the GPU. The noise that is left is about equal everywhere if the number of rays goes with the standard deviation of a
 // sample; 'effort' says how many that are. The lens blurs, which hides noise. The noise of so few pixels is a rough guess, so those around count too.
-#ifndef BORDER
-#define BORDER 4
-#endif
+#define BORDER 4 // pixels around it
 #define ACROSS (TILE + 2 * BORDER)
 #define AREA (ACROSS * (TILE / 2 + 2 * BORDER))
 void kernel discs( const global float4* picture, const global float* noise, global float* largest, global uchar* rays, const float16 camera, const float effort )
@@ -650,10 +647,11 @@ void kernel discs( const global float4* picture, const global float* noise, glob
 	largest[id] = disc;
 }
 #if TO_TEXTURE
-void kernel show( const global float4* picture, const global float* largest, write_only image2d_t image, const float16 camera )
+#define IMAGE write_only image2d_t
 #else
-void kernel show( const global float4* picture, const global float* largest, global uint* image, const float16 camera )
+#define IMAGE global uint*
 #endif
+void kernel show( const global float4* picture, const global float* largest, IMAGE image, const float16 camera )
 {
 	const int pixel = get_global_id( 0 ), x = pixel % WIDTH, y = pixel / WIDTH;
 	const float4 center = picture[pixel];
@@ -691,11 +689,12 @@ void kernel show( const global float4* picture, const global float* largest, glo
 // What moves: birds, butterflies, falling leaves and a koi. Between 'resolve' and 'discs', these two kernels draw it over the finished picture.
 // This one runs only for the busy tiles. tlas and instances: of what moves. The points in a pixel are the same in each frame.
 #define POINTS 8
-#define POND -80.7f // the height of the water
+#define ROUND 64 // seconds: the camera's round
+#define WATER_HEIGHT -80.7f
 #define MURKY (float3)( 0.03f, 0.029f, 0.043f ) // the part of the light that the water takes per cm
-float3 Ripple( const float3 P, const float time ) // the normal of the water: three small waves, that go around a whole number of times in 64 seconds
+float3 Ripple( const float3 P, const float time ) // the normal of the water: three small waves, that go around a whole number of times in a round
 {
-	const float t = 2 * PI / 64 * time, a = 0.11f * P.x + 0.06f * P.z + 71 * t, b = 0.17f * P.z - 0.07f * P.x + 97 * t, c = 0.31f * P.x - 0.2f * P.z + 139 * t;
+	const float t = 2 * PI / ROUND * time, a = 0.11f * P.x + 0.06f * P.z + 71 * t, b = 0.17f * P.z - 0.07f * P.x + 97 * t, c = 0.31f * P.x - 0.2f * P.z + 139 * t;
 	return normalize( (float3)( 0.02f * cos( a ) + 0.012f * cos( c ), 1, 0.022f * cos( b ) - 0.01f * cos( c ) ) );
 }
 void kernel GROUP life( SCENE_PARAMS, const global uint* texels, const global float4* sky, const global uchar* grid, const global float* sunMap,
@@ -714,7 +713,7 @@ void kernel GROUP life( SCENE_PARAMS, const global uint* texels, const global fl
 		uint record = 0;
 		float4 hit = traverse_tlas( SCENE, O, D, native_recip( D ), 1, FAR BLAS_STACK_ARG, &record, data );
 		// Under water swims a koi. A ray that gets to the surface first bends there, and small waves bend it a little more.
-		const float surface = D.y < 0 ? (POND - O.y) / D.y : FAR, distance = min( hit.x, surface );
+		const float surface = D.y < 0 ? (WATER_HEIGHT - O.y) / D.y : FAR, distance = min( hit.x, surface );
 		const bool under = surface < hit.x;
 		const float3 W = O + distance * D;
 		float3 R = D;
@@ -747,13 +746,12 @@ void kernel GROUP life( SCENE_PARAMS, const global uint* texels, const global fl
 }
 
 // Dust and tiny insects in the light of the sun. They fill a box that repeats in all directions; each one shows near the camera.
-#define BOX 700.0f // cm
-#define ROUND 64 // seconds; a speck then has moved a whole number of boxes, or is back
+#define BOX 700.0f // cm; in a round, a speck moves a whole number of boxes, or comes back
 void kernel specks( const global float* sunMap, const global float4* picture, global float4* shown, const float16 camera )
 {
-	uint seed = (get_global_id( 0 ) + 1) * 0x9e3779b1u;
-	for (int i = 0; i < 4; i++) Random( &seed );
-	const float time = camera.sf / ROUND, a = Random( &seed ), b = Random( &seed ), c = Random( &seed ), d = Random( &seed ), e = Random( &seed ), f = Random( &seed ), size = Random( &seed );
+	uint seed = Stir( (get_global_id( 0 ) + 1) * 0x9e3779b1u );
+	const float a = Random( &seed ), b = Random( &seed ), c = Random( &seed ), d = Random( &seed ), e = Random( &seed ), f = Random( &seed );
+	const float size = Random( &seed ), time = camera.sf / ROUND;
 	const bool insect = size > 0.8f; // these fly around; dust only drifts
 	const float3 whole = round( (float3)( -1.4f + 1.5f * d, 1.2f * e - 0.7f, 1.6f * f - 0.8f ) ); // boxes per round
 	const float3 often = round( insect ? 14 + 26 * (float3)( e, f, d ) : 3 + 5 * (float3)( e, f, d ) );
