@@ -15,7 +15,7 @@
 // rendering parameters
 float4 eye, C, p0, p1, p2;
 uint frameIdx, width, height, dummy3;
-global float4* bvhNodes;
+global struct BVHNode* bvhNodes;
 global uint* bvhIndices;
 global float4* bvhTris;
 global uint* blueNoise;
@@ -52,7 +52,7 @@ struct Potential
 // atomic counter management - prepare for primary ray wavefront
 void kernel SetRenderData( int _primaryRayCount,
 	float4 _eye, float4 _p0, float4 _p1, float4 _p2, uint _frameIdx, uint _width, uint _height,
-	global float4* _bvhNodes, global uint* _bvhIndices, global float4* _bvhTris, global uint* _blueNoise
+	global struct BVHNode* _bvhNodes, global uint* _bvhIndices, global float4* _bvhTris, global uint* _blueNoise
 )
 {
 	if (get_global_id( 0 ) != 0) return;
