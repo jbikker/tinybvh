@@ -16,7 +16,7 @@ void kernel test_trace( global float4* paths, const global float4* shadows, glob
 }
 #else
 #include "../kernels/wavefront.cl"
-void kernel test_set( global float4* nodes, global float4* tris, const int extend, const int connect )
+void kernel test_set( global struct BVHNode* nodes, global float4* tris, const int extend, const int connect )
 {
 	if (get_global_id( 0 ) != 0) return;
 	bvhNodes = nodes, bvhTris = tris, extendTasks = extend, connectTasks = connect;

@@ -163,10 +163,11 @@ int main( int argc, char** argv )
 	Buffer hitBuffer( 2 * RAYS * 16 ), wordBuffer( 2 * RAYS * 4 );
 	Buffer* none = Upload( 0, 0 );
 	// AMD's own runtime compiles the hardware layouts; others (rusticl on the same GPUs) do not
-	char version[256] = {};
+	char version[256] = {}, platformName[256] = {};
 	cl_platform_id platform = 0;
 	clGetDeviceInfo( Kernel::GetDeviceID(), CL_DEVICE_PLATFORM, sizeof( platform ), &platform, 0 );
 	if (platform) clGetPlatformInfo( platform, CL_PLATFORM_VERSION, sizeof( version ) - 1, version, 0 );
+	if (platform) clGetPlatformInfo( platform, CL_PLATFORM_NAME, sizeof( platformName ) - 1, platformName, 0 );
 	const bool amdRuntime = strstr( version, "AMD-APP" ) != 0;
 	// each type; its number is its BLASTYPE_ constant
 	const char* name[7] = { "BVH_GPU", "BVH8_CWBVH", "BVH4_AMD_HW", "CWBVH8_AMD_HW", "VoxelSet", "BVH_Hair", "BVH_Displaced" };
@@ -268,8 +269,10 @@ int main( int argc, char** argv )
 		for (Buffer* b : own) delete b;
 		delete tlasNodes, delete instances, delete descs;
 	}
-	// the older kernels, with BVH_GPU
-	for (int tracer = 0; tracer < 2; tracer++)
+	// the older kernels, with BVH_GPU. They keep data in program scope variables, which Mesa's rusticl does not support
+	const bool rusticl = strstr( platformName, "rusticl" ) != 0;
+	if (rusticl) printf( "wavefront.cl and raytracer.cl on rusticl: skipped (no program scope variables there)\n" );
+	for (int tracer = 0; tracer < (rusticl ? 0 : 2); tracer++)
 	{
 		std::vector<bvhvec4> world; // wavefront.cl: all triangles in one BVH, so no ray gets a zero from an instance
 		for (BLASInstance& k : inst) for (const bvhvec4& v : verts) world.push_back( tinybvh_transform_point( v, k.transform ) );
