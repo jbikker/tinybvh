@@ -1,4 +1,4 @@
-﻿// ============================================================================
+// ============================================================================
 //
 //        T R A V E R S E _ A I L A L A I N E
 //
@@ -42,14 +42,14 @@
 inline bool intersect_bvh2_tri( const float4 vert0, const float4 edge1, const float4 edge2 BVH2_DATA_PARAM,
 	const float3 O, const float3 D, const global uint* opmap, float4* hit TINYBVH_FILTER_PARAMS )
 {
-				const float3 h = cross( D, edge2.xyz );
+	const float3 h = cross( D, edge2.xyz );
 	const float f = fast_rcp( dot( edge1.xyz, h ) );
-				const float3 s = O - vert0.xyz;
-				const float u = f * dot( s, h );
-				const float3 q = cross( s, edge1.xyz );
-				const float v = f * dot( D, q );
+	const float3 s = O - vert0.xyz;
+	const float u = f * dot( s, h );
+	const float3 q = cross( s, edge1.xyz );
+	const float v = f * dot( D, q );
 #ifdef BVH2_BRANCHLESS_TRI
-				const float d = f * dot( edge2.xyz, q );
+	const float d = f * dot( edge2.xyz, q );
 	bool valid = u >= 0 && v >= 0 && u + v <= 1 && d > 0 && d < (*hit).x TINYBVH_AND_FACING( f );
 #else
 	if (!(u >= 0 && v >= 0 && u + v <= 1 TINYBVH_AND_FACING( f ))) return false;
@@ -58,12 +58,12 @@ inline bool intersect_bvh2_tri( const float4 vert0, const float4 edge1, const fl
 	bool valid = true;
 #endif
 	if (opmap && valid)
-				{
-					const uint triIdx = as_uint( vert0.w );
-					const int row = (int)( (u + v) * 32.0f ), diag = (int)( (1 - u) * 32.0f );
-					const int idx = (row * row) + (int)( v * 32.0f ) + (diag - (31 - row));
+	{
+		const uint triIdx = as_uint( vert0.w );
+		const int row = (int)( (u + v) * 32.0f ), diag = (int)( (1 - u) * 32.0f );
+		const int idx = (row * row) + (int)( v * 32.0f ) + (diag - (31 - row));
 		valid = (opmap[triIdx * 32 + (idx >> 5)] & (1 << (idx & 31))) != 0;
-				}
+	}
 #ifdef TINYBVH_HOOK
 	if (valid) valid = BVH2_ACCEPT( O, D, d, u, v );
 #endif
@@ -129,26 +129,26 @@ float4 traverse_bvh2( const global struct BVHNode* bvhNode, const global float4*
 		#ifdef BVH2_UNIFIED_FETCH
 			const float4 lmin = f0, lmax = f1, rmin = f2, rmax = f3;
 		#else
-		const float4 lmin = bvhNode[nodeIdx].lmin, lmax = bvhNode[nodeIdx].lmax;
-		const float4 rmin = bvhNode[nodeIdx].rmin, rmax = bvhNode[nodeIdx].rmax;
+			const float4 lmin = bvhNode[nodeIdx].lmin, lmax = bvhNode[nodeIdx].lmax;
+			const float4 rmin = bvhNode[nodeIdx].rmin, rmax = bvhNode[nodeIdx].rmax;
 		#endif
 			const uint left = as_uint( lmin.w ), right = as_uint( lmax.w );
-		const float3 t1a = fma( lmin.xyz, rD, rO ), t2a = fma( lmax.xyz, rD, rO );
-		const float3 t1b = fma( rmin.xyz, rD, rO ), t2b = fma( rmax.xyz, rD, rO );
-		const float3 minta = fmin( t1a, t2a ), maxta = fmax( t1a, t2a );
-		const float3 mintb = fmin( t1b, t2b ), maxtb = fmax( t1b, t2b );
-		const float tmina = fmax( fmax( fmax( minta.x, minta.y ), minta.z ), 0 );
-		const float tminb = fmax( fmax( fmax( mintb.x, mintb.y ), mintb.z ), 0 );
-		const float tmaxa = fmin( fmin( fmin( maxta.x, maxta.y ), maxta.z ), hit.x );
-		const float tmaxb = fmin( fmin( fmin( maxtb.x, maxtb.y ), maxtb.z ), hit.x );
-		const bool hitA = tmina <= tmaxa, hitB = tminb <= tmaxb;
+			const float3 t1a = fma( lmin.xyz, rD, rO ), t2a = fma( lmax.xyz, rD, rO );
+			const float3 t1b = fma( rmin.xyz, rD, rO ), t2b = fma( rmax.xyz, rD, rO );
+			const float3 minta = fmin( t1a, t2a ), maxta = fmax( t1a, t2a );
+			const float3 mintb = fmin( t1b, t2b ), maxtb = fmax( t1b, t2b );
+			const float tmina = fmax( fmax( fmax( minta.x, minta.y ), minta.z ), 0 );
+			const float tminb = fmax( fmax( fmax( mintb.x, mintb.y ), mintb.z ), 0 );
+			const float tmaxa = fmin( fmin( fmin( maxta.x, maxta.y ), maxta.z ), hit.x );
+			const float tmaxb = fmin( fmin( fmin( maxtb.x, maxtb.y ), maxtb.z ), hit.x );
+			const bool hitA = tmina <= tmaxa, hitB = tminb <= tmaxb;
 			pop = !(hitA || hitB), steps++;
-		if (hitA && hitB)
-		{
+			if (hitA && hitB)
+			{
 				const bool swap = tminb < tmina; // visit the nearest child first
 				BVH2_PUSH( swap ? left : right );
 				nodeIdx = swap ? right : left;
-		}
+			}
 			else nodeIdx = hitA ? left : right;
 		}
 		if (pop) nodeIdx = stackPtr == 0 ? BVH2_DONE : BVH2_POP();
