@@ -8,9 +8,10 @@ High-performance header-only BVH construction and traversal library, written in 
 
 Current version: **2.0.0**.
 
+<p align="center">
 ![Performance](images/landscape.png)
-
-<sub>*"Landscape", by Laubwerk, converted to glTF by Erfan Momeni. Rendered in real-time on a mobile RTX 5080 using TinyBVH.*</sub><br><br>
+<sub><i>"Landscape", by Laubwerk, converted to glTF by Erfan Momeni. Rendered in real-time on a mobile RTX 5080 using TinyBVH.</i></sub>
+<br><br></p>
 
 TinyBVH is _fast_. Here is, in a nutshell, how its build time and traversal compares to [Intel's Embree](https://www.embree.org) and [Madmann91's BVH library](https://github.com/madmann91/bvh):
 
@@ -263,11 +264,12 @@ The [examples_old folder](https://github.com/jbikker/tinybvh/tree/main/examples_
 
 GPU traversal examples are provided for OpenCL, OpenGL compute, DirectX12 and Vulkan. `kernels/traverse_cwbvh.slang` is a [Slang](https://shader-slang.org) port of CWBVH traversal (by [Daniel Johansson](https://github.com/djohansson)), which compiles to SPIR-V, Metal, HLSL and the other Slang targets. 
 
-For OpenCL, `tiny_ocl.h` is a single-header helper that selects a device, loads and compiles kernels (with include expansion, user defines and vendor/architecture `#define`s) and manages host/device buffers, including device-only ones. It does not link the OpenCL library itself, so your project must: on Windows, add `OpenCL.lib` from `external/OpenCL/lib` to the linker input, as the Visual Studio projects in this repository do; on Linux, link with `-lOpenCL`. `tiny_bvh.h` itself stays dependency-free.<center>
+For OpenCL, `tiny_ocl.h` is a single-header helper that selects a device, loads and compiles kernels (with include expansion, user defines and vendor/architecture `#define`s) and manages host/device buffers, including device-only ones. It does not link the OpenCL library itself, so your project must: on Windows, add `OpenCL.lib` from `external/OpenCL/lib` to the linker input, as the Visual Studio projects in this repository do; on Linux, link with `-lOpenCL`. `tiny_bvh.h` itself stays dependency-free.
 
-<p align="center"><img src="images/crown.png" alt="Bistro" width="100%" data-align="center"></img></p>
-
-<sub><p align="center"><i>Imperial Crown of Austria, modelled by Martin Lubich. Hair rendering, spheres and triangles.</i></p></sub><br>
+<p align="center">
+<img src="images/crown.png" alt="Bistro" width="100%"></img>
+<i><sub>Imperial Crown of Austria, modelled by Martin Lubich. Hair rendering, spheres and triangles.</sub></i>
+</p><br>
 
 TinyBVH builds with any C++17 compiler (C++14 without threading), including g++, clang, Visual Studio and Emscripten / WASM. Without AVX2 or NEON, every layout still builds and traverses on scalar code. Specifically supported:
 
