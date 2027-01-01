@@ -4,7 +4,7 @@
 // What makes it fast: small plants in the distance are three flat cards, and the light of the sky and a map of the sun's shadows
 // are computed once, at the start. Two samples per pixel, and a short blend with the previous pictures against the noise.
 // The spacebar pauses: the camera stops, and the picture gets better with every frame. Press it again to go on.
-// Kernel code: demo_landscape_gpu.cl. Needs 3 GB of memory on the GPU, and 5 GB of normal memory while it starts.
+// Kernel code: demo_landscape_gpu.cl. Needs 3 GB of memory on the GPU, and 7 GB of normal memory while it starts.
 // The scene is not in the repository. Download gltf_research_scenes_landscape.zip (447 MB) from
 //   https://github.com/ErfanMo77/gltf-research-scenes/releases/tag/v1.4.0
 // and unpack it in testdata, so that testdata/landscape/gltf/landscape_extended.gltf exists. Build using:
@@ -22,6 +22,7 @@
 #define SCRHEIGHT 1080
 // For a video of exactly 30 frames per second: writes one round of the camera to this folder, as frame_0000.png and so on, and stops.
 // #define EXPORT_FRAMES "landscape_frames"
+#define VSYNC // each frame stays on the screen for the same time, about 1/30 second. Without this line: as fast as it goes
 #include "external/fenster.h" // Header-only, cross-platform graphics.
 #define TINYBVH_IMPLEMENTATION // Add this line to one source file in your project.
 #include "tiny_bvh.h"
@@ -298,27 +299,29 @@ static bool LoadOptimized( BVH& bvh, const std::string& name, const std::vector<
 	return true;
 }
 
-static uint32_t AddBLAS( const std::vector<bvhvec4>& corners, const Triangle* source )
+struct BLAS { uint32_t type; std::vector<bvhvec4> nodes, tris; std::vector<Box> parts; };
+static BLAS BuildBLAS( const std::vector<bvhvec4>& corners, const Triangle* source ) // several threads do this at the same time
 {
-	BLASDesc d = {};
+	BLAS blas = {};
 	BVH bvh;
 	const uint32_t count = (uint32_t)corners.size() / 3;
 	const bool ready = count > 1000 && LoadOptimized( bvh, OptimizedFile( corners ), corners );
 	if (!ready) bvh.BuildHQ( corners.data(), count );
-	parts.push_back( Parts( bvh ) );
+	blas.parts = Parts( bvh );
 	if (hardware)
 	{
 		CWBVH8_AMD_HW b;
 		b.BuildHQ( corners.data(), count );
-		d.type = 3, d.nodes = Append( nodes, b.bvh8Data, b.usedBlocks ); // 3: a CWBVH8_AMD_HW; its nodes hold the triangles
+		blas.type = 3, blas.nodes.assign( (bvhvec4*)b.bvh8Data, (bvhvec4*)b.bvh8Data + b.usedBlocks ); // 3: a CWBVH8_AMD_HW; its nodes hold the triangles
 	}
 	else
 	{
 		BVH_GPU b;
-		if (!ready) bvh.Optimize( 25 ); // 4 seconds in all; the rays are 7% faster
+		if (!ready) bvh.Optimize( 25 ); // the rays are 7% faster
 		b.ConvertFrom( bvh );
-		d.type = 0, d.nodes = Append( nodes, b.bvhNode, b.usedNodes * 4 ); // 0: a BVH_GPU
-		std::vector<bvhvec4> t; // the triangles, each with what the alpha test needs: the size of the texture, and behind it the uvs and the place of the bits
+		blas.type = 0, blas.nodes.assign( (bvhvec4*)b.bvhNode, (bvhvec4*)b.bvhNode + b.usedNodes * 4 ); // 0: a BVH_GPU
+		std::vector<bvhvec4>& t = blas.tris; // the triangles, each with what the alpha test needs: the size of the texture, and behind it the uvs and the place of the bits
+		t.reserve( b.orderedVerts.count / 3 * 4 );
 		for (uint32_t i = 0; i < b.orderedVerts.count; i += 3)
 		{
 			const Triangle& from = source[tinybvh_bitcast<uint32_t>( b.orderedVerts[i].w )];
@@ -327,9 +330,16 @@ static uint32_t AddBLAS( const std::vector<bvhvec4>& corners, const Triangle* so
 			t.insert( t.end(), &b.orderedVerts[i], &b.orderedVerts[i] + 3 ), t.back().w = tinybvh_bitcast<float>( m.size );
 			t.push_back( bvhvec4( 0 ) ), memcpy( (void*)&t.back(), leaf, 16 );
 		}
-		d.tris = Append( tris, t.data(), t.size() );
 	}
-	blasses.push_back( d );
+	return blas;
+}
+
+static uint32_t AddBLAS( const BLAS& blas )
+{
+	BLASDesc d = {};
+	d.type = blas.type, d.nodes = Append( nodes, blas.nodes.data(), blas.nodes.size() );
+	if (!blas.tris.empty()) d.tris = Append( tris, blas.tris.data(), blas.tris.size() );
+	parts.push_back( blas.parts ), blasses.push_back( d );
 	return (uint32_t)blasses.size() - 1;
 }
 
@@ -420,14 +430,14 @@ static uint32_t AddCards( Mesh& mesh, const std::vector<Corner>& c, const Triang
 			corners.push_back( p );
 		}
 	}
-	return AddBLAS( corners, card );
+	return AddBLAS( BuildBLAS( corners, card ) );
 }
 
 // A leaf is often smaller than its triangle; the rest is hole. This moves the edges of the triangle inwards, until they touch the
 // leaf. A ray that hits a hole has to look for the next hit, so the fewer holes it meets, the better.
 static void Shrink( Corner* c, const uint32_t material )
 {
-	static std::map<std::array<float, 7>, bvhvec3> known; // millions of triangles show the same few thousand parts of a texture
+	static thread_local std::map<std::array<float, 7>, bvhvec3> known; // millions of triangles show the same few thousand parts of a texture
 	const std::array<float, 7> part = { c[0].u, c[0].v, c[1].u, c[1].v, c[2].u, c[2].v, (float)(material & 255) };
 	if (!known.count( part ))
 	{
@@ -710,17 +720,28 @@ static void LoadMeshes()
 	data.reserve( data.size() + count * 8 + gltf["meshes"].size() * 6144 * (1 + LIGHTSCALE * LIGHTSCALE * LAYERS) );
 	data.insert( data.begin() + MATERIALS * 4, count * 8, 0 );
 	for (size_t i = 0; i < flags.size(); i++) if (flags[i] & ALPHA) data[i * 4 + 2] += (uint32_t)count * 8;
-	Triangle* tri = (Triangle*)(data.data() + MATERIALS * 4), * const all = tri;
+	Triangle* const all = (Triangle*)(data.data() + MATERIALS * 4);
 	std::map<std::string, size_t> known; // some meshes only have other colours: those share a BLAS
+	std::vector<size_t> same; // per mesh, the first one with that BLAS
+	uint32_t triangle = 0;
 	for (const json& mesh : gltf["meshes"])
 	{
-		if (mesh["primitives"].empty()) { meshes.push_back( {} ); continue; } // now a part of another mesh
 		std::string key;
 		for (const json& p : mesh["primitives"]) key += p["attributes"].dump() + p["indices"].dump() + (flags[p["material"].get<int>()] & ALPHA ? p["material"].dump() : " ");
-		const bool isNew = !known.count( key );
-		Mesh m = { 0, (uint32_t)(tri - all), 0, (uint32_t)(cards + meshes.size() * 6), 0, 0, bvhvec3( 0 ), 0, {}, 1 };
+		const size_t i = meshes.size();
+		same.push_back( key.empty() ? i : known.insert( { key, i } ).first->second );
+		meshes.push_back( { 0, triangle, 0, (uint32_t)(cards + i * 6), 0, (uint32_t)(light + i * 6 * LAYERS), bvhvec3( 0 ), 0, {}, 1 } );
+		for (const json& p : mesh["primitives"]) triangle += gltf["accessors"][p["indices"].get<int>()]["count"].get<uint32_t>() / 3;
+	}
+	struct Prepared { std::vector<Corner> corners; BLAS blas; };
+	auto prepare = [&]( const size_t index, Prepared& result )
+	{
+		const json& mesh = gltf["meshes"][index];
+		if (mesh["primitives"].empty()) return; // now a part of another mesh
+		Mesh& m = meshes[index];
+		Triangle* tri = all + m.firstTriangle;
 		std::vector<bvhvec4> corners; // three per triangle, for the BVH
-		std::vector<Corner> full;
+		std::vector<Corner>& full = result.corners;
 		for (const json& p : mesh["primitives"])
 		{
 			const json& attributes = p["attributes"], & indices = gltf["accessors"][p["indices"].get<int>()];
@@ -752,14 +773,10 @@ static void LoadMeshes()
 			}
 		}
 		// A mesh that lies askew has large boxes: the library knows how to turn it. The instances turn it back.
-		if (isNew)
-		{
-			BVH bvh;
-			bvh.settings.autoOrient = true;
-			bvh.Build( corners.data(), (uint32_t)corners.size() / 3 );
-			m.turn = bvh.orientation;
-		}
-		else m.turn = meshes[known[key]].turn;
+		BVH bvh;
+		bvh.settings.autoOrient = true;
+		bvh.Build( corners.data(), (uint32_t)corners.size() / 3 );
+		m.turn = bvh.orientation;
 		for (size_t i = 0; i < full.size(); i++)
 		{
 			Corner& c = full[i];
@@ -774,13 +791,23 @@ static void LoadMeshes()
 			const float u1 = c[1].u - c[0].u, v1 = c[1].v - c[0].v, u2 = c[2].u - c[0].u, v2 = c[2].v - c[0].v;
 			t.density = 0.5f * log2f( fabsf( u1 * v2 - u2 * v1 ) * (size & 0xffff) * (size >> 16) / tinybvh_length( tinybvh_cross( c[1].P - c[0].P, c[2].P - c[0].P ) ) );
 		}
-		m.blas = isNew ? AddBLAS( corners, all + m.firstTriangle ) : meshes[known[key]].blas;
-		if (isNew) known[key] = meshes.size();
-		m.cardBlas = AddCards( m, full, all + m.firstTriangle, all + m.cardTriangle, 1, 1 );
-		m.lightTriangle = (uint32_t)(light + meshes.size() * 6 * LAYERS);
-		if (strstr( grasses, (" " + mesh.value( "name", "" ) + " ").c_str() )) m.closer = 1.25f;
-		m.lightBlas = AddCards( m, full, all + m.firstTriangle, all + m.lightTriangle, LIGHTSCALE, LAYERS );
-		meshes.push_back( m );
+		if (same[index] == index) result.blas = BuildBLAS( corners, all + m.firstTriangle );
+	};
+	// Many meshes at the same time, but not all: together they need a lot of memory.
+	nodes.reserve( count * 2 ), tris.reserve( count * 4 );
+	for (size_t first = 0, end = 0; first < meshes.size(); first = end)
+	{
+		while (end < meshes.size() && meshes[end].firstTriangle < meshes[first].firstTriangle + 8000000) end++;
+		std::vector<Prepared> group( end - first );
+		tinybvh_parallel_for( threads, (uint32_t)group.size(), [&]( uint32_t i ) { prepare( first + i, group[i] ); } );
+		for (size_t i = first; i < end; i++) if (const std::vector<Corner>& corners = group[i - first].corners; !corners.empty())
+		{
+			Mesh& m = meshes[i];
+			m.blas = same[i] == i ? AddBLAS( group[i - first].blas ) : meshes[same[i]].blas;
+			if (strstr( grasses, (" " + gltf["meshes"][i].value( "name", "" ) + " ").c_str() )) m.closer = 1.25f;
+			m.cardBlas = AddCards( m, corners, all + m.firstTriangle, all + m.cardTriangle, 1, 1 );
+			m.lightBlas = AddCards( m, corners, all + m.firstTriangle, all + m.lightTriangle, LIGHTSCALE, LAYERS );
+		}
 	}
 	printf( "%zu meshes, %.1f million triangles\n", meshes.size(), count * 1e-6f );
 	for (const Pose& pose : poses)
@@ -793,7 +820,7 @@ static void LoadMeshes()
 			t.uv[k] = PackHalf( c.u ) + (PackHalf( c.v ) << 16), t.normal[k] = PackNormal( &c.N.x ), t.material = pose.materials[corners.size() / 3];
 			corners.push_back( bvhvec4( c.P, 0 ) );
 		}
-		meshes.push_back( { AddBLAS( corners, all + life ), (uint32_t)life, 0, 0, 0, 0, bvhvec3( 0 ), 0, {}, 1 } );
+		meshes.push_back( { AddBLAS( BuildBLAS( corners, all + life ) ), (uint32_t)life, 0, 0, 0, 0, bvhvec3( 0 ), 0, {}, 1 } );
 		life += corners.size() / 3;
 	}
 }
@@ -1098,6 +1125,8 @@ template <class T> static void Upload( std::vector<T>& v, const uint32_t type = 
 #if defined _WIN32 && !defined EXPORT_FRAMES
 static HWND window = 0;
 static HDC windowDC = 0;
+typedef BOOL( WINAPI* SwapInterval )(int);
+static SwapInterval swapInterval = 0;
 static bool InitCL() // together with OpenGL, if there is a window and one GPU does both
 {
 	EnumThreadWindows( GetCurrentThreadId(), []( HWND w, LPARAM ) { if (IsWindowVisible( w )) window = w; return (BOOL)!window; }, 0 );
@@ -1124,12 +1153,27 @@ static bool InitCL() // together with OpenGL, if there is a window and one GPU d
 		glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR );
 		glTexImage2D( GL_TEXTURE_2D, 0, GL_RGBA8, SCRWIDTH, SCRHEIGHT, 0, GL_RGBA, GL_UNSIGNED_BYTE, 0 );
 		texture = new tinyocl::Buffer( id, 0, tinyocl::Buffer::TARGET );
-		typedef BOOL( WINAPI* SwapInterval )(int);
-		if (SwapInterval f = (SwapInterval)wglGetProcAddress( "wglSwapIntervalEXT" )) f( 0 ); // don't wait for the screen
+		if ((swapInterval = (SwapInterval)wglGetProcAddress( "wglSwapIntervalEXT" ))) swapInterval( 0 ); // don't wait for the screen
 		return true;
 	}
 	wglMakeCurrent( 0, 0 );
 	return tinyocl::Kernel::InitCL();
+}
+static float Sync() // each frame waits for the screen, at least 0.03 seconds. Returns how long it stays there; 0: no waiting
+{
+	static HMONITOR known = 0;
+	static float period = 0;
+	const HMONITOR current = MonitorFromWindow( window, MONITOR_DEFAULTTONEAREST );
+	if (current == known) return period; // the rest takes 10 ms
+	known = current, period = 0;
+	MONITORINFOEXA monitor;
+	DEVMODEA mode = {};
+	monitor.cbSize = sizeof( monitor ), mode.dmSize = sizeof( mode );
+	if (!swapInterval || !GetMonitorInfoA( current, &monitor )) return 0;
+	if (!EnumDisplaySettingsA( monitor.szDevice, ENUM_CURRENT_SETTINGS, &mode ) || mode.dmDisplayFrequency < 30) return 0;
+	const int refreshes = (int)ceilf( mode.dmDisplayFrequency * 0.03f );
+	if (swapInterval( refreshes )) period = refreshes / (float)mode.dmDisplayFrequency;
+	return period;
 }
 static void Show() // the texture, in the whole window
 {
@@ -1141,6 +1185,7 @@ static void Show() // the texture, in the whole window
 }
 #else
 static bool InitCL() { return tinyocl::Kernel::InitCL(); }
+static float Sync() { return 0; }
 static void Show() {}
 #endif
 
@@ -1148,6 +1193,29 @@ void Init()
 {
 	if (!InitCL()) printf( "no OpenCL GPU found\n" ), exit( 1 );
 	hardware = tinyocl::Kernel::isRDNA4;
+}
+
+static tinyocl::Kernel* fillBounce = 0;
+static const uint32_t cells = 220 * 92 * 220; // of the grid with the light from the sky
+static void PrepareKernels() // and the light that comes straight from the sky and the sun
+{
+	options = std::string( "#define STACK_SIZE 64\n#define " ) + (hardware ? "BLAS_AMD_HW_CWBVH8" : "TINYBVH_TRIANGLE_DATA\n#define BLAS_AILALAINE") + " 1\n#define SKY_WIDTH " +
+		std::to_string( skyWidth ) + "\n#define SKY_HEIGHT " + std::to_string( skyHeight ) + "\n#define WIDTH " + std::to_string( SCRWIDTH ) +
+		"\n#define HEIGHT " + std::to_string( SCRHEIGHT ) + "\n#define INSTANCES " + std::to_string( plants.size() ) + (texture ? "\n#define TO_TEXTURE 1\n" : "\n");
+	// In parts: Windows stops a kernel that runs for seconds.
+	const std::string code = Find( "examples_new/demo_landscape_gpu.cl" );
+	tinyocl::Kernel fillSky( code.c_str(), "fill_sky", options.c_str() ), fillSun( code.c_str(), "fill_sun", options.c_str() );
+	tinyocl::Buffer** s = scene.data();
+	const uint32_t sunSize = 8192; // two maps of the sun's shadows, with as many texels each
+	skyGrid = new tinyocl::Buffer( cells ), sunMap = new tinyocl::Buffer( sunSize * sunSize * 8 ), skyGrid->Clear();
+	for (int i = 0; i < 85; i++) fillSky.SetArguments( s[0], s[1], s[2], s[3], s[4], s[5], skyGrid, i ), fillSky.Run( (cells + 63) & ~63, 64 ), clFinish( tinyocl::Kernel::GetQueue() );
+	for (uint32_t i = 0; i < 128; i++) fillSun.SetArguments( s[0], s[1], s[2], s[3], s[4], s[5], sunMap, i * sunSize * 128 ), fillSun.Run( sunSize * 128, 64 ), clFinish( tinyocl::Kernel::GetQueue() );
+	fillBounce = new tinyocl::Kernel( code.c_str(), "fill_bounce", options.c_str() );
+	pick = new tinyocl::Kernel( code.c_str(), "pick", options.c_str() ), find = new tinyocl::Kernel( code.c_str(), "find", (options + "#define TINYBVH_SHARED_WALK\n#define TINYOCL_NV_MAXRREGCOUNT 64\n").c_str() ); // with 64 registers, more rays run at once
+	trace = new tinyocl::Kernel( code.c_str(), "trace", options.c_str() ), tracePaused = new tinyocl::Kernel( code.c_str(), "trace", (options + "#define STILL 1\n").c_str() );
+	resolve = new tinyocl::Kernel( code.c_str(), "resolve", options.c_str() );
+	life = new tinyocl::Kernel( code.c_str(), "life", options.c_str() ), specks = new tinyocl::Kernel( code.c_str(), "specks", options.c_str() );
+	discs = new tinyocl::Kernel( code.c_str(), "discs", options.c_str() ), show = new tinyocl::Kernel( code.c_str(), "show", options.c_str() );
 }
 
 static void LoadScene()
@@ -1173,45 +1241,32 @@ static void LoadScene()
 	rays = new tinyocl::Buffer( tiles * 2 ), memset( rays->GetHostPtr(), 2, tiles * 2 ), rays->CopyToDevice(), noise = new tinyocl::Buffer( pixels * 4 ), motion = new tinyocl::Buffer( pixels * 4 );
 	moverNodeBuffer = new tinyocl::Buffer( sizeof( moverNodes ), moverNodes ), moverBuffer = new tinyocl::Buffer( sizeof( moverRecords ), moverRecords );
 	busyBuffer = new tinyocl::Buffer( tiles * 4, busy.data() ), shown = new tinyocl::Buffer( pixels * 16 );
+	PrepareKernels();
 }
 
-static void PrepareLight() // the light that does not change, and the kernels
+static void PrepareLight() // the light that bounces; this does not change either
 {
-	options = std::string( "#define STACK_SIZE 64\n#define " ) + (hardware ? "BLAS_AMD_HW_CWBVH8" : "TINYBVH_TRIANGLE_DATA\n#define BLAS_AILALAINE") + " 1\n#define SKY_WIDTH " +
-		std::to_string( skyWidth ) + "\n#define SKY_HEIGHT " + std::to_string( skyHeight ) + "\n#define WIDTH " + std::to_string( SCRWIDTH ) +
-		"\n#define HEIGHT " + std::to_string( SCRHEIGHT ) + "\n#define INSTANCES " + std::to_string( plants.size() ) + (texture ? "\n#define TO_TEXTURE 1\n" : "\n");
-	// In parts: Windows stops a kernel that runs for seconds.
-	const std::string code = Find( "examples_new/demo_landscape_gpu.cl" );
-	tinyocl::Kernel fillSky( code.c_str(), "fill_sky", options.c_str() ), fillSun( code.c_str(), "fill_sun", options.c_str() ), fillBounce( code.c_str(), "fill_bounce", options.c_str() );
-	tinyocl::Buffer** s = scene.data();
-	const uint32_t cells = 220 * 92 * 220, sunSize = 8192; // two maps of the sun's shadows, with as many texels each
-	skyGrid = new tinyocl::Buffer( cells ), sunMap = new tinyocl::Buffer( sunSize * sunSize * 8 ), skyGrid->Clear();
-	for (int i = 0; i < 85; i++) fillSky.SetArguments( s[0], s[1], s[2], s[3], s[4], s[5], skyGrid, i ), fillSky.Run( (cells + 63) & ~63, 64 ), clFinish( tinyocl::Kernel::GetQueue() );
-	for (uint32_t i = 0; i < 128; i++) fillSun.SetArguments( s[0], s[1], s[2], s[3], s[4], s[5], sunMap, i * sunSize * 128 ), fillSun.Run( sunSize * 128, 64 ), clFinish( tinyocl::Kernel::GetQueue() );
 	bounce = new tinyocl::Buffer( cells / 4 * 16 ), bounce->Clear(); // an eighth of the cells, with two values
+	tinyocl::Buffer** s = scene.data();
 	tinyocl::Buffer* before = new tinyocl::Buffer( cells / 4 * 16 );
 	for (int slices : { 30, 30, 85 }) // three bounces
 	{
 		std::swap( before, bounce ), bounce->Clear();
-		for (int i = 0; i < slices; i++) fillBounce.SetArguments( s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], skyGrid, sunMap, before, bounce, i ), fillBounce.Run( (cells / 4 + 63) & ~63, 64 ), clFinish( tinyocl::Kernel::GetQueue() );
+		for (int i = 0; i < slices; i++) fillBounce->SetArguments( s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], skyGrid, sunMap, before, bounce, i ), fillBounce->Run( (cells / 4 + 63) & ~63, 64 ), clFinish( tinyocl::Kernel::GetQueue() );
 	}
-	delete before;
-	pick = new tinyocl::Kernel( code.c_str(), "pick", options.c_str() ), find = new tinyocl::Kernel( code.c_str(), "find", (options + "#define TINYBVH_SHARED_WALK\n#define TINYOCL_NV_MAXRREGCOUNT 64\n").c_str() ); // with 64 registers, more rays run at once
-	trace = new tinyocl::Kernel( code.c_str(), "trace", options.c_str() ), tracePaused = new tinyocl::Kernel( code.c_str(), "trace", (options + "#define STILL 1\n").c_str() );
-	resolve = new tinyocl::Kernel( code.c_str(), "resolve", options.c_str() );
-	life = new tinyocl::Kernel( code.c_str(), "life", options.c_str() ), specks = new tinyocl::Kernel( code.c_str(), "specks", options.c_str() );
-	discs = new tinyocl::Kernel( code.c_str(), "discs", options.c_str() ), show = new tinyocl::Kernel( code.c_str(), "show", options.c_str() );
+	delete before, delete fillBounce;
 }
 
 // Noisy places get more rays, as many as there is time for: 'effort' goes up slowly while the GPU needs less than this for a frame, and down
 // when it needs more. In small steps, so that the picture does not go back and forth between calm and noisy.
-#define FRAME_TIME 33.0f // ms
 #define PASSES 3 // as in the kernels
+static float frameTime = 33; // ms
 static float effort = 20, gpuTime = 0; // about what two rays per pixel are; the GPU's time for the last frame, in ms
 static bool follow = true; // false: 'effort' stays as it is
 static void Steer( const float ms )
 {
-	const float step = tinybvh_max( 0.95f, tinybvh_min( 1.02f, powf( FRAME_TIME / ms, 0.2f ) ) );
+	float step = tinybvh_max( 0.95f, tinybvh_min( 1.02f, powf( frameTime / ms, 0.2f ) ) );
+	if (ms > frameTime * 1.05f) step = tinybvh_max( 0.8f, frameTime / ms ); // much too slow: at once
 	effort = tinybvh_max( 1.0f, tinybvh_min( 200.0f, effort * step ) );
 }
 
@@ -1220,7 +1275,7 @@ static void Render( const Camera& camera, const int still = 0 ) // still: 0, or 
 	tinyocl::Buffer** s = scene.data();
 	if (frame == 0) lastCamera = camera;
 	const int now = frame & 1, before = 1 - now;
-	cl_event first = 0, last = 0;
+	cl_event first = 0, blurred = 0, last = 0;
 	pick->SetArguments( plantBuffer, s[1], camera, lastCamera, breeze, cardTexel, still ? 0 : lightTexel ), pick->Run( plants.size() * (still ? 8 : 4), 0, 0, &first );
 	tinyocl::Kernel* shade = still ? tracePaused : trace;
 	find->SetArguments( s[0], s[1], s[2], s[3], s[4], s[5], hits, hitRecords, rays, camera, frame, still );
@@ -1241,12 +1296,13 @@ static void Render( const Camera& camera, const int still = 0 ) // still: 0, or 
 		life->Run( count * 64, 64 );
 	}
 	specks->SetArguments( sunMap, picture[now], shown, camera ), specks->Run( SPECKS );
-	discs->SetArguments( shown, noise, largest, rays, camera, effort ), discs->Run( tiles );
+	discs->SetArguments( shown, noise, largest, rays, camera, effort ), discs->Run( tiles, 0, 0, &blurred );
 	show->SetArguments( shown, largest, texture ? texture : imageBuffer, camera ), show->Run( SCRWIDTH * SCRHEIGHT, 0, 0, &last );
 	if (texture) clFinish( tinyocl::Kernel::GetQueue() ); else imageBuffer->CopyFromDevice(); // also waits for the kernels
-	cl_ulong start = 0, end = 0;
-	clGetEventProfilingInfo( first, CL_PROFILING_COMMAND_START, 8, &start, 0 ), clGetEventProfilingInfo( last, CL_PROFILING_COMMAND_END, 8, &end, 0 );
-	clReleaseEvent( first ), clReleaseEvent( last ), gpuTime = (end - start) * 1e-6f;
+	cl_ulong start = 0, pause = 0, resume = 0, end = 0; // before 'show', the GPU may wait for the screen: that time doesn't count
+	clGetEventProfilingInfo( first, CL_PROFILING_COMMAND_START, 8, &start, 0 ), clGetEventProfilingInfo( blurred, CL_PROFILING_COMMAND_END, 8, &pause, 0 );
+	clGetEventProfilingInfo( last, CL_PROFILING_COMMAND_START, 8, &resume, 0 ), clGetEventProfilingInfo( last, CL_PROFILING_COMMAND_END, 8, &end, 0 );
+	clReleaseEvent( first ), clReleaseEvent( blurred ), clReleaseEvent( last ), gpuTime = (pause - start + end - resume) * 1e-6f;
 	if (!still && follow) Steer( gpuTime );
 	lastCamera = camera, frame++;
 }
@@ -1310,7 +1366,7 @@ void Tick( float deltaTime, fenster& f, uint32_t* buf ) // deltaTime: seconds si
 	if (step < 8)
 	{
 		if (step == 0) Title( buf, true );
-		if (step == 3) LoadScene(), Title( buf, false ); // black for the last seconds
+		if (step == 3) LoadScene(), Title( buf, false ); // black for the last second or two
 		if (step == 6) PrepareLight();
 		step++;
 		return;
@@ -1320,7 +1376,13 @@ void Tick( float deltaTime, fenster& f, uint32_t* buf ) // deltaTime: seconds si
 	if (!ExportFrame( next++ )) exit( 0 );
 	memcpy( buf, image.data(), SCRWIDTH * SCRHEIGHT * 4 );
 #else
-	static float time = 0;
+	static float time = 0, period = 0, average = 0; // period: how long a frame stays on the screen
+#ifdef VSYNC
+	if (texture) period = Sync(); // the window can move to another screen
+	if (period > 0) frameTime = period * 1000 - 1.5f; // a slower frame is no problem: the driver has the next picture ready
+	average += 0.1f * (deltaTime - average);
+	if (average < period * 1.1f) deltaTime = period; // even steps, unless the GPU can't keep up
+#endif
 	static int still = 0, up = 2; // up: how many frames the spacebar has been up. One can be the system's repeat of a key that is down
 	if (f.keys[' '] && up > 1) still = still ? 0 : 1; else if (still) still++;
 	up = f.keys[' '] ? 0 : up + 1;
