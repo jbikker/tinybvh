@@ -1761,6 +1761,7 @@ static const Rewrite kRewrites[] = {
 	// a guard that switches presplitting off for one build; matched after FoldFalse made the flag 'false'
 	{ "-presplitting", "ScopedFlag keep( settings.keepSplitting, true ), noPresplit( false, false );", "ScopedFlag keep( settings.keepSplitting, true );", false },
 	{ "-presplitting", "ScopedFlag noPresplit( false, false );", 0, false }, // BuildFromBounds
+	{ "-presplitting", "if (false && settings.presplitPostPass) PresplitPostPass();", 0, false }, // SBVH
 	// no motion blur: the ray loses its time, instances their second transform, the TLAS its flag
 	// (the time argument stays, unnamed, so that rayFlags keeps its place)
 	{ "-motion", "Ray( Vec3 origin, Vec3 direction, Float t = bvh_far<Float>, uint32_t rayMask = RAY_MASK_INTERSECT_ALL, float rayTime = 0, uint32_t rayFlags = 0 )",
