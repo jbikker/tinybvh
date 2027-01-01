@@ -260,7 +260,7 @@ The top of each demo lists the makers and licenses of its models, and where to d
 
 On macOS, use `c++ --std=c++17 -framework Cocoa` for the windowed examples and `-framework OpenCL` for the OpenCL examples. The benchmark tool, which times and validates all builders and traversal kernels, builds with [build.bat](https://github.com/jbikker/tinybvh/tree/main/build.bat) / [build.sh](https://github.com/jbikker/tinybvh/tree/main/build.sh).
 
-The [examples_old folder](https://github.com/jbikker/tinybvh/tree/main/examples_old) has older demos, among them OpenCL path tracers (`tiny_bvh_gpu.cpp`, and `tiny_bvh_gpu2.cpp` with TLAS/BLAS traversal) and a DOBB-BVH viewer (`tiny_bvh_dobb_test.cpp`). The `external` folder holds DXR and Vulkan benchmarks against TinyBVH; the Vulkan one also has OpenCL backends for the AMD hardware layouts.
+The [examples_old folder](https://github.com/jbikker/tinybvh/tree/main/examples_old) has older demos, among them OpenCL path tracers (`tiny_bvh_gpu.cpp`, and `tiny_bvh_gpu2.cpp` with TLAS/BLAS traversal; not for Mesa's rusticl) and a DOBB-BVH viewer (`tiny_bvh_dobb_test.cpp`). The `external` folder holds DXR and Vulkan benchmarks against TinyBVH; the Vulkan one also has OpenCL backends for the AMD hardware layouts.
 
 # GPU and platforms
 
