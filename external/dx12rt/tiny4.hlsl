@@ -14,11 +14,7 @@ StructuredBuffer<RayData> rayBuffer : register(t1); // space0: shared with the D
 StructuredBuffer<float4> bvh4Data : register(t3, space1); // tinybvh BVH4_GPU blob (nodes + tris)
 RWTexture2D<float4> uav : register(u0); // render target
 
-#ifdef BVH4_GPU_COMPRESSED_TRIS
-#define STRIDE 4 // must match the tiny_bvh.h build define
-#else
-#define STRIDE 3
-#endif
+#define STRIDE 3 // 16-byte blocks per triangle
 
 #define BVH4_STACK_SIZE 64 // need larger stack than BVH2.
 
@@ -39,20 +35,6 @@ float4 as_uchar4(const float v)
 // index in float4s into that blob.
 void IntersectTri4(const uint vertIdx, const float3 O, const float3 D, inout float4 hit)
 {
-#ifdef BVH4_GPU_COMPRESSED_TRIS
-    const float4 T2 = bvh4Data[vertIdx + 2];
-    const float transS = T2.x * O.x + T2.y * O.y + T2.z * O.z + T2.w;
-    const float transD = T2.x * D.x + T2.y * D.y + T2.z * D.z;
-    const float d = -transS / transD;
-    if (d <= 0 || d >= hit.x)
-        return;
-    const float4 T0 = bvh4Data[vertIdx + 0], T1 = bvh4Data[vertIdx + 1];
-    const float3 I = O + d * D;
-    const float u = T0.x * I.x + T0.y * I.y + T0.z * I.z + T0.w;
-    const float v = T1.x * I.x + T1.y * I.y + T1.z * I.z + T1.w;
-    if (u >= 0 && v >= 0 && u + v < 1)
-        hit = float4(d, u, v, bvh4Data[vertIdx + 3].w);
-#else
     const float4 vert0 = bvh4Data[vertIdx]; // .w = original triangle index
     const float4 edge1 = bvh4Data[vertIdx + 1]; // pre-subtracted by ConvertFrom
     const float4 edge2 = bvh4Data[vertIdx + 2];
@@ -67,7 +49,6 @@ void IntersectTri4(const uint vertIdx, const float3 O, const float3 D, inout flo
     const bool valid = (u >= 0.0f) && (v >= 0.0f) && (u + v <= 1.0f) &&
         (d > 0.0f) && (d < hit.x);
     hit = valid ? float4(d, u, v, vert0.w) : hit;
-#endif
 }
 
 float4 traverse_gpu4way(const float3 O, const float3 D, const float3 rD, const float tmax)

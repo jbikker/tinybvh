@@ -98,7 +98,7 @@ constexpr uint32_t rtWidth = 1024, rtHeight = 1024;
 #if 0
 
 const char* triMesh = "../../testdata/cryteksponza.bin";
-const char* raySetPath = "../../testdata/view3rays.bin";
+const char* raySetPath = "../../testdata/dx12rt_raysets/view3rays.bin";
 
 #else
 
@@ -1295,7 +1295,7 @@ static void InitOpenCL()
 	int be[] = { BACKEND_OCL_BVH_GPU , BACKEND_OCL_AMD_BVH8 };
 	for (int i = 0; i < 2; i++)
 	{
-		if (!oclKernel[be[i]]) continue; // albert-002: CL/AMD_BVH8 is null off RDNA4; running it crashed
+		if (!oclKernel[be[i]]) continue; // CL/AMD_BVH8 is null off RDNA4; running it crashed
 		RunOpenCL(be[i]);
 		oclPixels->CopyFromDevice(); // blocking, so this also drains the queue
 		const uint32_t* px = oclPixels->GetHostPtr();
@@ -1972,7 +1972,7 @@ static void Init()
 
 int main()
 {
-	setvbuf( stdout, nullptr, _IONBF, 0 ); // albert-004: keep output when the process crashes with stdout piped
+	setvbuf( stdout, nullptr, _IONBF, 0 ); // keep output when the process crashes with stdout piped
 	CreateAppWindow( rtWidth, rtHeight );
 	Init();
 	while (!windowClosed)

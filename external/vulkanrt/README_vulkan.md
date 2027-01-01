@@ -21,11 +21,11 @@ backends are cycled one per frame so they see the same clocks.
 
 ## In the lab (clean clone)
 
-Tested 2026-12-03 from a fresh clone of `tinybvh_lab` (albert-002), RTX 5080 Laptop:
+Tested 2026-12-03 from a fresh clone of `tinybvh_lab`, RTX 5080 Laptop:
 
 1. `testdata/` linked in the repo root (`labtools/setup_clone.py` does it). The default
    scene and rays are `testdata/conference.bin` and `testdata/view1rays_cnf.bin`; the
-   `#if 0` block above them in `program_vk.cpp` selects Sponza with `testdata/view3rays.bin`.
+   `#if 0` block above them in `program_vk.cpp` selects Sponza with `testdata/dx12rt_raysets/view3rays.bin`.
 2. Vulkan SDK installed (`VULKAN_SDK` set; 1.4.357.0 on the laptop); MSVC with the
    v143 toolset.
 3. Build: `msbuild program_vk.vcxproj -p:Configuration=Release -p:Platform=x64`

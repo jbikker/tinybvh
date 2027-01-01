@@ -144,7 +144,7 @@ void UpdateRayBuffer()
         D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS( &staging ) );
     float* data;
     staging->Map( 0, nullptr, reinterpret_cast<void**>(&data) );
-	// albert-002: the ray sets live in the shared testdata, relative to external/dx12rt (the project folder)
+	// the ray sets live in the shared testdata, relative to external/dx12rt (the project folder)
 	const char* raySetPath = "../../testdata/dx12rt_raysets/view3rays.bin";
 	FILE* f = fopen( raySetPath, "rb" );
 	if (!f) { printf( "cannot open %s: run from external/dx12rt, with testdata linked in the repo root\n", raySetPath ); exit( 1 ); }
@@ -625,7 +625,7 @@ void UpdateScene()
 	cmdList->ResourceBarrier( 1, &barrier );
 }
 
-// albert-005: DX12RT_CHECK=1 reads back one frame per backend (after 20 per backend) and compares the
+// DX12RT_CHECK=1 reads back one frame per backend (after 20 per backend) and compares the
 // depth images with BVH_GPU's; one 'check' line per backend. Off by default: no effect on timing.
 static const bool checkMode = getenv( "DX12RT_CHECK" ) != nullptr;
 static ID3D12Resource* checkReadback = nullptr;
@@ -730,7 +730,7 @@ void Render()
 	}
 	cmdAllocs[frameIndex]->Reset();
 	cmdList->Reset( cmdAllocs[frameIndex], nullptr );
-	// albert-005: DX12RT_BARRIER=1 serializes the timed dispatches (UAV barrier on the render target between them)
+	// DX12RT_BARRIER=1 serializes the timed dispatches (UAV barrier on the render target between them)
 	static const bool barrierMode = getenv( "DX12RT_BARRIER" ) != nullptr;
 	const D3D12_RESOURCE_BARRIER rtBarrier = { .Type = D3D12_RESOURCE_BARRIER_TYPE_UAV, .UAV = {.pResource = renderTarget} };
 	static bool sceneDirty = true;
@@ -848,7 +848,7 @@ void Init( HWND hwnd )
 
 int main()
 {
-	setvbuf( stdout, nullptr, _IONBF, 0 ); // albert-004: keep output when the process crashes with stdout piped
+	setvbuf( stdout, nullptr, _IONBF, 0 ); // keep output when the process crashes with stdout piped
 	SetProcessDpiAwarenessContext( DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 /* or DPI_AWARENESS_CONTEXT_UNAWARE */ );
 	WNDCLASSW wcw = { .lpfnWndProc = &WndProc, .hCursor = LoadCursor( nullptr, IDC_ARROW ), .lpszClassName = L"μDXR" };
 	RegisterClassW( &wcw );
