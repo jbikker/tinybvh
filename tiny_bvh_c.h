@@ -2,7 +2,7 @@
 tiny_bvh_c.h - C API for TinyBVH.
 
 The MIT License (MIT)
-Copyright (c) 2024-2026, Jacco Bikker / Breda University of Applied Sciences.
+Copyright (c) 2024-2027, Jacco Bikker / Breda University of Applied Sciences.
 See tiny_bvh.h for the full license text.
 
 This header is plain C99 (C11 preferred) and also compiles as C++. The implementation
