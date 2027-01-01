@@ -10,7 +10,7 @@ Current version: **2.0.0**.
 
 ![Performance](images/landscape.png)
 
-<small>*"Landscape", by Laubwerk, converted to glTF by Erfan Momeni. Rendered in real-time on a mobile RTX 5080 using TinyBVH.*</small><br><br>
+<sub>*"Landscape", by Laubwerk, converted to glTF by Erfan Momeni. Rendered in real-time on a mobile RTX 5080 using TinyBVH.*</sub><br><br>
 
 TinyBVH is _fast_. Here is, in a nutshell, how its build time and traversal compares to [Intel's Embree](https://www.embree.org) and [Madmann91's BVH library](https://github.com/madmann91/bvh):
 
@@ -267,7 +267,7 @@ For OpenCL, `tiny_ocl.h` is a single-header helper that selects a device, loads 
 
 <p align="center"><img src="images/crown.png" alt="Bistro" width="100%" data-align="center"></img></p>
 
-<small><p align="center"><i>Imperial Crown of Austria, modelled by Martin Lubich. Hair rendering, spheres and triangles.</i></p></small><br>
+<sub><p align="center"><i>Imperial Crown of Austria, modelled by Martin Lubich. Hair rendering, spheres and triangles.</i></p></sub><br>
 
 TinyBVH builds with any C++17 compiler (C++14 without threading), including g++, clang, Visual Studio and Emscripten / WASM. Without AVX2 or NEON, every layout still builds and traverses on scalar code. Specifically supported:
 
