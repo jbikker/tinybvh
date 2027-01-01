@@ -354,42 +354,15 @@ float3 Ring( const float3 N, const float3 P, const float time )
 
 // Plants in the distance are drawn as three cards, and nearer by as layers of cards. Each frame makes the choice for four sets of
 // instances, with other distances; a pixel uses another set each frame, so that the blending of frames makes one fade into the other.
-struct Plant { float4 lo, hi; uint blas[4], first[4]; float4 rows[3], lean; }; // the host's struct Plant; lo.w: the size of a texel on the cards; hi.w: how much closer the layers start
-
-// The wind: how far a plant leans in x and z, per cm of height. Gusts travel over the meadow, the way the leaves fall, and each plant sways
-// in them at its own pace. All of it goes around a whole number of times in 64 seconds. It fades with the distance.
-// A top moves up to 10% of the height, and up to 12 cm. The boxes have room for that: see Room on the host.
-#define WIND (float2)( -0.942f, 0.336f )
-float2 Lean( const global struct Plant* p, const float16 camera )
-{
-	const float3 at = 0.5f * (p->lo.xyz + p->hi.xyz);
-	const float t = 2 * PI / 64 * camera.sf, along = dot( at.xz, WIND ), aside = at.x * WIND.y - at.z * WIND.x;
-	const float gust = 0.5f + 0.25f * sin( along * (2 * PI / 900) - 18 * t ) + 0.25f * sin( (along + 0.6f * aside) * (2 * PI / 1700) - 11 * t ); // 0..1
-	uint seed = (as_uint( at.x ) ^ as_uint( at.z ) * 0x9e3779b1u) | 1;
-	for (int i = 0; i < 4; i++) Random( &seed );
-	const float pace = 24 + floor( 16 * Random( &seed ) ), a = 2 * PI * Random( &seed ), b = 2 * PI * Random( &seed );
-	const float2 lean = gust * (0.75f + 0.25f * sin( pace * t + a )) * WIND + 0.15f * (0.4f + 0.6f * gust) * sin( (pace - 7) * t + b ) * (float2)( WIND.y, -WIND.x );
-	return min( 0.1f, 12 / (p->hi.y - p->lo.y) ) * (1 - smoothstep( 1500, 4000, length( at - camera.s012 ) )) * lean;
-}
-
-void kernel pick( global struct Plant* plants, global struct Instance* instances, const float16 camera, const float16 last, const float breeze, const float cardTexel, const float lightTexel )
+struct Plant { float4 lo, hi; uint blas[4], first[4]; }; // the host's struct Plant; lo.w: the size of a texel on the cards; hi.w: how much closer the layers start
+void kernel pick( const global struct Plant* plants, global struct Instance* instances, const float16 camera, const float cardTexel, const float lightTexel )
 {
 	const int id = get_global_id( 0 );
-	global struct Plant* p = plants + id % INSTANCES;
+	const global struct Plant* p = plants + id % INSTANCES;
 	const float distance = length( clamp( camera.s012, p->lo.xyz, p->hi.xyz ) - camera.s012 ), pixel = 2 * camera.s3 / HEIGHT * distance;
-	const float size = p->lo.w / (pixel * (0.85f + 0.1f * (id / INSTANCES % 4)));
+	const float size = p->lo.w / (pixel * (0.85f + 0.1f * (id / INSTANCES)));
 	const int version = size < cardTexel ? 2 : size < lightTexel * p->hi.w ? 1 : 0;
 	instances[id].blasIdx = p->blas[version], instances[id].dummy = p->first[version];
-	if (p->lo.w >= FAR || id >= 4 * INSTANCES) return; // a tree, for example. And the last four sets are the same plants without wind, for the shadows
-	const float2 lean = breeze * Lean( p, camera );
-	if (id < INSTANCES) p->lean = (float4)( lean, breeze * Lean( p, last ) );
-	float4 rows[3] = { p->rows[0], p->rows[1], p->rows[2] };
-	for (int i = 0; i < 3; i++) // the higher, the further it moves; the foot stays in its place
-	{
-		const float move = dot( rows[i].xz, lean );
-		rows[i].y -= move, rows[i].w += move * p->lo.y;
-	}
-	instances[id].inv0 = rows[0], instances[id].inv1 = rows[1], instances[id].inv2 = rows[2];
 }
 
 #ifndef STILL
@@ -445,12 +418,10 @@ void kernel GROUP find( SCENE_PARAMS, global float4* hits, global uint* records,
 	}
 }
 
-// The light that arrives at O from direction D, and in w the distance that it travels. moved: how far the wind moved what it comes from, in x
-// and z, back to the previous picture. In still water, a mirror image moves the same way.
+// The light that arrives at O from direction D, and in w the distance that it travels.
 float4 Sample( SCENE_PARAMS, const global uint* texels, const global float4* sky, const global uchar* grid, const global float* sunMap,
 	const global float4* bounce, const float time, float3 O, float3 D, uint* seed, const float offset,
-	const global float4* hits, const global uint* records, const int id, const int n, const float pixel, // pixel: its size at 1 cm
-	const global struct Plant* plants, const global struct Instance* rest, float2* moved BLAS_STACK_PARAM )
+	const global float4* hits, const global uint* records, const int id, const int n, const float pixel BLAS_STACK_PARAM ) // pixel: its size at 1 cm
 {
 	float3 light = 0, weight = 1;
 	float distance = 0;
@@ -463,10 +434,6 @@ float4 Sample( SCENE_PARAMS, const global uint* texels, const global float4* sky
 		distance += hit.x; // in a reflection: to the mirror image, which moves with the camera like the real thing
 		const struct Surface s = GetSurface( data, texels, instances + records[PLACE( id, n, i )], hit, D, STILL ? 0 : distance * pixel );
 		const float3 N = s.N, P = InFront( O, D, hit.x );
-		const global struct Plant* plant = plants + records[PLACE( id, n, i )];
-		const float4 lean = (P.y - plant->lo.y) * plant->lean;
-		const float3 Q = P - (float3)( lean.x, 0, lean.y ); // its place without wind: the light was computed there
-		*moved = lean.zw - lean.xy;
 		if (s.water)
 		{
 			if (i) { light += weight * DEEP; break; }
@@ -483,14 +450,13 @@ float4 Sample( SCENE_PARAMS, const global uint* texels, const global float4* sky
 			// Outside the map all is sunny, also when the camera stands still: the trees in the back must not turn dark.
 			const bool near = distance < SUN_NEAR * (1 + 0.4f * Random( seed )); // near and far mix over some metres
 			if (!STILL || !OnMap( P )) for (int k = 0; k < SUNS; k++)
-				lit += (near && !i ? InSunNear( sunMap, Q, c, seed ) : InSun( sunMap, Q, seed )) / (float)SUNS;
+				lit += (near && !i ? InSunNear( sunMap, P, c, seed ) : InSun( sunMap, P, seed )) / (float)SUNS;
 			else
 			{
 				const float2 sun = OnSun( seed );
 				const float3 L = normalize( TO_SUN + sun.x * SUN_RIGHT + sun.y * SUN_UP );
-				// Like on the map, the shadows are those of plants without wind: else they would jump when the camera stops.
-				const float3 S = s.leaf ? Q - P + O + hit.x * D + 0.05f * TO_SUN : Q; // for a leaf: on its sunny side
-				lit = !isoccluded_tlas( tlas, rest, blasses, nodes, tris, nodes, tris, nodes, nodes, S, L, native_recip( L ), ~0u, FAR BLAS_STACK_ARG, data );
+				const float3 S = s.leaf ? O + hit.x * D + 0.05f * TO_SUN : P; // for a leaf: on its sunny side
+				lit = !isoccluded_tlas( SCENE, S, L, native_recip( L ), ~0u, FAR BLAS_STACK_ARG, data );
 			}
 		}
 		if (lit > 0)
@@ -499,8 +465,8 @@ float4 Sample( SCENE_PARAMS, const global uint* texels, const global float4* sky
 			if (s.coat > 0 && c > 0) light += lit * weight * Glint( N, D, s.coat );
 		}
 		if (s.coat > 0) // the coat also mirrors a little of the sky
-			light += weight * (0.04f + 0.3f * pow( 1 - clamp( -dot( D, N ), 0.0f, 1.0f ), 5.0f )) * FromSky( sky, grid, Q, D - 2 * dot( D, N ) * N, false );
-		light += weight * s.color * (FromSky( sky, grid, Q, N, s.leaf ) + FromBelowAndAbove( bounce, Q, s.leaf ? 0 : N.y ));
+			light += weight * (0.04f + 0.3f * pow( 1 - clamp( -dot( D, N ), 0.0f, 1.0f ), 5.0f )) * FromSky( sky, grid, P, D - 2 * dot( D, N ) * N, false );
+		light += weight * s.color * (FromSky( sky, grid, P, N, s.leaf ) + FromBelowAndAbove( bounce, P, s.leaf ? 0 : N.y ));
 		break;
 	}
 	return (float4)( light, distance );
@@ -514,8 +480,7 @@ float Shade( const float16 camera, const float3 color ) // its brightness, about
 
 // noise: how much the samples of a pixel differ, the variance of one of them. Below 0: unknown, there is only one.
 void kernel GROUP trace( SCENE_PARAMS, const global uint* texels, const global float4* sky, const global uchar* grid, const global float* sunMap,
-	const global float4* bounce, global float4* samples, const global float4* hits, const global uint* records, const global uchar* rays, const float16 camera, const int frame, const int pass, global float* noise,
-	const global struct Plant* plants, global half* motion ) // motion: 'moved' of the nearest sample
+	const global float4* bounce, global float4* samples, const global float4* hits, const global uint* records, const global uchar* rays, const float16 camera, const int frame, const int pass, global float* noise )
 {
 	STACK
 	// in tiles of 8 x 8 pixels; those at the edge can stick out
@@ -527,17 +492,14 @@ void kernel GROUP trace( SCENE_PARAMS, const global uint* texels, const global f
 	for (int i = 0; i < 4; i++) Random( &seed );
 	float3 sum = 0;
 	float nearest = FAR, shade = 0, difference = 0; // between the two samples
-	float2 move = 0;
 	for (int n = 0; n < count; n++)
 	{
 		const float3 D = CameraRay( camera, id, x, y, frame, pass * RAYS + n, &set );
 		// Where the points for the shafts start: spread evenly over neighbouring pixels, and over the samples of a pixel.
 		float whole;
 		const float offset = fract( 52.9829189f * fract( 0.06711056f * x + 0.00583715f * y, &whole ) + (uint)(frame * RAYS + n + pass * 5) * 2654435769u * 2.3283064e-10f, &whole );
-		float2 moved = 0;
-		const float4 s = Sample( tlas, instances + set, blasses, nodes, tris, data, texels, sky, grid, sunMap, bounce, camera.sf, camera.s012, D, &seed, offset, hits, records, id, pass * RAYS + n, 2 * camera.s3 / HEIGHT, plants, instances + set + 4 * INSTANCES, &moved BLAS_STACK_ARG );
-		sum += s.xyz;
-		if (s.w < nearest) nearest = s.w, move = moved;
+		const float4 s = Sample( tlas, instances + set, blasses, nodes, tris, data, texels, sky, grid, sunMap, bounce, camera.sf, camera.s012, D, &seed, offset, hits, records, id, pass * RAYS + n, 2 * camera.s3 / HEIGHT BLAS_STACK_ARG );
+		sum += s.xyz, nearest = min( nearest, s.w );
 		const float now = Shade( camera, s.xyz );
 		difference = shade - now, shade = now;
 	}
@@ -545,7 +507,6 @@ void kernel GROUP trace( SCENE_PARAMS, const global uint* texels, const global f
 	const float4 before = pass ? samples[pixel] : (float4)( 0, 0, 0, FAR ); // the average of the passes before this one
 	samples[pixel] = (float4)( mix( before.xyz, sum / count, count / (float)(pass * RAYS + count) ), min( before.w, nearest ) );
 	noise[pixel] = pass ? mix( noise[pixel], variance, 1.0f / (pass + 1) ) : variance;
-	if (!pass || nearest < before.w) vstore_half2( move, pixel, motion );
 }
 
 #define SIMILAR 0.02f // how much the distances may differ
@@ -619,7 +580,7 @@ float3 Project( const float16 camera, const float3 v ) // v: seen from the camer
 // Blends this frame's samples with the previous picture, moved along with the camera. 'old' and 'new'
 // have the colour and the distance of each pixel; the counts say how many samples are in it.
 void kernel resolve( const global float4* samples, const global float4* old, const global float* oldCount, global float4* new, global float* newCount,
-	global float4* total, const global uchar* rays, global float* noise, const float16 camera, const float16 last, const int still, const global half* motion )
+	global float4* total, const global uchar* rays, global float* noise, const float16 camera, const float16 last, const int still )
 {
 	const int pixel = get_global_id( 0 ), x = pixel % WIDTH, y = pixel / WIDTH;
 	if (still) // the camera stands still for this many frames: the average of all their samples
@@ -632,8 +593,7 @@ void kernel resolve( const global float4* samples, const global float4* old, con
 	const float3 D = Direction( camera, x + 0.5f, y + 0.5f ), step = camera.s012 - last.s012;
 	const float parallax = length( step - dot( step, D ) * D ) * HEIGHT / (2 * last.s3);
 	// Where the point that this sample hit was in the previous picture.
-	const float2 move = vload_half2( pixel, motion );
-	const float3 v = camera.s012 + samples[pixel].w * D - last.s012 + (float3)( move.x, 0, move.y ), at = Project( last, v );
+	const float3 v = camera.s012 + samples[pixel].w * D - last.s012, at = Project( last, v );
 	const bool inside = at.z > 0 && at.x >= 0 && at.y >= 0 && at.x < WIDTH && at.y < HEIGHT;
 	// If the samples in a pixel differ a lot, that is mostly grass, thinner than the pixel. Each frame hits other blades, so any old distance will do.
 	const bool noisy = noise[pixel] > NOISY;
