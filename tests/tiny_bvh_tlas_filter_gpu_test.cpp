@@ -2,7 +2,8 @@
 // to the primitive (TINYBVH_TLAS_RECORD), against a loop over all triangles on the CPU. Two meshes of loose triangles, 40
 // instances with a rotation and a scale per axis, random rays; for each BLAS layout that the GPU has. A third of the
 // triangles is opaque, a third has a checkerboard of holes, and a third is never hit. Limit: 5 in 10,000 rays may differ,
-// for hits on an edge of a triangle or of a hole. Skipped when no OpenCL device is found.
+// for hits on an edge of a triangle or of a hole. Then the shared walk (TINYBVH_SHARED_WALK), which must find exactly what the
+// rays find one by one, in groups with short rays, rays that hit nothing and places without a ray. Skipped without an OpenCL device.
 // Usage: tiny_bvh_tlas_filter_gpu_test [vendor], e.g. AMD.
 
 #define TINYBVH_IMPLEMENTATION
@@ -10,6 +11,7 @@
 #define SKIP_MESSAGEBOXA
 #define TINY_OCL_IMPLEMENTATION
 #include "tiny_ocl.h"
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -106,12 +108,17 @@ int main( int argc, char** argv )
 		}
 		hitCount += ref[i].x < BVH_FAR, nearCount += ref[i].x < SHORT_RAY;
 	}
+	std::vector<bvhvec4> mixed = rays; // for the shared walk
+	for (uint32_t i = 0; i < RAYS; i++) if (i % 3 == 0) mixed[i * 2].w = i % 5 ? SHORT_RAY : 0; else if (i % 7 == 0) mixed[i * 2].x = NAN;
+	BVH_GPU single; // a TLAS with one instance
+	single.Build( inst.data(), 1, blas, MESHES );
 	printf( "%u rays, %u hits, %u within %.1f\n", RAYS, hitCount, nearCount, SHORT_RAY );
 	int failures = hitCount < RAYS / 4 || nearCount < RAYS / 20;
 	// each layout
 	Buffer tlasNodes( tlas.usedNodes * 64, tlas.bvhNode ), instances( (uint32_t)records.size() * 64, records.data() ), userData( (uint32_t)mode.size() * 4, mode.data() );
-	Buffer rayBuffer( RAYS * 32, rays.data() ), shortBuffer( RAYS * 32, shortRays.data() ), hitBuffer( RAYS * 16 ), wordBuffer( RAYS * 4 );
-	tlasNodes.CopyToDevice(), instances.CopyToDevice(), userData.CopyToDevice(), rayBuffer.CopyToDevice(), shortBuffer.CopyToDevice();
+	Buffer singleNodes( single.usedNodes * 64, single.bvhNode ), singleInstance( 64, &records[std::find( tlas.bvh.primIdx, tlas.bvh.primIdx + records.size(), 0u ) - tlas.bvh.primIdx] );
+	Buffer mixedBuffer( RAYS * 32, mixed.data() ), rayBuffer( RAYS * 32, rays.data() ), shortBuffer( RAYS * 32, shortRays.data() ), hitBuffer( RAYS * 16 ), wordBuffer( RAYS * 4 );
+	singleNodes.CopyToDevice(), singleInstance.CopyToDevice(), mixedBuffer.CopyToDevice(), tlasNodes.CopyToDevice(), instances.CopyToDevice(), userData.CopyToDevice(), rayBuffer.CopyToDevice(), shortBuffer.CopyToDevice();
 	// AMD's own runtime compiles the hardware layouts; others (rusticl on the same GPUs) do not
 	char version[256] = {};
 	cl_platform_id platform = 0;
@@ -181,6 +188,24 @@ int main( int argc, char** argv )
 			}
 			const bool ok = wrong * 10000ull <= 5ull * RAYS;
 			printf( "%-14s %-32s %4u of %u rays differ  %s\n", name[run], test == 0 ? "nearest hit" : test == 1 ? "nearest hit, instance record" : "any hit", wrong, RAYS, ok ? "ok" : "FAIL" );
+			failures += !ok;
+		}
+		Kernel shared( source, "test_record", (defines + "#define TINYBVH_FUNCTIONS_ONLY\n#define TINYBVH_TLAS_RECORD\n#define TINYBVH_SHARED_WALK\n").c_str() );
+		for (int one = 0; one < 2; one++)
+		{
+			std::vector<bvhvec4> alone;
+			std::vector<uint32_t> aloneWords;
+			uint32_t wrong = 0, found = 0;
+			for (Kernel* k : { &record, &shared })
+			{
+				k->SetArguments( one ? &singleNodes : &tlasNodes, one ? &singleInstance : &instances, &desc, pool[0], pool[1], pool[2], pool[3], pool[4], pool[5], &mixedBuffer, &hitBuffer, &wordBuffer, RAYS - 13, &userData );
+				memset( (void*)hits, 0, RAYS * 16 ), memset( (void*)words, 0xee, RAYS * 4 ), hitBuffer.CopyToDevice(), wordBuffer.CopyToDevice();
+				k->Run( RAYS, 64 ), hitBuffer.CopyFromDevice(), wordBuffer.CopyFromDevice();
+				if (k == &record) alone.assign( hits, hits + RAYS ), aloneWords.assign( words, words + RAYS );
+			}
+			for (uint32_t i = 0; i < RAYS; i++) wrong += memcmp( &hits[i], &alone[i], 16 ) != 0 || words[i] != aloneWords[i], found += words[i] < INSTANCES;
+			const bool ok = wrong == 0 && found > (one ? 20u : RAYS / 10);
+			printf( "%-14s %-32s %4u of %u rays differ, %u hits  %s\n", name[run], one ? "shared walk, one instance" : "shared walk", wrong, RAYS, found, ok ? "ok" : "FAIL" );
 			failures += !ok;
 		}
 	}

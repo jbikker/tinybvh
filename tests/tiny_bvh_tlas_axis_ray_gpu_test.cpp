@@ -1,6 +1,6 @@
 // Rays with a zero in their direction, in a TLAS on the GPU (kernels/tlas.cl), against the TLAS on the CPU. Two sets: rays
 // with one or two zeros in world space, and rays without a zero in world space that get one in the space of the instances
-// they meet, which are rotated by 45 degrees. Nearest hit and any hit, for each BLAS type that the GPU can run.
+// they meet, which are rotated by 45 degrees. Nearest hit, also with TINYBVH_SHARED_WALK, and any hit, for each BLAS type that the GPU can run.
 // Then the same rays for the older kernels: wavefront.cl on all triangles in one BVH, and raytracer.cl, which has its own TLAS.
 // Limit: 5 in 10,000 rays may differ, for hits on an edge. Skipped when no OpenCL device is found.
 // Usage: tiny_bvh_tlas_axis_ray_gpu_test [vendor], e.g. AMD.
@@ -188,7 +188,7 @@ int main( int argc, char** argv )
 				else if (cpu != gpu || (any && t > 1) || (!any && cpu && fabsf( t - ref[i] ) > 1e-3f)) other++;
 			}
 			const bool ok = (lost + other) * 10000ull <= 5ull * RAYS && found > RAYS / 10;
-			printf( "%-14s %-11s zero in %-14s %5u of %u rays hit, %5u lost, %4u with another result  %s\n", kernels, any ? "any hit," : "nearest hit,",
+			printf( "%-21s %-11s zero in %-14s %5u of %u rays hit, %5u lost, %4u with another result  %s\n", kernels, any ? "any hit," : "nearest hit,",
 				set ? "instance space:" : "world space:", found, RAYS, lost, other, ok ? "ok" : "FAIL" );
 			failures += !ok;
 		}
@@ -250,9 +250,10 @@ int main( int argc, char** argv )
 		Buffer* tlasNodes = Upload( tlas.bvhNode, (size_t)tlas.usedNodes * 64 ), * instances = Upload( records.data(), records.size() * 64 ), * descs = Upload( &desc, 32 );
 		std::string defines = type == 6 ? dispDefines : "";
 		for (uint32_t i = 0; i < 7; i++) defines += std::string( "#define " ) + define[i] + (i == type ? " 1\n" : " 0\n");
-		for (int any = 0; any < 2; any++)
+		for (int test = 0; test < 3; test++)
 		{
-			Kernel k( "kernels/tlasblas.cl", any ? "batch_any_tlas_packed" : "batch_nearest_tlas_packed", defines.c_str() );
+			const bool any = test == 1, shared = test == 2;
+			Kernel k( "kernels/tlasblas.cl", any ? "batch_any_tlas_packed" : "batch_nearest_tlas_packed", (defines + (shared ? "#define TINYBVH_SHARED_WALK\n" : "")).c_str() );
 			k.InitArgs();
 			unsigned arg = 0;
 			for (Buffer* b : { tlasNodes, instances, descs, pool[0], pool[1], pool[2], pool[3], pool[4], pool[5] }) k.S( arg++, b );
@@ -262,7 +263,7 @@ int main( int argc, char** argv )
 			const uint32_t* words = (uint32_t*)wordBuffer.GetHostPtr();
 			memset( (void*)hits, 0, 2 * RAYS * 16 ), memset( (void*)words, 0xee, 2 * RAYS * 4 ), hitBuffer.CopyToDevice(), wordBuffer.CopyToDevice();
 			k.Run( 2 * RAYS, 64 ), hitBuffer.CopyFromDevice(), wordBuffer.CopyFromDevice();
-			Report( name[type], any, [&]( const uint32_t i ) { return any ? (float)words[i] : hits[i].x; } );
+			Report( shared ? (std::string( name[type] ) + ", shared").c_str() : name[type], any, [&]( const uint32_t i ) { return any ? (float)words[i] : hits[i].x; } );
 		}
 		for (Buffer* b : own) delete b;
 		delete tlasNodes, delete instances, delete descs;

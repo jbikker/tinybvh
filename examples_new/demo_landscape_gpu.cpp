@@ -87,7 +87,7 @@ static std::vector<uint32_t> flags; // per material
 static std::vector<bvhvec4> nodes, tris, sky;
 static std::vector<BLASDesc> blasses;
 static std::vector<Instance> records;
-struct Plant { bvhvec3 lo; float texel; bvhvec3 hi; float closer; uint32_t blas[4], first[4]; }; // per record; texel: the size of a card's; closer: the layers start this much closer by; [0]: in full, [1]: layers of cards, [2]: the cards
+struct Plant { bvhvec3 lo; float texel; bvhvec3 hi; float closer; uint32_t blas[4], first[4]; bvhvec4 rows[3], lean; }; // per record; rows: of the instance without wind, lean: with wind; texel: the size of a card's; closer: the layers start this much closer by; [0]: in full, [1]: layers of cards, [2]: the cards
 static std::vector<Plant> plants;
 static BVH_GPU tlas;
 static bool hardware = false; // hardware: use the ray tracing hardware of RDNA4
@@ -187,7 +187,7 @@ static void LoadMaterials()
 			{
 				material.firstAlpha = (uint32_t)data.size(); // the triangles still have to go in front of it
 				data.resize( data.size() + (count + 31) / 32 );
-				for (int i = 0; i < count; i++) if (image.pixels[i * 4 + 3] >= 128) data[material.firstAlpha + i / 32] |= 1u << (i & 31);
+				for (int i = 0; i < count; i++) if (image.pixels[i * 4 + 3] >= 128) data[material.firstAlpha + i / 32] |= 1u << (i & 31); else texels[material.firstTexel + i] = 0;
 			}
 			AddCopies( material.firstTexel, image.w, image.h, alpha ? &data[material.firstAlpha] : 0, false );
 		}
@@ -490,7 +490,7 @@ template <class F> static uint32_t AddPicture( const int w, const int h, const u
 	for (int i = 0; i < w * h; i++)
 	{
 		const uint32_t c = f( (i % w + 0.5f) / w, (i / w + 0.5f) / h );
-		texels.push_back( c & 0xffffff ), data[m.firstAlpha + i / 32] |= (c >> 24) << (i & 31);
+		texels.push_back( (flag & ALPHA) && !(c >> 24) ? 0 : c & 0xffffff ), data[m.firstAlpha + i / 32] |= (c >> 24) << (i & 31);
 	}
 	memcpy( &data[flags.size() * 4], &m, sizeof( Material ) );
 	flags.push_back( (uint32_t)flags.size() + flag );
@@ -821,6 +821,12 @@ static void AddInstance( const int mesh, const float* M, std::vector<BLASInstanc
 	list.push_back( instance );
 }
 
+static void Room( const BLASInstance& i, bvhvec3& lo, bvhvec3& hi ) // its box, with room for the wind: see Lean in the kernels
+{
+	const float most = meshes[i.blasIdx].resolution ? tinybvh_min( 12.0f, 0.1f * (i.aabbMax.y - i.aabbMin.y) ) : 0; // how far the top moves; trees and all else stand still
+	lo = i.aabbMin - most * bvhvec3( 1.0f, 0, 0.15f ), hi = i.aabbMax + most * bvhvec3( 0.06f, 0, 0.49f );
+}
+
 static void LoadInstances()
 {
 	for (const json& node : gltf["nodes"]) if (node.contains( "mesh" ))
@@ -842,7 +848,7 @@ static void LoadInstances()
 	}
 	BVH bvh;
 	bvh.settings.keepSplitting = true; // one instance per leaf
-	bvh.Build( []( const uint32_t i, bvhvec3& lo, bvhvec3& hi, void* ) { lo = instances[i].aabbMin, hi = instances[i].aabbMax; }, (uint32_t)instances.size() );
+	bvh.Build( []( const uint32_t i, bvhvec3& lo, bvhvec3& hi, void* ) { Room( instances[i], lo, hi ); }, (uint32_t)instances.size() );
 	bvh.Optimize( 50 );
 	tlas.ConvertFrom( bvh );
 	// The GPU wants the instances in the order of the TLAS leaves.
@@ -856,7 +862,7 @@ static void LoadInstances()
 		const float* M = &instances[k].transform[0];
 		float size = 0;
 		for (int a = 0; a < 3; a++) size = tinybvh_max( size, mesh.size[a] * sqrtf( M[a] * M[a] + M[a + 4] * M[a + 4] + M[a + 8] * M[a + 8] ) );
-		plants.push_back( { instances[k].aabbMin, mesh.resolution ? size / mesh.resolution : BVH_FAR, instances[k].aabbMax, mesh.closer, { mesh.blas, mesh.lightBlas, mesh.cardBlas, 0 }, { mesh.firstTriangle, mesh.lightTriangle, mesh.cardTriangle, 0 } } );
+		plants.push_back( { instances[k].aabbMin, mesh.resolution ? size / mesh.resolution : BVH_FAR, instances[k].aabbMax, mesh.closer, { mesh.blas, mesh.lightBlas, mesh.cardBlas, 0 }, { mesh.firstTriangle, mesh.lightTriangle, mesh.cardTriangle, 0 }, { r.rows[0], r.rows[1], r.rows[2] }, bvhvec4( 0 ) } );
 	}
 	printf( "%zu instances\n", instances.size() );
 }
@@ -1070,10 +1076,11 @@ static uint32_t MoveLife( const Camera& camera ) // returns the number of busy t
 // The GPU side.
 static tinyocl::Kernel* pick = 0, * find = 0, * trace = 0, * tracePaused = 0, * resolve = 0, * life = 0, * specks = 0, * show = 0, * discs = 0;
 static std::vector<tinyocl::Buffer*> scene;
-static tinyocl::Buffer* skyGrid = 0, * sunMap = 0, * bounce = 0, * samples = 0, * hits = 0, * hitRecords = 0, * picture[2], * counts[2], * total = 0, * imageBuffer = 0, * largest = 0, * rays = 0, * noise = 0, * plantBuffer = 0; // this picture and the previous one
+static tinyocl::Buffer* skyGrid = 0, * sunMap = 0, * bounce = 0, * samples = 0, * hits = 0, * hitRecords = 0, * picture[2], * counts[2], * total = 0, * imageBuffer = 0, * largest = 0, * rays = 0, * noise = 0, * motion = 0, * plantBuffer = 0; // this picture and the previous one
 static tinyocl::Buffer* moverNodeBuffer = 0, * moverBuffer = 0, * busyBuffer = 0, * shown = 0; // shown: the picture with all that moves in it
 static float cardTexel = 0.5f; // a plant is drawn with cards if their texels are smaller than this many pixels
 static float lightTexel = 1; // and with layers of cards if those texels are smaller than this; not in a paused picture
+static float breeze = 1; // the strength of the wind, 0..1
 static std::string options; // for the kernels
 static tinyocl::Buffer* texture = 0; // where 'show' puts the picture if it stays on the GPU; else that is imageBuffer
 static int frame = 0;
@@ -1156,14 +1163,14 @@ static void LoadScene()
 	size_t bytes = 0;
 	for (size_t b : { top.size() * 16, records.size() * 64, nodes.size() * 16, tris.size() * 16, data.size() * 4, texels.size() * 4, sky.size() * 16 }) bytes += b;
 	printf( "On the GPU: %.2f GB\n", bytes * 1e-9f );
-	for (size_t n = records.size(), i = 0; i < n * 3; i++) records.push_back( Instance( records[i] ) ); // four sets, see the kernel 'pick'
-	plantBuffer = new tinyocl::Buffer( (uint32_t)(plants.size() * sizeof( Plant )), plants.data(), tinyocl::Buffer::READONLY | tinyocl::Buffer::DEVICEONLY );
+	for (size_t n = records.size(), i = 0; i < n * 7; i++) records.push_back( Instance( records[i] ) ); // eight sets, see the kernel 'pick'
+	plantBuffer = new tinyocl::Buffer( (uint32_t)(plants.size() * sizeof( Plant )), plants.data(), tinyocl::Buffer::DEVICEONLY );
 	Upload( top ), Upload( records, tinyocl::Buffer::DEVICEONLY ), Upload( blasses ), Upload( nodes ), Upload( tris ), Upload( data ), Upload( texels ), Upload( sky );
 	const uint32_t pixels = SCRWIDTH * SCRHEIGHT;
 	for (int i = 0; i < 2; i++) picture[i] = new tinyocl::Buffer( pixels * 16 ), counts[i] = new tinyocl::Buffer( pixels * 4 );
 	hits = new tinyocl::Buffer( tiles * 64 * 12 * 16, 0, tinyocl::Buffer::DEVICEONLY ), hitRecords = new tinyocl::Buffer( tiles * 64 * 12 * 4, 0, tinyocl::Buffer::DEVICEONLY ); // six samples, each with a reflection
 	samples = new tinyocl::Buffer( pixels * 16 ), total = new tinyocl::Buffer( pixels * 16 ), imageBuffer = new tinyocl::Buffer( SCRWIDTH * SCRHEIGHT * 4, image.data() ), largest = new tinyocl::Buffer( tiles * 4 );
-	rays = new tinyocl::Buffer( tiles * 2 ), memset( rays->GetHostPtr(), 2, tiles * 2 ), rays->CopyToDevice(), noise = new tinyocl::Buffer( pixels * 4 );
+	rays = new tinyocl::Buffer( tiles * 2 ), memset( rays->GetHostPtr(), 2, tiles * 2 ), rays->CopyToDevice(), noise = new tinyocl::Buffer( pixels * 4 ), motion = new tinyocl::Buffer( pixels * 4 );
 	moverNodeBuffer = new tinyocl::Buffer( sizeof( moverNodes ), moverNodes ), moverBuffer = new tinyocl::Buffer( sizeof( moverRecords ), moverRecords );
 	busyBuffer = new tinyocl::Buffer( tiles * 4, busy.data() ), shown = new tinyocl::Buffer( pixels * 16 );
 }
@@ -1214,16 +1221,16 @@ static void Render( const Camera& camera, const int still = 0 ) // still: 0, or 
 	if (frame == 0) lastCamera = camera;
 	const int now = frame & 1, before = 1 - now;
 	cl_event first = 0, last = 0;
-	pick->SetArguments( plantBuffer, s[1], camera, cardTexel, still ? 0 : lightTexel ), pick->Run( plants.size() * 4, 0, 0, &first );
+	pick->SetArguments( plantBuffer, s[1], camera, lastCamera, breeze, cardTexel, still ? 0 : lightTexel ), pick->Run( plants.size() * (still ? 8 : 4), 0, 0, &first );
 	tinyocl::Kernel* shade = still ? tracePaused : trace;
 	find->SetArguments( s[0], s[1], s[2], s[3], s[4], s[5], hits, hitRecords, rays, camera, frame, still );
 	find->Run( tiles * 64, 64 );
 	for (int pass = 0; pass < (still ? 1 : PASSES); pass++) // each shades up to two samples per pixel, where there are that many
 	{
-		shade->SetArguments( s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], skyGrid, sunMap, bounce, samples, hits, hitRecords, rays, camera, frame, pass, noise );
+		shade->SetArguments( s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], skyGrid, sunMap, bounce, samples, hits, hitRecords, rays, camera, frame, pass, noise, plantBuffer, motion );
 		shade->Run( tiles * 64, 64 );
 	}
-	resolve->SetArguments( samples, picture[before], counts[before], picture[now], counts[now], total, rays, noise, camera, lastCamera, still );
+	resolve->SetArguments( samples, picture[before], counts[before], picture[now], counts[now], total, rays, noise, camera, lastCamera, still, motion );
 	resolve->Run( SCRWIDTH * SCRHEIGHT );
 	// What moves goes into a copy: the next frame starts from the picture without it, so nothing that moves leaves a trail.
 	clEnqueueCopyBuffer( tinyocl::Kernel::GetQueue(), *picture[now]->GetDevicePtr(), *shown->GetDevicePtr(), 0, 0, SCRWIDTH * SCRHEIGHT * 16, 0, 0, 0 );
