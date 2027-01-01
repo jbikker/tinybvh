@@ -4,7 +4,7 @@ Overview of changes to TinyBVH on the `main` branch.
 
 ---
 
-## 2.0.0 (unreleased)
+## 2.0.0 — 2027-01-01
 
 _New in 2.0.0: displacement mapping, hair, batches of rays on the CPU and GPU,
 queries for physics, one entry point for all OpenCL kernels, and new examples._
@@ -62,9 +62,11 @@ queries for physics, one entry point for all OpenCL kernels, and new examples._
 - `BVH8_CWBVH` and `BVH4_GPU`: the conversion wrote past its buffer above about 89 and
   44 million triangles.
 - `BuildHQ` with `binnedBVH` ignored `settings.usePresplitting` ([#320]).
+- `kernels/wavefront.cl`: a wrong pointer type, which some OpenCL compilers reject.
 
 ### Removed
-- 20 old examples; `examples_new` covers most of their features.
+- 20 old examples; `examples_new` covers most of their features. The `tmpl8` and
+  `tmpl8_compute` folders are gone too.
 - `BVH4_GPU_COMPRESSED_TRIS`, `CWBVH_REPORT_FULLNESS`, `BVH4_GPU::BVHNode`,
   `BVH_GPU::BVHNode::isLeaf` and the CMake option `build_amd_hw_examples`.
 
