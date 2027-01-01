@@ -19,5 +19,5 @@ abstract: ' C/C++ Header-only library for fast BVH construction and traversal'
 keywords:
   - 'raytracing, bvh'
 license: MIT
-version: 1.9.2
-date-released: '2026-11-17'
+version: 2.0.0
+date-released: '2027-01-01'

@@ -1,7 +1,7 @@
 /*
 The MIT License (MIT)
 
-Copyright (c) 2024-2026, Jacco Bikker / Breda University of Applied Sciences.
+Copyright (c) 2024-2027, Jacco Bikker / Breda University of Applied Sciences.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -33,6 +33,9 @@ THE SOFTWARE.
 //   tiny_bvh_x86_double.h  x86 kernels for the double precision layouts
 //   tiny_bvh_arm_float.h   NEON kernels for the single precision layouts
 //   tiny_bvh_arm_double.h  ARM kernels for the double precision layouts
+//   tiny_bvh_gpu.h         GPU layouts and layouts for ray tracing hardware (TINYBVH_NO_GPU: left out)
+//   tiny_bvh_experimental.h  BVH_Motion, BVH_Hair and BVH_Displaced (NO_HAIR_SUPPORT, NO_DISPLACEMENT_SUPPORT: left out)
+//                            plus the H-PLOC builder and BVH_DOBB
 // Keep them together; only tiny_bvh.h is included by application code.
 // Instantiate a BVH and build it for a list of triangles:
 //   tinybvh::BVH bvh;
@@ -41,7 +44,7 @@ THE SOFTWARE.
 //   bvh.Intersect( ray );
 // After this, intersection information is in ray.hit. myVerts holds 3 vertices per triangle, each
 // four floats: x, y, z and a dummy value that exists purely for a more efficient memory layout.
-// See tiny_bvh_minimal.cpp for basic usage.
+// See minimal_tinybvh.cpp for basic usage.
 
 // TinyBVH can use custom vector types by defining TINYBVH_USE_CUSTOM_VECTOR_TYPES once before inclusion.
 // To define custom vector types create a tinybvh namespace with the appropriate using directives, e.g.:
@@ -61,14 +64,23 @@ THE SOFTWARE.
 //
 //	 #define TINYBVH_USE_CUSTOM_VECTOR_TYPES
 //   #include <tiny_bvh.h>
+// The types must provide:
+// - members x, y, z (and w in bvhvec4) and operator[]; trivially copyable, as TinyBVH copies them with memcpy;
+// - constructors from one scalar (every element) and from each element;
+// - the operators of the default types (the TINYBVH_USE_CUSTOM_VECTOR_TYPES blocks in tiny_bvh_base.h): + - * /
+//   on vectors and scalars (float - bvhvec3 included), += and *=, unary minus; for bvhdbl3 the same with double;
+// - bvhmat4: 16 floats, row by row, for column vectors (translation in elements 3, 7, 11), identity by default.
+// TinyBVH converts between bvhvec3 and bvhvec4 itself (tinybvh_xyz, tinybvh_xyzw): no conversions are needed.
 
 // TinyBVH can be further configured using #defines, to be specified before the #include:
 // #define BVHBINS 8        - the number of bins to use in regular BVH construction. Default is 8.
 // #define HQBVHBINS 32     - the number of bins to use in SBVH construction. Default is 8; at most MAXHQBINS (128).
+// #define MOTIONBVHBINS 16 - the number of bins to use in BVH_Motion construction. Default is 16.
 // #define INST_IDX_BITS 10 - the number of bits to use for the instance index. Default is 32,
 //                            which stores the bits in a separate field in tinybvh::Intersection.
 // #define C_INT 1          - the estimated cost of a primitive intersection test. Default is 0.9f.
 // #define C_TRAV 1         - the estimated cost of a traversal step. Default is 1.0f.
+// #define C_INST 4         - the estimated cost of an instance in a TLAS. Default is 4.
 
 // A manual for TinyBVH can be found here:
 // https://jacco.ompf2.com/2025/01/24/tinybvh-manual-basic-use
@@ -98,12 +110,12 @@ THE SOFTWARE.
 #define TINY_BVH_H_
 
 // Library version:
-#define TINY_BVH_VERSION_MAJOR	1
-#define TINY_BVH_VERSION_MINOR	9
-#define TINY_BVH_VERSION_SUB	2
+#define TINY_BVH_VERSION_MAJOR	2
+#define TINY_BVH_VERSION_MINOR	0
+#define TINY_BVH_VERSION_SUB	0
 
 // Cached BVH file version - increases only when file layout changes.
-#define TINY_BVH_CACHE_VERSION	19200
+#define TINY_BVH_CACHE_VERSION	19308
 
 // Features
 #ifndef NO_DOUBLE_PRECISION_SUPPORT
@@ -121,8 +133,15 @@ THE SOFTWARE.
 #ifndef NO_VOXEL_SUPPORT
 #define ENABLE_VOXEL_SUPPORT
 #endif
+#ifndef NO_HAIR_SUPPORT
+#define ENABLE_HAIR_SUPPORT
+#endif
+#ifndef NO_DISPLACEMENT_SUPPORT
+#define ENABLE_DISPLACEMENT_SUPPORT
+#endif
 // #define TINYBVH_USE_CUSTOM_VECTOR_TYPES
 // #define TINYBVH_NO_SIMD
+// #define TINYBVH_NO_GPU // leaves out the GPU layouts and the layouts for ray tracing hardware
 
 // Run-time checks / debugging.
 // #define PARANOID // checks out-of-bound access of slices
@@ -137,6 +156,9 @@ THE SOFTWARE.
 #endif
 #ifndef MAXHQBINS
 #define MAXHQBINS 128 // max value for hqbvhbins; one more than that with hqbvhoddeven.
+#endif
+#ifndef MOTIONBVHBINS
+#define MOTIONBVHBINS 16
 #endif
 
 // Stack size for all CPU-side traversal functions.
@@ -161,13 +183,17 @@ THE SOFTWARE.
 
 // SAH BVH building: Heuristic parameters
 // CPU traversal: C_INT = 1, C_TRAV = 1 is (near-)optimal for BVH2.
-// These are defaults, which initialize the public members c_int and c_trav in
+// A TLAS uses C_INST for an instance instead of C_INT: higher values give fewer instances per leaf.
+// These are defaults, which initialize the public members c_int, c_trav and c_inst in
 // BVHBase (and thus each BVH instance).
 #ifndef C_INT
 #define C_INT	1 // triangle intersection cost
 #endif
 #ifndef C_TRAV
 #define C_TRAV	1 // traversal step cost
+#endif
+#ifndef C_INST
+#define C_INST	4 // cost of an instance in a TLAS
 #endif
 #ifndef W_EPO
 #define W_EPO	0.71f // weight of 'end point overlap' in EPO calculation.
@@ -244,10 +270,6 @@ THE SOFTWARE.
 
 // CWBVH triangle format - doesn't seem to help on GPU?
 // #define CWBVH_COMPRESSED_TRIS
-// BVH4 triangle format
-// #define BVH4_GPU_COMPRESSED_TRIS
-// Optimization statistics for CWBVH construction
-// #define CWBVH_REPORT_FULLNESS
 // Variations for BVH8_CPU traversal
 #define BVH8_USE_PREFETCHING // small gain on Linux, unclear on Windows?
 #define BVH8_2VALIDNODES // make 2 valid nodes a special case
@@ -293,10 +315,13 @@ __FILE__ "(" EMIT_COMPILER_WARNING_STRINGIFY1(__LINE__) "): " type ": "
 // Inlining.
 #if defined _MSC_VER
 #define TINYBVH_FORCEINLINE __forceinline
+#define TINYBVH_NOINLINE __declspec(noinline)
 #elif defined __GNUC__ || defined __clang__
 #define TINYBVH_FORCEINLINE __attribute__((always_inline)) inline
+#define TINYBVH_NOINLINE __attribute__((noinline))
 #else
 #define TINYBVH_FORCEINLINE inline
+#define TINYBVH_NOINLINE
 #endif
 
 // SSE/AVX/AVX2/NEON support.
@@ -306,7 +331,9 @@ __FILE__ "(" EMIT_COMPILER_WARNING_STRINGIFY1(__LINE__) "): " type ": "
 #ifndef TINYBVH_NO_SIMD
 #if defined __x86_64__ || defined _M_X64 || defined __wasm_simd128__ || defined __wasm_relaxed_simd__
 // Each level implies the ones below it: BVH_USEAVX2 > BVH_USEAVX > BVH_USESSE.
-#if defined __AVX2__ && (defined __FMA__ || defined _MSC_VER)
+// MSVC accepts any intrinsic and never defines __SSE4_2__ or __FMA__. clang on Windows also defines
+// _MSC_VER, but it rejects intrinsics the target flags don't enable, so it must pass the flag tests.
+#if defined __AVX2__ && (defined __FMA__ || (defined _MSC_VER && !defined __clang__))
 #define BVH_USEAVX2		// required for BVH8_CPU
 #else
 WARNING( "AVX2 and FMA not enabled in compilation." )
@@ -316,7 +343,7 @@ WARNING( "AVX2 and FMA not enabled in compilation." )
 #else
 WARNING( "AVX not enabled in compilation." )
 #endif
-#if defined __SSE4_2__ || defined _MSC_VER || defined BVH_USEAVX
+#if defined __SSE4_2__ || (defined _MSC_VER && !defined __clang__) || defined BVH_USEAVX
 #define BVH_USESSE
 #else
 WARNING( "SSE4.2 not enabled in compilation." )
@@ -384,6 +411,17 @@ WARNING( "NEON not enabled in compilation." )
 #include "tiny_bvh_arm_double.h"
 #endif
 
+// GPU layouts and layouts for ray tracing hardware; define TINYBVH_NO_GPU to leave them out.
+#ifndef TINYBVH_NO_GPU
+#include "tiny_bvh_gpu.h"
+// #include "tiny_bvh_gpu_nv.h"
+#endif
+
+// Experimental layouts: BVH_Motion, BVH_Hair and BVH_Displaced (NO_HAIR_SUPPORT, NO_DISPLACEMENT_SUPPORT: left out).
+// It also holds the H-PLOC builder, BVH::BuildHPLOC.
+// It also holds BVH_DOBB, the 8-wide BVH with oriented child boxes.
+#include "tiny_bvh_experimental.h"
+
 #ifdef TINYBVH_IMPLEMENTATION
 
 // The implementation is emitted once per translation unit, so that a TU that
@@ -399,16 +437,14 @@ namespace tinybvh {
 template class impl::BVHBase<float, uint32_t>;
 template class impl::BVH<float, uint32_t>;
 template class impl::BVH_Verbose<float, uint32_t>;
-template class impl::BVH_GPU<float, uint32_t>;
 template class impl::MBVH<4, float, uint32_t>;
 template class impl::MBVH<8, float, uint32_t>;
-template class impl::BVH4_GPU<float, uint32_t>;
-template class impl::BVH4_AMD_HW<float, uint32_t>;
-template class impl::CWBVH8_AMD_HW<float, uint32_t>;
+template class impl::MBVH<6, float, uint32_t>;
+template class impl::MBVH<12, float, uint32_t>;
 template class impl::BVH4_CPU<float, uint32_t>;
-template class impl::BVH8_CWBVH<float, uint32_t>;
 template class impl::BVH8_CPU<float, uint32_t>;
 template class impl::BVH_DOBB<float, uint32_t>;
+template class impl::BVH_Motion<float, uint32_t>;
 template class impl::BLASInstance<float, uint32_t>;
 #ifdef DOUBLE_PRECISION_SUPPORT
 template class impl::BVHBase<double, uint64_t>;
@@ -416,6 +452,7 @@ template class impl::BVH<double, uint64_t>;
 template class impl::BVH_Verbose<double, uint64_t>;
 template class impl::MBVH<4, double, uint64_t>;
 template class impl::BVH4_CPU<double, uint64_t>;
+template class impl::BVH_Motion<double, uint64_t>;
 template class impl::BLASInstance<double, uint64_t>;
 #endif
 

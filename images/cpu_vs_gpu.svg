@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 440" width="560" height="440" role="img" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+<title>Multi-core CPU versus GPU, MRay/s: CPU Nearest Hit 132, GPU Nearest Hit 1816, CPU Any Hit 439, GPU Any Hit 2182</title>
+<defs></defs>
+<path d="M0 0h560v440h-560z" fill="#fff"/>
+<g transform="translate(0 0)">
+<text x="300.0" y="42.0" font-size="21" fill="#595959" text-anchor="middle">Multi-core CPU versus GPU</text>
+<path d="M84 330.0H532" stroke="#A6A6A6"/>
+<text x="72.0" y="335.0" font-size="14" fill="#595959" text-anchor="end">0</text>
+<path d="M84 280.8H532" stroke="#D9D9D9"/>
+<text x="72.0" y="285.8" font-size="14" fill="#595959" text-anchor="end">500</text>
+<path d="M84 231.6H532" stroke="#D9D9D9"/>
+<text x="72.0" y="236.6" font-size="14" fill="#595959" text-anchor="end">1,000</text>
+<path d="M84 182.4H532" stroke="#D9D9D9"/>
+<text x="72.0" y="187.4" font-size="14" fill="#595959" text-anchor="end">1,500</text>
+<path d="M84 133.2H532" stroke="#D9D9D9"/>
+<text x="72.0" y="138.2" font-size="14" fill="#595959" text-anchor="end">2,000</text>
+<path d="M84 84.0H532" stroke="#D9D9D9"/>
+<text x="72.0" y="89.0" font-size="14" fill="#595959" text-anchor="end">2,500</text>
+<text x="0.0" y="0.0" font-size="15" fill="#595959" text-anchor="middle" font-weight="600" transform="translate(26 207.0) rotate(-90)">MRay/s</text>
+<path d="M136.0 317.0h62V330h-62z" fill="#E97132"/>
+<text x="167.0" y="292.0" font-size="15" fill="#202020" text-anchor="middle" stroke="#fff" stroke-width="4" paint-order="stroke">CPU</text>
+<text x="167.0" y="309.0" font-size="14" fill="#202020" text-anchor="middle" font-weight="600" stroke="#fff" stroke-width="4" paint-order="stroke">132</text>
+<path d="M224.0 151.3h62V330h-62z" fill="#E97132"/>
+<text x="255.0" y="126.3" font-size="15" fill="#202020" text-anchor="middle" stroke="#fff" stroke-width="4" paint-order="stroke">GPU</text>
+<text x="255.0" y="143.3" font-size="14" fill="#202020" text-anchor="middle" font-weight="600" stroke="#fff" stroke-width="4" paint-order="stroke">1,816</text>
+<text x="211.0" y="358.0" font-size="16" fill="#202020" text-anchor="middle" font-style="italic">Nearest Hit</text>
+<path d="M330.0 286.8h62V330h-62z" fill="#E97132"/>
+<text x="361.0" y="261.8" font-size="15" fill="#202020" text-anchor="middle" stroke="#fff" stroke-width="4" paint-order="stroke">CPU</text>
+<text x="361.0" y="278.8" font-size="14" fill="#202020" text-anchor="middle" font-weight="600" stroke="#fff" stroke-width="4" paint-order="stroke">439</text>
+<path d="M418.0 115.3h62V330h-62z" fill="#E97132"/>
+<text x="449.0" y="90.3" font-size="15" fill="#202020" text-anchor="middle" stroke="#fff" stroke-width="4" paint-order="stroke">GPU</text>
+<text x="449.0" y="107.3" font-size="14" fill="#202020" text-anchor="middle" font-weight="600" stroke="#fff" stroke-width="4" paint-order="stroke">2,182</text>
+<text x="405.0" y="358.0" font-size="16" fill="#202020" text-anchor="middle" font-style="italic">Any Hit</text>
+<text x="300.0" y="388.0" font-size="18" fill="#202020" text-anchor="middle">AMD Ryzen AI 9 HX 370 / RTX 5080</text>
+</g>
+</svg>

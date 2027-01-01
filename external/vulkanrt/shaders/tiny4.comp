@@ -10,11 +10,7 @@
 layout( set = 0, binding = 0, rgba8 ) uniform image2D uav;                        // render target
 layout( set = 0, binding = 6, std430 ) readonly buffer Bvh4Buf { vec4 bvh4Data[]; }; // tinybvh BVH4_GPU blob (nodes + tris)
 
-#ifdef BVH4_GPU_COMPRESSED_TRIS
-#define STRIDE 4u // must match the tiny_bvh.h build define
-#else
-#define STRIDE 3u
-#endif
+#define STRIDE 3u // 16-byte blocks per triangle
 
 #define BVH4_STACK_SIZE 64 // need larger stack than BVH2.
 
@@ -31,19 +27,6 @@ vec4 as_uchar4( in float v )
 // index in vec4s into that blob.
 void IntersectTri4( in uint vertIdx, in vec3 O, in vec3 D, inout vec4 hit )
 {
-#ifdef BVH4_GPU_COMPRESSED_TRIS
-	const vec4 T2 = bvh4Data[vertIdx + 2u];
-	const float transS = T2.x * O.x + T2.y * O.y + T2.z * O.z + T2.w;
-	const float transD = T2.x * D.x + T2.y * D.y + T2.z * D.z;
-	const float d = -transS / transD;
-	if (!(d > 0.0f && d < hit.x)) return;
-	const vec4 T0 = bvh4Data[vertIdx + 0u], T1 = bvh4Data[vertIdx + 1u];
-	const vec3 I = O + d * D;
-	const float u = T0.x * I.x + T0.y * I.y + T0.z * I.z + T0.w;
-	const float v = T1.x * I.x + T1.y * I.y + T1.z * I.z + T1.w;
-	if (u >= 0.0f && v >= 0.0f && u + v < 1.0f)
-		hit = vec4( d, u, v, bvh4Data[vertIdx + 3u].w );
-#else
 	const vec4 vert0 = bvh4Data[vertIdx];        // .w = original triangle index
 	const vec4 edge1 = bvh4Data[vertIdx + 1u];   // pre-subtracted by ConvertFrom
 	const vec4 edge2 = bvh4Data[vertIdx + 2u];
@@ -58,7 +41,6 @@ void IntersectTri4( in uint vertIdx, in vec3 O, in vec3 D, inout vec4 hit )
 	const bool valid = (u >= 0.0f) && (v >= 0.0f) && (u + v <= 1.0f) &&
 		(d > 0.0f) && (d < hit.x);
 	hit = valid ? vec4( d, u, v, vert0.w ) : hit;
-#endif
 }
 
 vec4 traverse_gpu4way( in vec3 O, in vec3 D, in vec3 rD, in float tmax )

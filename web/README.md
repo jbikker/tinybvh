@@ -14,7 +14,7 @@ repository itself.
 | `index.html` | The page. Its toggles come from the generator itself (`--describe`). |
 | `generator.js` | Runs the generator on headers in the module's in-memory file system. |
 | `worker.js` | Runs it in a background worker, so the page stays responsive. |
-| `build_web.sh` | Builds `tinybvh_custom.js` with Emscripten, and copies the six headers into `headers/`. |
+| `build_web.sh` | Builds `tinybvh_custom.js` with Emscripten, and copies the eight headers into `headers/`. |
 | `check_web.cjs` | Checks a built page against the native generator. |
 
 `tinybvh_custom.js` and `headers/` are build output, made where `build_web.sh` runs; they are

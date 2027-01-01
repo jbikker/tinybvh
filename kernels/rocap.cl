@@ -24,7 +24,10 @@
 // Duplicated control points at each end. 1: phantom ends (N-1 segments, curve
 // starts at (5 b0 + b1) / 6). 2: clamped ends (N+1 segments, curve interpolates
 // b0 and bN-1, at the cost of a zero-velocity segment at each tip).
+// 0: no duplicates (N-3 segments), for strands that are whole 4-point segments.
+#ifndef ROCAP_END_DUP
 #define ROCAP_END_DUP		1
+#endif
 
 // Safety net; the loop advances by at least 0.1 * minh = 0.002 per iteration.
 #define ROCAP_MAX_STEPS		512
@@ -270,10 +273,10 @@ int rocap_segment_count( const int N ) { return N - 3 + 2 * ROCAP_END_DUP; }
 
 // Roving Capsules entry point.
 // If a closer hit is found, *hit is overwritten with:
-//   .x = ray t, 
-//   .y = u in [0,1] within the segment, 
+//   .x = ray t,
+//   .y = u in [0,1] within the segment,
 //   .z = segment index,
-//   .w = strand index. 
+//   .w = strand index.
 void eval_rocap( const uint hairIdx, const float3 O, const float3 D, float4* hit, const global struct Strand* hairs, const global float4* hairVerts )
 {
 	const struct Strand strand = hairs[hairIdx];

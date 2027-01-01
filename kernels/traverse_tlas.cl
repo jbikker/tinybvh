@@ -1,14 +1,18 @@
 // ============================================================================
 //
 //        T R A V E R S E _ T L A S
-// 
+//
 // ============================================================================
 
 // Here, the TLAS is expected to be in 'BVH_GPU' format, i.e. a 2-wide BVH
-// in the layout proposed by Aila & Laine. This layout is chosen here for its 
+// in the layout proposed by Aila & Laine. This layout is chosen here for its
 // balance between efficient construction and traversal.
 // For scenes with lots of BLAS nodes you may want to use a wider BVH, e.g.
 // BVH4_GPU.
+
+#if CWBVH_TEX
+#error "traverse_tlas.cl reads CWBVH nodes through program-scope pointers: build with CWBVH_TEX 0"
+#endif
 
 float4 traverse_tlas( const float4 O4, const float4 D4, const float4 rD4, const float tmax, uint* stepCount )
 {
@@ -33,7 +37,7 @@ float4 traverse_tlas( const float4 O4, const float4 D4, const float4 rD4, const 
 				const struct Instance* inst = instances + instIdx;
 				const float3 Oblas = TransformPoint( O4.xyz, inst->invTransform );
 				const float3 Dblas = TransformVector( D4.xyz, inst->invTransform );
-				const float3 rDblas = (float3)(1 / Dblas.x, 1 / Dblas.y, 1 / Dblas.z);
+				const float3 rDblas = clamp( 1 / Dblas, -0x1p100f, 0x1p100f ); // finite, for a zero in Dblas
 			#ifdef DEPRECATED_TLAS_PATH
 				// this code exists only for the tiny_bvh_interop project and will go away.
 				const global float4* blasNodes = instIdx == 0 ? bistroNodes : dragonNodes;
@@ -125,7 +129,7 @@ bool isoccluded_tlas( const float4 O4, const float4 D4, const float4 rD4, const 
 				const struct Instance* inst = instances + instIdx;
 				const float3 Oblas = TransformPoint( O4.xyz, inst->invTransform );
 				const float3 Dblas = TransformVector( D4.xyz, inst->invTransform );
-				const float3 rDblas = (float3)(1 / Dblas.x, 1 / Dblas.y, 1 / Dblas.z);
+				const float3 rDblas = clamp( 1 / Dblas, -0x1p100f, 0x1p100f ); // finite, for a zero in Dblas
 			#ifdef DEPRECATED_TLAS_PATH
 				// this code exists only for the tiny_bvh_interop project and will go away.
 				const global float4* blasNodes = instIdx == 0 ? bistroNodes : dragonNodes;

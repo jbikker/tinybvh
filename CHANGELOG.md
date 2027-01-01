@@ -4,6 +4,74 @@ Overview of changes to TinyBVH on the `main` branch.
 
 ---
 
+## 2.0.0 — 2027-01-01
+
+_New in 2.0.0: displacement mapping, hair, batches of rays on the CPU and GPU,
+queries for physics, one entry point for all OpenCL kernels, and new examples._
+
+### Update your code
+- `tiny_bvh.h` now includes two more headers, so copy them too: `tiny_bvh_gpu.h`
+  (GPU and ray tracing hardware layouts; `TINYBVH_NO_GPU` leaves them out) and
+  `tiny_bvh_experimental.h` (`BVH_Hair`, `BVH_Displaced`, `BVH_Motion`, `BVH_DOBB`
+  and the H-PLOC builder). Code that includes `tiny_bvh.h` needs no changes.
+- `tiny_ocl.h` no longer links `OpenCL.lib` on Windows: add it to your linker input
+  (`external/OpenCL/lib`).
+- `kernels/tlasblas.cl` reads 64-byte instance records instead of the 192-byte
+  `BLASInstance`, in TLAS leaf order, and no longer takes the TLAS index array. See
+  `Instance` in `examples_new/demo_instancing_gpu.cpp`.
+- A TLAS build uses `c_inst` (default 4) as the SAH price of an instance, and ignores
+  `c_int`. Rays are 2 to 6% faster on average; the TLAS is up to 2.7 times larger.
+  `c_inst = 1` gives the old trees.
+- C API: `tbvh_build_settings` has a new last field, so recompile.
+
+### Added
+- **`BVH_Displaced`** (experimental): triangle meshes with a displacement map, on the
+  CPU and GPU, without tessellating them. `SubdivMesh` and `SubdivSurface` add
+  Catmull-Clark and Loop subdivision surfaces.
+- **`BVH_Hair`** (experimental): cubic Bezier curves, on the CPU and GPU.
+- **Batches:** `IntersectBatch` and `IsOccludedBatch` trace many rays at once, on the
+  CPU, with OpenCL (`GPUTracer` in `tiny_bvh_ocl.h`) or with Vulkan ray queries
+  (`VulkanTracer` in `tiny_bvh_vk.h`). The C API has the CPU version.
+- **Physics queries:** `ClosestPoint`, `SweepSphere` and `OverlapAABB`. `OverlapSphere`
+  and `OverlapCapsule` are new names for `IntersectSphere` and `IntersectCapsule`, which
+  still work, and can now list the primitives they find.
+- `kernels/tinybvh.cl`: one file to load for all OpenCL traversal, with or without a
+  TLAS. Each layout has its own file, which also works alone.
+- OpenCL traversal for `BVH_DOBB`, and for `VoxelSet` without a TLAS.
+- `TINYBVH_FILTER`: your own OpenCL code accepts or rejects each hit, for example for
+  alpha tests. For `BVH_GPU`, `CWBVH` and both AMD hardware layouts, also in a TLAS. With
+  `TINYBVH_TRIANGLE_DATA`, it gets your own data per triangle (`BVH_GPU`).
+- `TINYBVH_SHARED_WALK` (NVIDIA): camera rays are 20 to 25% faster in scenes with 1000
+  instances or more. Don't use it for rays in all directions.
+- `settings.autoOrient` for `CWBVH8_AMD_HW` (default off).
+- New examples in `examples_new`, from minimal programs to demos of displacement,
+  instancing, hair and a landscape with 4 billion triangles.
+- `AGENTS.md`: how to use TinyBVH, for coding agents.
+
+### Changed
+- TLAS on the GPU: 4 to 39% less time per ray with `BVH_GPU`, and on AMD also with
+  `CWBVH` and `CWBVH8_AMD_HW`.
+- `BVH_GPU` and `CWBVH` in a TLAS are about 3% faster on NVIDIA.
+- `tiny_ocl.h` handles nested includes on every vendor, and its errors name the right
+  file and line.
+- The header customizer can leave out `BVH6_INTEL_HW`.
+- `examples` is now `examples_old`.
+
+### Fixed
+- OpenCL, `BVH_GPU` and TLAS: rays with a zero in their direction missed hits.
+- `BVH8_CWBVH` and `BVH4_GPU`: the conversion wrote past its buffer above about 89 and
+  44 million triangles.
+- `BuildHQ` with `binnedBVH` ignored `settings.usePresplitting` ([#320]).
+- `kernels/wavefront.cl`: a wrong pointer type, which some OpenCL compilers reject.
+
+### Removed
+- 20 old examples; `examples_new` covers most of their features. The `tmpl8` and
+  `tmpl8_compute` folders are gone too.
+- `BVH4_GPU_COMPRESSED_TRIS`, `CWBVH_REPORT_FULLNESS`, `BVH4_GPU::BVHNode`,
+  `BVH_GPU::BVHNode::isLeaf` and the CMake option `build_amd_hw_examples`.
+
+---
+
 ## 1.9.2 — 2026-11-14
 
 _New in 1.9.2.: A C API, the AMD RDNA4 BVH8 layout, an experimental DOBB layout, a
@@ -445,3 +513,4 @@ This was the release on `main` until June 2026._
 [#313]: https://github.com/jbikker/tinybvh/pull/313
 [#314]: https://github.com/jbikker/tinybvh/pull/314
 [#315]: https://github.com/jbikker/tinybvh/pull/315
+[#320]: https://github.com/jbikker/tinybvh/pull/320

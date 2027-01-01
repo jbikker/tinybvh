@@ -15,7 +15,7 @@
 // rendering parameters
 float4 eye, C, p0, p1, p2;
 uint frameIdx, width, height, dummy3;
-global float4* bvhNodes;
+global struct BVHNode* bvhNodes;
 global uint* bvhIndices;
 global float4* bvhTris;
 global uint* blueNoise;
@@ -52,7 +52,7 @@ struct Potential
 // atomic counter management - prepare for primary ray wavefront
 void kernel SetRenderData( int _primaryRayCount,
 	float4 _eye, float4 _p0, float4 _p1, float4 _p2, uint _frameIdx, uint _width, uint _height,
-	global float4* _bvhNodes, global uint* _bvhIndices, global float4* _bvhTris, global uint* _blueNoise
+	global struct BVHNode* _bvhNodes, global uint* _bvhIndices, global float4* _bvhTris, global uint* _blueNoise
 )
 {
 	if (get_global_id( 0 ) != 0) return;
@@ -105,13 +105,13 @@ void kernel Extend( global struct PathState* raysIn )
 		if (pathId < 0) break; // someone else could have decreased it before us.
 		const float3 O = raysIn[pathId].O.xyz;
 		const float3 D = raysIn[pathId].D.xyz;
-		const float3 rD = native_recip( D );
+		const float3 rD = clamp( native_recip( D ), -0x1p100f, 0x1p100f ); // finite, for a zero in D
 		raysIn[pathId].hit = traverse( bvhNodes, bvhTris, 0, O, D, rD, 1e30f, 0 );
 	}
 }
 
 // lightpdf: approximate probability density of hemisphere directions towards light.
-float LightPDF( const float distance, const float3 D )  
+float LightPDF( const float distance, const float3 D )
 {
 	float solidAngle = min( TWOPI, 9 * 5 * (1.0f / (distance * distance)) * fabs( D.y ) /* NLdotL */ );
 	return 1 / solidAngle;
@@ -120,7 +120,7 @@ float LightPDF( const float distance, const float3 D )
 // syncing counters: at this point, we need to reset the extendTasks and connectTasks counters.
 void kernel UpdateCounters1() { if (get_global_id( 0 ) == 0) extendTasks = 0; }
 
-// shade: process intersection results; this evaluates the BRDF and creates 
+// shade: process intersection results; this evaluates the BRDF and creates
 // extension rays and shadow rays.
 void kernel Shade( global float4* accumulator,
 	global struct PathState* raysIn, global struct PathState* raysOut,
@@ -263,15 +263,15 @@ void kernel Connect( global float4* accumulator, global struct Potential* shadow
 		const float4 T4 = shadowIn[rayId].T;
 		const float4 O4 = shadowIn[rayId].O;
 		const float4 D4 = shadowIn[rayId].D;
-		const float3 rD = native_recip( D4.xyz );
+		const float3 rD = clamp( native_recip( D4.xyz ), -0x1p100f, 0x1p100f );
 		if (isoccluded( bvhNodes, bvhTris, 0, O4.xyz, D4.xyz, rD, D4.w )) continue;
 		accumulator[as_uint( O4.w )] += T4;
 	}
 }
 
 // finalize: convert the accumulated values into final pixel values.
-// NOTE: rendering result is emitted to global uint array, which needs to be copied back 
-// to the host. This is not efficient. A proper scheme should use OpenGL / D3D / Vulkan 
+// NOTE: rendering result is emitted to global uint array, which needs to be copied back
+// to the host. This is not efficient. A proper scheme should use OpenGL / D3D / Vulkan
 // interop do write directly to a texture.
 void kernel Finalize( global float4* accumulator, const float scale, global uint* pixels )
 {

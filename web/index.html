@@ -144,7 +144,7 @@ footer p { margin: 0 0 0.4rem; }
 	<details class="own" id="own">
 		<summary>Generate from your own copy of TinyBVH</summary>
 		<div class="body">
-			<p>Choose the six headers from your copy, all at once: <code>tiny_bvh.h</code> and the five
+			<p>Choose the eight headers from your copy, all at once: <code>tiny_bvh.h</code> and the seven
 			<code>tiny_bvh_*.h</code> files next to it.</p>
 			<p><input type="file" id="ownFiles" accept=".h" multiple aria-describedby="ownStatus"></p>
 			<p class="status" id="ownStatus"></p>
@@ -168,7 +168,7 @@ const number = new Intl.NumberFormat();
 const state = {
 	describe: null,		// the generator's own description of its toggles (--describe)
 	choice: {},			// what the user ticked, by toggle id
-	headers: null,		// the six headers, as bytes
+	headers: null,		// the eight headers, as bytes
 	bundled: null,		// the bundled ones, kept for 'use the bundled headers again'
 	version: "",
 	full: null,			// { lines, bytes } of the header with everything in
@@ -352,12 +352,12 @@ function problemFrom( log )
 {
 	const lines = log.split( "\n" ).filter( l => /^error/.test( l ) );
 	return (lines.length ? lines.join( " " ) : "The generator stopped without a header.") +
-		" Check that the six headers belong to the same version of TinyBVH.";
+		" Check that the eight headers belong to the same version of TinyBVH.";
 }
 function showResult( r )
 {
 	// the generator's own progress lines say nothing to someone on this page
-	const shown = r.log.split( "\n" ).filter( l => l && !/^(wrote \/out\/|result: |merged the six headers)/.test( l ) );
+	const shown = r.log.split( "\n" ).filter( l => l && !/^(wrote \/out\/|result: |merged the eight headers)/.test( l ) );
 	$( "messageText" ).textContent = shown.join( "\n" );
 	$( "messages" ).hidden = !shown.length;
 	if (r.code !== 0 || r.text === null)
@@ -417,12 +417,12 @@ $( "ownFiles" ).addEventListener( "change", async e =>
 	const missing = TINYBVH_HEADERS.filter( n => !files.has( n ) );
 	if (missing.length)
 	{
-		$( "ownStatus" ).textContent = "Missing: " + missing.join( ", " ) + ". Choose all six headers at once.";
+		$( "ownStatus" ).textContent = "Missing: " + missing.join( ", " ) + ". Choose all eight headers at once.";
 		return;
 	}
 	const headers = {};
 	for (const name of TINYBVH_HEADERS) headers[name] = new Uint8Array( await files.get( name ).arrayBuffer() );
-	$( "ownStatus" ).textContent = "Generating from your six headers.";
+	$( "ownStatus" ).textContent = "Generating from your eight headers.";
 	useHeaders( headers, true );
 } );
 $( "useBundled" ).addEventListener( "click", () =>

@@ -4,6 +4,7 @@
 #pragma OPENCL EXTENSION cl_khr_global_int32_base_atomics : enable
 
 #define DEPRECATED_TLAS_PATH
+#define CWBVH_TEX 0 // the BLAS nodes are program-scope pointers (traverse_tlas.cl)
 #include "traverse.cl"
 #include "tools.cl"
 
@@ -69,9 +70,9 @@ struct Potential
 // atomic counter management - prepare for primary ray wavefront
 void kernel SetRenderData( int _primaryRayCount,
 	float4 _eye, float4 _p0, float4 _p1, float4 _p2, uint _frameIdx, uint _width, uint _height,
-	global float4* _bistroNodes, global float4* _bistroTris, global float4* _bistroVerts, 
-	global float4* _dragonNodes, global float4* _dragonTris, global float4* _dragonVerts, 
-	global struct BVHNode* _tlasNodes, global uint* _tlasIndices, global struct Instance* _instances, 
+	global float4* _bistroNodes, global float4* _bistroTris, global float4* _bistroVerts,
+	global float4* _dragonNodes, global float4* _dragonTris, global float4* _dragonVerts,
+	global struct BVHNode* _tlasNodes, global uint* _tlasIndices, global struct Instance* _instances,
 	global uint* _blueNoise
 )
 {
@@ -137,7 +138,7 @@ void kernel Extend( global struct PathState* raysIn )
 }
 
 // lightpdf: approximate probability density of hemisphere directions towards light.
-float LightPDF( const float distance, const float3 D )  
+float LightPDF( const float distance, const float3 D )
 {
 	float solidAngle = min( TWOPI, 9 * 5 * (1.0f / (distance * distance)) * fabs( D.y ) /* NLdotL */ );
 	return 1 / solidAngle;
@@ -146,7 +147,7 @@ float LightPDF( const float distance, const float3 D )
 // syncing counters: at this point, we need to reset the extendTasks and connectTasks counters.
 void kernel UpdateCounters1() { if (get_global_id( 0 ) == 0) extendTasks = 0; }
 
-// shade: process intersection results; this evaluates the BRDF and creates 
+// shade: process intersection results; this evaluates the BRDF and creates
 // extension rays and shadow rays.
 void kernel Shade( global float4* accumulator,
 	global struct PathState* raysIn, global struct PathState* raysOut,
@@ -230,7 +231,7 @@ void kernel Shade( global float4* accumulator,
 		if (instIdx == 0) materialColor = rgb32_to_vec3( as_uint( v0.w ) ); else
 		{
 			if (instIdx == 66) materialColor = (float3)( 1, 1, 0 ), materialType = MATERIAL_SPECULAR;
-			else if (instIdx & 1) materialColor = (float3)( 0.13f, 0.13f, 0.16f ), materialType = MATERIAL_SPECULAR; 
+			else if (instIdx & 1) materialColor = (float3)( 0.13f, 0.13f, 0.16f ), materialType = MATERIAL_SPECULAR;
 			else materialColor = (float3)( 1.0f );
 		}
 		float3 BRDF = materialColor * INVPI; // lambert BRDF: albedo / pi
@@ -302,8 +303,8 @@ void kernel Connect( global float4* accumulator, global struct Potential* shadow
 }
 
 // finalize: convert the accumulated values into final pixel values.
-// NOTE: rendering result is emitted to global uint array, which needs to be copied back 
-// to the host. This is not efficient. A proper scheme should use OpenGL / D3D / Vulkan 
+// NOTE: rendering result is emitted to global uint array, which needs to be copied back
+// to the host. This is not efficient. A proper scheme should use OpenGL / D3D / Vulkan
 // interop do write directly to a texture.
 void kernel Finalize( global float4* accumulator, const float scale, global uint* pixels )
 {

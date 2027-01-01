@@ -4,7 +4,8 @@
 "use strict";
 
 const TINYBVH_HEADERS = [ "tiny_bvh.h", "tiny_bvh_base.h", "tiny_bvh_x86_float.h",
-	"tiny_bvh_x86_double.h", "tiny_bvh_arm_float.h", "tiny_bvh_arm_double.h" ];
+	"tiny_bvh_x86_double.h", "tiny_bvh_arm_float.h", "tiny_bvh_arm_double.h",
+	"tiny_bvh_gpu.h", "tiny_bvh_experimental.h" ];
 const TINYBVH_OUT = "/out/tiny_bvh_custom.h";
 
 // FS.stat throws for a missing file; FS.analyzePath, the other way to ask, is deprecated since

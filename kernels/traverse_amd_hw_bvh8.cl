@@ -4,6 +4,12 @@
 //
 // ============================================================================
 
+#ifndef TRAVERSE_AMD_HW_BVH8_CL
+#define TRAVERSE_AMD_HW_BVH8_CL
+
+#include "common.cl"
+#include "traverse_filter.cl"
+
 // Node pointer encoding follows Mesa RADV (src/amd/vulkan/nir/radv_nir_rt_common.c).
 
 inline uint bvh8_id_to_offset( uint id ) { return ( id & ( ~7u ) ) << 3; }
@@ -47,7 +53,7 @@ inline bool bvh8_is_triangle( uint type ) { return type < 4u; }
 typedef uint uint10 __attribute__((ext_vector_type(10)));
 typedef uint uint8 __attribute__((ext_vector_type(8)));
 
-float4 traverse_gpu8wayHW( const global float4* alt4Node, const float4 O, const float4 D, const float4 rD, const float tmax, __local uint* hwStack )
+float4 traverse_gpu8wayHW( const global float4* alt4Node, const float4 O, const float4 D, const float4 rD, const float tmax, __local uint* hwStack TINYBVH_FILTER_PARAMS )
 {
 	const ulong encoded_base = ( (ulong)alt4Node >> 3 ) & ( ( ( 1UL << 42 ) - 1UL ) << 3 );
 	uint prevNode = INVALID_NODE;
@@ -78,6 +84,9 @@ float4 traverse_gpu8wayHW( const global float4* alt4Node, const float4 O, const 
 					const float u = fabs( as_float( result[k + 1] ) );
 					const float v = fabs( as_float( result[k + 2] ) );
 					const uint id = result[k + 3] >> 1;
+				#ifdef TINYBVH_HOOK
+					if (!TINYBVH_ACCEPT( O, D, id, t, u, v )) continue;
+				#endif
 					hit = (float4)( t, u, v, as_float( id ) );
 				}
 			}
@@ -133,7 +142,7 @@ float4 traverse_gpu8wayHW( const global float4* alt4Node, const float4 O, const 
 	return hit;
 }
 
-bool isoccluded_gpu8wayHW( const global float4* alt4Node, const float4 O, const float4 D, const float4 rD, const float tmax, __local uint* hwStack )
+bool isoccluded_gpu8wayHW( const global float4* alt4Node, const float4 O, const float4 D, const float4 rD, const float tmax, __local uint* hwStack TINYBVH_FILTER_PARAMS )
 {
 	const ulong encoded_base = ( (ulong)alt4Node >> 3 ) & ( ( ( 1UL << 42 ) - 1UL ) << 3 );
 	uint prevNode = INVALID_NODE;
@@ -156,8 +165,10 @@ bool isoccluded_gpu8wayHW( const global float4* alt4Node, const float4 O, const 
 		{
 			for (uint i = 0; i < 2; ++i)
 			{
-				const float t = as_float( result[i * 4] );
-				if (isfinite( t ) && t >= 0.0f && t < tmax) return true;
+				const uint k = i * 4;
+				const float t = as_float( result[k] );
+				if (isfinite( t ) && t >= 0.0f && t < tmax TINYBVH_AND_ACCEPT( O, D, result[k + 3] >> 1, t,
+					fabs( as_float( result[k + 1] ) ), fabs( as_float( result[k + 2] ) ) )) return true;
 			}
 			uint8 children = (uint8)INVALID_NODE;
 			children.s7 = BVH_STACK_SKIP_0_TO_7;
@@ -211,8 +222,10 @@ bool isoccluded_gpu8wayHW( const global float4* alt4Node, const float4 O, const 
 	return false;
 }
 
+#if !defined TINYBVH_FUNCTIONS_ONLY && !TINYBVH_TLAS
+
 __attribute__(( reqd_work_group_size( HW_BVH_WORKGROUP_SIZE, 1, 1 ) ))
-void kernel batch_gpu8wayHW( const global float4* alt4Node, global struct Ray* rayData )
+void kernel batch_gpu8wayHW( const global float4* alt4Node, global struct Ray* rayData TINYBVH_FILTER_KERNEL_PARAMS )
 {
 	// fetch ray
 	const unsigned threadId = get_global_id( 0 );
@@ -221,13 +234,13 @@ void kernel batch_gpu8wayHW( const global float4* alt4Node, global struct Ray* r
 	const float4 rD = rayData[threadId].rD;
 
 	__local uint hwStack[HW_BVH_WORKGROUP_SIZE * HW_BVH_STACK_ENTRIES];
-	float4 hit = traverse_gpu8wayHW( alt4Node, O, D, rD, rayData[threadId].hit.x, hwStack );
+	float4 hit = traverse_gpu8wayHW( alt4Node, O, D, rD, rayData[threadId].hit.x, hwStack TINYBVH_FILTER_KERNEL_ARGS );
 
 	rayData[threadId].hit = hit;
 }
 
 __attribute__(( reqd_work_group_size( HW_BVH_WORKGROUP_SIZE, 1, 1 ) ))
-void kernel batch_gpu8wayHW_any( const global float4* alt4Node, global struct Ray* rayData )
+void kernel batch_gpu8wayHW_any( const global float4* alt4Node, global struct Ray* rayData TINYBVH_FILTER_KERNEL_PARAMS )
 {
 	// fetch ray
 	const unsigned threadId = get_global_id( 0 );
@@ -238,6 +251,69 @@ void kernel batch_gpu8wayHW_any( const global float4* alt4Node, global struct Ra
 
 	__local uint hwStack[HW_BVH_WORKGROUP_SIZE * HW_BVH_STACK_ENTRIES];
 	float4 hit = 0;
-	if (isoccluded_gpu8wayHW( alt4Node, O, D, rD, tmax, hwStack )) hit.w = 1;
+	if (isoccluded_gpu8wayHW( alt4Node, O, D, rD, tmax, hwStack TINYBVH_FILTER_KERNEL_ARGS )) hit.w = 1;
 	rayData[threadId].hit = hit;
 }
+
+// Packed variants, as batch_gpu4wayHW_packed.
+__attribute__(( reqd_work_group_size( HW_BVH_WORKGROUP_SIZE, 1, 1 ) ))
+void kernel batch_gpu8wayHW_packed( const global float4* alt4Node, const global float4* rays, global float4* hits TINYBVH_FILTER_KERNEL_PARAMS )
+{
+	const unsigned threadId = get_global_id( 0 );
+	const float4 O = rays[threadId * 2], D = rays[threadId * 2 + 1];
+	const float4 rD = (float4)( safe_rcp3( D.xyz ), 0 );
+
+	__local uint hwStack[HW_BVH_WORKGROUP_SIZE * HW_BVH_STACK_ENTRIES];
+	hits[threadId] = traverse_gpu8wayHW( alt4Node, O, D, rD, O.w, hwStack TINYBVH_FILTER_KERNEL_ARGS );
+}
+
+__attribute__(( reqd_work_group_size( HW_BVH_WORKGROUP_SIZE, 1, 1 ) ))
+void kernel batch_gpu8wayHW_any_packed( const global float4* alt4Node, const global float4* rays, global OCCLUDED_T* occluded TINYBVH_FILTER_KERNEL_PARAMS )
+{
+	const unsigned threadId = get_global_id( 0 );
+	const float4 O = rays[threadId * 2], D = rays[threadId * 2 + 1];
+	const float4 rD = (float4)( safe_rcp3( D.xyz ), 0 );
+
+	__local uint hwStack[HW_BVH_WORKGROUP_SIZE * HW_BVH_STACK_ENTRIES];
+	occluded[threadId] = isoccluded_gpu8wayHW( alt4Node, O, D, rD, O.w, hwStack TINYBVH_FILTER_KERNEL_ARGS ) ? 1 : 0;
+}
+
+// CWBVH8_AMD_HW built with settings.autoOrient: r0..r2 are the top three rows of CWBVH8_AMD_HW::orientation.
+__attribute__(( reqd_work_group_size( HW_BVH_WORKGROUP_SIZE, 1, 1 ) ))
+void kernel batch_gpu8wayHW_rotated_packed( const global float4* alt4Node, const global float4* rays, global float4* hits, const float4 r0, const float4 r1, const float4 r2 TINYBVH_FILTER_KERNEL_PARAMS )
+{
+	const unsigned threadId = get_global_id( 0 );
+	const float4 O4 = rays[threadId * 2], D4 = rays[threadId * 2 + 1];
+	const float4 O = (float4)( dot( r0.xyz, O4.xyz ), dot( r1.xyz, O4.xyz ), dot( r2.xyz, O4.xyz ), 1 );
+	const float4 D = (float4)( dot( r0.xyz, D4.xyz ), dot( r1.xyz, D4.xyz ), dot( r2.xyz, D4.xyz ), 0 );
+	const float4 rD = (float4)( safe_rcp3( D.xyz ), 0 );
+
+	__local uint hwStack[HW_BVH_WORKGROUP_SIZE * HW_BVH_STACK_ENTRIES];
+	hits[threadId] = traverse_gpu8wayHW( alt4Node, O, D, rD, O4.w, hwStack TINYBVH_FILTER_KERNEL_ARGS );
+}
+
+__attribute__(( reqd_work_group_size( HW_BVH_WORKGROUP_SIZE, 1, 1 ) ))
+void kernel batch_gpu8wayHW_any_rotated_packed( const global float4* alt4Node, const global float4* rays, global OCCLUDED_T* occluded, const float4 r0, const float4 r1, const float4 r2 TINYBVH_FILTER_KERNEL_PARAMS )
+{
+	const unsigned threadId = get_global_id( 0 );
+	const float4 O4 = rays[threadId * 2], D4 = rays[threadId * 2 + 1];
+	const float4 O = (float4)( dot( r0.xyz, O4.xyz ), dot( r1.xyz, O4.xyz ), dot( r2.xyz, O4.xyz ), 1 );
+	const float4 D = (float4)( dot( r0.xyz, D4.xyz ), dot( r1.xyz, D4.xyz ), dot( r2.xyz, D4.xyz ), 0 );
+	const float4 rD = (float4)( safe_rcp3( D.xyz ), 0 );
+
+	__local uint hwStack[HW_BVH_WORKGROUP_SIZE * HW_BVH_STACK_ENTRIES];
+	occluded[threadId] = isoccluded_gpu8wayHW( alt4Node, O, D, rD, O4.w, hwStack TINYBVH_FILTER_KERNEL_ARGS ) ? 1 : 0;
+}
+
+#endif // batch kernels
+
+#if TINYBVH_TLAS
+
+// The CWBVH8_AMD_HW BLAS of a TLAS: pool amd8Nodes.
+#define AMD8_BLAS_ARGS( desc, O, D, rD, tmax ) amd8Nodes + desc->nodeOffset, (float4)( O, 1 ), (float4)( D, 0 ), (float4)( rD, 1 ), tmax, hwStack TINYBVH_FILTER_ARGS
+#define AMD8_BLAS( desc, O, D, rD, tmax ) traverse_gpu8wayHW( AMD8_BLAS_ARGS( desc, O, D, rD, tmax ) )
+#define AMD8_BLAS_ANY( desc, O, D, rD, tmax ) isoccluded_gpu8wayHW( AMD8_BLAS_ARGS( desc, O, D, rD, tmax ) )
+
+#endif // TINYBVH_TLAS
+
+#endif // TRAVERSE_AMD_HW_BVH8_CL
