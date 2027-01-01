@@ -18,7 +18,7 @@ TinyBVH is _fast_. Here is, in a nutshell, how its build time and traversal comp
 
 TinyBVH builds a SAH BVH faster than Embree and Madmann91, and in Crytek's Sponza it traces individual primary and occlusion rays faster than those libraries. You can verify these results using `tiny_bvh_benchmark.cpp`. If you suspect an imperfection in the experiment setup, please [let me know](mailto:bikker.j@protonmail.com).
 
-<p align="center"><img src="images/cpu_vs_gpu.svg" alt="Performance" width="385"></img></p>
+<p align="center"><img src="images/cpu_vs_gpu.svg" alt="Performance" width="410"></img></p>
 
 On the GPU, (multicore) CPU performance is dwarfed: TinyBVH traces _2 to 4 billion primary rays_ per second on a RTX5080 laptop GPU in Crytek's Sponza using the basic binary BVH format, in OpenCL and without relying on ray tracing hardware. That is 2 to 4 rays per pixel at 4k@120Hz. Even higher throughput is achieved on AMD devices, where low-level ray tracing hardware can be leveraged directly from TinyBVH.
 
