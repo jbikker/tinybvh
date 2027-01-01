@@ -56,7 +56,7 @@ See [`minimal_tinybvh.cpp`](https://github.com/jbikker/tinybvh/blob/main/example
 Inside TinyBVH, `Build` forwards to a specialized builder, selected via `bvh.settings`:
 
 | setting                      | builder                                                                                                                                                                                                                                                               |
-| ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+|:---------------------------- |:--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | _(default)_                  | **Bonsai** ([Ganestam et al., 2015](https://fileadmin.cs.lth.se/graphics/research/papers/2015/bonsai/)) for fast builds and good BVH quality.                                                                                                                         |
 | `useSpatialSplits`           | **Bonsai HQ** ([Ganestam & Doggett, 2016](https://fileadmin.cs.lth.se/graphics/research/papers/2016/splitting/)): Bonsai, with SAH-guided spatial splits. Slightly slower, but yields a better BVH.                                                                   |
 | `binnedBVH`                  | **Binned SAH** builder leveraging AVX (x86) or NEON (ARM). When combined with `useSpatialSplits`: **SBVH** ([Stich et al., 2009](https://www.nvidia.in/docs/IO/77714/sbvh.pdf)).                                                                                      |
@@ -80,7 +80,7 @@ For backwards compatibility with older versions of the library, `BuildHQ` builds
 TinyBVH offers a broad range of BVH layouts, specialized for various use cases.
 
 | layout                      | description                                                                                                                                                                                                                                                                                                           |
-| --------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+|:--------------------------- |:--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `BVH`                       | 32-byte nodes, two per cache line. Every other layout is produced from this one.                                                                                                                                                                                                                                      |
 | `BVH_Verbose`               | 64-byte nodes with child and parent indices, for tree surgery and the optimizer.                                                                                                                                                                                                                                      |
 | `MBVH<M>`                   | M-wide intermediate format ([Wald et al., 2008](https://graphics.stanford.edu/~boulos/papers/multi_rt08.pdf)), used to produce the wide layouts.                                                                                                                                                                      |
@@ -182,7 +182,7 @@ The first form writes `<file>_opt.bvh`. The second takes a mesh (a `uint32` tria
 Stand-alone utilities in `tools/`, each a single source file with build instructions at the top. Some of them:
 
 | tool                 | purpose                                                                                                                                                                 |
-| -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+|:-------------------- |:----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `bvhopt.cpp`         | Offline BVH optimizer, see above.                                                                                                                                       |
 | `tinybvh_custom.cpp` | Generates a single header with only the layouts, features and ISAs you need, optionally without templates. Also available [online](https://jbikker.github.io/tinybvh/). |
 | `obj2bin.cpp`        | Converts a Wavefront `.obj` object to `.bin`, with a colour estimated from the materials in `w`.                                                                        |
@@ -215,7 +215,7 @@ Fatal errors, including failed allocations, go through `tinybvh_fatal_error`, wh
 Define any of these before including `tiny_bvh.h` to configure the library:
 
 | define                            | effect                                                                                             |
-| --------------------------------- | -------------------------------------------------------------------------------------------------- |
+|:--------------------------------- |:-------------------------------------------------------------------------------------------------- |
 | `TINYBVH_IMPLEMENTATION`          | emit the implementation in this translation unit                                                   |
 | `BVHBINS`, `HQBVHBINS`            | bins for regular / SBVH construction (default 8; SBVH at most `MAXHQBINS`)                         |
 | `C_INT`, `C_TRAV`                 | default SAH cost of a primitive intersection / traversal step                                      |
@@ -231,7 +231,7 @@ Additional `#define`'s are availabe; see `tiny_bvh_base.h`.
 The switches below leave features out, which mostly shortens the compile of the translation unit with `TINYBVH_IMPLEMENTATION`. Define them the same way in every translation unit. With all features on, compiling TinyBVH takes 8.5s on a Ryzen AI 9 HX 370. The table shows how much of that can be saved, also for clang and gcc.
 
 | define                        | leaves out                                                                                    | MSVC | clang | GCC |
-| ----------------------------- | --------------------------------------------------------------------------------------------- | ---- | ----- | --- |
+|:----------------------------- |:--------------------------------------------------------------------------------------------- | ---- | ----- | --- |
 | `NO_DOUBLE_PRECISION_SUPPORT` | `BVH_Double`, `BVH4_Double` and the other `<double, uint64_t>` layouts                        | 43%  | 32%   | 32% |
 | `NO_THREADED_BUILDS`          | threaded builds and the built-in pool; TinyBVH then compiles as C++14                         | 21%  | 9%    | 8%  |
 | `TINYBVH_NO_SIMD`             | the SSE, AVX and NEON kernels; the wide layouts use their scalar fallback                     | 17%  | 18%   | 13% |
