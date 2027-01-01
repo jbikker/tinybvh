@@ -6,138 +6,67 @@ Overview of changes to TinyBVH on the `main` branch.
 
 ## 2.0.0 (unreleased)
 
+_New in 2.0.0: displacement mapping, hair, batches of rays on the CPU and GPU,
+queries for physics, one entry point for all OpenCL kernels, and new examples._
+
+### Update your code
+- `tiny_bvh.h` now includes two more headers, so copy them too: `tiny_bvh_gpu.h`
+  (GPU and ray tracing hardware layouts; `TINYBVH_NO_GPU` leaves them out) and
+  `tiny_bvh_experimental.h` (`BVH_Hair`, `BVH_Displaced`, `BVH_Motion`, `BVH_DOBB`
+  and the H-PLOC builder). Code that includes `tiny_bvh.h` needs no changes.
+- `tiny_ocl.h` no longer links `OpenCL.lib` on Windows: add it to your linker input
+  (`external/OpenCL/lib`).
+- `kernels/tlasblas.cl` reads 64-byte instance records instead of the 192-byte
+  `BLASInstance`, in TLAS leaf order, and no longer takes the TLAS index array. See
+  `Instance` in `examples_new/demo_instancing_gpu.cpp`.
+- A TLAS build uses `c_inst` (default 4) as the SAH price of an instance, and ignores
+  `c_int`. Rays are 2 to 6% faster on average; the TLAS is up to 2.7 times larger.
+  `c_inst = 1` gives the old trees.
+- C API: `tbvh_build_settings` has a new last field, so recompile.
+
 ### Added
-- `kernels/tinybvh.cl`: one file to load or include for all OpenCL traversal
-  code. Pick the layouts with the `BLAS_*` switches (new: `BLAS_BVH4`,
-  `BLAS_DOBB`); `TINYBVH_TLAS 1` adds a TLAS over them, and
-  `TINYBVH_FUNCTIONS_ONLY` leaves out the batch kernels. Each BVH type has its own
-  file, which also works alone; `common.cl` holds what they share and `tlas.cl`
-  the TLAS. `traverse.cl`, `traverse_amd_hw.cl` and `tlasblas.cl` stay, with the
-  same kernels and arguments, and compile to the same code.
-- `TINYBVH_FILTER` in a TLAS (`kernels/tlas.cl`), for `BVH_GPU`, `CWBVH` and both AMD
-  hardware layouts, which now also take the hook without a TLAS. The hook's `ray`
-  argument is then the last word of the instance record, e.g. a material.
-  `TINYBVH_TLAS_RECORD` returns the instance record's index in its own word, so
-  `hit.w` holds the primitive alone. Without these options the kernels compile to
-  the same code.
-- `TINYBVH_TRIANGLE_DATA`, for `BVH_GPU` with that hook: 64-byte triangles with data of
-  your own, which the hook gets without a look-up (`kernels/traverse_filter.cl`).
-- `examples_new/demo_landscape_gpu.cpp`: a camera moves through a meadow with 30,000
-  plants, 4 billion triangles with alpha tests, on the GPU (OpenCL). The scene is a
-  separate download; the demo says where.
-- `settings.autoOrient` for `CWBVH8_AMD_HW` (default off): `Intersect` takes world
-  space as before, GPU rays go through the new kernels `batch_gpu8wayHW_rotated_packed`
-  and `batch_gpu8wayHW_any_rotated_packed` when `isOriented()`. With `BuildHQ`,
-  R9700, Bistro exterior: 1.17x to 1.43x over `BuildHQ` alone; other scenes keep
-  their tree.
-- `batch_voxelset_packed` and `batch_voxelset_any_packed`: `VoxelSet` on the GPU
-  without a TLAS (`kernels/traverse_voxelset.cl`).
-- `tiny_ocl.h`: `Kernel::ReadSource` returns a cl file with its includes pasted in.
-- `kernels/tlasblas.cl`: `BVH_Displaced` objects as a BLAS type, behind
-  `BLAS_DISPLACED` (default 0: existing scenes compile to the same code). Objects
-  of different subdivision levels share one program; `displaced_normal` and
-  `displaced_shading_normal` give a hit's normals in world space. All displaced
-  objects of a TLAS need the same band, item level, slab and box format (see
-  `kernels/traverse_displaced.cl`). `disp_hit_micro` in `kernels/traverse_displaced.cl` now
-  takes the mesh as its first argument.
+- **`BVH_Displaced`** (experimental): triangle meshes with a displacement map, on the
+  CPU and GPU, without tessellating them. `SubdivMesh` and `SubdivSurface` add
+  Catmull-Clark and Loop subdivision surfaces.
+- **`BVH_Hair`** (experimental): cubic Bezier curves, on the CPU and GPU.
+- **Batches:** `IntersectBatch` and `IsOccludedBatch` trace many rays at once, on the
+  CPU, with OpenCL (`GPUTracer` in `tiny_bvh_ocl.h`) or with Vulkan ray queries
+  (`VulkanTracer` in `tiny_bvh_vk.h`). The C API has the CPU version.
+- **Physics queries:** `ClosestPoint`, `SweepSphere` and `OverlapAABB`. `OverlapSphere`
+  and `OverlapCapsule` are new names for `IntersectSphere` and `IntersectCapsule`, which
+  still work, and can now list the primitives they find.
+- `kernels/tinybvh.cl`: one file to load for all OpenCL traversal, with or without a
+  TLAS. Each layout has its own file, which also works alone.
+- OpenCL traversal for `BVH_DOBB`, and for `VoxelSet` without a TLAS.
+- `TINYBVH_FILTER`: your own OpenCL code accepts or rejects each hit, for example for
+  alpha tests. For `BVH_GPU`, `CWBVH` and both AMD hardware layouts, also in a TLAS. With
+  `TINYBVH_TRIANGLE_DATA`, it gets your own data per triangle (`BVH_GPU`).
+- `TINYBVH_SHARED_WALK` (NVIDIA): camera rays are 20 to 25% faster in scenes with 1000
+  instances or more. Don't use it for rays in all directions.
+- `settings.autoOrient` for `CWBVH8_AMD_HW` (default off).
+- New examples in `examples_new`, from minimal programs to demos of displacement,
+  instancing, hair and a landscape with 4 billion triangles.
+- `AGENTS.md`: how to use TinyBVH, for coding agents.
 
 ### Changed
-- A TLAS build has its own SAH price for an instance: `c_inst` (default 4, `C_INST`; also
-  in the C API) replaces `c_int`, which was 1. Fewer instances share a leaf: rays are 2 to
-  3% faster on an RTX 5080 laptop and an R9700, and 4 to 6% on the CPU (mean over five
-  scenes; up to 11% and 25%). The nodes take up to 2.7 times the memory, 1 MB more for
-  30,000 instances, and a build with conversion to `BVH_GPU` up to 13% more time.
-  `c_inst = 1` gives the old trees; `c_int` no longer affects a TLAS. `SAHCost`,
-  `Optimize` and `MergeLeafs` use the same price, so a TLAS reports a higher `SAHCost`.
-  C programs: `tbvh_build_settings` has a new last field, so recompile.
-- `kernels/tlas.cl`: rays walk on to their next instance before they enter it, so
-  that the rays of a group enter their BLASses together. Same hits, 4 to 39% less
-  time on an RTX 5080 laptop and an R9700, for `BVH_GPU`, and on the R9700 also for
+- TLAS on the GPU: 4 to 39% less time per ray with `BVH_GPU`, and on AMD also with
   `CWBVH` and `CWBVH8_AMD_HW`.
-- `tiny_ocl.h` no longer links `OpenCL.lib` on Windows: add it to your project's
-  linker input (it is in `external/OpenCL/lib`). All projects in this repository
-  that use `tiny_ocl.h` link it.
-- `tiny_ocl.h` pastes included files itself for every vendor, not only AMD:
-  nested includes work, a name is relative to the including file, and errors name
-  the right file and line. A `TINYOCL_NV_MAXRREGCOUNT` in an included file has no
-  effect; it counts in the program file and in the defines, as before.
-- `BVH_DOBB` (with `DOBB_LUT`) moved from `tiny_bvh_base.h` to
-  `tiny_bvh_experimental.h`. `tiny_bvh.h` includes it, so existing code is
-  unaffected; a DOBB BLAS in a TLAS works as before.
-- The H-PLOC builder (`BVH::BuildHPLOC`) moved from `tiny_bvh_base.h` to
-  `tiny_bvh_experimental.h`. `settings.useHPLOC` and `BONSAI_TOP_HPLOC` work as
-  before; `tiny_bvh.h` includes the header, so existing code is unaffected.
-- `BVH_Motion` (and `BVH_Motion_Double`) moved from `tiny_bvh_base.h` to
-  `tiny_bvh_experimental.h`. `tiny_bvh.h` includes it, so existing code is
-  unaffected. Moving instances, `Ray::time` and the TLAS motion path stay in
-  `tiny_bvh_base.h`.
-- `BVH_Hair` and `BVH_Displaced` moved from `tiny_bvh_base.h` to a new header,
-  `tiny_bvh_experimental.h`: their interfaces and file formats may still change.
-  `tiny_bvh.h` includes it, so existing code is unaffected; `NO_HAIR_SUPPORT` and
-  `NO_DISPLACEMENT_SUPPORT` leave them out as before.
-- The GPU layouts (`BVH_GPU`, `BVH4_GPU`, `BVH8_CWBVH`) and the layouts for ray
-  tracing hardware (`BVH4_AMD_HW`, `CWBVH8_AMD_HW`, `BVH6_INTEL_HW`), with their
-  CPU traversal, moved from `tiny_bvh_base.h` to a new header, `tiny_bvh_gpu.h`.
-  `tiny_bvh.h` includes it, so existing code is unaffected; define
-  `TINYBVH_NO_GPU` to leave these layouts out.
-- The header customizer (`tools/tinybvh_custom.cpp` and the web page) can leave
-  out `BVH6_INTEL_HW`, and works again for builds without
-  motion blur (SRT motion keys), the optimizer, presplitting, or any layout.
-- `kernels/tlasblas.cl` reads 64-byte instance records instead of the 192-byte
-  `BLASInstance`: rows 0-2 of the (affine) inverse transform, BLAS index, mask
-  and instance index, one per TLAS leaf slot in leaf order. The kernels no
-  longer take the TLAS index array. `BLASInstance` is unchanged; hosts pack the
-  records on upload (see `Instance` in `examples_new/demo_instancing_gpu.cpp`). With
-  many instances this keeps the TLAS walk in cache.
-- `BVH_Displaced`: the GPU's base tree can hold one whole base triangle per leaf
-  with a height band, two parallel planes around its surface
-  (`displacementSettings.band`). By default Build turns it on for curved and
-  turned meshes: 1.15x (R9700) and 1.17x (RTX 5080 laptop) faster rays there, and a
-  base tree of a third of the size. `gpuItemLevel` now defaults to `ITEMS_AUTO` (0 with the
-  band, else 1 as before). `GetGPUItems()` returns `const void*`: `GPUItem`s, or
-  `GPUBandItem`s with the band. Bind the items when `GPUItemCount() > 0`, and
-  build the kernel with `GPUOptions()`, as before.
-- `BVH_Displaced` stores each zero-tree cell's four child boxes instead of
-  computing them during traversal: compact records of 16 bytes per cell by default,
-  or 8-bit boxes with `displacementSettings.compactBoxes = false` (40 bytes per cell,
-  about 7 bytes per micro-triangle, 1.13x faster than computing them on the R9700 for
-  a 528-face sphere). `GetGPURanges()`, `GPURangesPerFace()` and `GPURangeBytes()`
-  are replaced by `GetGPUBoxes()`, `GPUBoxesPerFace()`, `GPUBoxBytes()` and
-  `GPUBoxRecordBytes()`; `kernels/traverse_displaced.cl` takes the boxes in the
-  argument slot of the ranges (`uint`).
-- `kernels/traverse_displaced.cl` computes a box plane's distance with one fma,
-  and a face cell's planes straight from its 8-bit record (no decoded boxes):
-  R9700 1.049x over 24 cells (sphere-1k 1.079), same hits and VGPRs. New: `BVH_Displaced::GPU_OPTIONS_NVIDIA`, for an
-  application to append to `GPUOptions()` on an NVIDIA device (e.g. when
-  `tinyocl::Kernel::isNVidia`): an 8-byte stack entry, bytes to float through PTX
-  `prmt` and 64 registers per thread (RTX 5080: 1.134x main over 24 cells,
-  sphere-1k 1.136, of which 1.045x from these options); other vendors build
-  without it.
-- OpenCL kernels on NVIDIA: the triangle test of `BVH_GPU` and the TLAS use the approximate reciprocal.
-  RTX 5080 laptop, TLAS: `CWBVH` 1.03x (nearest hit) and 1.04x (any hit), `BVH_GPU` 1.03x (nearest hit).
-  Other GPUs run the same code as before.
+- `BVH_GPU` and `CWBVH` in a TLAS are about 3% faster on NVIDIA.
+- `tiny_ocl.h` handles nested includes on every vendor, and its errors name the right
+  file and line.
+- The header customizer can leave out `BVH6_INTEL_HW`.
+- `examples` is now `examples_old`.
 
 ### Fixed
-- TLAS on the GPU (`kernels/tlas.cl`): rays with a zero in their direction missed nearly all hits, and
-  part of the hits in a `BVH_GPU` BLAS when only the direction in the instance's space had a zero.
-- The same for `BVH_GPU` in `kernels/wavefront.cl` and `kernels/traverse_tlas.cl` (used by `raytracer.cl`).
-- `BVH8_CWBVH` and `BVH4_GPU`: buffer sizes were computed in 32 bits and wrapped above
-  about 89 and 44 million triangles, so the conversion wrote past its buffer.
-- `BuildHQ` with `binnedBVH` ignored `settings.usePresplitting`.
+- OpenCL, `BVH_GPU` and TLAS: rays with a zero in their direction missed hits.
+- `BVH8_CWBVH` and `BVH4_GPU`: the conversion wrote past its buffer above about 89 and
+  44 million triangles.
+- `BuildHQ` with `binnedBVH` ignored `settings.usePresplitting` ([#320]).
 
 ### Removed
-- 20 old demos in `examples_old`, with their Visual Studio projects: amd_hwrt, amd_hwrt_bvh8,
-  collide, cpugpu, custom, custom_double, gltf, gpu_hair, instancing, instancing_double,
-  minimal, minimal_amd_hwrt, minimal_gpu, motion, pt, renderer, speedtest, tlas_gpu, voxel and
-  voxel_gpu, and the helper gltf_lib. `examples_new` covers most of these features.
-- The CMake option `build_amd_hw_examples`, which built two of these demos.
-- `BVH4_GPU_COMPRESSED_TRIS`: `BVH4_GPU` always stores plain triangles.
-- `CWBVH_REPORT_FULLNESS`, a statistics print in the CWBVH builder.
-- `BVH4_GPU::BVHNode`, which only showed the layout of `bvh4Data` (now a comment),
-  and `BVH_GPU::BVHNode::isLeaf`.
-- `kernels/traverse_bvh4cw.cl` (`batch_cw4_packed`, `batch_cw4_any_packed`) and the
-  benchmark layout `GPU_CWBVH4`, an experimental 48-byte 4-wide node that was
-  slower than `BVH8_CWBVH`.
+- 20 old examples; `examples_new` covers most of their features.
+- `BVH4_GPU_COMPRESSED_TRIS`, `CWBVH_REPORT_FULLNESS`, `BVH4_GPU::BVHNode`,
+  `BVH_GPU::BVHNode::isLeaf` and the CMake option `build_amd_hw_examples`.
 
 ---
 
@@ -582,3 +511,4 @@ This was the release on `main` until June 2026._
 [#313]: https://github.com/jbikker/tinybvh/pull/313
 [#314]: https://github.com/jbikker/tinybvh/pull/314
 [#315]: https://github.com/jbikker/tinybvh/pull/315
+[#320]: https://github.com/jbikker/tinybvh/pull/320
